@@ -409,7 +409,7 @@ fn toml_inline_tables_and_separate_arguments_round_trip_in_unicode_homes() {
     assert_eq!(args, ["--base-url", "http://[::1]:8080", "mcp"]);
     let cli =
         Cli::try_parse_from(std::iter::once("proofline").chain(args.iter().copied())).unwrap();
-    assert_eq!(cli.base_url, "http://[::1]:8080");
+    assert_eq!(cli.base_url.as_deref(), Some("http://[::1]:8080"));
     assert!(matches!(cli.command, CliCommand::Mcp));
     for client in [
         Client::ClaudeCode,
