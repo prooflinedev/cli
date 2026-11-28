@@ -6,7 +6,8 @@ use std::cmp::Reverse;
 use url::Url;
 
 use crate::model::{
-    Assessment, CodeAssessment, Finding, LocalReverification, ReviewDetail, StoredCheck,
+    Assessment, CodeAssessment, DeepReviewEscalation, Finding, LocalReverification,
+    PullRequestMergeGate, ReviewDetail, ReviewDiffStats, StoredCheck, Walkthrough, WalkthroughFile,
 };
 use crate::outcome::{self, Outcome};
 use crate::severity::Severity;
@@ -213,6 +214,27 @@ pub fn audit(url: &Url) -> String {
 
 pub fn review(review: &ReviewDetail, state: Option<Outcome>, url: &Url) -> String {
     let mut out = vec![headline(review, state), url.to_string()];
+    if let Some(stats) = &review.diff_stats {
+        out.push(diff_stats_line(stats));
+    }
+    if let Some(gate) = &review.merge_gate {
+        out.push(merge_gate_line(gate));
+    }
+    if let Some(escalation) = &review.deep_review_escalation
+        && escalation.status != "NOT_SELECTED"
+    {
+        out.push(escalation_line(escalation));
+    }
+    if let Some(causes) = &review.incomplete_causes
+        && !causes.is_empty()
+    {
+        let joined = causes
+            .iter()
+            .map(|cause| one_line(cause))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push(format!("Incomplete causes: {joined}"));
+    }
     if let Some(reason) = outcome::review_gap(review) {
         out.push(format!("Review incomplete: {reason}"));
     }
@@ -233,6 +255,107 @@ pub fn review(review: &ReviewDetail, state: Option<Outcome>, url: &Url) -> Strin
     reverifications(&mut out, &review.local_reverifications);
     out.push(String::new());
     out.join("\n")
+}
+
+fn diff_stats_line(stats: &ReviewDiffStats) -> String {
+    format!("Diff: +{} -{}", stats.additions, stats.deletions)
+}
+
+fn merge_gate_line(gate: &PullRequestMergeGate) -> String {
+    let reason = gate
+        .reason_code
+        .as_deref()
+        .map_or_else(String::new, |code| format!(", reason {}", one_line(code)));
+    let bypass = match (&gate.bypassed_at, &gate.merged_by_login) {
+        (Some(_), Some(login)) => format!(", bypassed by {}", one_line(login)),
+        (Some(_), None) => ", bypassed".to_owned(),
+        _ => String::new(),
+    };
+    format!(
+        "Merge gate: {} (policy {}, blocks on {}{reason}{bypass})",
+        one_line(&gate.status),
+        one_line(&gate.policy_version),
+        one_line(&gate.blocking_severity),
+    )
+}
+
+fn escalation_line(escalation: &DeepReviewEscalation) -> String {
+    format!(
+        "Deep review: {} ({})",
+        one_line(&escalation.status),
+        one_line(&escalation.reason)
+    )
+}
+
+/// Renders a review's reading-order file walkthrough as terminal-safe text.
+pub fn walkthrough(review: &ReviewDetail, walkthrough: &Walkthrough, url: &Url) -> String {
+    let subject = match (&review.repository_full_name, review.pull_request_number) {
+        (Some(repository), Some(number)) => format!("{} #{number}", one_line(repository)),
+        (Some(repository), None) => one_line(repository),
+        _ => one_line(&review.kind),
+    };
+    let head_short = one_line(
+        walkthrough
+            .head_sha
+            .get(..12)
+            .unwrap_or(&walkthrough.head_sha),
+    );
+    let mut out = vec![format!("{subject} at {head_short}"), url.to_string()];
+    if let Some(stats) = &review.diff_stats {
+        out.push(diff_stats_line(stats));
+    }
+    let total_files: usize = walkthrough
+        .groups
+        .iter()
+        .map(|group| group.files.len())
+        .sum();
+    let skipped_files: usize = walkthrough
+        .groups
+        .iter()
+        .flat_map(|group| &group.files)
+        .filter(|file| file.skip_class.is_some())
+        .count();
+    let evaluated_files = total_files.saturating_sub(skipped_files);
+    out.push(format!(
+        "Walkthrough ({} groups, {total_files} files: {evaluated_files} evaluated, {skipped_files} skipped):",
+        walkthrough.groups.len()
+    ));
+
+    for group in &walkthrough.groups {
+        out.push(String::new());
+        out.push(format!(
+            "[{}] {}",
+            one_line(&group.kind),
+            one_line(&group.title)
+        ));
+        if let Some(description) = &group.description {
+            out.push(format!("  {}", one_line(description)));
+        }
+        for file in &group.files {
+            walkthrough_file(&mut out, file);
+        }
+    }
+    out.push(String::new());
+    out.join("\n")
+}
+
+fn walkthrough_file(out: &mut Vec<String>, file: &WalkthroughFile) {
+    let path = file.previous_path.as_deref().map_or_else(
+        || one_line(&file.path),
+        |previous| format!("{} -> {}", one_line(previous), one_line(&file.path)),
+    );
+    let qualifier = match (&file.skip_class, &file.depth) {
+        (Some(skip), _) => format!("  [skipped: {}]", one_line(skip)),
+        (None, Some(depth)) => format!("  [{}]", one_line(depth)),
+        (None, None) => String::new(),
+    };
+    out.push(format!(
+        "  {:<8} {path} (+{}/-{}){qualifier}",
+        one_line(&file.change),
+        file.additions,
+        file.deletions,
+    ));
+    out.push(format!("           {}", one_line(&file.line)));
 }
 
 #[cfg(test)]
@@ -271,6 +394,13 @@ mod tests {
             repository_full_name: Some("acme/web".to_owned()),
             run_number: Some(2),
             local_reverifications: Vec::new(),
+            run_progress: None,
+            provider_wait: None,
+            diff_stats: None,
+            merge_gate: None,
+            deep_review_escalation: None,
+            incomplete_causes: None,
+            walkthrough: None,
         }
     }
 
@@ -343,5 +473,113 @@ mod tests {
         let text = review(&detail, None, &url());
         assert!(!text.contains('\u{1b}'));
         assert!(text.contains("x\u{FFFD}[2J y"));
+    }
+
+    #[test]
+    fn review_surfaces_diff_stats_merge_gate_escalation_and_incomplete_causes() {
+        let mut detail = sample("INCOMPLETE", Vec::new());
+        detail.diff_stats = Some(ReviewDiffStats {
+            additions: 42,
+            deletions: 7,
+        });
+        detail.merge_gate = Some(PullRequestMergeGate {
+            id: uuid::Uuid::nil(),
+            pull_request_number: 42,
+            head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            status: "BYPASSED".to_owned(),
+            decision: Some("BLOCK".to_owned()),
+            reason_code: Some("SERIOUS_FINDING".to_owned()),
+            policy_version: "v2".to_owned(),
+            blocking_severity: "SERIOUS".to_owned(),
+            finding_count: Some(1),
+            assessment_count: Some(1),
+            bypassed_at: Some("2026-11-28T10:00:00Z".to_owned()),
+            merged_by_login: Some("alice".to_owned()),
+        });
+        detail.deep_review_escalation = Some(DeepReviewEscalation {
+            status: "ADMITTED".to_owned(),
+            reason: "Auth boundary modified".to_owned(),
+        });
+        detail.incomplete_causes = Some(vec!["OUT_OF_CREDITS".to_owned()]);
+        let text = review(&detail, outcome::terminal(&detail), &url());
+        assert!(text.contains("Diff: +42 -7"), "{text}");
+        assert!(
+            text.contains(
+                "Merge gate: BYPASSED (policy v2, blocks on SERIOUS, reason SERIOUS_FINDING, bypassed by alice)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("Deep review: ADMITTED (Auth boundary modified)"),
+            "{text}"
+        );
+        assert!(text.contains("Incomplete causes: OUT_OF_CREDITS"), "{text}");
+    }
+
+    #[test]
+    fn walkthrough_renders_groups_renames_skips_and_sanitizes_untrusted_text() {
+        use crate::model::WalkthroughGroup;
+
+        let mut detail = sample("COMPLETED", Vec::new());
+        detail.diff_stats = Some(ReviewDiffStats {
+            additions: 15,
+            deletions: 3,
+        });
+        let guide = Walkthrough {
+            head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            groups: vec![
+                WalkthroughGroup {
+                    title: "Auth\u{1b}[31m flow".to_owned(),
+                    kind: "FEATURE".to_owned(),
+                    description: Some("Tighten token checks".to_owned()),
+                    files: vec![WalkthroughFile {
+                        path: "src/auth.rs".to_owned(),
+                        previous_path: Some("src/old_auth.rs".to_owned()),
+                        change: "RENAMED".to_owned(),
+                        additions: 12,
+                        deletions: 3,
+                        depth: Some("DEEP".to_owned()),
+                        skip_class: None,
+                        line: "Enforces\u{202E}scope checks.".to_owned(),
+                        generated: true,
+                    }],
+                },
+                WalkthroughGroup {
+                    title: "Lockfile".to_owned(),
+                    kind: "DEPENDENCIES".to_owned(),
+                    description: None,
+                    files: vec![WalkthroughFile {
+                        path: "Cargo.lock".to_owned(),
+                        previous_path: None,
+                        change: "MODIFIED".to_owned(),
+                        additions: 3,
+                        deletions: 0,
+                        depth: None,
+                        skip_class: Some("LOCKFILE".to_owned()),
+                        line: "Dependency lockfile update.".to_owned(),
+                        generated: false,
+                    }],
+                },
+            ],
+        };
+        let text = walkthrough(&detail, &guide, &url());
+        assert!(!text.contains('\u{1b}'));
+        assert!(!text.contains('\u{202E}'));
+        assert!(text.contains("acme/web #42 at 0123456789ab"), "{text}");
+        assert!(text.contains("Diff: +15 -3"), "{text}");
+        assert!(
+            text.contains("Walkthrough (2 groups, 2 files: 1 evaluated, 1 skipped):"),
+            "{text}"
+        );
+        assert!(text.contains("[FEATURE] Auth\u{FFFD}[31m flow"), "{text}");
+        assert!(
+            text.contains("RENAMED  src/old_auth.rs -> src/auth.rs (+12/-3)  [DEEP]"),
+            "{text}"
+        );
+        assert!(text.contains("Enforces\u{FFFD}scope checks."), "{text}");
+        assert!(
+            text.contains("MODIFIED Cargo.lock (+3/-0)  [skipped: LOCKFILE]"),
+            "{text}"
+        );
     }
 }

@@ -3647,3 +3647,211 @@ async fn config_proposal_targets_must_match_the_selected_organization() {
     assert_eq!(server.requests()[0]["arguments"]["organization_id"], ORG);
     assert_eq!(server.frames.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn walkthrough_reads_and_waits_while_polling_reports_progress_and_provider_waits() {
+    let review_id = SELECTED_REVIEW;
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_route = Arc::clone(&reads);
+
+    let app = Router::new()
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews/pr/web/42"),
+            get(move || async move {
+                Json(json!({
+                    "items": [{
+                        "id": review_id,
+                        "kind": "PULL_REQUEST",
+                        "status": "RUNNING",
+                        "created_at": "2026-11-28T10:00:00Z",
+                        "head_commit_sha": head,
+                        "pull_request_number": 42,
+                        "repository_id": REPOSITORY,
+                        "run_number": 1,
+                    }],
+                    "next_cursor": null,
+                    "truncated": false,
+                    "filters": {
+                        "repositories": [{ "id": REPOSITORY, "name": "acme/web" }]
+                    }
+                }))
+            }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews/{review_id}"),
+            get(move || {
+                let reads_route = Arc::clone(&reads_route);
+                async move {
+                    let read = reads_route.fetch_add(1, Ordering::SeqCst);
+                    if read == 0 {
+                        return Json(json!({
+                            "id": review_id,
+                            "kind": "PULL_REQUEST",
+                            "status": "PENDING",
+                            "assessment_count": 1,
+                            "assessments": [],
+                            "provider_wait": {
+                                "reason": "GITHUB_RATE_LIMIT",
+                                "until": "2026-11-28T10:05:00Z"
+                            },
+                            "run_progress": {
+                                "state": "WAITING",
+                                "attempts": 1,
+                                "due_at": "2026-11-28T10:05:00Z"
+                            },
+                            "head_commit_sha": head,
+                            "pull_request_number": 42,
+                            "repository_full_name": "acme/web",
+                            "run_number": 1,
+                        }))
+                        .into_response();
+                    }
+                    Json(json!({
+                        "id": review_id,
+                        "kind": "PULL_REQUEST",
+                        "status": "COMPLETED",
+                        "assessment_count": 1,
+                        "assessments": [{
+                            "id": "0190f3a0-0000-7000-8000-000000000044",
+                            "environment_display_name": "production",
+                            "status": "COMPLETED",
+                            "findings": [],
+                            "checks": { "receipt_recorded": true, "status": "READY", "families": [] },
+                        }],
+                        "diff_stats": { "additions": 10, "deletions": 2 },
+                        "merge_gate": {
+                            "id": "0190f3a0-0000-7000-8000-000000000055",
+                            "pull_request_number": 42,
+                            "head_sha": head,
+                            "status": "ALLOWED",
+                            "decision": "ALLOW",
+                            "policy_version": "v1",
+                            "blocking_severity": "SERIOUS"
+                        },
+                        "deep_review_escalation": {
+                            "status": "ADMITTED",
+                            "reason": "Sensitive IAM path changed"
+                        },
+                        "walkthrough": {
+                            "head_sha": head,
+                            "groups": [{
+                                "title": "IAM permissions",
+                                "kind": "INFRASTRUCTURE",
+                                "description": "Scope S3 policy",
+                                "files": [{
+                                    "path": "infra/iam.tf",
+                                    "change": "MODIFIED",
+                                    "additions": 10,
+                                    "deletions": 2,
+                                    "depth": "DEEP",
+                                    "line": "Restricts bucket write actions.",
+                                    "generated": true
+                                }]
+                            }]
+                        },
+                        "head_commit_sha": head,
+                        "pull_request_number": 42,
+                        "repository_full_name": "acme/web",
+                        "run_number": 1,
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    // 1. Without --wait on the first read (no walkthrough stored yet), exits 2 clearly.
+    let pending = cli(
+        &origin,
+        &["walkthrough", "--repo", "acme/web", "--pr", "42"],
+    )
+    .await;
+    assert_eq!(pending.status.code(), Some(2));
+    let pending_stderr = String::from_utf8_lossy(&pending.stderr);
+    assert!(
+        pending_stderr.contains("No walkthrough is stored for this review yet"),
+        "{pending_stderr}"
+    );
+
+    // 2. Reading again once stored renders the walkthrough, diff_stats, and groups.
+    let output = cli(&origin, &["walkthrough", "--review", review_id]).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("acme/web #42 at 0123456789ab"), "{stdout}");
+    assert!(stdout.contains("Diff: +10 -2"), "{stdout}");
+    assert!(
+        stdout.contains("Walkthrough (1 groups, 1 files: 1 evaluated, 0 skipped):"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("[INFRASTRUCTURE] IAM permissions"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("MODIFIED infra/iam.tf (+10/-2)  [DEEP]"),
+        "{stdout}"
+    );
+
+    // 3. `--json` preserves the raw walkthrough and diff_stats payload.
+    let json_out = cli(&origin, &["walkthrough", "--review", review_id, "--json"]).await;
+    assert!(json_out.status.success());
+    let parsed: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["review_id"], review_id);
+    assert_eq!(parsed["diff_stats"]["additions"], 10);
+    assert_eq!(
+        parsed["walkthrough"]["groups"][0]["title"],
+        "IAM permissions"
+    );
+
+    // 4. `findings --review` surfaces diff_stats, merge_gate, and deep_review_escalation.
+    let findings_out = cli(&origin, &["findings", "--review", review_id]).await;
+    assert!(findings_out.status.success());
+    let findings_stdout = String::from_utf8(findings_out.stdout).unwrap();
+    assert!(
+        findings_stdout.contains("Diff: +10 -2"),
+        "{findings_stdout}"
+    );
+    assert!(
+        findings_stdout.contains("Merge gate: ALLOWED (policy v1, blocks on SERIOUS)"),
+        "{findings_stdout}"
+    );
+    assert!(
+        findings_stdout.contains("Deep review: ADMITTED (Sensitive IAM path changed)"),
+        "{findings_stdout}"
+    );
+
+    // 5. Reset read count to 0 and verify `--wait` reports `provider_wait` while polling.
+    reads.store(0, Ordering::SeqCst);
+    let waited = cli(
+        &origin,
+        &[
+            "findings",
+            "--review",
+            review_id,
+            "--wait",
+            "--timeout",
+            "1",
+        ],
+    )
+    .await;
+    assert!(
+        waited.status.success(),
+        "{}",
+        String::from_utf8_lossy(&waited.stderr)
+    );
+    let waited_stderr = String::from_utf8_lossy(&waited.stderr);
+    assert!(
+        waited_stderr.contains("waiting on GitHub rate limit until 2026-11-28T10:05:00Z"),
+        "{waited_stderr}"
+    );
+
+    server.abort();
+}

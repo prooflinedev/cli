@@ -341,6 +341,13 @@ mod tests {
             repository_full_name: Some("acme/web".to_owned()),
             run_number: Some(1),
             local_reverifications: Vec::new(),
+            run_progress: None,
+            provider_wait: None,
+            diff_stats: None,
+            merge_gate: None,
+            deep_review_escalation: None,
+            incomplete_causes: None,
+            walkthrough: None,
         }
     }
 

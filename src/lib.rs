@@ -169,6 +169,8 @@ enum Command {
     Stop(StopArgs),
     /// Show the findings of the latest review of a commit or pull request.
     Findings(FindingsArgs),
+    /// Show the reading-order file walkthrough of a pull request, commit, or review.
+    Walkthrough(WalkthroughArgs),
     /// Forward a coding agent's stdio messages to this console's MCP server.
     Mcp,
     /// Commands for a CI job.
@@ -399,6 +401,19 @@ struct FindingsArgs {
     output: OutputArgs,
 }
 
+#[derive(Debug, Args)]
+struct WalkthroughArgs {
+    #[command(flatten)]
+    selector: Selector,
+    /// Wait for the review's walkthrough to be stored.
+    #[arg(long)]
+    wait: bool,
+    #[command(flatten)]
+    repository: RepositoryArgs,
+    #[command(flatten)]
+    output: OutputArgs,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum OutputFormat {
     Text,
@@ -606,6 +621,13 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             }
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             findings(&api, &args).await
+        }
+        Command::Walkthrough(args) => {
+            if let Some(head) = &args.selector.head {
+                git::commit_sha(head)?;
+            }
+            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            walkthrough(&api, &args).await
         }
         Command::Mcp => {
             let http = Http::new(origin)?;
@@ -1206,31 +1228,87 @@ async fn finish(api: &Api, review_id: Uuid, args: &ReviewArgs) -> anyhow::Result
     .await
 }
 
-async fn findings(api: &Api, args: &FindingsArgs) -> anyhow::Result<Verdict> {
-    let review_id = match (&args.selector.review, args.selector.pr) {
-        (Some(id), _) => *id,
-        (None, Some(number)) => pull_request_review(api, &args.repository, number).await?,
+async fn resolve_review_id(
+    api: &Api,
+    selector: &Selector,
+    repository: &RepositoryArgs,
+) -> anyhow::Result<Uuid> {
+    match (&selector.review, selector.pr) {
+        (Some(id), _) => Ok(*id),
+        (None, Some(number)) => pull_request_review(api, repository, number).await,
         (None, None) => {
-            let sha = match &args.selector.head {
+            let sha = match &selector.head {
                 Some(raw) => git::commit_sha(raw)?,
                 None => git::head().await?,
             };
-            let (name, repository_id) = reviewed_repository(api, &args.repository).await?;
+            let (name, repository_id) = reviewed_repository(api, repository).await?;
             // An audit is a revision scan of this commit too, but its
             // findings are in its report, so it never answers for the head.
             latest(api, repository_id, &sha, |item| {
                 item.audit_mode.is_none() && item.head_commit_sha.as_deref() == Some(sha.as_str())
             })
-                .await?
-                .with_context(|| format!("no review of {name} has head commit {sha}; push it and open a pull request, or name one with --pr"))?
+            .await?
+            .with_context(|| format!("no review of {name} has head commit {sha}; push it and open a pull request, or name one with --pr"))
         }
-    };
+    }
+}
+
+async fn findings(api: &Api, args: &FindingsArgs) -> anyhow::Result<Verdict> {
+    let review_id = resolve_review_id(api, &args.selector, &args.repository).await?;
     let format = if args.sarif {
         OutputFormat::Sarif
     } else {
         OutputFormat::from_json(args.output.json)
     };
     show(api, review_id, args.wait, &args.output, format, None).await
+}
+
+async fn walkthrough(api: &Api, args: &WalkthroughArgs) -> anyhow::Result<Verdict> {
+    let review_id = resolve_review_id(api, &args.selector, &args.repository).await?;
+    let deadline = if args.wait {
+        Some(poll_deadline(args.output.timeout)?)
+    } else {
+        None
+    };
+    let Some((raw, detail, state)) =
+        read_review_until(api, review_id, deadline, false, |detail, terminal| {
+            terminal.is_some() || detail.walkthrough.is_some()
+        })
+        .await?
+    else {
+        say_not_established(api, review_id, args.output.timeout);
+        return Ok(Verdict::Unavailable);
+    };
+    let Some(walkthrough) = &detail.walkthrough else {
+        let url = api.review_url(review_id);
+        match state {
+            None => say(&format!(
+                "No walkthrough is stored for this review yet (status: {}); pass --wait or check {url}.",
+                text::one_line(&detail.status)
+            )),
+            Some(_) => say(&format!(
+                "No walkthrough was recorded for this review ({}); see {url}.",
+                text::one_line(&detail.status)
+            )),
+        }
+        return Ok(Verdict::NotComplete);
+    };
+    let url = api.review_url(review_id);
+    if args.output.json {
+        let document = serde_json::json!({
+            "review_id": detail.id,
+            "review_url": url.as_str(),
+            "diff_stats": raw.get("diff_stats").unwrap_or(&serde_json::Value::Null),
+            "walkthrough": raw.get("walkthrough").unwrap_or(&serde_json::Value::Null),
+        });
+        return tools::json(&document);
+    }
+    write!(
+        std::io::stdout().lock(),
+        "{}",
+        render::walkthrough(&detail, walkthrough, &url)
+    )?;
+    Ok(Verdict::Done)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1265,6 +1343,16 @@ async fn read_review(
     deadline: Option<tokio::time::Instant>,
     sarif: bool,
 ) -> anyhow::Result<Option<ReviewRead>> {
+    read_review_until(api, review_id, deadline, sarif, |_, state| state.is_some()).await
+}
+
+async fn read_review_until(
+    api: &Api,
+    review_id: Uuid,
+    deadline: Option<tokio::time::Instant>,
+    sarif: bool,
+    ready: impl Fn(&ReviewDetail, Option<Outcome>) -> bool,
+) -> anyhow::Result<Option<ReviewRead>> {
     let deadline = match deadline {
         Some(deadline) if tokio::time::Instant::now() < deadline => deadline,
         _ => return read_review_once(api, review_id, sarif).await.map(Some),
@@ -1278,19 +1366,58 @@ async fn read_review(
         };
         let read = read?;
         let now = tokio::time::Instant::now();
-        if read.2.is_some() || now >= deadline {
+        if ready(&read.1, read.2) || now >= deadline {
             return Ok(Some(read));
         }
-        say(&format!(
-            "Review is {}; checking again in {delay} seconds.",
-            text::one_line(&read.1.status)
-        ));
+        say(&poll_status(&read.1, delay));
         tokio::time::sleep_until(deadline.min(now + Duration::from_secs(delay))).await;
         if tokio::time::Instant::now() >= deadline {
             return Ok(Some(read));
         }
         delay = (delay * 2).min(LONGEST_POLL_SECONDS);
     }
+}
+
+/// Formats a live polling progress line, surfacing `provider_wait` and
+/// `run_progress` when the server reports them.
+fn poll_status(detail: &ReviewDetail, delay: u64) -> String {
+    let status = text::one_line(&detail.status);
+    let context = match (&detail.provider_wait, &detail.run_progress) {
+        (Some(wait), _) => {
+            let reason = match wait.reason.as_str() {
+                "GITHUB_RATE_LIMIT" => "GitHub rate limit".to_owned(),
+                other => text::one_line(other),
+            };
+            format!(
+                " (waiting on {reason} until {})",
+                text::one_line(&wait.until)
+            )
+        }
+        (None, Some(progress)) => {
+            let step = match progress.state.as_str() {
+                "RETRY_SCHEDULED" => progress.due_at.as_deref().map_or_else(
+                    || "retry scheduled".to_owned(),
+                    |due| format!("retry scheduled for {}", text::one_line(due)),
+                ),
+                "QUEUED" => progress.due_at.as_deref().map_or_else(
+                    || "queued".to_owned(),
+                    |due| format!("queued since {}", text::one_line(due)),
+                ),
+                "WAITING" => progress.due_at.as_deref().map_or_else(
+                    || "waiting".to_owned(),
+                    |due| format!("waiting until {}", text::one_line(due)),
+                ),
+                other => text::one_line(&other.to_ascii_lowercase()),
+            };
+            if progress.attempts > 1 {
+                format!(" ({step}, attempt {})", progress.attempts)
+            } else {
+                format!(" ({step})")
+            }
+        }
+        (None, None) => String::new(),
+    };
+    format!("Review is {status}{context}; checking again in {delay} seconds.")
 }
 
 async fn read_review_once(api: &Api, review_id: Uuid, sarif: bool) -> anyhow::Result<ReviewRead> {
@@ -2371,6 +2498,49 @@ mod tests {
         assert_eq!(
             ci_verdict(Some(Outcome::Incomplete), None, serious),
             Verdict::NotComplete
+        );
+    }
+
+    #[test]
+    fn poll_status_surfaces_provider_wait_and_run_progress() {
+        let mut detail: ReviewDetail = serde_json::from_value(json!({
+            "id": REQUESTED,
+            "kind": "PULL_REQUEST",
+            "status": "PENDING",
+            "assessment_count": 1,
+            "assessments": [],
+            "code_assessment": null,
+            "base_commit_sha": null,
+            "head_commit_sha": HEAD,
+            "open_items": null,
+            "pull_request_number": 12,
+            "repository_full_name": "acme/app",
+            "run_number": 1,
+        }))
+        .unwrap();
+        assert_eq!(
+            poll_status(&detail, 10),
+            "Review is PENDING; checking again in 10 seconds."
+        );
+
+        detail.run_progress = Some(model::RunProgress {
+            state: "RETRY_SCHEDULED".to_owned(),
+            attempts: 2,
+            due_at: Some("2026-11-28T12:05:00Z".to_owned()),
+            last_progress_at: None,
+        });
+        assert_eq!(
+            poll_status(&detail, 20),
+            "Review is PENDING (retry scheduled for 2026-11-28T12:05:00Z, attempt 2); checking again in 20 seconds."
+        );
+
+        detail.provider_wait = Some(model::ProviderWait {
+            reason: "GITHUB_RATE_LIMIT".to_owned(),
+            until: "2026-11-28T12:15:00Z".to_owned(),
+        });
+        assert_eq!(
+            poll_status(&detail, 60),
+            "Review is PENDING (waiting on GitHub rate limit until 2026-11-28T12:15:00Z); checking again in 60 seconds."
         );
     }
 }
