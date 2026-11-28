@@ -6,7 +6,8 @@ use std::cmp::Reverse;
 use url::Url;
 
 use crate::model::{
-    Assessment, CodeAssessment, Finding, LocalReverification, ReviewDetail, StoredCheck,
+    Assessment, AssessmentDetail, CodeAssessment, Finding, LocalReverification, ReviewDetail,
+    ReviewSubject, StoredCheck,
 };
 use crate::outcome::{self, Outcome};
 use crate::severity::Severity;
@@ -68,6 +69,8 @@ fn assessment(out: &mut Vec<String>, assessment: &Assessment) {
             out.push(format!("{name}: COMPLETED, {} findings", findings.len()));
         }
     }
+    // `proofline assessment` takes this ID, so text output must not need --json.
+    out.push(format!("  id: {}", assessment.id));
     for item in findings {
         finding(out, item);
     }
@@ -235,6 +238,160 @@ pub fn review(review: &ReviewDetail, state: Option<Outcome>, url: &Url) -> Strin
     out.join("\n")
 }
 
+/// Renders one environment assessment in detail: status, completeness gaps,
+/// authorized subjects, evaluated risk domains, deterministic checks, and
+/// findings (most severe first).
+pub fn assessment_detail(detail: &AssessmentDetail, state: Option<Outcome>, url: &Url) -> String {
+    let name = one_line(&detail.environment_display_name);
+    let status = state.map_or_else(
+        || terminal_safe(&detail.status),
+        |outcome| outcome.as_str().to_owned(),
+    );
+    let mut out = vec![
+        format!("{name} (review {}): {status}", detail.review_id),
+        format!("id: {}", detail.id),
+        url.to_string(),
+    ];
+    if let Some(started_at) = &detail.started_at {
+        out.push(format!("started: {}", one_line(started_at)));
+    }
+    if let Some(completed_at) = &detail.completed_at {
+        out.push(format!("completed: {}", one_line(completed_at)));
+    }
+
+    let mut findings: Vec<&Finding> = detail.findings.iter().collect();
+    findings.sort_by_key(|item| Reverse(Severity::parse(&item.severity)));
+    match outcome::assessment_detail_gap(detail) {
+        Some(reasons) => {
+            out.push(format!(
+                "Assessment incomplete: {} ({})",
+                one_line(&detail.status),
+                one_line(&reasons.join(", "))
+            ));
+        }
+        None if findings.is_empty() => {
+            out.push("Result: COMPLETED, no findings".to_owned());
+        }
+        None => {
+            out.push(format!("Result: COMPLETED, {} findings", findings.len()));
+        }
+    }
+
+    if !detail.subjects.is_empty() {
+        out.push(String::new());
+        out.push(format!("Subjects ({}):", detail.subjects.len()));
+        for subject in &detail.subjects {
+            out.push(format!("  {}", subject_summary(subject)));
+        }
+    }
+
+    out.push(String::new());
+    if detail.domains.is_empty() {
+        out.push("Domains: none recorded".to_owned());
+    } else {
+        let considered = detail
+            .domains
+            .iter()
+            .filter(|entry| entry.status == "CONSIDERED")
+            .count();
+        let skipped = detail.domains.len().saturating_sub(considered);
+        out.push(format!(
+            "Domains ({} evaluated: {considered} considered, {skipped} skipped):",
+            detail.domains.len()
+        ));
+        for entry in &detail.domains {
+            out.push(format!(
+                "  {:<10} {}  {}",
+                one_line(&entry.status),
+                one_line(&entry.domain),
+                one_line(&entry.reason),
+            ));
+        }
+    }
+
+    if detail.checks.receipt_recorded
+        || !detail.checks.families.is_empty()
+        || detail.checks.status != "NOT_APPLICABLE"
+    {
+        out.push(String::new());
+        let receipt = if detail.checks.receipt_recorded {
+            "recorded"
+        } else {
+            "not recorded"
+        };
+        out.push(format!(
+            "Checks: {} (receipt {receipt})",
+            one_line(&detail.checks.status)
+        ));
+        for check in &detail.checks.families {
+            let reason = check
+                .unresolved_reason
+                .as_deref()
+                .map_or_else(String::new, |value| format!(" ({})", one_line(value)));
+            let check_detail = check
+                .detail
+                .as_deref()
+                .map_or_else(String::new, |value| format!(": {}", one_line(value)));
+            out.push(format!(
+                "  {:<14} {:<11} {}{reason}{check_detail}",
+                one_line(&check.outcome),
+                one_line(&check.lifecycle),
+                one_line(&check.name),
+            ));
+        }
+    }
+
+    if !findings.is_empty() {
+        out.push(String::new());
+        if outcome::assessment_detail_gap(detail).is_some() {
+            out.push("Findings so far (not a complete result):".to_owned());
+        } else {
+            out.push(format!("Findings ({}):", findings.len()));
+        }
+        for item in findings {
+            finding(&mut out, item);
+        }
+    }
+
+    out.push(String::new());
+    out.join("\n")
+}
+
+fn subject_summary(subject: &ReviewSubject) -> String {
+    let mut parts = vec![format!(
+        "{:<9} {}",
+        one_line(&subject.role),
+        one_line(&subject.kind)
+    )];
+    if let Some(repo) = &subject.repository_full_name {
+        parts.push(one_line(repo));
+    }
+    if let Some(sha) = &subject.commit_sha {
+        let short = sha.get(..12).unwrap_or(sha);
+        parts.push(format!("at {}", one_line(short)));
+    }
+    if let Some(digest) = &subject.artifact_digest {
+        parts.push(one_line(digest));
+    }
+    if let Some(digest) = &subject.patch_digest {
+        let short = digest.get(..12).unwrap_or(digest);
+        parts.push(format!("patch {}", one_line(short)));
+    }
+    if let Some(run_id) = subject.workflow_run_id {
+        let attempt = subject
+            .workflow_attempt
+            .map_or_else(String::new, |attempt| format!(" attempt {attempt}"));
+        parts.push(format!("run {run_id}{attempt}"));
+    }
+    if let Some(scope) = &subject.file_scope {
+        parts.push(format!("{} files", scope.paths.len()));
+    }
+    if let Some(url) = &subject.url {
+        parts.push(one_line(url));
+    }
+    parts.join("  ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,5 +500,108 @@ mod tests {
         let text = review(&detail, None, &url());
         assert!(!text.contains('\u{1b}'));
         assert!(text.contains("x\u{FFFD}[2J y"));
+    }
+
+    #[test]
+    fn review_text_prints_each_assessment_id_for_follow_up_inspection() {
+        let mut detail = sample("COMPLETED", Vec::new());
+        detail.assessments[0].id = uuid::Uuid::from_u128(0x0190_f3a0_0000_7000_8000_0000_0000_00bb);
+        let text = review(&detail, outcome::terminal(&detail), &url());
+        assert!(
+            text.contains("  id: 0190f3a0-0000-7000-8000-0000000000bb\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn assessment_detail_renders_domains_subjects_sanitized_text_and_never_false_clean() {
+        use crate::model::{AssessmentDomain, Check, ReviewSubject};
+
+        let review_id = uuid::Uuid::from_u128(0x0190_f3a0_0000_7000_8000_0000_0000_00aa);
+        let assessment_id = uuid::Uuid::from_u128(0x0190_f3a0_0000_7000_8000_0000_0000_00bb);
+        let detail = AssessmentDetail {
+            review_id,
+            id: assessment_id,
+            environment_display_name: "prod\u{1b}[31m".to_owned(),
+            status: "INCOMPLETE".to_owned(),
+            started_at: Some("2026-11-28T10:00:00Z".to_owned()),
+            completed_at: None,
+            domains: vec![
+                AssessmentDomain {
+                    domain: "iam_permissions".to_owned(),
+                    status: "CONSIDERED".to_owned(),
+                    reason: "IAM policy changed".to_owned(),
+                },
+                AssessmentDomain {
+                    domain: "datastore_compatibility".to_owned(),
+                    status: "SKIPPED".to_owned(),
+                    reason: "no schema\u{202E}changes".to_owned(),
+                },
+            ],
+            findings: vec![finding("WARNING", "unused role")],
+            checks: Checks {
+                receipt_recorded: true,
+                status: "BLOCKED".to_owned(),
+                families: vec![Check {
+                    name: "IAM diff".to_owned(),
+                    outcome: "BLOCKED".to_owned(),
+                    lifecycle: "GATING".to_owned(),
+                    detail: Some("wildcard action".to_owned()),
+                    unresolved_reason: None,
+                }],
+            },
+            subjects: vec![ReviewSubject {
+                id: None,
+                kind: "GIT_REVISION".to_owned(),
+                role: "PRIMARY".to_owned(),
+                repository_full_name: Some("acme/web".to_owned()),
+                commit_sha: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+                artifact_digest: None,
+                workflow_run_id: None,
+                workflow_attempt: None,
+                deployment_external_id: None,
+                patch_digest: None,
+                url: None,
+                file_scope: None,
+            }],
+            incompleteness_kind: Some("EVIDENCE_UNAVAILABLE".to_owned()),
+            reason_codes: Some(vec!["WORLD_UNAVAILABLE".to_owned()]),
+            release_evidence_gap: None,
+        };
+        let text = assessment_detail(&detail, outcome::assessment_terminal(&detail), &url());
+        assert!(!text.contains('\u{1b}'));
+        assert!(!text.contains('\u{202E}'));
+        assert!(!text.contains("no findings"));
+        assert!(
+            text.contains(
+                "Assessment incomplete: INCOMPLETE (WORLD_UNAVAILABLE, EVIDENCE_UNAVAILABLE)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("Domains (2 evaluated: 1 considered, 1 skipped):"),
+            "{text}"
+        );
+        assert!(
+            text.contains("CONSIDERED iam_permissions  IAM policy changed"),
+            "{text}"
+        );
+        assert!(
+            text.contains("SKIPPED    datastore_compatibility  no schema\u{FFFD}changes"),
+            "{text}"
+        );
+        assert!(text.contains("Subjects (1):"), "{text}");
+        assert!(
+            text.contains("PRIMARY   GIT_REVISION  acme/web  at 0123456789ab"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Checks: BLOCKED (receipt recorded)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Findings so far (not a complete result):"),
+            "{text}"
+        );
     }
 }

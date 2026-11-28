@@ -3,12 +3,12 @@
 use std::process::Command;
 
 use proofline_cli::model::{
-    Assessment, Check, Checks, CodeAssessment, CommitDeploy, CommitDeployVerifications,
-    CommitReviewRequest, CommitReviewResponse, CoverageUploadRequest, CoverageUploadResponse,
-    DeployCheckpoint, EvidenceRef, FileReviewRequest, FileReviewResponse, FileScope, FilterChoice,
-    Finding, OpenItems, PatchReviewRequest, PatchReviewResponse, RepositoryName, RepositoryNames,
-    ReviewDetail, ReviewFilters, ReviewPage, ReviewSubject, ReviewSummary, RunNowMode,
-    RunNowRequest, RunNowResponse, StopResponse, UploadedReport,
+    Assessment, AssessmentDetail, AssessmentDomain, Check, Checks, CodeAssessment, CommitDeploy,
+    CommitDeployVerifications, CommitReviewRequest, CommitReviewResponse, CoverageUploadRequest,
+    CoverageUploadResponse, DeployCheckpoint, EvidenceRef, FileReviewRequest, FileReviewResponse,
+    FileScope, FilterChoice, Finding, OpenItems, PatchReviewRequest, PatchReviewResponse,
+    RepositoryName, RepositoryNames, ReviewDetail, ReviewFilters, ReviewPage, ReviewSubject,
+    ReviewSummary, RunNowMode, RunNowRequest, RunNowResponse, StopResponse, UploadedReport,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -157,6 +157,8 @@ fn types_match_the_public_contract() {
     holds::<ReviewDetail>("CustomerReviewDetail");
     holds::<OpenItems>("OpenItemsView");
     holds::<Assessment>("CustomerAssessment");
+    holds::<AssessmentDetail>("CustomerAssessmentDetail");
+    holds::<AssessmentDomain>("DomainView");
     holds::<CodeAssessment>("CustomerCodeAssessment");
     holds::<Checks>("CustomerChecks");
     holds::<Check>("CustomerCheck");
@@ -234,6 +236,10 @@ fn operations_the_cli_calls_exist() {
     for (method, path) in [
         ("get", "/api/v1/organizations/{org_id}/reviews"),
         ("get", "/api/v1/organizations/{org_id}/reviews/{review_id}"),
+        (
+            "get",
+            "/api/v1/organizations/{org_id}/reviews/{review_id}/assessments/{assessment_id}",
+        ),
         ("get", "/api/v1/organizations/{org_id}/repository-names"),
         (
             "get",

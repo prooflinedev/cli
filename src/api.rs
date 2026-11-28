@@ -13,10 +13,10 @@ use uuid::Uuid;
 
 use crate::github_actions::Renewal;
 use crate::model::{
-    CommitDeployVerifications, CommitReviewRequest, CommitReviewResponse, CoverageUploadRequest,
-    CoverageUploadResponse, FileReviewRequest, FileReviewResponse, PatchReviewRequest,
-    PatchReviewResponse, RepositoryNames, ReviewDetail, ReviewFilters, ReviewPage, RunNowMode,
-    RunNowRequest, RunNowResponse, ScanRequest, ScanResponse, StopResponse,
+    AssessmentDetail, CommitDeployVerifications, CommitReviewRequest, CommitReviewResponse,
+    CoverageUploadRequest, CoverageUploadResponse, FileReviewRequest, FileReviewResponse,
+    PatchReviewRequest, PatchReviewResponse, RepositoryNames, ReviewDetail, ReviewFilters,
+    ReviewPage, RunNowMode, RunNowRequest, RunNowResponse, ScanRequest, ScanResponse, StopResponse,
 };
 use crate::origin::Origin;
 use crate::text::terminal_safe;
@@ -597,6 +597,23 @@ impl Api {
     ) -> Result<(serde_json::Value, ReviewDetail), ApiError> {
         let id = review_id.to_string();
         let raw = self.get(self.url_get_review(&id)).await?;
+        let typed = serde_json::from_value(raw.clone())
+            .map_err(|error| self.http.protocol(error.to_string()))?;
+        Ok((raw, typed))
+    }
+
+    /// Fetches one environment assessment of `review_id` as the raw document
+    /// and its typed reading.
+    pub async fn assessment(
+        &self,
+        review_id: Uuid,
+        assessment_id: Uuid,
+    ) -> Result<(serde_json::Value, AssessmentDetail), ApiError> {
+        let review = review_id.to_string();
+        let assessment = assessment_id.to_string();
+        let raw = self
+            .get(self.url_get_assessment(&review, &assessment))
+            .await?;
         let typed = serde_json::from_value(raw.clone())
             .map_err(|error| self.http.protocol(error.to_string()))?;
         Ok((raw, typed))
