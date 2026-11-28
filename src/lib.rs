@@ -220,6 +220,10 @@ enum CiCommand {
 
 #[derive(Debug, Args)]
 struct CiReviewArgs {
+    /// Pull request number. Outside a GitHub pull-request event, also pass
+    /// --commit with the pull request's full head SHA.
+    #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(i64).range(1..))]
+    pr: Option<i64>,
     /// Full commit SHA under test. Defaults to `COMMIT_SHA`, then the pull
     /// request's head on a GitHub Actions pull-request event, then `GITHUB_SHA`.
     #[arg(long, value_name = "SHA")]
@@ -616,6 +620,21 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         Command::Ci(CiCommand::Review(args)) => {
             let event = std::env::var(github_actions::EVENT_NAME).unwrap_or_default();
             let pr = github_actions::pull_request_identity(&event)?;
+            match (&pr, args.pr) {
+                (Some(event_pr), Some(number)) if event_pr.number != number => {
+                    bail!(
+                        "--pr {number} disagrees with GitHub event pull request #{}; omit --pr or pass --pr {}",
+                        event_pr.number,
+                        event_pr.number,
+                    );
+                }
+                (None, Some(_)) if args.commit.is_none() => {
+                    bail!(
+                        "--pr requires --commit SHA outside a GitHub pull-request event; pass the pull request's full head commit SHA"
+                    );
+                }
+                _ => {}
+            }
             let name = repository_name(&args.repository).await?;
             if let Some(event_repository) = pr.as_ref().and_then(|pr| pr.repository.as_deref())
                 && !event_repository.eq_ignore_ascii_case(&name)
@@ -626,7 +645,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                     "the GitHub event names repository {event_repository}, but the selected repository is {name}; pass --repo {event_repository} or select its git remote with --remote",
                 );
             }
-            let number = pr.as_ref().map(|pr| pr.number);
+            let number = pr.as_ref().map(|pr| pr.number).or(args.pr);
             let commit = ci_commit_with(args.commit.as_deref(), || {
                 let Some(pr) = pr else {
                     return github_actions::commit_under_test();
@@ -2169,7 +2188,7 @@ mod tests {
             (false, "pull_request", Some(12), Verdict::Done),
             (true, "pull_request", Some(12), Verdict::Unavailable),
             (false, "pull_request_target", Some(12), Verdict::Unavailable),
-            (false, "workflow_run", None, Verdict::Unavailable),
+            (false, "workflow_run", Some(12), Verdict::Unavailable),
             (false, "push", None, Verdict::Unavailable),
         ] {
             let case = format!("token {stored_token}, {event}");
@@ -2181,6 +2200,7 @@ mod tests {
                 SecretString::from("runner-secret"),
             );
             let args = CiReviewArgs {
+                pr: None,
                 commit: None,
                 sarif: None,
                 annotations: false,
@@ -2257,6 +2277,7 @@ mod tests {
             SecretString::from("runner-secret"),
         );
         let args = CiReviewArgs {
+            pr: None,
             commit: None,
             sarif: None,
             annotations: false,

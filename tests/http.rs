@@ -2152,6 +2152,74 @@ async fn ci_review_binds_findings_to_the_jobs_pull_request() {
 }
 
 #[tokio::test]
+async fn ci_review_explicit_pr_uses_the_named_head_in_downstream_jobs() {
+    let explicit = ["--pr", "12", "--commit", CI_HEAD];
+    let cases: &[(&str, &[&str], i32, &str)] = &[
+        ("workflow_run", &explicit, 3, ""),
+        ("workflow_dispatch", &explicit, 3, ""),
+        (
+            "workflow_run",
+            &["--pr", "12"],
+            1,
+            "--pr requires --commit SHA",
+        ),
+        (
+            "workflow_run",
+            &["--pr", "12", "--commit", "89abcdef"],
+            1,
+            "full commit SHA",
+        ),
+        (
+            "workflow_run",
+            &["--pr", "0", "--commit", CI_HEAD],
+            1,
+            "invalid value",
+        ),
+        (
+            "pull_request",
+            &["--pr", "13", "--commit", CI_HEAD],
+            1,
+            "omit --pr or pass --pr 12",
+        ),
+        ("pull_request", &["--pr", "12"], 3, ""),
+    ];
+    for &(event, flags, exit, error) in cases {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut command, requests) = pr_review_cli(
+            PrReviewFixture::SamePage,
+            directory.path(),
+            event,
+            json!({
+                "repository": { "full_name": "acme/app" },
+                "pull_request": { "number": 12, "head": { "sha": CI_HEAD } },
+            }),
+            false,
+        )
+        .await;
+        command.args(["--timeout", "0"]).args(flags);
+        if event != "pull_request" {
+            command.env("COMMIT_SHA", OTHER_HEAD);
+        }
+        let output = cli_output(&mut command).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(exit),
+            "{event} {flags:?}: {stderr}"
+        );
+        let requests = requests.lock().unwrap();
+        if exit == 3 {
+            let review: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(review["review"]["id"], CI_REVIEW);
+            assert!(requests.iter().all(|request| request.starts_with("GET ")));
+        } else {
+            assert!(stderr.contains(error), "{event} {flags:?}: {stderr}");
+            assert!(requests.is_empty(), "{requests:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn ci_review_reports_a_pending_result_only_when_its_subject_is_known() {
     for (runner, sparse, timeout, exit, reads) in [
         (false, true, "1", 3, 2),
