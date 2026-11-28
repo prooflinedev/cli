@@ -98,6 +98,116 @@ pub struct ReviewDetail {
     /// every other review.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_reverifications: Vec<LocalReverification>,
+    /// Where an unfinished review's runs currently stand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_progress: Option<RunProgress>,
+    /// Provider wait holding this review, such as a GitHub rate limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_wait: Option<ProviderWait>,
+    /// Line totals across changed files in the pinned comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_stats: Option<ReviewDiffStats>,
+    /// Deterministic pull-request merge gate captured for this head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_gate: Option<PullRequestMergeGate>,
+    /// Automatic Deep Review escalation outcome for this comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep_review_escalation: Option<DeepReviewEscalation>,
+    /// Public incompleteness causes recorded by incomplete assessments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_causes: Option<Vec<String>>,
+    /// Reading-order walkthrough of the reviewed head's changed files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walkthrough: Option<Walkthrough>,
+}
+
+/// Where an unfinished review's runs stand.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RunProgress {
+    pub state: String,
+    pub attempts: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_progress_at: Option<String>,
+}
+
+/// A provider wait currently holding a review.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ProviderWait {
+    pub reason: String,
+    pub until: String,
+}
+
+/// Line totals across changed files in a review's pinned comparison.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ReviewDiffStats {
+    pub additions: i64,
+    pub deletions: i64,
+}
+
+/// Deterministic pull-request merge gate state for a reviewed head.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PullRequestMergeGate {
+    pub id: Uuid,
+    pub pull_request_number: i64,
+    pub head_sha: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    pub policy_version: String,
+    pub blocking_severity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding_count: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assessment_count: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypassed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_by_login: Option<String>,
+}
+
+/// Automatic Deep Review escalation status for a comparison.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct DeepReviewEscalation {
+    pub status: String,
+    pub reason: String,
+}
+
+/// Reading-order walkthrough of a review's pinned head.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Walkthrough {
+    pub head_sha: String,
+    pub groups: Vec<WalkthroughGroup>,
+}
+
+/// One logical group of changed files in a walkthrough.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct WalkthroughGroup {
+    pub title: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub files: Vec<WalkthroughFile>,
+}
+
+/// One changed file entry in a walkthrough group.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct WalkthroughFile {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_path: Option<String>,
+    pub change: String,
+    pub additions: i64,
+    pub deletions: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_class: Option<String>,
+    pub line: String,
+    pub generated: bool,
 }
 
 /// One finding a patch review re-verified against the local changes. The

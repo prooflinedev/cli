@@ -5,10 +5,12 @@ use std::process::Command;
 use proofline_cli::model::{
     Assessment, Check, Checks, CodeAssessment, CommitDeploy, CommitDeployVerifications,
     CommitReviewRequest, CommitReviewResponse, CoverageUploadRequest, CoverageUploadResponse,
-    DeployCheckpoint, EvidenceRef, FileReviewRequest, FileReviewResponse, FileScope, FilterChoice,
-    Finding, OpenItems, PatchReviewRequest, PatchReviewResponse, RepositoryName, RepositoryNames,
-    ReviewDetail, ReviewFilters, ReviewPage, ReviewSubject, ReviewSummary, RunNowMode,
-    RunNowRequest, RunNowResponse, StopResponse, UploadedReport,
+    DeepReviewEscalation, DeployCheckpoint, EvidenceRef, FileReviewRequest, FileReviewResponse,
+    FileScope, FilterChoice, Finding, OpenItems, PatchReviewRequest, PatchReviewResponse,
+    ProviderWait, PullRequestMergeGate, RepositoryName, RepositoryNames, ReviewDetail,
+    ReviewDiffStats, ReviewFilters, ReviewPage, ReviewSubject, ReviewSummary, RunNowMode,
+    RunNowRequest, RunNowResponse, RunProgress, StopResponse, UploadedReport, Walkthrough,
+    WalkthroughFile, WalkthroughGroup,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -155,6 +157,14 @@ fn types_match_the_public_contract() {
     holds::<RepositoryName>("RepositoryName");
     holds::<ReviewSummary>("ReviewSummary");
     holds::<ReviewDetail>("CustomerReviewDetail");
+    holds::<RunProgress>("RunProgress");
+    holds::<ProviderWait>("ProviderWait");
+    holds::<ReviewDiffStats>("ReviewDiffStats");
+    holds::<PullRequestMergeGate>("PullRequestMergeGate");
+    holds::<DeepReviewEscalation>("DeepReviewEscalation");
+    holds::<Walkthrough>("WalkthroughView");
+    holds::<WalkthroughGroup>("WalkthroughGroupView");
+    holds::<WalkthroughFile>("WalkthroughFileView");
     holds::<OpenItems>("OpenItemsView");
     holds::<Assessment>("CustomerAssessment");
     holds::<CodeAssessment>("CustomerCodeAssessment");
