@@ -220,6 +220,10 @@ enum CiCommand {
 
 #[derive(Debug, Args)]
 struct CiReviewArgs {
+    /// Pull request number. Outside a GitHub pull-request event, also pass
+    /// --commit with the pull request's full head SHA.
+    #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(i64).range(1..))]
+    pr: Option<i64>,
     /// Full commit SHA under test. Defaults to `COMMIT_SHA`, then the pull
     /// request's head on a GitHub Actions pull-request event, then `GITHUB_SHA`.
     #[arg(long, value_name = "SHA")]
@@ -614,11 +618,50 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             Ok(Verdict::Done)
         }
         Command::Ci(CiCommand::Review(args)) => {
-            let commit = ci_commit(args.commit.as_deref())?;
-            let http = Http::new(origin)?;
             let event = std::env::var(github_actions::EVENT_NAME).unwrap_or_default();
+            let pr = github_actions::pull_request_identity(&event)?;
+            match (&pr, args.pr) {
+                (Some(event_pr), Some(number)) if event_pr.number != number => {
+                    bail!(
+                        "--pr {number} disagrees with GitHub event pull request #{}; omit --pr or pass --pr {}",
+                        event_pr.number,
+                        event_pr.number,
+                    );
+                }
+                (None, Some(_)) if args.commit.is_none() => {
+                    bail!(
+                        "--pr requires --commit SHA outside a GitHub pull-request event; pass the pull request's full head commit SHA"
+                    );
+                }
+                _ => {}
+            }
+            let name = repository_name(&args.repository).await?;
+            if let Some(event_repository) = pr.as_ref().and_then(|pr| pr.repository.as_deref())
+                && !event_repository.eq_ignore_ascii_case(&name)
+            {
+                let event_repository = text::one_line(event_repository);
+                let name = text::one_line(&name);
+                bail!(
+                    "the GitHub event names repository {event_repository}, but the selected repository is {name}; pass --repo {event_repository} or select its git remote with --remote",
+                );
+            }
+            let number = pr.as_ref().map(|pr| pr.number).or(args.pr);
+            let commit = ci_commit_with(args.commit.as_deref(), || {
+                let Some(pr) = pr else {
+                    return github_actions::commit_under_test();
+                };
+                pr.head.map(Some).with_context(|| {
+                    format!("the {event} event payload names no pull-request head; name it with --commit")
+                })
+            })?;
+            let subject = CiReviewSubject {
+                name: &name,
+                commit: &commit,
+                pr: number,
+            };
+            let http = Http::new(origin)?;
             let issuer = github_actions::Issuer::from_environment();
-            let result = ci_job(http, token, issuer, &event, cli.org, &args, &commit).await;
+            let result = ci_job(http, token, issuer, &event, cli.org, &args, subject).await;
             ci_ending(result)
         }
         Command::Ci(CiCommand::Deploy(mut args)) => {
@@ -895,7 +938,8 @@ fn unique(
 async fn connected_repository(api: &Api, args: &RepositoryArgs) -> anyhow::Result<(String, Uuid)> {
     let name = repository_name(args).await?;
     let names = api.repository_names().await?;
-    connected(api, name, names)
+    let (_, id) = connected(api, &name, names)?;
+    Ok((name, id))
 }
 
 /// A connected repository, for requesting a scan, resolved through the route
@@ -903,21 +947,22 @@ async fn connected_repository(api: &Api, args: &RepositoryArgs) -> anyhow::Resul
 async fn scannable_repository(api: &Api, args: &RepositoryArgs) -> anyhow::Result<(String, Uuid)> {
     let name = repository_name(args).await?;
     let names = api.scan_repository_names().await?;
-    connected(api, name, names)
+    let (_, id) = connected(api, &name, names)?;
+    Ok((name, id))
 }
 
-fn connected(api: &Api, name: String, names: RepositoryNames) -> anyhow::Result<(String, Uuid)> {
+fn connected(api: &Api, name: &str, names: RepositoryNames) -> anyhow::Result<(String, Uuid)> {
     let candidates = names
         .repositories
         .into_iter()
         .map(|repository| (repository.id, repository.full_name));
-    let (id, _) = unique(api, &name, candidates, || {
+    let (id, canonical_name) = unique(api, name, candidates, || {
         anyhow::anyhow!(
             "{name} is not a repository in organization {} that this token can read; check the repository name and the token's repositories",
             api.organization_id()
         )
     })?;
-    Ok((name, id))
+    Ok((canonical_name, id))
 }
 
 /// A repository with reviews the token can read, for finding one of them, as
@@ -1002,18 +1047,32 @@ fn route_name(full_name: &str) -> &str {
         .map_or(full_name, |(_, name)| name)
 }
 
-/// The newest review in `repository` that `matches`, searching with `search`.
+/// Search a known PR's history because an organization-wide full-SHA
+/// search returns only the latest run at that commit, possibly another PR's.
 async fn latest(
     api: &Api,
     repository: Uuid,
     search: &str,
+    pr: Option<(&str, i64)>,
     matches: impl Fn(&ReviewSummary) -> bool,
 ) -> anyhow::Result<Option<Uuid>> {
     let mut cursor: Option<String> = None;
     for _ in 0..SEARCH_PAGES {
-        let page = api
-            .reviews(Some(repository), Some(search), cursor.as_deref())
-            .await?;
+        let page = match pr {
+            Some((name, number)) => {
+                api.pull_request_review_page(
+                    route_name(name),
+                    repository,
+                    number,
+                    cursor.as_deref(),
+                )
+                .await?
+            }
+            None => {
+                api.reviews(Some(repository), Some(search), cursor.as_deref())
+                    .await?
+            }
+        };
         if let Some(found) = page.items.iter().find(|item| matches(item)) {
             return Ok(Some(found.id));
         }
@@ -1218,7 +1277,7 @@ async fn findings(api: &Api, args: &FindingsArgs) -> anyhow::Result<Verdict> {
             let (name, repository_id) = reviewed_repository(api, &args.repository).await?;
             // An audit is a revision scan of this commit too, but its
             // findings are in its report, so it never answers for the head.
-            latest(api, repository_id, &sha, |item| {
+            latest(api, repository_id, &sha, None, |item| {
                 item.audit_mode.is_none() && item.head_commit_sha.as_deref() == Some(sha.as_str())
             })
                 .await?
@@ -1251,34 +1310,49 @@ fn poll_deadline(minutes: u64) -> Result<tokio::time::Instant, PollTimeoutTooLar
 /// A review read: the server's answer, its parsed detail and its outcome.
 type ReviewRead = (serde_json::Value, ReviewDetail, Option<Outcome>);
 
-/// Reads the review, polling until it finishes or `deadline` passes. Without
-/// a deadline, or with one already passed (`--timeout 0`), it reads once.
-/// Otherwise no read starts at or after the deadline, and a read still
-/// pending then is dropped, whatever the HTTP client's own timeout, so the
-/// last answer before the deadline decides. `None` means no read answered
-/// before the deadline. Every read confirms the server's answer is of the
-/// review requested, not a cache or routing mix-up that would otherwise let
-/// a result for a different review decide this one's outcome.
+/// Keep the single read used by existing review and hook callers when
+/// they have no time left to wait.
 async fn read_review(
     api: &Api,
     review_id: Uuid,
     deadline: Option<tokio::time::Instant>,
     sarif: bool,
 ) -> anyhow::Result<Option<ReviewRead>> {
-    let deadline = match deadline {
-        Some(deadline) if tokio::time::Instant::now() < deadline => deadline,
-        _ => return read_review_once(api, review_id, sarif).await.map(Some),
+    let deadline = deadline.filter(|end| tokio::time::Instant::now() < *end);
+    read_review_checked(api, review_id, deadline, sarif, |_| Ok(())).await
+}
+
+/// Reads once without a deadline. With a deadline, no read starts at or
+/// after it, and a read still pending then is dropped. Each reply must match
+/// the requested review ID and pass the caller's subject check.
+async fn read_review_checked(
+    api: &Api,
+    review_id: Uuid,
+    deadline: Option<tokio::time::Instant>,
+    sarif: bool,
+    check_subject: impl Fn(&ReviewDetail) -> anyhow::Result<()>,
+) -> anyhow::Result<Option<ReviewRead>> {
+    let Some(deadline) = deadline else {
+        return read_review_once(api, review_id, sarif, &check_subject)
+            .await
+            .map(Some);
     };
     let mut delay = FIRST_POLL_SECONDS;
-    loop {
-        let Ok(read) =
-            tokio::time::timeout_at(deadline, read_review_once(api, review_id, sarif)).await
+    while tokio::time::Instant::now() < deadline {
+        let Ok(read) = tokio::time::timeout_at(
+            deadline,
+            read_review_once(api, review_id, sarif, &check_subject),
+        )
+        .await
         else {
             return Ok(None);
         };
-        let read = read?;
         let now = tokio::time::Instant::now();
-        if read.2.is_some() || now >= deadline {
+        if now >= deadline {
+            return Ok(None);
+        }
+        let read = read?;
+        if read.2.is_some() {
             return Ok(Some(read));
         }
         say(&format!(
@@ -1291,11 +1365,18 @@ async fn read_review(
         }
         delay = (delay * 2).min(LONGEST_POLL_SECONDS);
     }
+    Ok(None)
 }
 
-async fn read_review_once(api: &Api, review_id: Uuid, sarif: bool) -> anyhow::Result<ReviewRead> {
+async fn read_review_once(
+    api: &Api,
+    review_id: Uuid,
+    sarif: bool,
+    check_subject: &impl Fn(&ReviewDetail) -> anyhow::Result<()>,
+) -> anyhow::Result<ReviewRead> {
     let (raw, detail) = api.review(review_id).await?;
     outcome::same_review(&detail, review_id)?;
+    check_subject(&detail)?;
     if sarif {
         sarif::validate_subject(&detail, review_id)?;
     }
@@ -1375,13 +1456,20 @@ fn say_not_complete(ended: Outcome) {
 /// on a pull-request event, `GITHUB_SHA` otherwise. Only a full SHA is
 /// accepted, never a ref.
 fn ci_commit(flag: Option<&str>) -> anyhow::Result<String> {
+    ci_commit_with(flag, github_actions::commit_under_test)
+}
+
+fn ci_commit_with(
+    flag: Option<&str>,
+    runner_commit: impl FnOnce() -> anyhow::Result<Option<String>>,
+) -> anyhow::Result<String> {
     let cloud_build = std::env::var("COMMIT_SHA")
         .ok()
         .filter(|value| !value.trim().is_empty());
     let raw = match (flag, cloud_build) {
         (Some(raw), _) => raw.to_owned(),
         (None, Some(raw)) => raw,
-        (None, None) => github_actions::commit_under_test()?
+        (None, None) => runner_commit()?
             .context("name the commit under test with --commit, COMMIT_SHA or GITHUB_SHA")?,
     };
     Ok(git::commit_sha(&raw)?)
@@ -1407,9 +1495,15 @@ fn unavailable(error: &anyhow::Error) -> bool {
         .is_some_and(ApiError::transient)
 }
 
-/// `ci review` once its inputs are read. In GitHub Actions without
-/// `PROOFLINE_TOKEN`, the job's signed identity is the credential, and only
-/// then, on a `pull_request` event, may the job ask for a review itself.
+#[derive(Clone, Copy)]
+struct CiReviewSubject<'a> {
+    name: &'a str,
+    commit: &'a str,
+    pr: Option<i64>,
+}
+
+/// In GitHub Actions without `PROOFLINE_TOKEN`, the job's signed identity
+/// is the credential. A `pull_request` job on that identity may request a review.
 async fn ci_job(
     http: Http,
     token: Option<SecretString>,
@@ -1417,8 +1511,9 @@ async fn ci_job(
     event: &str,
     org: Option<Uuid>,
     args: &CiReviewArgs,
-    commit: &str,
+    subject: CiReviewSubject<'_>,
 ) -> anyhow::Result<Verdict> {
+    let commit = subject.commit;
     let (api, request) = match (token, issuer) {
         (None, Some(issuer)) => {
             let head = github_actions::pull_request_head(event, commit);
@@ -1428,29 +1523,24 @@ async fn ci_job(
         }
         (token, _) => (connect(http, token, org).await?, None),
     };
-    ci_review(&api, args, commit, request.as_ref()).await
+    ci_review(&api, args, subject, request.as_ref()).await
 }
 
 /// How long a pull-request job waits for the App's review of its head before
 /// it asks for one.
 const REQUEST_AFTER: Duration = Duration::from_secs(120);
 
-/// Confirms `detail` is actually the pull-request review of `commit` in
-/// `repository_id` before it is allowed to decide a CI verdict or produce a
-/// SARIF artifact. [`read_review`] already confirms `detail` is the review
-/// requested by id; a search match on `commit` against a summary row does
-/// not guarantee the detail fetched moments later, by that id, kept the same
-/// story, so the fields the search relied on are checked again here against
-/// the server's own account of the subject. The repository is compared by
-/// id, not `repository_full_name`: a GitHub rename changes the name but not
-/// the id, and comparing names would then refuse a review that is actually
-/// of the right repository. The id is checked only when the server names
-/// one, since it is absent on an old server or a review that names no
-/// repository.
+/// Search summaries and review-request responses only nominate an ID.
+/// Check every subject field the server has recorded. Polling can continue
+/// while fields are missing, but reporting requires the requested subject.
+/// The repository ID stays stable across GitHub renames.
+/// Commit-only jobs also accept legacy details without a repository ID.
 fn confirm_ci_subject(
     detail: &ReviewDetail,
     commit: &str,
     repository_id: Uuid,
+    pr: Option<i64>,
+    require_identity: bool,
 ) -> anyhow::Result<()> {
     if detail.kind != "PULL_REQUEST" {
         bail!(
@@ -1458,10 +1548,10 @@ fn confirm_ci_subject(
             text::one_line(&detail.kind)
         );
     }
-    if !detail
+    if detail
         .head_commit_sha
         .as_deref()
-        .is_some_and(|head| head.eq_ignore_ascii_case(commit))
+        .map_or(require_identity, |head| !head.eq_ignore_ascii_case(commit))
     {
         bail!(
             "proofline asked for the review of {commit}, but the server returned head commit {}",
@@ -1471,35 +1561,55 @@ fn confirm_ci_subject(
                 .map_or_else(|| "none".to_owned(), text::one_line)
         );
     }
-    if let Some(detail_repository) = detail.repository_id
-        && detail_repository != repository_id
+    let require_repository = require_identity && pr.is_some();
+    if detail
+        .repository_id
+        .map_or(require_repository, |id| id != repository_id)
     {
+        let actual = detail
+            .repository_id
+            .map_or_else(|| "none".to_owned(), |id| id.to_string());
         bail!(
-            "proofline asked for a review in repository {repository_id}, but the server returned a review in repository {detail_repository}"
+            "proofline asked for a review in repository {repository_id}, but the server returned repository {actual}"
+        );
+    }
+    if let Some(pr) = pr
+        && detail
+            .pull_request_number
+            .map_or(require_identity, |number| number != pr)
+    {
+        let actual = detail
+            .pull_request_number
+            .map_or_else(|| "none".to_owned(), |number| number.to_string());
+        bail!(
+            "proofline asked for the review of pull request #{pr}, but the server returned pull request {actual}"
         );
     }
     Ok(())
 }
 
-/// Waits for the review the App runs for the pull request whose head is
-/// `commit`, then reports it. With `request`, a job that has found no review
+/// Waits for a review of the job's subject, then reports it.
+/// With `request`, a job that has found no review
 /// after [`REQUEST_AFTER`] asks once for one and reports the review it gets;
 /// a refusal is reported and the wait goes on. Without it nothing is
 /// requested, so the job never starts a second review of the head.
 async fn ci_review(
     api: &Api,
     args: &CiReviewArgs,
-    commit: &str,
+    subject: CiReviewSubject<'_>,
     request: Option<&github_actions::ReviewRequest>,
 ) -> anyhow::Result<Verdict> {
     let started = tokio::time::Instant::now();
     let deadline = poll_deadline(args.timeout)?;
-    let (name, repository_id) = connected_repository(api, &args.repository).await?;
+    let (name, repository_id) = connected(api, subject.name, api.repository_names().await?)?;
+    let subject = CiReviewSubject {
+        name: &name,
+        ..subject
+    };
     let Some(review_id) = wait_for_head_review(
         api,
-        &name,
+        subject,
         repository_id,
-        commit,
         args.timeout,
         started,
         deadline,
@@ -1510,13 +1620,31 @@ async fn ci_review(
         return Ok(Verdict::Unavailable);
     };
     let sarif_path = args.sarif.as_deref();
+    // Only an explicit zero timeout gets a single read without a deadline.
+    // SARIF checks the full subject when written. During the wait, pending
+    // details may omit fields, but any recorded conflict stops the job.
+    let read_deadline = (args.timeout != 0).then_some(deadline);
     let Some((raw, detail, state)) =
-        read_review(api, review_id, Some(deadline), sarif_path.is_some()).await?
+        read_review_checked(api, review_id, read_deadline, false, |detail| {
+            confirm_ci_subject(detail, subject.commit, repository_id, subject.pr, false)
+        })
+        .await?
     else {
         say_not_established(api, review_id, args.timeout);
         return Ok(Verdict::Unavailable);
     };
-    confirm_ci_subject(&detail, commit, repository_id)?;
+    if let Err(error) = confirm_ci_subject(&detail, subject.commit, repository_id, subject.pr, true)
+    {
+        if state.is_some() {
+            return Err(error);
+        }
+        say(&format!(
+            "The review did not report its full subject after {} minutes. It continues at {}",
+            args.timeout,
+            api.review_url(review_id),
+        ));
+        return Ok(Verdict::Unavailable);
+    }
     if let Some(path) = sarif_path {
         write_sarif(api, review_id, &detail, path).await?;
     }
@@ -1536,25 +1664,40 @@ async fn ci_review(
     Ok(verdict)
 }
 
-/// Polls for the newest `PULL_REQUEST` review whose head is `commit` until
+/// Polls for the newest `PULL_REQUEST` review matching the job's subject until
 /// `deadline`, asking once through `request` from [`REQUEST_AFTER`] past
 /// `started`. `None` means no review appeared, which it has already said.
 async fn wait_for_head_review(
     api: &Api,
-    name: &str,
+    subject: CiReviewSubject<'_>,
     repository_id: Uuid,
-    commit: &str,
     timeout_minutes: u64,
     started: tokio::time::Instant,
     deadline: tokio::time::Instant,
     mut request: Option<&github_actions::ReviewRequest>,
 ) -> anyhow::Result<Option<Uuid>> {
+    let CiReviewSubject { name, commit, pr } = subject;
+    let target = pr.map_or_else(|| name.to_owned(), |number| format!("{name} #{number}"));
     let request_at = started + REQUEST_AFTER;
     let mut delay = FIRST_POLL_SECONDS;
     loop {
-        let found = latest(api, repository_id, commit, |item| {
-            item.kind == "PULL_REQUEST" && item.head_commit_sha.as_deref() == Some(commit)
-        })
+        let found = latest(
+            api,
+            repository_id,
+            commit,
+            pr.map(|number| (name, number)),
+            |item| {
+                item.kind == "PULL_REQUEST"
+                    && item
+                        .head_commit_sha
+                        .as_deref()
+                        .is_some_and(|head| head.eq_ignore_ascii_case(commit))
+                    && pr.is_none_or(|number| {
+                        item.pull_request_number == Some(number)
+                            && item.repository_id.is_none_or(|id| id == repository_id)
+                    })
+            },
+        )
         .await?;
         if found.is_some() {
             return Ok(found);
@@ -1562,18 +1705,18 @@ async fn wait_for_head_review(
         let now = tokio::time::Instant::now();
         if now >= deadline {
             say(&format!(
-                "No pull-request review of {name} has head commit {commit} after {timeout_minutes} minutes. Proofline reviews a commit once it is the head of an open pull request."
+                "No pull-request review of {target} has head commit {commit} after {timeout_minutes} minutes. Proofline reviews a commit once it is the head of an open pull request."
             ));
             return Ok(None);
         }
         if now >= request_at
             && let Some(asking) = request.take()
-            && let Some(id) = ask_for_review(asking, name, commit).await
+            && let Some(id) = ask_for_review(asking, &target, commit).await
         {
             return Ok(Some(id));
         }
         say(&format!(
-            "No review of {name} at {commit} yet; checking again in {delay} seconds."
+            "No review of {target} at {commit} yet; checking again in {delay} seconds."
         ));
         let pending = request.is_some().then_some(request_at);
         tokio::time::sleep(next_pause(delay, now, deadline, pending)).await;
@@ -1815,6 +1958,8 @@ mod tests {
         Completes,
         /// It starts the review, which is still running whenever it is read.
         StaysRunning,
+        /// Its ID resolves to a different PR, with no repository ID yet.
+        WrongPendingReview,
         /// It refuses the request.
         Refused,
         /// It starts the review. Each read answers after 20 seconds, still
@@ -1942,14 +2087,10 @@ mod tests {
                     Json(json!({ "repositories": [{ "id": REPOSITORY, "full_name": "acme/app" }] }))
                 }),
             )
+            .route(&format!("/api/v1/organizations/{ORG}/reviews"), get(empty_review_page))
             .route(
-                &format!("/api/v1/organizations/{ORG}/reviews"),
-                get(|| async {
-                    Json(json!({
-                        "items": [], "next_cursor": null, "truncated": false,
-                        "filters": { "repositories": [], "environments": [], "authors": [] },
-                    }))
-                }),
+                &format!("/api/v1/organizations/{ORG}/reviews/pr/app/12"),
+                get(empty_review_page),
             )
             .route(
                 &format!("/api/v1/organizations/{ORG}/reviews/{REQUESTED}"),
@@ -1962,7 +2103,7 @@ mod tests {
                         *reads
                     };
                     let status = match grant {
-                        Grant::StaysRunning => "RUNNING",
+                        Grant::StaysRunning | Grant::WrongPendingReview => "RUNNING",
                         Grant::AnswersSlowly => {
                             tokio::time::sleep(Duration::from_secs(20)).await;
                             if read <= 2 { "RUNNING" } else { "COMPLETED" }
@@ -1974,7 +2115,8 @@ mod tests {
                         "kind": "PULL_REQUEST",
                         "status": status,
                         "head_commit_sha": HEAD,
-                        "pull_request_number": 12,
+                        "pull_request_number": if matches!(grant, Grant::WrongPendingReview) { 13 } else { 12 },
+                        "repository_id": (!matches!(grant, Grant::WrongPendingReview)).then_some(REPOSITORY),
                         "run_number": 1,
                         "assessment_count": 1,
                         "open_items": {
@@ -2019,6 +2161,13 @@ mod tests {
         (origin, received)
     }
 
+    async fn empty_review_page() -> Json<serde_json::Value> {
+        Json(json!({
+            "items": [], "next_cursor": null, "truncated": false,
+            "filters": { "repositories": [], "environments": [], "authors": [] },
+        }))
+    }
+
     /// The job asks for a review once, two minutes in, with an OIDC token
     /// issued for that request, and only when its own signed identity on a
     /// `pull_request` event is the credential. The clock is paused, so the
@@ -2035,11 +2184,12 @@ mod tests {
         });
         let review = "POST /api/v1/ci/github-actions/review".to_owned();
         let token_requests = "GET /github/token".to_owned();
-        // Whether the job holds `PROOFLINE_TOKEN`, its event, and the verdict.
-        for (stored_token, event, verdict) in [
-            (false, "pull_request", Verdict::Done),
-            (true, "pull_request", Verdict::Unavailable),
-            (false, "push", Verdict::Unavailable),
+        for (stored_token, event, pr, verdict) in [
+            (false, "pull_request", Some(12), Verdict::Done),
+            (true, "pull_request", Some(12), Verdict::Unavailable),
+            (false, "pull_request_target", Some(12), Verdict::Unavailable),
+            (false, "workflow_run", Some(12), Verdict::Unavailable),
+            (false, "push", None, Verdict::Unavailable),
         ] {
             let case = format!("token {stored_token}, {event}");
             let start = tokio::time::Instant::now();
@@ -2050,6 +2200,7 @@ mod tests {
                 SecretString::from("runner-secret"),
             );
             let args = CiReviewArgs {
+                pr: None,
                 commit: None,
                 sarif: None,
                 annotations: false,
@@ -2063,7 +2214,12 @@ mod tests {
             };
             let token = stored_token.then(|| SecretString::from("plp_stored"));
             let org = stored_token.then(|| ORG.parse().unwrap());
-            let ended = ci_job(http, token, Some(issuer), event, org, &args, HEAD)
+            let subject = CiReviewSubject {
+                name: "acme/app",
+                commit: HEAD,
+                pr,
+            };
+            let ended = ci_job(http, token, Some(issuer), event, org, &args, subject)
                 .await
                 .unwrap();
             assert_eq!(ended, verdict, "{case}");
@@ -2121,6 +2277,7 @@ mod tests {
             SecretString::from("runner-secret"),
         );
         let args = CiReviewArgs {
+            pr: None,
             commit: None,
             sarif: None,
             annotations: false,
@@ -2132,7 +2289,21 @@ mod tests {
                 remote: "origin".to_owned(),
             },
         };
-        let verdict = ci_job(http, None, Some(issuer), "pull_request", None, &args, HEAD).await;
+        let subject = CiReviewSubject {
+            name: "acme/app",
+            commit: HEAD,
+            pr: Some(12),
+        };
+        let verdict = ci_job(
+            http,
+            None,
+            Some(issuer),
+            "pull_request",
+            None,
+            &args,
+            subject,
+        )
+        .await;
         ticker.abort();
         let received = received.lock().unwrap().clone();
         (verdict, received)
@@ -2189,6 +2360,38 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_deadline_used_up_before_polling_does_not_start_a_detail_read() {
+        let deadline = tokio::time::Instant::now();
+        let (origin, received) = console(deadline, Grant::Completes, HOURLY).await;
+        let http = Http::new(Origin::parse(&origin).unwrap()).unwrap();
+        let api = Api::new(http, SecretString::from("plp_stored"), ORG.parse().unwrap());
+        let read = read_review_checked(
+            &api,
+            REQUESTED.parse().unwrap(),
+            Some(deadline),
+            false,
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        assert!(read.is_none());
+        assert!(received.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_requested_review_of_another_pr_is_rejected_before_waiting() {
+        let (verdict, received) = pull_request_job(Grant::WrongPendingReview, HOURLY).await;
+        let error = verdict.unwrap_err().to_string();
+        assert!(error.contains("returned pull request 13"), "{error}");
+        assert_eq!(review_requests(&received), 1);
+        let detail = format!("GET /api/v1/organizations/{ORG}/reviews/{REQUESTED}");
+        assert_eq!(
+            received.iter().filter(|(path, ..)| *path == detail).count(),
+            1
+        );
+    }
+
     /// A credential granted for 100 seconds is renewed at the first read past
     /// half its lifetime, with a newly issued identity, so the wait reads under the first and
     /// completes under the second, and the job still asks for one review. A
@@ -2196,7 +2399,7 @@ mod tests {
     /// failure (exit 1); one it cannot serve ends it as unavailable (exit 4).
     #[tokio::test(start_paused = true)]
     async fn a_wait_renews_its_credential_and_a_refused_renewal_ends_it() {
-        let reviews = format!("GET /api/v1/organizations/{ORG}/reviews");
+        let reviews = format!("GET /api/v1/organizations/{ORG}/reviews/pr/app/12");
         let requested = format!("GET /api/v1/organizations/{ORG}/reviews/{REQUESTED}");
         let exchanges = "POST /api/v1/ci/github-actions/credentials";
         let (verdict, received) = pull_request_job(Grant::Completes, Exchange::Grants(100)).await;

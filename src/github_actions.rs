@@ -93,6 +93,63 @@ struct Head {
     sha: String,
 }
 
+pub(crate) struct PullRequestIdentity {
+    pub number: i64,
+    pub repository: Option<String>,
+    pub head: Option<String>,
+}
+
+pub(crate) fn pull_request_identity(event: &str) -> anyhow::Result<Option<PullRequestIdentity>> {
+    #[derive(Deserialize)]
+    struct Repository {
+        full_name: String,
+    }
+    #[derive(Deserialize)]
+    struct Payload {
+        repository: Option<Repository>,
+        pull_request: Request,
+        number: Option<i64>,
+    }
+    #[derive(Deserialize)]
+    struct Request {
+        number: Option<i64>,
+        #[serde(default)]
+        head: serde_json::Value,
+    }
+    if !event.starts_with("pull_request") {
+        return Ok(None);
+    }
+    let unreadable =
+        || format!("the {event} event payload must name the pull request; check GITHUB_EVENT_PATH");
+    let path = std::env::var_os(EVENT_PATH).with_context(unreadable)?;
+    let bytes = std::fs::read(path).with_context(unreadable)?;
+    let payload: Payload = serde_json::from_slice(&bytes).with_context(unreadable)?;
+    let number = payload
+        .pull_request
+        .number
+        .or(payload.number)
+        .with_context(unreadable)?;
+    if number <= 0
+        || payload.number.is_some_and(|outer| outer != number)
+        || payload
+            .repository
+            .as_ref()
+            .is_some_and(|repo| repo.full_name.trim().is_empty())
+    {
+        bail!("{}", unreadable());
+    }
+    Ok(Some(PullRequestIdentity {
+        number,
+        repository: payload.repository.map(|repo| repo.full_name),
+        head: payload
+            .pull_request
+            .head
+            .get("sha")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+    }))
+}
+
 /// The commit a GitHub Actions job tests, or `None` outside one. On a
 /// `pull_request*` event `GITHUB_SHA` is GitHub's merge commit or the base
 /// branch's head, never a commit Proofline reviewed, so the pull request's head

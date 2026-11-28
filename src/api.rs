@@ -609,7 +609,31 @@ impl Api {
         search: Option<&str>,
         cursor: Option<&str>,
     ) -> Result<ReviewPage, ApiError> {
-        let mut url = self.url_list_reviews();
+        self.review_page(self.url_list_reviews(), repository_id, search, cursor)
+            .await
+    }
+
+    /// Applies the repository UUID filter to the name-based PR history route.
+    /// The caller matches the head locally while walking that history.
+    pub(crate) async fn pull_request_review_page(
+        &self,
+        repository: &str,
+        repository_id: Uuid,
+        number: i64,
+        cursor: Option<&str>,
+    ) -> Result<ReviewPage, ApiError> {
+        let url = self.url_list_pull_request_reviews(repository, &number.to_string());
+        self.review_page(url, Some(repository_id), None, cursor)
+            .await
+    }
+
+    async fn review_page(
+        &self,
+        mut url: Url,
+        repository_id: Option<Uuid>,
+        search: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<ReviewPage, ApiError> {
         {
             let mut query = url.query_pairs_mut();
             query.append_pair("limit", "50");

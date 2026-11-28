@@ -195,6 +195,7 @@ async fn cli_for_organization(
             "unix:path=/proofline-test-unavailable-bus",
         )
         .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .env_remove("GITHUB_EVENT_NAME")
         .env("PATH", "")
         .current_dir(directory);
     if use_flag {
@@ -206,13 +207,14 @@ async fn cli_for_organization(
     } else {
         command.env("PROOFLINE_ORGANIZATION_ID", organization);
     }
-    tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        command.args(args).kill_on_drop(true).output(),
-    )
-    .await
-    .unwrap()
-    .unwrap()
+    cli_output(command.args(args).kill_on_drop(true)).await
+}
+
+async fn cli_output(command: &mut tokio::process::Command) -> std::process::Output {
+    tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 #[tokio::test]
@@ -1345,6 +1347,19 @@ async fn findings_of_a_departed_repository_still_resolve_through_its_reviews() {
 const CI_REPOSITORY: &str = "0190f3a0-0000-7000-8000-0000000000f0";
 const CI_REVIEW: &str = "0190f3a0-0000-7000-8000-0000000000f1";
 const CI_HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
+const OTHER_HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+const CLEAN_PR_REVIEW: &str = "0190f3a0-0000-7000-8000-0000000000fa";
+
+#[derive(Clone, Copy)]
+enum PrReviewFixture {
+    Single,
+    SamePage,
+    LaterPage,
+    WrongDetail,
+    MissingDetailRepository,
+    Pending { sparse: bool },
+    Missing,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct CiCodeFinding {
@@ -1374,6 +1389,25 @@ async fn ci_console(
     open: Option<[u64; 2]>,
     code: Option<CiCodeFinding>,
 ) -> (String, Arc<Mutex<Vec<String>>>) {
+    ci_console_with_prs(
+        kind,
+        status,
+        assessment,
+        open,
+        code,
+        PrReviewFixture::Single,
+    )
+    .await
+}
+
+async fn ci_console_with_prs(
+    kind: &'static str,
+    status: StatusCode,
+    assessment: &'static str,
+    open: Option<[u64; 2]>,
+    code: Option<CiCodeFinding>,
+    fixture: PrReviewFixture,
+) -> (String, Arc<Mutex<Vec<String>>>) {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let findings = match open {
         None => json!([]),
@@ -1395,6 +1429,62 @@ async fn ci_console(
             "not_assessed": [],
         })
     });
+    let review_pages = get(move |uri: axum::http::Uri| async move {
+        let scoped = uri.path().ends_with("/reviews/pr/app/12");
+        let query: std::collections::HashMap<_, _> =
+            url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()).collect();
+        if scoped {
+            assert_eq!(
+                query.get("repository").map(AsRef::as_ref),
+                Some(CI_REPOSITORY)
+            );
+            assert!(!query.contains_key("search"));
+        } else {
+            assert!(uri.path().ends_with("/reviews"), "{uri}");
+        }
+        let mut exact = json!({
+            "id": CI_REVIEW,
+            "kind": kind,
+            "status": "COMPLETED",
+            "created_at": "2026-10-01T00:00:00Z",
+            "head_commit_sha": CI_HEAD,
+            "pull_request_number": 12,
+            "repository_id": CI_REPOSITORY,
+            "run_number": 1,
+        });
+        let mut clean = exact.clone();
+        clean["id"] = json!(CLEAN_PR_REVIEW);
+        clean["pull_request_number"] = json!(13);
+        let mut wrong_repository = exact.clone();
+        wrong_repository["id"] = json!("0190f3a0-0000-7000-8000-0000000000fb");
+        wrong_repository["repository_id"] = json!(REPOSITORY);
+        let mut old_head = exact.clone();
+        old_head["head_commit_sha"] = json!(OTHER_HEAD);
+        old_head["id"] = json!("0190f3a0-0000-7000-8000-0000000000fc");
+        if scoped {
+            exact.as_object_mut().unwrap().remove("repository_id");
+        }
+        let (items, cursor) = match fixture {
+            PrReviewFixture::Single => (vec![exact], None),
+            _ if !scoped => (vec![clean], None),
+            PrReviewFixture::LaterPage
+                if query.get("cursor").is_some_and(|value| value == "next") =>
+            {
+                (vec![exact], None)
+            }
+            // A scoped list can still contain rows for the wrong subject.
+            PrReviewFixture::LaterPage => (vec![clean, wrong_repository, old_head], Some("next")),
+            PrReviewFixture::Missing => (vec![old_head], None),
+            _ => (vec![exact], None),
+        };
+        Json(json!({
+            "items": items,
+            "next_cursor": cursor,
+            "truncated": cursor.is_some(),
+            "filters": { "repositories": [], "environments": [], "authors": [] },
+        }))
+    });
+    let detail_reads = Arc::new(AtomicUsize::new(0));
     let app = Router::new()
         // The GitHub Actions runner's OIDC token endpoint and the exchange.
         .route(
@@ -1436,23 +1526,11 @@ async fn ci_console(
         )
         .route(
             &format!("/api/v1/organizations/{ORG}/reviews"),
-            get(move || async move {
-                Json(json!({
-                    "items": [{
-                        "id": CI_REVIEW,
-                        "kind": kind,
-                        "status": "COMPLETED",
-                        "created_at": "2026-10-01T00:00:00Z",
-                        "head_commit_sha": CI_HEAD,
-                        "pull_request_number": 12,
-                        "repository_id": CI_REPOSITORY,
-                        "run_number": 1,
-                    }],
-                    "next_cursor": null,
-                    "truncated": false,
-                    "filters": { "repositories": [], "environments": [], "authors": [] },
-                }))
-            }),
+            review_pages.clone(),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews/pr/app/12"),
+            review_pages,
         )
         .route(
             &format!(
@@ -1468,10 +1546,14 @@ async fn ci_console(
             }),
         )
         .route(
-            &format!("/api/v1/organizations/{ORG}/reviews/{CI_REVIEW}"),
-            get(move || {
+            &format!("/api/v1/organizations/{ORG}/reviews/{{id}}"),
+            get(move |Path(id): Path<String>| {
                 let (findings, open_items) = (findings.clone(), open_items.clone());
+                let reads = Arc::clone(&detail_reads);
                 async move {
+                    if id != CI_REVIEW && id != CLEAN_PR_REVIEW {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
                     if !status.is_success() {
                         return (
                             status,
@@ -1479,12 +1561,32 @@ async fn ci_console(
                         )
                             .into_response();
                     }
+                    if let PrReviewFixture::Pending { sparse } = fixture
+                        && reads.fetch_add(1, Ordering::Relaxed) == 0
+                    {
+                        let mut pending = json!({
+                            "id": id,
+                            "kind": "PULL_REQUEST",
+                            "status": "PENDING",
+                            "assessment_count": 0,
+                            "assessments": [],
+                        });
+                        if !sparse {
+                            pending["repository_id"] = json!(CI_REPOSITORY);
+                            pending["pull_request_number"] = json!(12);
+                            pending["head_commit_sha"] = json!(CI_HEAD);
+                        }
+                        return Json(pending).into_response();
+                    }
+                    let clean = id == CLEAN_PR_REVIEW;
+                    let pr = if clean || matches!(fixture, PrReviewFixture::WrongDetail) { 13 } else { 12 };
                     let mut document = json!({
-                        "id": CI_REVIEW,
+                        "id": id,
                         "kind": "PULL_REQUEST",
                         "status": "COMPLETED",
                         "head_commit_sha": CI_HEAD,
-                        "pull_request_number": 12,
+                        "repository_id": CI_REPOSITORY,
+                        "pull_request_number": pr,
                         "run_number": 1,
                         "assessment_count": 1,
                         "open_items": open_items,
@@ -1496,6 +1598,15 @@ async fn ci_console(
                             "checks": { "receipt_recorded": true, "status": "READY", "families": [] },
                         }],
                     });
+                    if clean {
+                        document["open_items"]["open_findings"] = json!(0);
+                        document["open_items"]["serious_findings"] = json!(0);
+                        document["assessments"][0]["findings"] = json!([]);
+                        return Json(document).into_response();
+                    }
+                    if matches!(fixture, PrReviewFixture::MissingDetailRepository) {
+                        document.as_object_mut().unwrap().remove("repository_id");
+                    }
                     if let Some(code) = code {
                         let findings = code.severity.map_or_else(
                             || json!([]),
@@ -1652,6 +1763,7 @@ async fn ci_review_attaches_to_the_head_review_and_keeps_unknown_apart_in_its_ex
             .env("PROOFLINE_TOKEN", TOKEN)
             .env("COMMIT_SHA", CI_HEAD)
             .env_remove("GITHUB_SHA")
+            .env_remove("GITHUB_EVENT_NAME")
             .env("PATH", "")
             .current_dir(directory.path())
             .kill_on_drop(true);
@@ -1676,6 +1788,16 @@ async fn ci_review_attaches_to_the_head_review_and_keeps_unknown_apart_in_its_ex
         );
         if code == 1 {
             assert!(requests.is_empty(), "{requests:?}");
+        } else {
+            assert!(
+                requests.contains(&format!("GET /api/v1/organizations/{ORG}/reviews")),
+                "{requests:?}"
+            );
+            assert!(
+                !requests
+                    .iter()
+                    .any(|request| request.contains("/reviews/pr/"))
+            );
         }
         match sarif {
             Some(success) => {
@@ -1716,38 +1838,34 @@ async fn ci_review_attaches_to_the_head_review_and_keeps_unknown_apart_in_its_ex
 
 #[tokio::test]
 async fn ci_review_on_a_pull_request_event_reviews_the_head_not_the_merge_commit() {
-    let (origin, _) = ci_console("PULL_REQUEST", StatusCode::OK, "COMPLETED", None, None).await;
-    // GitHub's merge commit, which no review has as its head.
-    let merge = "0123456789abcdef0123456789abcdef01234567";
-    let cases = [
-        (json!({ "pull_request": { "head": { "sha": CI_HEAD } } }), 0),
-        // Without the head the job names it; the merge commit is never used.
-        (json!({ "pull_request": { "number": 7 } }), 1),
-    ];
-    for (payload, code) in cases {
+    // The fixture sets GITHUB_SHA to a different commit, as with a merge build.
+    for (payload, exit) in [
+        (
+            json!({ "number": 12, "pull_request": { "head": { "sha": CI_HEAD } } }),
+            3,
+        ),
+        (json!({ "pull_request": { "number": 12 } }), 1),
+        // Either number field can identify the PR, but both must agree when supplied.
+        (
+            json!({ "number": 13, "pull_request": { "number": 12, "head": { "sha": CI_HEAD } } }),
+            1,
+        ),
+    ] {
         let directory = tempfile::tempdir().unwrap();
-        let event = directory.path().join("event.json");
-        std::fs::write(&event, payload.to_string()).unwrap();
-        let output = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
-                .args(["--base-url", &origin, "--org", ORG, "ci", "review"])
-                .args(["--repo", "acme/app", "--timeout", "0"])
-                .env("PROOFLINE_TOKEN", TOKEN)
-                .env_remove("COMMIT_SHA")
-                .env("GITHUB_SHA", merge)
-                .env("GITHUB_EVENT_NAME", "pull_request")
-                .env("GITHUB_EVENT_PATH", &event)
-                .env("PATH", "")
-                .current_dir(directory.path())
-                .kill_on_drop(true)
-                .output(),
+        let (mut command, requests) = pr_review_cli(
+            PrReviewFixture::Single,
+            directory.path(),
+            "pull_request",
+            payload,
+            false,
         )
-        .await
-        .unwrap()
-        .unwrap();
+        .await;
+        let output = cli_output(command.args(["--timeout", "0"])).await;
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(code), "{payload}: {stderr}");
+        assert_eq!(output.status.code(), Some(exit), "{stderr}");
+        if exit == 1 {
+            assert!(requests.lock().unwrap().is_empty(), "{stderr}");
+        }
     }
 }
 
@@ -1787,6 +1905,16 @@ async fn ci_review_in_github_actions_exchanges_the_jobs_oidc_token_for_its_crede
     ];
     for (origin, code) in cases {
         let directory = tempfile::tempdir().unwrap();
+        let event = directory.path().join("event.json");
+        std::fs::write(
+            &event,
+            json!({
+                "repository": { "full_name": "acme/app" },
+                "pull_request": { "number": 12, "head": { "sha": CI_HEAD } },
+            })
+            .to_string(),
+        )
+        .unwrap();
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(15),
             tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
@@ -1800,6 +1928,7 @@ async fn ci_review_in_github_actions_exchanges_the_jobs_oidc_token_for_its_crede
                 )
                 .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runner-secret")
                 .env("GITHUB_EVENT_NAME", "pull_request")
+                .env("GITHUB_EVENT_PATH", &event)
                 .env("PATH", "")
                 .current_dir(directory.path())
                 .kill_on_drop(true)
@@ -1824,6 +1953,325 @@ async fn ci_review_in_github_actions_exchanges_the_jobs_oidc_token_for_its_crede
         ],
         "{requests:?}"
     );
+}
+
+async fn pr_review_cli(
+    fixture: PrReviewFixture,
+    directory: &std::path::Path,
+    event: &str,
+    payload: Value,
+    runner: bool,
+) -> (tokio::process::Command, Arc<Mutex<Vec<String>>>) {
+    let (origin, requests) = ci_console_with_prs(
+        "PULL_REQUEST",
+        StatusCode::OK,
+        "COMPLETED",
+        Some([1, 1]),
+        None,
+        fixture,
+    )
+    .await;
+    let event_path = directory.join("event.json");
+    std::fs::write(&event_path, payload.to_string()).unwrap();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .args(["--base-url", &origin, "--org", ORG, "ci", "review"])
+        .args(["--repo", "Acme/APP", "--fail-on", "serious", "--json"])
+        .env("GITHUB_EVENT_NAME", event)
+        .env("GITHUB_EVENT_PATH", event_path)
+        .env("GITHUB_SHA", OTHER_HEAD)
+        .env_remove("COMMIT_SHA")
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .current_dir(directory)
+        .kill_on_drop(true);
+    if runner {
+        command
+            .env_remove("PROOFLINE_TOKEN")
+            .env(
+                "ACTIONS_ID_TOKEN_REQUEST_URL",
+                format!("{origin}/github/token?api-version=2.0"),
+            )
+            .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runner-secret");
+    } else {
+        command.env("PROOFLINE_TOKEN", TOKEN);
+    }
+    (command, requests)
+}
+
+#[tokio::test]
+async fn ci_review_binds_findings_to_the_jobs_pull_request() {
+    use PrReviewFixture::*;
+    #[derive(Clone, Copy)]
+    struct Case {
+        fixture: PrReviewFixture,
+        runner: bool,
+        repository: Option<&'static str>,
+        commit: Option<&'static str>,
+        cloud_commit: Option<&'static str>,
+        event_head: &'static str,
+        exit: i32,
+    }
+    let later_page = Case {
+        fixture: LaterPage,
+        runner: false,
+        repository: None,
+        commit: None,
+        cloud_commit: None,
+        event_head: CI_HEAD,
+        exit: 3,
+    };
+    let repository_conflict = Case {
+        fixture: SamePage,
+        repository: Some("acme/other"),
+        commit: Some(CI_HEAD),
+        exit: 1,
+        ..later_page
+    };
+    for Case {
+        fixture,
+        runner,
+        repository,
+        commit,
+        cloud_commit,
+        event_head,
+        exit,
+    } in [
+        later_page,
+        Case {
+            runner: true,
+            ..later_page
+        },
+        Case {
+            repository: Some("aCmE/aPp"),
+            cloud_commit: Some(CI_HEAD),
+            event_head: OTHER_HEAD,
+            ..later_page
+        },
+        Case {
+            fixture: WrongDetail,
+            repository: Some("acme/app"),
+            commit: Some(CI_HEAD),
+            cloud_commit: Some(OTHER_HEAD),
+            event_head: OTHER_HEAD,
+            exit: 1,
+            ..later_page
+        },
+        Case {
+            fixture: MissingDetailRepository,
+            repository: Some("acme/app"),
+            exit: 1,
+            ..later_page
+        },
+        Case {
+            fixture: Missing,
+            repository: Some("acme/app"),
+            exit: 4,
+            ..later_page
+        },
+        repository_conflict,
+        Case {
+            runner: true,
+            repository: Some("acme/other\nrepo"),
+            ..repository_conflict
+        },
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut payload = json!({
+            "pull_request": { "number": 12, "head": { "sha": event_head } },
+        });
+        if let Some(repository) = repository {
+            payload["repository"] = json!({ "full_name": repository });
+        }
+        let (mut command, requests) =
+            pr_review_cli(fixture, directory.path(), "pull_request", payload, runner).await;
+        let sarif = directory.path().join("result.sarif");
+        command.args(["--timeout", "0", "--sarif"]).arg(&sarif);
+        if let Some(commit) = commit {
+            command.args(["--commit", commit]);
+        }
+        if let Some(cloud_commit) = cloud_commit {
+            command.env("COMMIT_SHA", cloud_commit);
+        }
+        let output = cli_output(&mut command).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(exit), "{stderr}");
+        let requests = requests.lock().unwrap();
+        let conflict = repository.is_some_and(|name| name.starts_with("acme/other"));
+        assert!(!requests.contains(&format!("GET /api/v1/organizations/{ORG}/reviews")));
+        let detail = format!("GET /api/v1/organizations/{ORG}/reviews/{CI_REVIEW}");
+        assert_eq!(
+            requests.contains(&detail),
+            !conflict && !matches!(fixture, Missing)
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.ends_with(CLEAN_PR_REVIEW))
+        );
+        assert_eq!(sarif.exists(), exit == 3);
+        if conflict {
+            assert!(requests.is_empty(), "{requests:?}");
+            assert!(stderr.contains("pass --repo acme/other"), "{stderr}");
+            assert!(
+                stderr.contains("selected repository is Acme/APP"),
+                "{stderr}"
+            );
+            if runner {
+                assert!(stderr.contains("acme/other repo"), "{stderr}");
+                assert!(!stderr.contains("acme/other\nrepo"), "{stderr}");
+            }
+        } else if exit == 3 {
+            let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(result["review"]["id"], CI_REVIEW);
+            assert_eq!(result["review"]["pull_request_number"], 12);
+            assert_eq!(
+                requests
+                    .iter()
+                    .any(|request| request == "GET /github/token"),
+                runner
+            );
+            if matches!(fixture, LaterPage) {
+                let list = format!("GET /api/v1/organizations/{ORG}/reviews/pr/app/12");
+                assert_eq!(
+                    requests.iter().filter(|request| **request == list).count(),
+                    2
+                );
+            }
+        } else if matches!(fixture, WrongDetail) {
+            assert!(stderr.contains("pull request #12"), "{stderr}");
+            assert!(stderr.contains("returned pull request 13"), "{stderr}");
+            assert!(output.stdout.is_empty());
+        } else if matches!(fixture, MissingDetailRepository) {
+            assert!(stderr.contains("returned repository none"), "{stderr}");
+            assert!(output.stdout.is_empty());
+        } else {
+            assert!(stderr.contains("acme/app #12"), "{stderr}");
+            assert!(stderr.contains("after 0 minutes"), "{stderr}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ci_review_explicit_pr_uses_the_named_head_in_downstream_jobs() {
+    let explicit = ["--pr", "12", "--commit", CI_HEAD];
+    let cases: &[(&str, &[&str], i32, &str)] = &[
+        ("workflow_run", &explicit, 3, ""),
+        ("workflow_dispatch", &explicit, 3, ""),
+        (
+            "workflow_run",
+            &["--pr", "12"],
+            1,
+            "--pr requires --commit SHA",
+        ),
+        (
+            "workflow_run",
+            &["--pr", "12", "--commit", "89abcdef"],
+            1,
+            "full commit SHA",
+        ),
+        (
+            "workflow_run",
+            &["--pr", "0", "--commit", CI_HEAD],
+            1,
+            "invalid value",
+        ),
+        (
+            "pull_request",
+            &["--pr", "13", "--commit", CI_HEAD],
+            1,
+            "omit --pr or pass --pr 12",
+        ),
+        ("pull_request", &["--pr", "12"], 3, ""),
+    ];
+    for &(event, flags, exit, error) in cases {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut command, requests) = pr_review_cli(
+            PrReviewFixture::SamePage,
+            directory.path(),
+            event,
+            json!({
+                "repository": { "full_name": "acme/app" },
+                "pull_request": { "number": 12, "head": { "sha": CI_HEAD } },
+            }),
+            false,
+        )
+        .await;
+        command.args(["--timeout", "0"]).args(flags);
+        if event != "pull_request" {
+            command.env("COMMIT_SHA", OTHER_HEAD);
+        }
+        let output = cli_output(&mut command).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(exit),
+            "{event} {flags:?}: {stderr}"
+        );
+        let requests = requests.lock().unwrap();
+        if exit == 3 {
+            let review: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(review["review"]["id"], CI_REVIEW);
+            assert!(requests.iter().all(|request| request.starts_with("GET ")));
+        } else {
+            assert!(stderr.contains(error), "{event} {flags:?}: {stderr}");
+            assert!(requests.is_empty(), "{requests:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ci_review_reports_a_pending_result_only_when_its_subject_is_known() {
+    for (runner, sparse, timeout, exit, reads) in [
+        (false, true, "1", 3, 2),
+        (true, true, "1", 3, 2),
+        (true, true, "0", 4, 1),
+        (true, false, "0", 4, 1),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let event = json!({ "pull_request": { "number": 12, "head": { "sha": CI_HEAD } } });
+        let (mut command, requests) = pr_review_cli(
+            PrReviewFixture::Pending { sparse },
+            directory.path(),
+            "pull_request",
+            event,
+            runner,
+        )
+        .await;
+        let sarif = directory.path().join("result.sarif");
+        let output = cli_output(command.args(["--timeout", timeout, "--sarif"]).arg(&sarif)).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(exit), "{stderr}");
+        let detail = format!("GET /api/v1/organizations/{ORG}/reviews/{CI_REVIEW}");
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| **path == detail)
+                .count(),
+            reads
+        );
+        let reports = exit == 3 || !sparse;
+        assert_eq!(sarif.exists(), reports);
+        if reports {
+            let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(result["review"]["head_commit_sha"], CI_HEAD);
+            if exit == 4 {
+                assert_eq!(result.get("outcome"), Some(&Value::Null));
+                let sarif: Value = serde_json::from_slice(&std::fs::read(sarif).unwrap()).unwrap();
+                assert_eq!(
+                    sarif["runs"][0]["invocations"][0]["executionSuccessful"],
+                    false
+                );
+            }
+        } else {
+            assert!(output.stdout.is_empty());
+            assert!(
+                stderr.contains("did not report its full subject"),
+                "{stderr}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
