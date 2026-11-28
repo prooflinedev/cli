@@ -4,7 +4,7 @@
 //! a claim that the deploy is safe, and anything Proofline did not establish
 //! ends as not established.
 
-use std::io::Write as _;
+use std::io::Write;
 use std::time::Duration;
 
 use anyhow::bail;
@@ -27,6 +27,11 @@ const SAME_RUN: &str = "Proofline records the landing of a run's deploy only aft
 /// (#39591). Five failures on the poll schedule span about five minutes once
 /// it reads once a minute.
 const FAILED_READS: u32 = 5;
+
+/// One verification read's retry budget: four 30-second requests and up to
+/// three 60-second retry pauses. Bound the deadline read even if it needs to
+/// refresh credentials.
+const FINAL_READ_BUDGET: Duration = Duration::from_secs(5 * 60);
 
 /// Minutes `ci deploy` waits without `--timeout`, at least. A wait for the
 /// landing, 20-minute or hour check also lasts until that check is due.
@@ -351,6 +356,16 @@ pub(crate) async fn wait(
     commit: &str,
     reader_run: Option<i64>,
 ) -> anyhow::Result<Verdict> {
+    wait_with_output(api, args, commit, reader_run, &mut std::io::stdout()).await
+}
+
+async fn wait_with_output(
+    api: &Api,
+    args: &CiDeployArgs,
+    commit: &str,
+    reader_run: Option<i64>,
+    stdout: &mut impl Write,
+) -> anyhow::Result<Verdict> {
     let started = tokio::time::Instant::now();
     let started_unix = i64::try_from(crate::device::now()).unwrap_or(i64::MAX);
     let timeout_minutes = args.timeout_minutes()?;
@@ -366,15 +381,29 @@ pub(crate) async fn wait(
     let mut ends_at = deadline;
     let mut last = None;
     let mut failures = 0;
+    let mut next_poll: Option<String> = None;
     loop {
+        let after_pause = if let Some(progress) = next_poll.take() {
+            delay = pause(delay, ends_at, &progress).await;
+            true
+        } else {
+            false
+        };
+        let now = tokio::time::Instant::now();
+        let final_read = after_pause && now >= ends_at;
+        let read_deadline = if final_read {
+            ends_at + FINAL_READ_BUDGET
+        } else {
+            ends_at
+        };
         let read = api.commit_deploy_verifications(repository_id, commit);
         let response = if one_read {
             Some(read.await)
-        } else if tokio::time::Instant::now() >= ends_at {
+        } else if now >= read_deadline {
             None
         } else {
-            match tokio::time::timeout_at(ends_at, read).await {
-                Ok(response) if tokio::time::Instant::now() < ends_at => Some(response),
+            match tokio::time::timeout_at(read_deadline, read).await {
+                Ok(response) if tokio::time::Instant::now() < read_deadline => Some(response),
                 Ok(_) | Err(_) => None,
             }
         };
@@ -397,11 +426,12 @@ pub(crate) async fn wait(
                         error
                     });
                 }
-                say(&format!(
-                    "Reading the deploys of {name} at {commit} failed: {error}; checking again in {delay} seconds."
-                ));
-                delay = pause(delay, ends_at, tokio::time::Instant::now()).await;
-                continue;
+                if !final_read {
+                    next_poll = Some(format!(
+                        "Reading the deploys of {name} at {commit} failed: {error}"
+                    ));
+                    continue;
+                }
             }
             None => {}
         }
@@ -440,15 +470,13 @@ pub(crate) async fn wait(
             bail!(SAME_RUN);
         }
         if let Some(verdict) = verdict {
-            let mut stdout = std::io::stdout().lock();
             if args.json {
                 writeln!(stdout, "{}", serde_json::to_string_pretty(raw)?)?;
             } else {
                 for deploy in &selected {
-                    write_lines(&mut stdout, deploy, args.until)?;
+                    write_lines(stdout, deploy, args.until)?;
                 }
             }
-            drop(stdout);
             let judged: Vec<(&CommitDeploy, Reading)> = selected
                 .iter()
                 .copied()
@@ -480,24 +508,26 @@ pub(crate) async fn wait(
             say(&ended);
             return Ok(verdict);
         }
-        if selected.is_empty() {
-            say(&format!(
-                "No deploy of {name} at {commit} that this job selects is recorded yet; checking again in {delay} seconds."
-            ));
+        next_poll = Some(if selected.is_empty() {
+            format!("No deploy of {name} at {commit} that this job selects is recorded yet")
         } else {
-            say(&format!(
-                "Waiting for the {checkpoint} check of {} of {name} at {commit}; checking again in {delay} seconds.",
+            format!(
+                "Waiting for the {checkpoint} check of {} of {name} at {commit}",
                 count(selected.len())
-            ));
-        }
-        delay = pause(delay, ends_at, now).await;
+            )
+        });
     }
 }
 
-/// Sleeps `delay` seconds from `now`, or until `deadline` if that is sooner,
-/// and returns the next poll's delay.
-async fn pause(delay: u64, deadline: tokio::time::Instant, now: tokio::time::Instant) -> u64 {
-    tokio::time::sleep_until(deadline.min(now + Duration::from_secs(delay))).await;
+/// Announces and waits for the next poll, then returns the next delay.
+async fn pause(delay: u64, deadline: tokio::time::Instant, progress: &str) -> u64 {
+    let next = tokio::time::Instant::now() + Duration::from_secs(delay);
+    if next >= deadline {
+        say(&format!("{progress}; checking again at the deadline."));
+    } else {
+        say(&format!("{progress}; checking again in {delay} seconds."));
+    }
+    tokio::time::sleep_until(deadline.min(next)).await;
     (delay * 2).min(LONGEST_POLL_SECONDS)
 }
 
@@ -579,11 +609,7 @@ fn later_regressions(deploy: &CommitDeploy, until: Until) -> impl Iterator<Item 
 /// page of the deploy it restores, when the read names one, and of each deploy
 /// it rolls back. A deploy whose newest check found an earlier deploy serving
 /// again first gets a `rolled back` line. Neither changes a result.
-fn write_lines(
-    out: &mut impl std::io::Write,
-    deploy: &CommitDeploy,
-    until: Until,
-) -> std::io::Result<()> {
+fn write_lines(out: &mut impl Write, deploy: &CommitDeploy, until: Until) -> std::io::Result<()> {
     let label = label(deploy);
     let page = deploy
         .deploy_url
@@ -918,7 +944,9 @@ mod tests {
         args: &CiDeployArgs,
         answers: Vec<(u16, Value)>,
     ) -> (anyhow::Result<Verdict>, usize, Duration) {
-        run_args_with_delay(reader_run, args, answers, Duration::ZERO).await
+        let (verdict, reads, took, _) =
+            run_args_with_delay(reader_run, args, answers, Duration::ZERO).await;
+        (verdict, reads, took)
     }
 
     async fn run_args_with_delay(
@@ -926,7 +954,7 @@ mod tests {
         args: &CiDeployArgs,
         answers: Vec<(u16, Value)>,
         last_delay: Duration,
-    ) -> (anyhow::Result<Verdict>, usize, Duration) {
+    ) -> (anyhow::Result<Verdict>, usize, Duration, Vec<u8>) {
         // A paused clock jumps to the next timer whenever the runtime waits,
         // even on a loopback socket about to answer, which would fire the
         // client's request timeout. A 10 ms ticker bounds each jump.
@@ -940,11 +968,12 @@ mod tests {
         let organization: Uuid = ORG.parse().unwrap();
         let api = Api::new(http, SecretString::from("plp_stored"), organization);
         let started = tokio::time::Instant::now();
-        let verdict = wait(&api, args, COMMIT, reader_run).await;
+        let mut stdout = Vec::new();
+        let verdict = wait_with_output(&api, args, COMMIT, reader_run, &mut stdout).await;
         let took = started.elapsed();
         ticker.abort();
         let reads = *reads.lock().unwrap();
-        (verdict, reads, took)
+        (verdict, reads, took, stdout)
     }
 
     /// Each exit code from a stub console: 0 for a healthy landing with no
@@ -1314,9 +1343,9 @@ mod tests {
         // The fourth read begins about 35 seconds into the wait. Its healthy
         // answer arrives after the minute has ended, within the HTTP timeout.
         let healthy = recorded(&[deploy("deploy", &[1], &["HEALTHY", "HEALTHY"], &[])]);
-        let (verdict, reads, took) = run_args_with_delay(
+        let (verdict, reads, took, stdout) = run_args_with_delay(
             None,
-            &args(&["--until", "20m", "--timeout", "1"]),
+            &args(&["--until", "20m", "--timeout", "1", "--json"]),
             vec![none.clone(), none.clone(), landed.clone(), healthy],
             Duration::from_secs(28),
         )
@@ -1325,6 +1354,57 @@ mod tests {
         assert_eq!(reads, 4);
         assert!(took >= Duration::from_secs(60), "{took:?}");
         assert!(took < Duration::from_secs(61), "{took:?}");
+        assert_eq!(serde_json::from_slice::<Value>(&stdout).unwrap(), landed.1);
+
+        // The last ordinary poll comes at about 35 seconds. A check that
+        // records during the pause to 60 seconds is read at the deadline.
+        for (result, expected) in [
+            ("HEALTHY", Verdict::Done),
+            ("REGRESSED", Verdict::Regressed),
+        ] {
+            let checked = recorded(&[deploy("deploy:web", &[1], &["HEALTHY", result], &[])]);
+            let mut answers = vec![landed.clone(); 4];
+            if expected == Verdict::Regressed {
+                answers[3] = (502, json!({ "detail": "bad gateway" }));
+            }
+            answers.push(checked.clone());
+            let (verdict, reads, took, stdout) = run_args_with_delay(
+                None,
+                &args(&["--until", "20m", "--timeout", "1", "--json"]),
+                answers,
+                Duration::from_secs(1),
+            )
+            .await;
+            assert_eq!(verdict.unwrap(), expected);
+            assert_eq!(reads, 5);
+            assert!(took >= Duration::from_secs(61), "{took:?}");
+            assert!(took < Duration::from_secs(62), "{took:?}");
+            assert_eq!(serde_json::from_slice::<Value>(&stdout).unwrap(), checked.1);
+        }
+
+        let mut answers = vec![landed.clone(); 4];
+        answers.push((502, json!({ "detail": "bad gateway" })));
+        let (verdict, reads, _, stdout) = run_args_with_delay(
+            None,
+            &args(&["--until", "20m", "--timeout", "1", "--json"]),
+            answers,
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(verdict.unwrap(), Verdict::NotComplete);
+        assert_eq!(reads, 5);
+        assert_eq!(serde_json::from_slice::<Value>(&stdout).unwrap(), landed.1);
+
+        let (verdict, reads, _, stdout) = run_args_with_delay(
+            None,
+            &args(&["--timeout", "1", "--json"]),
+            vec![(503, json!({ "detail": "unavailable" }))],
+            Duration::from_secs(15),
+        )
+        .await;
+        assert_eq!(verdict.unwrap(), Verdict::NotComplete);
+        assert_eq!(reads, 4);
+        assert!(stdout.is_empty());
 
         let (verdict, reads, _) = run(Some(7), &["--until", "20m"], vec![landed.clone()]).await;
         assert!(verdict.is_err());
@@ -1377,10 +1457,10 @@ mod tests {
         }
 
         // A reader following a run that did not succeed stops waiting for a
-        // deploy after 5 minutes, with eight reads. A deploy that run landed
-        // is read as from any run, and once it is recorded its check gets
-        // the whole wait. A run that succeeded, a payload without its
-        // conclusion and an explicit --run wait the whole 30 minutes.
+        // deploy after 5 minutes, with a final read at the deadline. Once a
+        // deploy is recorded its check gets the whole wait. A run that
+        // succeeded, a payload without its conclusion and an explicit --run
+        // wait the whole 30 minutes.
         let followed = |conclusion: Option<&str>, flags: &[&str]| {
             let payload = json!({ "workflow_run": {
                 "head_sha": COMMIT, "id": 7, "run_attempt": 1, "conclusion": conclusion,
@@ -1402,7 +1482,7 @@ mod tests {
                 &[][..],
                 vec![none.clone()],
                 Verdict::NotComplete,
-                8,
+                9,
                 5,
             ),
             (
@@ -1415,7 +1495,7 @@ mod tests {
                     other
                 }])],
                 Verdict::NotComplete,
-                8,
+                9,
                 5,
             ),
             (
@@ -1433,7 +1513,7 @@ mod tests {
                 &[][..],
                 vec![unchecked.clone()],
                 Verdict::NotComplete,
-                33,
+                34,
                 30,
             ),
             (
@@ -1442,7 +1522,7 @@ mod tests {
                 &[][..],
                 vec![none.clone()],
                 Verdict::NotComplete,
-                33,
+                34,
                 30,
             ),
             (
@@ -1451,7 +1531,7 @@ mod tests {
                 &[][..],
                 vec![none.clone()],
                 Verdict::NotComplete,
-                33,
+                34,
                 30,
             ),
             (
@@ -1460,7 +1540,7 @@ mod tests {
                 &["--run", "7"][..],
                 vec![none.clone()],
                 Verdict::NotComplete,
-                33,
+                34,
                 30,
             ),
         ] {
@@ -1481,6 +1561,22 @@ mod tests {
         assert_eq!(verdict.unwrap(), Verdict::NotComplete);
         assert!(took >= Duration::from_secs(49 * 60), "{took:?}");
         assert!(took < Duration::from_secs(51 * 60), "{took:?}");
+
+        // The first deploy can arrive at the 30-minute deadline and extend
+        // the wait to its check's due time.
+        let mut pending = deploy("deploy", &[1], &[], &[]);
+        let due_at = i64::try_from(crate::device::now()).unwrap() + 32 * 60;
+        pending["checkpoints"][0]["due_at"] = json!(crate::tests::rfc3339(due_at));
+        let mut checked = pending.clone();
+        checked["checkpoints"][0]["result"] = json!("HEALTHY");
+        let mut answers = vec![none.clone(); 33];
+        answers.push(recorded(&[pending]));
+        answers.push(recorded(&[checked]));
+        let (verdict, reads, took) = run(None, &[], answers).await;
+        assert_eq!(verdict.unwrap(), Verdict::Done);
+        assert_eq!(reads, 35);
+        assert!(took >= Duration::from_secs(31 * 60), "{took:?}");
+        assert!(took < Duration::from_secs(32 * 60), "{took:?}");
 
         // A landing check due 75 minutes from now that a reread records 40
         // minutes into the wait is read, past the 30-minute floor, and the
@@ -1509,7 +1605,7 @@ mod tests {
         // not end the wait: it reads again on its schedule, and an answer
         // resets the count, so seven failures, at most four in a row, still
         // reach the verdict (#39591). Five in a row end it with exit 4. The
-        // first read, a refusal and a deadline that has passed end it at once.
+        // first read or a refusal ends it at once.
         let failed = (502, json!({ "detail": "bad gateway" }));
         let mut blips = vec![landed.clone()];
         for run in [3, 4] {
