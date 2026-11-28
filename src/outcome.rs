@@ -5,7 +5,8 @@
 use uuid::Uuid;
 
 use crate::model::{
-    Assessment, CodeAssessment, CodeAssessmentRead, CodeAssessmentStatus, Finding, ReviewDetail,
+    Assessment, AssessmentDetail, Checks, CodeAssessment, CodeAssessmentRead, CodeAssessmentStatus,
+    Finding, ReviewDetail,
 };
 use crate::severity::Severity;
 
@@ -29,6 +30,37 @@ pub(crate) fn same_review(detail: &ReviewDetail, requested: Uuid) -> Result<(), 
         Err(WrongReview {
             requested,
             returned: detail.id,
+        })
+    }
+}
+
+/// An assessment-reading endpoint is keyed by review id and assessment id, so
+/// its response must echo both requested identifiers.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "requested assessment {requested_assessment} of review {requested_review}, but the server returned assessment {returned_assessment} of review {returned_review}"
+)]
+pub(crate) struct WrongAssessment {
+    pub(crate) requested_review: Uuid,
+    pub(crate) requested_assessment: Uuid,
+    pub(crate) returned_review: Uuid,
+    pub(crate) returned_assessment: Uuid,
+}
+
+/// Confirms `detail` is the assessment `assessment_id` of `review_id`.
+pub(crate) fn same_assessment(
+    detail: &AssessmentDetail,
+    review_id: Uuid,
+    assessment_id: Uuid,
+) -> Result<(), WrongAssessment> {
+    if detail.review_id == review_id && detail.id == assessment_id {
+        Ok(())
+    } else {
+        Err(WrongAssessment {
+            requested_review: review_id,
+            requested_assessment: assessment_id,
+            returned_review: detail.review_id,
+            returned_assessment: detail.id,
         })
     }
 }
@@ -175,12 +207,44 @@ pub(crate) fn resolved(finding: &Finding) -> bool {
 /// Whether an unresolved finding of a review without finding decisions
 /// reaches `threshold`.
 pub(crate) fn findings_reach(review: &ReviewDetail, threshold: Severity) -> bool {
-    let environment = review.assessments.iter().any(|assessment| {
-        assessment.findings.iter().any(|finding| {
-            finding.lifecycle_state != "RESOLVED" && threshold.reached_by(&finding.severity)
-        })
-    });
+    let environment = review
+        .assessments
+        .iter()
+        .any(|assessment| unresolved_reaches(&assessment.findings, threshold));
     environment || code_assessment(review).is_some_and(|code| code_reaches(code, threshold))
+}
+
+/// Whether an unresolved finding of `detail` reaches `threshold`.
+pub(crate) fn assessment_findings_reach(detail: &AssessmentDetail, threshold: Severity) -> bool {
+    unresolved_reaches(&detail.findings, threshold)
+}
+
+fn unresolved_reaches(findings: &[Finding], threshold: Severity) -> bool {
+    findings
+        .iter()
+        .any(|finding| !resolved(finding) && threshold.reached_by(&finding.severity))
+}
+
+/// `None` while the assessment is still running.
+pub fn assessment_terminal(detail: &AssessmentDetail) -> Option<Outcome> {
+    match detail.status.as_str() {
+        "PENDING" | "RUNNING" => None,
+        "FAILED" => Some(Outcome::Failed),
+        "STOPPED" | "SUPERSEDED" => Some(Outcome::Stopped),
+        "COMPLETED" if assessment_detail_gap(detail).is_none() => Some(Outcome::Completed),
+        _ => Some(Outcome::Incomplete),
+    }
+}
+
+/// Why `detail`'s result is incomplete, or `None` when it is complete.
+pub fn assessment_detail_gap(detail: &AssessmentDetail) -> Option<Vec<String>> {
+    evaluate_gap(
+        &detail.status,
+        &detail.checks,
+        detail.reason_codes.as_deref(),
+        detail.incompleteness_kind.as_deref(),
+        detail.release_evidence_gap.as_deref(),
+    )
 }
 
 /// CODE has no World receipts or environment checks. Its recorded status,
@@ -201,28 +265,43 @@ pub(crate) fn code_gap(code: &CodeAssessment) -> Option<Vec<String>> {
 
 /// Why an assessment's result is incomplete, or `None` when it is complete.
 pub fn gap(assessment: &Assessment) -> Option<Vec<String>> {
-    let checks = &assessment.checks;
+    evaluate_gap(
+        &assessment.status,
+        &assessment.checks,
+        assessment.reason_codes.as_deref(),
+        assessment.incompleteness_kind.as_deref(),
+        assessment.release_evidence_gap.as_deref(),
+    )
+}
+
+fn evaluate_gap(
+    status: &str,
+    checks: &Checks,
+    reason_codes: Option<&[String]>,
+    incompleteness_kind: Option<&str>,
+    release_evidence_gap: Option<&str>,
+) -> Option<Vec<String>> {
     let check_gap = !checks.receipt_recorded
         || !COMPLETE_CHECKS.contains(&checks.status.as_str())
         || checks.families.iter().any(|check| {
             !COMPLETE_CHECKS.contains(&check.outcome.as_str())
                 || !COMPLETE_LIFECYCLES.contains(&check.lifecycle.as_str())
         });
-    let reasons = assessment.reason_codes.clone().unwrap_or_default();
-    let complete = assessment.status == "COMPLETED"
+    let reasons = reason_codes.unwrap_or_default().to_vec();
+    let complete = status == "COMPLETED"
         && !check_gap
         && reasons.is_empty()
-        && assessment.release_evidence_gap.is_none()
-        && assessment.incompleteness_kind.is_none();
+        && release_evidence_gap.is_none()
+        && incompleteness_kind.is_none();
     if complete {
         return None;
     }
     let mut why = reasons;
-    if let Some(kind) = &assessment.incompleteness_kind {
-        why.push(kind.clone());
+    if let Some(kind) = incompleteness_kind {
+        why.push(kind.to_owned());
     }
-    if let Some(release) = &assessment.release_evidence_gap {
-        why.push(release.clone());
+    if let Some(release) = release_evidence_gap {
+        why.push(release.to_owned());
     }
     if check_gap {
         why.push(if checks.receipt_recorded {
@@ -232,7 +311,7 @@ pub fn gap(assessment: &Assessment) -> Option<Vec<String>> {
         });
     }
     if why.is_empty() {
-        why.push(if KNOWN_ASSESSMENTS.contains(&assessment.status.as_str()) {
+        why.push(if KNOWN_ASSESSMENTS.contains(&status) {
             "ASSESSMENT_RESULT_UNAVAILABLE".to_owned()
         } else {
             "UNKNOWN_ASSESSMENT_STATUS".to_owned()
@@ -244,7 +323,6 @@ pub fn gap(assessment: &Assessment) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Checks;
 
     #[test]
     fn shared_outcome_contract() {
@@ -430,5 +508,63 @@ mod tests {
             Some(vec!["UNKNOWN_ASSESSMENT_STATUS".to_owned()])
         );
         assert_eq!(gap(&assessment("COMPLETED")), None);
+    }
+
+    fn assessment_detail(status: &str) -> AssessmentDetail {
+        AssessmentDetail {
+            review_id: Uuid::from_u128(1),
+            id: Uuid::from_u128(2),
+            environment_display_name: "production".to_owned(),
+            status: status.to_owned(),
+            started_at: None,
+            completed_at: None,
+            domains: Vec::new(),
+            findings: Vec::new(),
+            checks: Checks {
+                receipt_recorded: true,
+                status: "READY".to_owned(),
+                families: Vec::new(),
+            },
+            subjects: Vec::new(),
+            incompleteness_kind: None,
+            reason_codes: None,
+            release_evidence_gap: None,
+        }
+    }
+
+    #[test]
+    fn assessment_detail_terminal_and_identity_hold_to_fail_closed_rules() {
+        let complete = assessment_detail("COMPLETED");
+        assert_eq!(assessment_terminal(&complete), Some(Outcome::Completed));
+        assert!(same_assessment(&complete, complete.review_id, complete.id).is_ok());
+        assert!(same_assessment(&complete, Uuid::nil(), complete.id).is_err());
+        assert!(same_assessment(&complete, complete.review_id, Uuid::nil()).is_err());
+
+        assert_eq!(assessment_terminal(&assessment_detail("RUNNING")), None);
+        assert_eq!(assessment_terminal(&assessment_detail("PENDING")), None);
+        assert_eq!(
+            assessment_terminal(&assessment_detail("FAILED")),
+            Some(Outcome::Failed)
+        );
+        assert_eq!(
+            assessment_terminal(&assessment_detail("STOPPED")),
+            Some(Outcome::Stopped)
+        );
+        assert_eq!(
+            assessment_terminal(&assessment_detail("SURPRISE")),
+            Some(Outcome::Incomplete)
+        );
+
+        let mut gapped = assessment_detail("COMPLETED");
+        gapped.checks.receipt_recorded = false;
+        assert_eq!(assessment_terminal(&gapped), Some(Outcome::Incomplete));
+    }
+
+    #[test]
+    fn assessment_detail_fail_on_ignores_resolved_findings() {
+        let mut detail = assessment_detail("COMPLETED");
+        detail.findings = vec![finding("WARNING", "OPEN"), finding("SERIOUS", "RESOLVED")];
+        assert!(assessment_findings_reach(&detail, Severity::Warning));
+        assert!(!assessment_findings_reach(&detail, Severity::Serious));
     }
 }

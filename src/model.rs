@@ -140,8 +140,26 @@ pub struct StoredCheckResult {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ReviewSubject {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
     pub kind: String,
     pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_full_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_attempt: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_external_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     pub file_scope: Option<FileScope>,
 }
 
@@ -225,6 +243,33 @@ pub struct Assessment {
     pub status: String,
     pub findings: Vec<Finding>,
     pub checks: Checks,
+    pub incompleteness_kind: Option<String>,
+    pub reason_codes: Option<Vec<String>>,
+    pub release_evidence_gap: Option<String>,
+}
+
+/// One risk domain evaluated (or skipped) for an environment assessment.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct AssessmentDomain {
+    pub domain: String,
+    pub status: String,
+    pub reason: String,
+}
+
+/// Detailed view of one environment assessment, including evaluated risk domains
+/// and authorized review subjects.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct AssessmentDetail {
+    pub review_id: Uuid,
+    pub id: Uuid,
+    pub environment_display_name: String,
+    pub status: String,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+    pub domains: Vec<AssessmentDomain>,
+    pub findings: Vec<Finding>,
+    pub checks: Checks,
+    pub subjects: Vec<ReviewSubject>,
     pub incompleteness_kind: Option<String>,
     pub reason_codes: Option<Vec<String>>,
     pub release_evidence_gap: Option<String>,

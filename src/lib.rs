@@ -97,6 +97,8 @@ enum Command {
     Reviews(tools::ListArgs),
     /// Read the routing decisions of a review as JSON.
     Routing { review_id: Uuid },
+    /// Inspect one environment assessment of a review, including evaluated risk domains.
+    Assessment(AssessmentArgs),
     /// Read a specific recorded pull-request run.
     Run(tools::RunArgs),
     /// Preview, start or inspect a vendor coding-agent session.
@@ -290,6 +292,27 @@ struct StopArgs {
     /// Print the server's stop acknowledgment as JSON.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+struct AssessmentArgs {
+    /// Review ID returned by `review`, `reviews` or `findings`.
+    review_id: Uuid,
+    /// Assessment ID shown under the environment in `review` or `findings`.
+    /// Omit when the review has one environment assessment or when selecting
+    /// with `--environment`.
+    assessment_id: Option<Uuid>,
+    /// Environment display name, such as `production`, when `ASSESSMENT_ID`
+    /// is omitted.
+    #[arg(long, value_name = "NAME", conflicts_with = "assessment_id")]
+    environment: Option<String>,
+    /// Print the server's assessment document as JSON instead of text.
+    #[arg(long)]
+    json: bool,
+    /// Exit 3 when the completed assessment has an unresolved finding at or
+    /// above this severity.
+    #[arg(long, value_enum, value_name = "SEVERITY")]
+    fail_on: Option<Severity>,
 }
 
 #[derive(Debug, Args)]
@@ -525,6 +548,10 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                 &api.get(api.url_get_review_routing(&review_id.to_string()))
                     .await?,
             )
+        }
+        Command::Assessment(args) => {
+            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            assessment(&api, &args).await
         }
         Command::Run(args) => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
@@ -1204,6 +1231,113 @@ async fn finish(api: &Api, review_id: Uuid, args: &ReviewArgs) -> anyhow::Result
         args.fail_on,
     )
     .await
+}
+
+async fn assessment(api: &Api, args: &AssessmentArgs) -> anyhow::Result<Verdict> {
+    let assessment_id = resolve_assessment_id(api, args).await?;
+    let (raw, detail) = match api.assessment(args.review_id, assessment_id).await {
+        Ok(result) => result,
+        Err(error) if error.status() == Some(403) => {
+            return Err(anyhow::Error::new(error).context(
+                "this sign-in cannot read assessment details; run `proofline login` and keep the findings:read permission",
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    outcome::same_assessment(&detail, args.review_id, assessment_id)?;
+    let state = outcome::assessment_terminal(&detail);
+    if args.json {
+        tools::json(&raw)?;
+    } else {
+        write!(
+            std::io::stdout().lock(),
+            "{}",
+            render::assessment_detail(&detail, state, &api.review_url(args.review_id))
+        )?;
+    }
+    match state {
+        Some(Outcome::Completed) => {
+            if args
+                .fail_on
+                .is_some_and(|threshold| outcome::assessment_findings_reach(&detail, threshold))
+            {
+                say("The assessment has an open finding at or above the --fail-on severity.");
+                return Ok(Verdict::ThresholdReached);
+            }
+            Ok(Verdict::Done)
+        }
+        Some(ended) => {
+            say_not_complete(ended);
+            Ok(Verdict::NotComplete)
+        }
+        None => {
+            say("The assessment has not finished, so it has no complete result.");
+            Ok(Verdict::NotComplete)
+        }
+    }
+}
+
+async fn resolve_assessment_id(api: &Api, args: &AssessmentArgs) -> anyhow::Result<Uuid> {
+    if let Some(id) = args.assessment_id {
+        return Ok(id);
+    }
+    let (_, review) = match api.review(args.review_id).await {
+        Ok(result) => result,
+        Err(error) if error.status() == Some(403) => {
+            return Err(anyhow::Error::new(error).context(
+                "this sign-in cannot read the review to resolve an environment assessment; pass ASSESSMENT_ID directly or sign in with reviews:read",
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    outcome::same_review(&review, args.review_id)?;
+    if review.assessments.is_empty() {
+        bail!("review {} has no environment assessments", args.review_id);
+    }
+    if let Some(environment) = &args.environment {
+        let mut matches = review.assessments.iter().filter(|item| {
+            item.environment_display_name
+                .eq_ignore_ascii_case(environment)
+        });
+        return match (matches.next(), matches.next()) {
+            (Some(found), None) => Ok(found.id),
+            (None, _) => bail!(
+                "review {} has no assessment for environment {:?}; available: {}",
+                args.review_id,
+                text::one_line(environment),
+                available_assessments(&review.assessments)
+            ),
+            (Some(_), Some(_)) => bail!(
+                "review {} has more than one assessment named {:?}; pass ASSESSMENT_ID directly: {}",
+                args.review_id,
+                text::one_line(environment),
+                available_assessments(&review.assessments)
+            ),
+        };
+    }
+    if let [only] = review.assessments.as_slice() {
+        return Ok(only.id);
+    }
+    bail!(
+        "review {} has {} environment assessments; pass ASSESSMENT_ID or --environment NAME: {}",
+        args.review_id,
+        review.assessments.len(),
+        available_assessments(&review.assessments)
+    )
+}
+
+fn available_assessments(assessments: &[model::Assessment]) -> String {
+    assessments
+        .iter()
+        .map(|item| {
+            format!(
+                "{} ({})",
+                text::one_line(&item.environment_display_name),
+                item.id
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 async fn findings(api: &Api, args: &FindingsArgs) -> anyhow::Result<Verdict> {

@@ -3647,3 +3647,226 @@ async fn config_proposal_targets_must_match_the_selected_organization() {
     assert_eq!(server.requests()[0]["arguments"]["organization_id"], ORG);
     assert_eq!(server.frames.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn assessment_inspects_domains_resolves_environments_and_enforces_verdicts() {
+    let review_id = SELECTED_REVIEW;
+    let prod_id = "0190f3a0-0000-7000-8000-000000000044";
+    let staging_id = "0190f3a0-0000-7000-8000-000000000055";
+    let wrong_id = "0190f3a0-0000-7000-8000-000000000066";
+    let finding_id = "0190f3a0-0000-7000-8000-000000000077";
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observed = Arc::clone(&requests);
+    let review_count = Arc::new(AtomicUsize::new(1));
+    let review_count_route = Arc::clone(&review_count);
+
+    let app = Router::new()
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews/{review_id}"),
+            get(move || {
+                let observed = Arc::clone(&observed);
+                let count = review_count_route.load(Ordering::SeqCst);
+                async move {
+                    observed.lock().unwrap().push("get_review".to_owned());
+                    let mut assessments = vec![json!({
+                        "id": prod_id,
+                        "environment_display_name": "Production",
+                        "status": "COMPLETED",
+                        "findings": [],
+                        "checks": { "receipt_recorded": true, "status": "READY", "families": [] },
+                    })];
+                    if count > 1 {
+                        assessments.push(json!({
+                            "id": staging_id,
+                            "environment_display_name": "Staging",
+                            "status": "INCOMPLETE",
+                            "incompleteness_kind": "WORLD_UNAVAILABLE",
+                            "findings": [],
+                            "checks": { "receipt_recorded": false, "status": "UNAVAILABLE", "families": [] },
+                        }));
+                    }
+                    Json(json!({
+                        "id": review_id,
+                        "kind": "PULL_REQUEST",
+                        "status": if count > 1 { "INCOMPLETE" } else { "COMPLETED" },
+                        "assessment_count": assessments.len(),
+                        "assessments": assessments,
+                        "repository_full_name": "acme/web",
+                        "pull_request_number": 9,
+                    }))
+                }
+            }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews/{review_id}/assessments/{{assessment_id}}"),
+            get(move |headers: HeaderMap, Path(assessment_id): Path<String>| {
+                async move {
+                    assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {TOKEN}"));
+                    if assessment_id == wrong_id {
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "review_id": review_id,
+                                "id": prod_id,
+                                "environment_display_name": "Production",
+                                "status": "COMPLETED",
+                                "domains": [],
+                                "findings": [],
+                                "checks": { "receipt_recorded": true, "status": "READY", "families": [] },
+                                "subjects": [],
+                            })),
+                        )
+                            .into_response();
+                    }
+                    if assessment_id == staging_id {
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "review_id": review_id,
+                                "id": staging_id,
+                                "environment_display_name": "Staging",
+                                "status": "INCOMPLETE",
+                                "incompleteness_kind": "WORLD_UNAVAILABLE",
+                                "reason_codes": ["WORLD_UNAVAILABLE"],
+                                "domains": [
+                                    {
+                                        "domain": "network_reachability",
+                                        "status": "SKIPPED",
+                                        "reason": "snapshot unavailable"
+                                    }
+                                ],
+                                "findings": [],
+                                "checks": { "receipt_recorded": false, "status": "UNAVAILABLE", "families": [] },
+                                "subjects": [],
+                            })),
+                        )
+                            .into_response();
+                    }
+                    Json(json!({
+                        "review_id": review_id,
+                        "id": prod_id,
+                        "environment_display_name": "Production",
+                        "status": "COMPLETED",
+                        "started_at": "2026-11-28T10:00:00Z",
+                        "completed_at": "2026-11-28T10:01:00Z",
+                        "domains": [
+                            {
+                                "domain": "iam_permissions",
+                                "status": "CONSIDERED",
+                                "reason": "policy diff touched role permissions"
+                            },
+                            {
+                                "domain": "datastore_compatibility",
+                                "status": "SKIPPED",
+                                "reason": "no migrations changed"
+                            }
+                        ],
+                        "findings": [{
+                            "id": finding_id,
+                            "finding_fingerprint": null,
+                            "severity": "SERIOUS",
+                            "risk_domain": "iam_permissions",
+                            "claim": "Role grants wildcard S3 write.",
+                            "impact": "Any service can overwrite artifacts.",
+                            "lifecycle_state": "NEW",
+                            "remediation": "Restrict to the deployment prefix.",
+                            "evidence_refs": [],
+                        }],
+                        "checks": { "receipt_recorded": true, "status": "READY", "families": [] },
+                        "subjects": [{
+                            "id": "0190f3a0-0000-7000-8000-000000000088",
+                            "kind": "GIT_REVISION",
+                            "role": "PRIMARY",
+                            "repository_full_name": "acme/web",
+                            "commit_sha": "0123456789abcdef0123456789abcdef01234567",
+                            "release_authorizations": [],
+                        }],
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    // 1. Direct lookup makes no extra review request and renders domains, subjects, and findings.
+    let direct = cli(&origin, &["assessment", review_id, prod_id]).await;
+    assert!(
+        direct.status.success(),
+        "{}",
+        String::from_utf8_lossy(&direct.stderr)
+    );
+    let stdout = String::from_utf8(direct.stdout).unwrap();
+    assert!(stdout.contains("Production (review"), "{stdout}");
+    assert!(
+        stdout.contains("Domains (2 evaluated: 1 considered, 1 skipped):"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("CONSIDERED iam_permissions  policy diff touched role permissions"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("SKIPPED    datastore_compatibility  no migrations changed"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("PRIMARY   GIT_REVISION  acme/web  at 0123456789ab"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Role grants wildcard S3 write."),
+        "{stdout}"
+    );
+    assert!(requests.lock().unwrap().is_empty());
+
+    // 2. `--fail-on serious` exits 3 on an open SERIOUS finding.
+    let gated = cli(
+        &origin,
+        &["assessment", review_id, prod_id, "--fail-on", "serious"],
+    )
+    .await;
+    assert_eq!(gated.status.code(), Some(3));
+
+    // 3. `--json` preserves the raw API payload.
+    let json_out = cli(&origin, &["assessment", review_id, prod_id, "--json"]).await;
+    assert!(json_out.status.success());
+    let decoded: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(decoded["id"], prod_id);
+    assert_eq!(decoded["domains"].as_array().unwrap().len(), 2);
+
+    // 4. Omitting ASSESSMENT_ID auto-selects when exactly one assessment exists.
+    let auto = cli(&origin, &["assessment", review_id]).await;
+    assert!(auto.status.success());
+    assert_eq!(requests.lock().unwrap().len(), 1);
+
+    // 5. Multiple assessments require ASSESSMENT_ID or `--environment`; `--environment` resolves
+    // case-insensitively and incomplete assessments exit 2.
+    review_count.store(2, Ordering::SeqCst);
+    let ambiguous = cli(&origin, &["assessment", review_id]).await;
+    assert_eq!(ambiguous.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&ambiguous.stderr);
+    assert!(
+        stderr.contains(prod_id) && stderr.contains(staging_id),
+        "{stderr}"
+    );
+
+    let by_env = cli(
+        &origin,
+        &["assessment", review_id, "--environment", "staging"],
+    )
+    .await;
+    assert_eq!(by_env.status.code(), Some(2));
+    let staging_stdout = String::from_utf8(by_env.stdout).unwrap();
+    assert!(staging_stdout.contains("Assessment incomplete: INCOMPLETE (WORLD_UNAVAILABLE, WORLD_UNAVAILABLE, CHECK_RECEIPT_ABSENT)"), "{staging_stdout}");
+    assert!(!staging_stdout.contains("no findings"));
+
+    // 6. Mismatched assessment ID from the server is refused.
+    let mismatched = cli(&origin, &["assessment", review_id, wrong_id]).await;
+    assert_eq!(mismatched.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&mismatched.stderr).contains("server returned assessment"));
+
+    server.abort();
+}
