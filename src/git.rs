@@ -366,7 +366,8 @@ pub async fn new_branch_base(dir: &Path, remote: &str, head: &str) -> Result<Str
 }
 
 /// Whether `ancestor` is an ancestor of `descendant`. Returns `Ok(false)` when
-/// `ancestor` is not an ancestor or is absent from the local object store.
+/// `ancestor` is not an ancestor or is absent from the local object store while
+/// `descendant` is present.
 pub async fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool, GitError> {
     let ancestor = commit_sha(ancestor)?;
     let descendant = commit_sha(descendant)?;
@@ -379,9 +380,26 @@ pub async fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result
         .map_err(|error| GitError::Unavailable(error.to_string()))?;
     match output.status.code() {
         Some(0) => Ok(true),
-        // `git merge-base --is-ancestor` exits 1 when false, and 128 when an
-        // object is missing locally (such as an un-fetched remote tip).
-        Some(1 | 128) => Ok(false),
+        Some(1) => Ok(false),
+        // `git merge-base --is-ancestor` exits 128 when an object is missing
+        // locally. Only treat that as `Ok(false)` when `descendant` resolves
+        // and `ancestor` is the missing commit (e.g. an un-fetched remote tip).
+        Some(128) => {
+            let failed = || GitError::Failed {
+                command: format!("merge-base --is-ancestor {ancestor} {descendant}"),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            };
+            if resolve(dir, &descendant).await.is_ok()
+                && matches!(
+                    resolve(dir, &ancestor).await,
+                    Err(GitError::UnknownRevision(_))
+                )
+            {
+                Ok(false)
+            } else {
+                Err(failed())
+            }
+        }
         _ => Err(GitError::Failed {
             command: format!("merge-base --is-ancestor {ancestor} {descendant}"),
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -842,6 +860,10 @@ mod tests {
         assert!(is_ancestor(dir, &main_tip, &main_tip).await.unwrap());
         assert!(!is_ancestor(dir, &side, &main_tip).await.unwrap());
         assert!(!is_ancestor(dir, &"f".repeat(40), &main_tip).await.unwrap());
+        assert!(matches!(
+            is_ancestor(dir, &base, &"f".repeat(40)).await,
+            Err(GitError::Failed { .. })
+        ));
         assert!(matches!(
             is_ancestor(dir, "main", &main_tip).await,
             Err(GitError::NotSha(_))
