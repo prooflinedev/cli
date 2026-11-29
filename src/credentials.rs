@@ -67,9 +67,9 @@ pub enum CredentialError {
     )]
     BlankToken,
     #[error(
-        "PROOFLINE_TOKEN contains a line break or another control character inside the token, so it cannot be sent; set it to the token alone"
+        "PROOFLINE_TOKEN contains whitespace or a control character inside the token, such as a line break, so it is not a token; set it to the token alone"
     )]
-    UnsendableToken,
+    MalformedToken,
 }
 
 /// `PROOFLINE_TOKEN` as the environment holds it, without the whitespace
@@ -124,16 +124,20 @@ pub async fn load(
     organization: Option<Uuid>,
 ) -> Result<Credential, CredentialError> {
     if let Some(token) = environment_token {
-        // Checked before the organization lookup and every other request.
-        // An HTTP header cannot carry a control character, so the client
-        // would refuse to build each request and report the console as
-        // unreachable.
+        // Checked before the organization lookup and every other request
+        // that carries the token. An HTTP header cannot carry a control
+        // character, so the client would refuse to build each request and
+        // report the console as unreachable; whitespace inside the token
+        // would be sent, and no token contains any.
         let raw = token.expose_secret();
         if raw.is_empty() {
             return Err(CredentialError::BlankToken);
         }
-        if raw.chars().any(char::is_control) {
-            return Err(CredentialError::UnsendableToken);
+        if raw
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+        {
+            return Err(CredentialError::MalformedToken);
         }
         let organization_id = match organization {
             Some(organization) => organization,
@@ -280,7 +284,15 @@ mod environment_token_tests {
 
     #[test]
     fn whitespace_around_the_environment_token_is_not_part_of_it() {
-        for raw in ["pl_token", "pl_token\n", "pl_token\r\n", " \tpl_token  "] {
+        // `\u{a0}` is a no-break space, as a token copied from a page can carry.
+        for raw in [
+            "pl_token",
+            "pl_token\n",
+            "pl_token\r\n",
+            " \tpl_token  ",
+            "\u{a0}pl_token\u{a0}",
+            "\u{2003}pl_token\u{2003}",
+        ] {
             assert_eq!(
                 environment_token(raw).unwrap().expose_secret(),
                 "pl_token",
@@ -289,7 +301,7 @@ mod environment_token_tests {
         }
         // An empty variable is unset; whitespace alone is a set, empty token.
         assert!(environment_token("").is_none());
-        for blank in [" ", "\n", "\r\n", " \t "] {
+        for blank in [" ", "\n", "\r\n", " \t ", "\u{a0}", " \u{a0}\u{2003}"] {
             assert_eq!(
                 environment_token(blank).unwrap().expose_secret(),
                 "",
@@ -300,7 +312,7 @@ mod environment_token_tests {
 
     #[tokio::test]
     async fn a_whitespace_only_environment_token_is_refused_before_any_request() {
-        for blank in [" ", "\n", "\r\n"] {
+        for blank in [" ", "\n", "\r\n", "\u{a0}", "\u{a0} \u{2003}"] {
             for organization in [Some(Uuid::nil()), None] {
                 let error = load(&origin(), environment_token(blank), organization)
                     .await
@@ -314,14 +326,23 @@ mod environment_token_tests {
     }
 
     #[tokio::test]
-    async fn a_control_character_inside_the_environment_token_is_refused_before_any_request() {
-        for raw in ["pl_to\nken", "pl_to\rken", "pl_to\u{7f}ken", "pl_to\tken"] {
+    async fn whitespace_or_a_control_character_inside_the_environment_token_is_refused_before_any_request()
+     {
+        for raw in [
+            "pl_to\nken",
+            "pl_to\rken",
+            "pl_to\u{7f}ken",
+            "pl_to\tken",
+            "pl_to ken",
+            "pl_to\u{a0}ken",
+            "\u{a0}pl_to ken\n",
+        ] {
             for organization in [Some(Uuid::nil()), None] {
                 let error = load(&origin(), environment_token(raw), organization)
                     .await
                     .unwrap_err();
                 assert!(
-                    matches!(error, CredentialError::UnsendableToken),
+                    matches!(error, CredentialError::MalformedToken),
                     "{raw:?}: {error}"
                 );
                 assert!(!error.to_string().contains("pl_to"), "{error}");

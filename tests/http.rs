@@ -3710,12 +3710,14 @@ async fn serve_recording_bearers() -> (String, Arc<Mutex<Vec<String>>>) {
 }
 
 /// A secret saved with its line break, a CRLF `.env` file, a padded value.
-fn padded_tokens() -> [String; 4] {
+fn padded_tokens() -> [String; 5] {
     [
         format!("{TOKEN}\n"),
         format!("{TOKEN}\r\n"),
         format!("{TOKEN}\r"),
         format!(" {TOKEN} "),
+        // No-break spaces, as a token copied from a page can carry.
+        format!("\u{a0}{TOKEN}\u{a0}"),
     ]
 }
 
@@ -3781,6 +3783,8 @@ fn assert_refused_before_any_request(
     assert!(stderr.contains(message), "{case}: {stderr}");
     assert!(!stderr.contains("could not reach"), "{case}: {stderr}");
     assert!(!stderr.contains("--org"), "{case}: {stderr}");
+    // `proofline login` refuses while the variable is set.
+    assert!(!stderr.contains("proofline login"), "{case}: {stderr}");
     assert!(!stderr.contains(TOKEN), "{case}: {stderr}");
     assert!(!stdout.contains(TOKEN), "{case}: {stdout}");
     let sent = bearers.lock().unwrap();
@@ -3788,12 +3792,16 @@ fn assert_refused_before_any_request(
 }
 
 #[tokio::test]
-async fn a_control_character_inside_the_environment_token_is_the_callers_error_not_an_outage() {
+async fn whitespace_or_a_control_character_inside_the_environment_token_is_the_callers_error_not_an_outage()
+ {
     let sha = "a".repeat(40);
     for raw in [
         format!("{TOKEN}\nPROOFLINE_ORGANIZATION_ID={ORG}"),
         format!("{TOKEN}\r\n{TOKEN}"),
         format!("{TOKEN}\u{7f}"),
+        format!("{TOKEN} {TOKEN}"),
+        format!("Bearer {TOKEN}"),
+        format!("{TOKEN}\u{a0}{TOKEN}"),
     ] {
         for args in token_commands(&sha) {
             let (origin, bearers) = serve_recording_bearers().await;
@@ -3801,7 +3809,7 @@ async fn a_control_character_inside_the_environment_token_is_the_callers_error_n
             assert_refused_before_any_request(
                 &output,
                 &bearers,
-                "PROOFLINE_TOKEN contains a line break",
+                "PROOFLINE_TOKEN contains whitespace or a control character",
                 &format!("{raw:?} {args:?}"),
             );
         }
@@ -3811,7 +3819,7 @@ async fn a_control_character_inside_the_environment_token_is_the_callers_error_n
 #[tokio::test]
 async fn a_whitespace_only_environment_token_is_refused_and_no_other_credential_answers() {
     let sha = "a".repeat(40);
-    for raw in [" ", "\n", "\r\n"] {
+    for raw in [" ", "\n", "\r\n", "\u{a0}"] {
         for args in token_commands(&sha) {
             let (origin, bearers) = serve_recording_bearers().await;
             // A GitHub Actions job that could exchange its own identity

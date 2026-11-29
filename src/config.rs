@@ -131,9 +131,15 @@ pub(crate) async fn call(
     name: &'static str,
     arguments: Value,
 ) -> anyhow::Result<Verdict> {
-    let credential = credentials::load(&origin, token, org)
-        .await
-        .with_context(|| format!("sign in for configuration with `{LOGIN}`"))?;
+    let credential = match credentials::load(&origin, token, org).await {
+        // `proofline login` refuses while PROOFLINE_TOKEN is set, so a
+        // variable that holds no usable token gets no sign-in hint.
+        Err(
+            error @ (credentials::CredentialError::BlankToken
+            | credentials::CredentialError::MalformedToken),
+        ) => return Err(error.into()),
+        loaded => loaded.with_context(|| format!("sign in for configuration with `{LOGIN}`"))?,
+    };
     let value = match mcp::call(&Http::new(origin)?, &credential, name, arguments).await {
         // MCP admission refuses a sign-in without `reviews:read` before any
         // tool runs, so no tool refusal names the missing scope.
