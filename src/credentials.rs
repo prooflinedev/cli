@@ -72,14 +72,12 @@ pub enum CredentialError {
     MalformedToken,
 }
 
-/// `PROOFLINE_TOKEN` as the environment holds it, without the whitespace
-/// around it. A secret saved with its line break, or read from a file with
-/// CRLF line endings, is the token followed by `\n` or `\r`, and no token
-/// contains whitespace. An empty variable is unset, as a workflow passes a
-/// secret it does not have. One that holds only whitespace stays set, as an
-/// empty token that [`load`] refuses, so no other credential answers for it.
+/// `PROOFLINE_TOKEN` as the environment holds it, for [`load`]. An empty
+/// variable is unset, as a workflow passes a secret it does not have. Any
+/// other value is set, one that holds only whitespace included: [`load`]
+/// refuses that one, so no other credential answers for it.
 pub fn environment_token(raw: &str) -> Option<SecretString> {
-    (!raw.is_empty()).then(|| SecretString::from(raw.trim()))
+    (!raw.is_empty()).then(|| SecretString::from(raw))
 }
 
 /// The keychain entry for a console origin. Opening the Linux Secret Service
@@ -123,22 +121,26 @@ pub async fn load(
     environment_token: Option<SecretString>,
     organization: Option<Uuid>,
 ) -> Result<Credential, CredentialError> {
-    if let Some(token) = environment_token {
-        // Checked before the organization lookup and every other request
-        // that carries the token. An HTTP header cannot carry a control
-        // character, so the client would refuse to build each request and
-        // report the console as unreachable; whitespace inside the token
-        // would be sent, and no token contains any.
-        let raw = token.expose_secret();
-        if raw.is_empty() {
+    if let Some(given) = environment_token {
+        // Whitespace around the token is not part of it: a secret saved with
+        // its line break, or read from a file with CRLF line endings, is the
+        // token followed by `\n` or `\r`. What is left is checked before the
+        // organization lookup and every other request that carries the
+        // token. An HTTP header cannot carry a control character, so the
+        // client would refuse to build each request and report the console
+        // as unreachable; whitespace inside the token would be sent, and no
+        // token contains any.
+        let trimmed = given.expose_secret().trim();
+        if trimmed.is_empty() {
             return Err(CredentialError::BlankToken);
         }
-        if raw
+        if trimmed
             .chars()
             .any(|character| character.is_control() || character.is_whitespace())
         {
             return Err(CredentialError::MalformedToken);
         }
+        let token = SecretString::from(trimmed);
         let organization_id = match organization {
             Some(organization) => organization,
             None => sole_organization(origin, &token).await?,
@@ -282,9 +284,28 @@ mod environment_token_tests {
         Origin::parse("http://127.0.0.1:1").unwrap()
     }
 
+    /// The token as a caller of [`load`] holds it, read from the environment
+    /// or not.
+    fn given(raw: &str) -> Option<SecretString> {
+        Some(SecretString::from(raw))
+    }
+
     #[test]
-    fn whitespace_around_the_environment_token_is_not_part_of_it() {
-        // `\u{a0}` is a no-break space, as a token copied from a page can carry.
+    fn only_an_empty_environment_variable_is_unset() {
+        assert!(environment_token("").is_none());
+        for raw in ["pl_token", "pl_token\n", " ", "\r\n", "\u{a0}"] {
+            assert_eq!(
+                environment_token(raw).unwrap().expose_secret(),
+                raw,
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn whitespace_around_the_token_is_not_part_of_it() {
+        // `\u{a0}` is a no-break space, as a token copied from a page can
+        // carry, and `\u{2003}` an em space.
         for raw in [
             "pl_token",
             "pl_token\n",
@@ -293,41 +314,34 @@ mod environment_token_tests {
             "\u{a0}pl_token\u{a0}",
             "\u{2003}pl_token\u{2003}",
         ] {
-            assert_eq!(
-                environment_token(raw).unwrap().expose_secret(),
-                "pl_token",
-                "{raw:?}"
-            );
-        }
-        // An empty variable is unset; whitespace alone is a set, empty token.
-        assert!(environment_token("").is_none());
-        for blank in [" ", "\n", "\r\n", " \t ", "\u{a0}", " \u{a0}\u{2003}"] {
-            assert_eq!(
-                environment_token(blank).unwrap().expose_secret(),
-                "",
-                "{blank:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_whitespace_only_environment_token_is_refused_before_any_request() {
-        for blank in [" ", "\n", "\r\n", "\u{a0}", "\u{a0} \u{2003}"] {
-            for organization in [Some(Uuid::nil()), None] {
-                let error = load(&origin(), environment_token(blank), organization)
-                    .await
-                    .unwrap_err();
-                assert!(
-                    matches!(error, CredentialError::BlankToken),
-                    "{blank:?}: {error}"
-                );
+            for token in [given(raw), environment_token(raw)] {
+                let credential = load(&origin(), token, Some(Uuid::nil())).await.unwrap();
+                assert_eq!(credential.token.expose_secret(), "pl_token", "{raw:?}");
+                assert_eq!(credential.source, Source::Environment);
             }
         }
     }
 
     #[tokio::test]
-    async fn whitespace_or_a_control_character_inside_the_environment_token_is_refused_before_any_request()
-     {
+    async fn a_whitespace_only_token_is_refused_before_any_request() {
+        for blank in [" ", "\n", "\r\n", " \t ", "\u{a0}", "\u{a0} \u{2003}"] {
+            for organization in [Some(Uuid::nil()), None] {
+                for token in [given(blank), environment_token(blank)] {
+                    let error = load(&origin(), token, organization).await.unwrap_err();
+                    assert!(
+                        matches!(error, CredentialError::BlankToken),
+                        "{blank:?}: {error}"
+                    );
+                }
+            }
+        }
+        // A caller that passes an empty token has still set one.
+        let error = load(&origin(), given(""), None).await.unwrap_err();
+        assert!(matches!(error, CredentialError::BlankToken), "{error}");
+    }
+
+    #[tokio::test]
+    async fn whitespace_or_a_control_character_inside_the_token_is_refused_before_any_request() {
         for raw in [
             "pl_to\nken",
             "pl_to\rken",
@@ -336,11 +350,11 @@ mod environment_token_tests {
             "pl_to ken",
             "pl_to\u{a0}ken",
             "\u{a0}pl_to ken\n",
+            // A C1 control: not ASCII and not whitespace.
+            "pl_to\u{81}ken",
         ] {
             for organization in [Some(Uuid::nil()), None] {
-                let error = load(&origin(), environment_token(raw), organization)
-                    .await
-                    .unwrap_err();
+                let error = load(&origin(), given(raw), organization).await.unwrap_err();
                 assert!(
                     matches!(error, CredentialError::MalformedToken),
                     "{raw:?}: {error}"
@@ -348,14 +362,6 @@ mod environment_token_tests {
                 assert!(!error.to_string().contains("pl_to"), "{error}");
             }
         }
-        let credential = load(
-            &origin(),
-            environment_token("pl_token\r\n"),
-            Some(Uuid::nil()),
-        )
-        .await
-        .unwrap();
-        assert_eq!(credential.token.expose_secret(), "pl_token");
     }
 }
 

@@ -1780,16 +1780,18 @@ async fn ci_review_in_github_actions_exchanges_the_jobs_oidc_token_for_its_crede
         ci_console("PULL_REQUEST", StatusCode::OK, "COMPLETED", None, None).await;
     // A refused exchange is the caller's error. One Proofline could not serve
     // is an outage, like any other request it fails.
-    let cases = [
-        (console, 0),
-        (failing_exchange(StatusCode::NOT_FOUND).await, 1),
-        (failing_exchange(StatusCode::SERVICE_UNAVAILABLE).await, 4),
-    ];
-    for (origin, code) in cases {
-        let directory = tempfile::tempdir().unwrap();
-        let output = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+    // A workflow that passes a secret it does not have sets the variable to
+    // the empty string, which is unset: the job's identity still answers.
+    for empty_token in [false, true] {
+        let cases = [
+            (console.clone(), 0),
+            (failing_exchange(StatusCode::NOT_FOUND).await, 1),
+            (failing_exchange(StatusCode::SERVICE_UNAVAILABLE).await, 4),
+        ];
+        for (origin, code) in cases {
+            let directory = tempfile::tempdir().unwrap();
+            let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+            command
                 .args(["--base-url", &origin, "ci", "review", "--repo", "acme/app"])
                 .args(["--timeout", "0", "--commit", CI_HEAD])
                 .env_remove("PROOFLINE_TOKEN")
@@ -1802,17 +1804,24 @@ async fn ci_review_in_github_actions_exchanges_the_jobs_oidc_token_for_its_crede
                 .env("GITHUB_EVENT_NAME", "pull_request")
                 .env("PATH", "")
                 .current_dir(directory.path())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(code), "{stderr}");
-        for secret in ["runner-secret", "signed-job-identity", TOKEN] {
-            assert!(!stderr.contains(secret));
-            assert!(!String::from_utf8_lossy(&output.stdout).contains(secret));
+                .kill_on_drop(true);
+            if empty_token {
+                command.env("PROOFLINE_TOKEN", "");
+            }
+            let output = tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+                .await
+                .unwrap()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(code),
+                "empty token {empty_token}: {stderr}"
+            );
+            for secret in ["runner-secret", "signed-job-identity", TOKEN] {
+                assert!(!stderr.contains(secret));
+                assert!(!String::from_utf8_lossy(&output.stdout).contains(secret));
+            }
         }
     }
     let requests = requests.lock().unwrap();
@@ -1824,6 +1833,10 @@ async fn ci_review_in_github_actions_exchanges_the_jobs_oidc_token_for_its_crede
         ],
         "{requests:?}"
     );
+    // The job with the empty variable made the requests of the job without
+    // it, the exchange of its identity among them.
+    let (unset, empty) = requests.split_at(requests.len() / 2);
+    assert_eq!(unset, empty, "{requests:?}");
 }
 
 #[tokio::test]
@@ -3685,6 +3698,13 @@ async fn cli_with_token(
 /// A console that records the `Authorization` header of every request, on
 /// any route, and answers the review list.
 async fn serve_recording_bearers() -> (String, Arc<Mutex<Vec<String>>>) {
+    serve_recording_bearers_answering(StatusCode::OK).await
+}
+
+/// As [`serve_recording_bearers`], answering every request with `status`.
+async fn serve_recording_bearers_answering(
+    status: StatusCode,
+) -> (String, Arc<Mutex<Vec<String>>>) {
     let bearers = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&bearers);
     let app = Router::new().fallback(move |headers: HeaderMap| {
@@ -3695,10 +3715,13 @@ async fn serve_recording_bearers() -> (String, Arc<Mutex<Vec<String>>>) {
                 .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
                 .unwrap_or_default();
             recorded.lock().unwrap().push(bearer);
-            Json(json!({
-                "items": [], "next_cursor": null, "truncated": false,
-                "filters": { "repositories": [] },
-            }))
+            (
+                status,
+                Json(json!({
+                    "items": [], "next_cursor": null, "truncated": false,
+                    "filters": { "repositories": [] },
+                })),
+            )
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3802,6 +3825,8 @@ async fn whitespace_or_a_control_character_inside_the_environment_token_is_the_c
         format!("{TOKEN} {TOKEN}"),
         format!("Bearer {TOKEN}"),
         format!("{TOKEN}\u{a0}{TOKEN}"),
+        // A C1 control: not ASCII and not whitespace.
+        format!("{TOKEN}\u{81}{TOKEN}"),
     ] {
         for args in token_commands(&sha) {
             let (origin, bearers) = serve_recording_bearers().await;
@@ -3822,9 +3847,10 @@ async fn a_whitespace_only_environment_token_is_refused_and_no_other_credential_
     for raw in [" ", "\n", "\r\n", "\u{a0}"] {
         for args in token_commands(&sha) {
             let (origin, bearers) = serve_recording_bearers().await;
-            // A GitHub Actions job that could exchange its own identity
-            // instead: the runner's issuer is the recording console, so an
-            // exchange would be a recorded request.
+            // The environment of a GitHub Actions job granted an OIDC
+            // identity. The issuer address is the recording console, which
+            // issues nothing: a job that turned to its identity instead would
+            // show as a recorded request.
             let issuer = format!("{origin}/github/token");
             let runner = [
                 ("ACTIONS_ID_TOKEN_REQUEST_URL", issuer.as_str()),
@@ -3853,11 +3879,36 @@ async fn a_console_that_cannot_be_reached_still_ends_a_ci_job_with_exit_four() {
     let args = [
         "--org", ORG, "ci", "review", "--commit", &sha, "--repo", "acme/web",
     ];
-    for raw in [TOKEN.to_owned(), format!("{TOKEN}\n")] {
+    let output = cli_with_token(&origin, TOKEN, &args, &[]).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(4), "{stderr}");
+    assert!(stderr.contains("could not reach"), "{stderr}");
+    assert!(!stderr.contains(TOKEN), "{stderr}");
+}
+
+#[tokio::test]
+async fn a_console_that_fails_still_ends_a_ci_job_with_exit_four_once_the_token_was_sent() {
+    // The outage is the console's own answer, so the exit code cannot come
+    // from a request that was never built: each one arrived with the token.
+    let sha = "a".repeat(40);
+    let args = [
+        "--org", ORG, "ci", "review", "--commit", &sha, "--repo", "acme/web",
+    ];
+    for raw in [
+        TOKEN.to_owned(),
+        format!("{TOKEN}\n"),
+        format!(" {TOKEN}\r\n"),
+    ] {
+        let (origin, bearers) = serve_recording_bearers_answering(StatusCode::BAD_GATEWAY).await;
         let output = cli_with_token(&origin, &raw, &args, &[]).await;
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(4), "{raw:?}: {stderr}");
-        assert!(stderr.contains("could not reach"), "{raw:?}: {stderr}");
+        assert!(stderr.contains("HTTP 502"), "{raw:?}: {stderr}");
         assert!(!stderr.contains(TOKEN), "{raw:?}: {stderr}");
+        let sent = bearers.lock().unwrap();
+        assert!(!sent.is_empty(), "{raw:?}: no request was sent");
+        for bearer in sent.iter() {
+            assert_eq!(bearer, &format!("Bearer {TOKEN}"), "{raw:?}");
+        }
     }
 }
