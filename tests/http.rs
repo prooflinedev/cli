@@ -432,6 +432,8 @@ struct Fake {
     polls: Arc<AtomicUsize>,
     report_organization: bool,
     summary: Option<Value>,
+    /// Fields merged into the review, such as its cost.
+    review_fields: Option<Value>,
 }
 
 async fn code() -> Json<Value> {
@@ -531,6 +533,11 @@ async fn review(State(fake): State<Fake>, headers: HeaderMap) -> Response {
     });
     if let Some(summary) = fake.summary {
         body["change_summary"] = summary;
+    }
+    if let Some(Value::Object(fields)) = fake.review_fields {
+        for (name, value) in fields {
+            body[name] = value;
+        }
     }
     Json(body).into_response()
 }
@@ -688,6 +695,80 @@ async fn a_review_reads_with_unknown_fields_and_keeps_its_gap() {
             org(),
         );
         assert_eq!(wrong.review(id).await.unwrap_err().status(), Some(401));
+    }
+}
+
+#[tokio::test]
+async fn review_text_names_the_runs_cost_only_when_the_server_shows_it() {
+    let review = "0190f3a0-0000-7000-8000-0000000000aa";
+    let charged = json!({
+        "cost_microcredits": 2_750_000,
+        "review_cost_microcredits": 2_500_000,
+        "cost_funding": {
+            "plan_microcredits": 0,
+            "free_review_microcredits": 2_750_000,
+            "organization_microcredits": 0,
+        },
+    });
+    // A caller who is not a member of the organization reads nulls.
+    let hidden = json!({
+        "cost_microcredits": null,
+        "review_cost_microcredits": null,
+        "cost_funding": null,
+    });
+    for (fields, line) in [
+        (
+            Some(charged),
+            Some(
+                "Cost: 2.75 credits (review 2.5, walkthrough 0.25); paid by: free review month 2.75",
+            ),
+        ),
+        (Some(hidden), None),
+        // An older server omits the fields.
+        (None, None),
+        // A cost the CLI cannot read never fails the review it rides on.
+        (
+            Some(json!({
+                "cost_microcredits": "2.75",
+                "review_cost_microcredits": [],
+                "cost_funding": "free review month",
+            })),
+            None,
+        ),
+        (
+            Some(json!({
+                "cost_microcredits": 1_000_000,
+                "cost_funding": { "plan_microcredits": 1_000_000 },
+            })),
+            Some("Cost: 1 credit"),
+        ),
+    ] {
+        let origin = serve(Fake {
+            review_fields: fields.clone(),
+            ..Fake::default()
+        })
+        .await;
+        let output = cli(&origin.to_string(), &["findings", "--review", review]).await;
+        // The fake review's environment assessment is incomplete.
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        match line {
+            Some(line) => assert_eq!(lines.get(2), Some(&line), "{stdout}"),
+            None => assert!(!stdout.contains("Cost:"), "{stdout}"),
+        }
+
+        let json = cli(
+            &origin.to_string(),
+            &["findings", "--review", review, "--json"],
+        )
+        .await;
+        let result: Value = serde_json::from_slice(&json.stdout).unwrap();
+        if let Some(Value::Object(fields)) = &fields {
+            for (name, value) in fields {
+                assert_eq!(&result["review"][name], value, "{name}");
+            }
+        }
     }
 }
 
