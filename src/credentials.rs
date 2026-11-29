@@ -62,6 +62,24 @@ pub enum CredentialError {
     Keychain(String),
     #[error("the stored Proofline credential is unreadable; run `proofline login` again")]
     Corrupt,
+    #[error(
+        "PROOFLINE_TOKEN is set but holds only whitespace; set it to the token, or unset it to use the stored sign-in"
+    )]
+    BlankToken,
+    #[error(
+        "PROOFLINE_TOKEN contains a line break or another control character inside the token, so it cannot be sent; set it to the token alone"
+    )]
+    UnsendableToken,
+}
+
+/// `PROOFLINE_TOKEN` as the environment holds it, without the whitespace
+/// around it. A secret saved with its line break, or read from a file with
+/// CRLF line endings, is the token followed by `\n` or `\r`, and no token
+/// contains whitespace. An empty variable is unset, as a workflow passes a
+/// secret it does not have. One that holds only whitespace stays set, as an
+/// empty token that [`load`] refuses, so no other credential answers for it.
+pub fn environment_token(raw: &str) -> Option<SecretString> {
+    (!raw.is_empty()).then(|| SecretString::from(raw.trim()))
 }
 
 /// The keychain entry for a console origin. Opening the Linux Secret Service
@@ -106,6 +124,17 @@ pub async fn load(
     organization: Option<Uuid>,
 ) -> Result<Credential, CredentialError> {
     if let Some(token) = environment_token {
+        // Checked before the organization lookup and every other request.
+        // An HTTP header cannot carry a control character, so the client
+        // would refuse to build each request and report the console as
+        // unreachable.
+        let raw = token.expose_secret();
+        if raw.is_empty() {
+            return Err(CredentialError::BlankToken);
+        }
+        if raw.chars().any(char::is_control) {
+            return Err(CredentialError::UnsendableToken);
+        }
         let organization_id = match organization {
             Some(organization) => organization,
             None => sole_organization(origin, &token).await?,
@@ -238,6 +267,75 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(call)
         .await
         .unwrap_or_else(|join| Err(Error::PlatformFailure(Box::new(join))))
+}
+
+#[cfg(test)]
+mod environment_token_tests {
+    use super::*;
+
+    /// Nothing listens here; a request would fail as unreachable instead.
+    fn origin() -> Origin {
+        Origin::parse("http://127.0.0.1:1").unwrap()
+    }
+
+    #[test]
+    fn whitespace_around_the_environment_token_is_not_part_of_it() {
+        for raw in ["pl_token", "pl_token\n", "pl_token\r\n", " \tpl_token  "] {
+            assert_eq!(
+                environment_token(raw).unwrap().expose_secret(),
+                "pl_token",
+                "{raw:?}"
+            );
+        }
+        // An empty variable is unset; whitespace alone is a set, empty token.
+        assert!(environment_token("").is_none());
+        for blank in [" ", "\n", "\r\n", " \t "] {
+            assert_eq!(
+                environment_token(blank).unwrap().expose_secret(),
+                "",
+                "{blank:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_whitespace_only_environment_token_is_refused_before_any_request() {
+        for blank in [" ", "\n", "\r\n"] {
+            for organization in [Some(Uuid::nil()), None] {
+                let error = load(&origin(), environment_token(blank), organization)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(error, CredentialError::BlankToken),
+                    "{blank:?}: {error}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_control_character_inside_the_environment_token_is_refused_before_any_request() {
+        for raw in ["pl_to\nken", "pl_to\rken", "pl_to\u{7f}ken", "pl_to\tken"] {
+            for organization in [Some(Uuid::nil()), None] {
+                let error = load(&origin(), environment_token(raw), organization)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(error, CredentialError::UnsendableToken),
+                    "{raw:?}: {error}"
+                );
+                assert!(!error.to_string().contains("pl_to"), "{error}");
+            }
+        }
+        let credential = load(
+            &origin(),
+            environment_token("pl_token\r\n"),
+            Some(Uuid::nil()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(credential.token.expose_secret(), "pl_token");
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

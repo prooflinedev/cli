@@ -4,7 +4,6 @@ use std::process::ExitCode;
 
 use clap::Parser as _;
 use proofline_cli::{Cli, Verdict, run};
-use secrecy::SecretString;
 
 fn main() -> ExitCode {
     if let Err(error) = use_user_session_bus() {
@@ -31,8 +30,7 @@ fn main() -> ExitCode {
     // Read here rather than through clap, so the value never appears in help.
     let token = std::env::var("PROOFLINE_TOKEN")
         .ok()
-        .filter(|value| !value.trim().is_empty())
-        .map(SecretString::from);
+        .and_then(|value| proofline_cli::credentials::environment_token(&value));
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
