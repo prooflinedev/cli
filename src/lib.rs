@@ -429,7 +429,10 @@ pub enum Verdict {
     Regressed,
 }
 
-/// Runs one command. `token` is `PROOFLINE_TOKEN`, read by the caller.
+/// Runs one command. `token` is `PROOFLINE_TOKEN`, read by the caller as
+/// [`credentials::environment_token`] reads it: `None` when the variable is
+/// unset or empty, so a GitHub Actions job can sign in with its own identity.
+/// Any other value is `Some`, and one that holds only whitespace is refused.
 pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdict> {
     if let Some(path) = &cli.ca_cert {
         tls::trust(path)?;
