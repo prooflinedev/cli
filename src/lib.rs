@@ -24,6 +24,7 @@ mod sarif;
 mod scan;
 mod setup;
 mod severity;
+mod stats;
 pub mod text;
 mod tls;
 pub mod update;
@@ -140,6 +141,13 @@ enum Command {
     FixPrompt { finding_id: Uuid },
     /// Export one page of analytics as CSV or NDJSON.
     Export(tools::ExportArgs),
+    /// Report each repository's review outcomes and turnaround over a window.
+    ///
+    /// Reads every page of the `reviews` export for the window, then prints
+    /// per repository the reviews by status and the p50, p90, p99 and
+    /// longest time from creation to completion of its completed reviews.
+    /// It needs `analytics:read` and prints nothing unless every page reads.
+    Stats(stats::StatsArgs),
     /// Print a shell completion script to standard output.
     ///
     /// For example, add `source <(proofline completions zsh)` to `~/.zshrc`,
@@ -618,6 +626,10 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         Command::Export(args) => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             tools::export(&api, &args).await
+        }
+        Command::Stats(args) => {
+            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            stats::run(&api, &args).await
         }
         Command::Findings(args) => {
             if let Some(head) = &args.selector.head {
