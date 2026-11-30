@@ -35,6 +35,7 @@ use std::time::Duration;
 use anyhow::{Context as _, bail};
 use clap::{Args, Parser, Subcommand};
 use secrecy::{ExposeSecret as _, SecretString};
+use serde::Deserialize as _;
 use uuid::Uuid;
 
 use crate::api::{Api, ApiError, DelegationState, Http};
@@ -265,12 +266,37 @@ struct LoginArgs {
 
 #[derive(Debug, Args)]
 struct RepositoryArgs {
-    /// GitHub repository as owner/name. Defaults to the checkout's remote.
-    #[arg(long, value_name = "OWNER/NAME")]
+    /// Connected repository name or clone URL. Defaults to the checkout's remote.
+    #[arg(long, value_name = "NAME_OR_URL")]
     repo: Option<String>,
+    /// Source provider. Defaults to GitLab on gitlab.com and GitHub on other hosts.
+    #[arg(long, env = "PROOFLINE_SOURCE_PROVIDER")]
+    source_provider: Option<SourceProvider>,
     /// Git remote that names the repository.
     #[arg(long, default_value = "origin")]
     remote: String,
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum SourceProvider {
+    Github,
+    Gitlab,
+    Git,
+}
+
+impl SourceProvider {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Github => "github",
+            Self::Gitlab => "gitlab",
+            Self::Git => "git",
+        }
+    }
+}
+
+enum RepositorySelector {
+    Name(String),
+    Remote(SourceProvider, git::RemoteRepository),
 }
 
 #[derive(Debug, Args)]
@@ -314,7 +340,7 @@ struct ReviewArgs {
     #[command(flatten)]
     local_selection: LocalSelectionArgs,
     /// Review the change this pushed commit makes against its first parent.
-    /// The name is resolved once in the checkout; GitHub must have both commits.
+    /// The checkout resolves the name once. Both commits must be on the remote.
     /// With --files, review complete selected files at that commit instead.
     #[arg(
         long,
@@ -327,7 +353,8 @@ struct ReviewArgs {
         conflicts_with_all = ["pr", "range", "staged", "include_untracked", "allow_path"])]
     files: Vec<String>,
     /// Review the change from BASE to HEAD, both pushed, BASE an ancestor of
-    /// HEAD. The names are resolved once in the checkout.
+    /// HEAD. If both names are symbolic, Git confirms the base again after
+    /// resolving the head.
     #[arg(
         long,
         value_name = "BASE..HEAD",
@@ -528,15 +555,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         }
         Command::Run(args) => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
-            let runs = pull_request_runs(&api, &args.repository, args.pr).await?;
-            tools::json(
-                &api.get(api.url_get_pull_request_review(
-                    route_name(&runs.full_name),
-                    &args.pr.to_string(),
-                    &args.run.to_string(),
-                ))
-                .await?,
-            )
+            tools::json(&retained_run(&api, &args).await?)
         }
         Command::Session(command) => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
@@ -864,11 +883,27 @@ async fn delegation(api: &Api) -> Option<String> {
     })
 }
 
-async fn repository_name(args: &RepositoryArgs) -> anyhow::Result<String> {
-    match &args.repo {
-        Some(name) => Ok(name.clone()),
-        None => Ok(git::repository(&args.remote).await?),
-    }
+async fn repository_selector(args: &RepositoryArgs) -> anyhow::Result<RepositorySelector> {
+    let remote = match &args.repo {
+        Some(value) if value.contains(':') => {
+            git::RemoteRepository::parse(value).ok_or(git::GitError::UnknownRemote)?
+        }
+        Some(name) if args.source_provider.is_none() && name.split('/').count() <= 2 => {
+            return Ok(RepositorySelector::Name(name.clone()));
+        }
+        Some(name) => {
+            let mut remote = git::remote_repository(&args.remote).await?;
+            remote.full_name.clone_from(name);
+            remote
+        }
+        None => git::remote_repository(&args.remote).await?,
+    };
+    let provider = match (args.source_provider, remote.host.as_str()) {
+        (Some(provider), _) => provider,
+        (None, "gitlab.com") => SourceProvider::Gitlab,
+        (None, _) => SourceProvider::Github,
+    };
+    Ok(RepositorySelector::Remote(provider, remote))
 }
 
 /// The one candidate whose name is `name`, ignoring case, with the name as
@@ -891,19 +926,33 @@ fn unique(
     }
 }
 
-/// A connected repository, for requesting a review: it need not have one yet.
-async fn connected_repository(api: &Api, args: &RepositoryArgs) -> anyhow::Result<(String, Uuid)> {
-    let name = repository_name(args).await?;
-    let names = api.repository_names().await?;
-    connected(api, name, names)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RepositoryRead {
+    Connected,
+    Scan,
+    History,
 }
 
-/// A connected repository, for requesting a scan, resolved through the route
-/// a sign-in holding only `scans:request` can read.
-async fn scannable_repository(api: &Api, args: &RepositoryArgs) -> anyhow::Result<(String, Uuid)> {
-    let name = repository_name(args).await?;
-    let names = api.scan_repository_names().await?;
-    connected(api, name, names)
+/// A connected repository, for requesting a review: it need not have one yet.
+async fn connected_repository(api: &Api, args: &RepositoryArgs) -> anyhow::Result<(String, Uuid)> {
+    resolve_repository(api, args, RepositoryRead::Connected).await
+}
+
+async fn resolve_repository(
+    api: &Api,
+    args: &RepositoryArgs,
+    read: RepositoryRead,
+) -> anyhow::Result<(String, Uuid)> {
+    match repository_selector(args).await? {
+        RepositorySelector::Remote(provider, remote) => {
+            Ok(api.resolve_source(provider.as_str(), &remote, read).await?)
+        }
+        RepositorySelector::Name(name) => match read {
+            RepositoryRead::Connected => connected(api, name, api.repository_names().await?),
+            RepositoryRead::Scan => connected(api, name, api.scan_repository_names().await?),
+            RepositoryRead::History => reviewed(api, &name, api.review_filters().await?),
+        },
+    }
 }
 
 fn connected(api: &Api, name: String, names: RepositoryNames) -> anyhow::Result<(String, Uuid)> {
@@ -918,15 +967,6 @@ fn connected(api: &Api, name: String, names: RepositoryNames) -> anyhow::Result<
         )
     })?;
     Ok((name, id))
-}
-
-/// A repository with reviews the token can read, for finding one of them, as
-/// its full name and ID. A repository that has since left the installation
-/// keeps its reviews, so this reads the review collection's repositories, not
-/// the connected ones.
-async fn reviewed_repository(api: &Api, args: &RepositoryArgs) -> anyhow::Result<(String, Uuid)> {
-    let name = repository_name(args).await?;
-    reviewed(api, &name, api.review_filters().await?)
 }
 
 /// The repository named `name` among the review collection's filter choices.
@@ -950,6 +990,7 @@ struct PullRequestRuns {
     full_name: String,
     repository_id: Uuid,
     raw: serde_json::Value,
+    scoped: bool,
 }
 
 /// Reads pull request `number`'s runs through its own route rather than the
@@ -961,14 +1002,83 @@ async fn pull_request_runs(
     args: &RepositoryArgs,
     number: u64,
 ) -> anyhow::Result<PullRequestRuns> {
-    let name = repository_name(args).await?;
-    let (raw, filters) = api.pull_request_reviews(route_name(&name), number).await?;
-    let (full_name, repository_id) = reviewed(api, &name, filters)?;
+    let (full_name, repository_id) = match repository_selector(args).await? {
+        RepositorySelector::Remote(provider, remote) => {
+            api.resolve_source(provider.as_str(), &remote, RepositoryRead::History)
+                .await?
+        }
+        RepositorySelector::Name(name) => {
+            let (raw, filters) = api.pull_request_reviews(route_name(&name), number).await?;
+            let ambiguous = filters
+                .repositories
+                .iter()
+                .filter(|repo| route_name(&repo.name).eq_ignore_ascii_case(route_name(&name)))
+                .count()
+                > 1;
+            let (full_name, repository_id) = reviewed(api, &name, filters)?;
+            if !ambiguous {
+                return Ok(PullRequestRuns {
+                    full_name,
+                    repository_id,
+                    raw,
+                    scoped: false,
+                });
+            }
+            (full_name, repository_id)
+        }
+    };
+    let raw = api
+        .scoped_history(route_name(&full_name), number, repository_id, None)
+        .await?;
+    let filters = ReviewFilters::deserialize(&raw["filters"])?;
+    if !filters
+        .repositories
+        .iter()
+        .any(|choice| choice.id == repository_id)
+    {
+        bail!(
+            "{full_name} has no reviews in organization {} that this token can read",
+            api.organization_id()
+        );
+    }
     Ok(PullRequestRuns {
         full_name,
         repository_id,
         raw,
+        scoped: true,
     })
+}
+
+async fn retained_run(api: &Api, args: &tools::RunArgs) -> anyhow::Result<serde_json::Value> {
+    let runs = pull_request_runs(api, &args.repository, args.pr).await?;
+    let name = route_name(&runs.full_name);
+    if !runs.scoped {
+        return Ok(api
+            .get(api.url_get_pull_request_review(name, &args.pr.to_string(), &args.run.to_string()))
+            .await?);
+    }
+    let mut raw = runs.raw;
+    loop {
+        let page: model::ReviewPage = serde_json::from_value(raw)?;
+        if let Some(run) = page.items.iter().find(|item| {
+            item.repository_id == Some(runs.repository_id)
+                && item.pull_request_number.and_then(|n| u64::try_from(n).ok()) == Some(args.pr)
+                && item.run_number.and_then(|n| u64::try_from(n).ok()) == Some(args.run)
+        }) {
+            return Ok(api.get(api.url_get_review(&run.id.to_string())).await?);
+        }
+        let Some(cursor) = page.next_cursor else {
+            bail!(
+                "{} #{} has no review run {}",
+                runs.full_name,
+                args.pr,
+                args.run
+            );
+        };
+        raw = api
+            .scoped_history(name, args.pr, runs.repository_id, Some(&cursor))
+            .await?;
+    }
 }
 
 /// The newest review of pull request `number`, counting only runs of the
@@ -1151,8 +1261,8 @@ async fn review_files(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
 }
 
 /// Reviews pushed commits: one commit against its parent, or a range. The
-/// names are resolved to exact commits once, here; nothing leaves the
-/// machine but the two SHAs, because GitHub already has the code.
+/// names are pinned to exact commits here; nothing leaves the
+/// machine but the two SHAs; the connected repository holds the code.
 async fn review_pushed(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
     let checkout = std::path::Path::new(".");
     let change = match (&args.commit, &args.range) {
@@ -1215,7 +1325,8 @@ async fn findings(api: &Api, args: &FindingsArgs) -> anyhow::Result<Verdict> {
                 Some(raw) => git::commit_sha(raw)?,
                 None => git::head().await?,
             };
-            let (name, repository_id) = reviewed_repository(api, &args.repository).await?;
+            let (name, repository_id) =
+                resolve_repository(api, &args.repository, RepositoryRead::History).await?;
             // An audit is a revision scan of this commit too, but its
             // findings are in its report, so it never answers for the head.
             latest(api, repository_id, &sha, |item| {
@@ -2058,6 +2169,7 @@ mod tests {
                 fail_on: None,
                 repository: RepositoryArgs {
                     repo: Some("acme/app".to_owned()),
+                    source_provider: None,
                     remote: "origin".to_owned(),
                 },
             };
@@ -2129,6 +2241,7 @@ mod tests {
             fail_on: None,
             repository: RepositoryArgs {
                 repo: Some("acme/app".to_owned()),
+                source_provider: None,
                 remote: "origin".to_owned(),
             },
         };

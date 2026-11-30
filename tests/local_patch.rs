@@ -1,11 +1,12 @@
 //! Real checkout collection and the local refusal boundary before any HTTP.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Output;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Request, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -167,6 +168,25 @@ impl Server {
             .route(
                 &format!("/api/v1/organizations/{ORG}/repository-names"),
                 get(repositories),
+            )
+            .route(
+                &format!("/api/v1/organizations/{ORG}/review-repository-source"),
+                get(|Query(query): Query<HashMap<String, String>>| async move {
+                    let admitted = matches!(
+                        (query["provider"].as_str(), query["host"].as_str()),
+                        ("git", "source.example")
+                            | ("gitlab", "gitlab.com")
+                            | ("github", "ghe.example")
+                    );
+                    if admitted
+                        && (query["full_name"] == "engineering/payments/web"
+                            || (query["host"] == "ghe.example" && query["full_name"] == "acme/web"))
+                    {
+                        Json(json!({"repository_id": REPOSITORY})).into_response()
+                    } else {
+                        StatusCode::NOT_FOUND.into_response()
+                    }
+                }),
             )
             .route(
                 &format!("/api/v1/organizations/{ORG}/repositories/{REPOSITORY}/patch-reviews"),
@@ -697,7 +717,70 @@ async fn a_sensitive_rename_requires_both_exact_endpoints() {
     server.close().await;
 }
 
-/// Pushed commits are named once in the checkout and sent as two exact SHAs:
+/// A writer advances topic just before Git reads the head. At either tip
+/// the range spans a single commit, so sending the mixed pair would be wrong.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_branch_advance_during_range_resolution_refuses_before_http() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let checkout = Checkout::new(&[("kept.txt", "base\n")]).await;
+    checkout
+        .git(&["commit", "--allow-empty", "-qm", "middle"])
+        .await;
+    checkout.git(&["branch", "topic"]).await;
+    checkout
+        .git(&["commit", "--allow-empty", "-qm", "tip"])
+        .await;
+    let bin = checkout.temporary.path().join("bin");
+    tokio::fs::create_dir(&bin).await.unwrap();
+    let wrapper = bin.join("git");
+    tokio::fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+PATH=${PATH#*:}
+export PATH
+case "$*" in
+  *'topic^{commit}') git update-ref refs/heads/topic HEAD || exit $? ;;
+esac
+exec git "$@"
+"#,
+    )
+    .await
+    .unwrap();
+    tokio::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+        .await
+        .unwrap();
+    let paths = std::env::var_os("PATH").unwrap();
+    let paths =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&paths))).unwrap();
+    let server = Server::start(true).await;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .current_dir(checkout.root())
+        .env("PATH", paths)
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .args([
+            "--base-url",
+            &server.origin,
+            "--org",
+            ORG,
+            "review",
+            "--repo",
+            "acme/web",
+            "--range",
+            "topic~1..topic",
+            "--no-wait",
+        ]);
+    checkout.git_environment(&mut command);
+    let output = command.output().await.unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("changed"));
+    server.assert_no_requests();
+    server.close().await;
+}
+
+/// Pushed commits are pinned in the checkout and sent as two exact SHAs:
 /// no patch leaves the machine, and a conflicting selection or a name the
 /// checkout cannot resolve is refused before any request.
 #[tokio::test]
@@ -718,6 +801,8 @@ async fn pushed_commits_send_two_exact_shas_and_no_patch() {
         vec!["--commit", "HEAD", "--staged"],
         vec!["--range", "main~1..main", "--pr", "7"],
         vec!["--range", "main...main~1"],
+        vec!["--range", "main..missing"],
+        vec!["--range", "missing..main"],
         vec!["--commit", "no-such-branch"],
         vec!["--commit", "HEAD~1"],
     ] {
@@ -732,18 +817,69 @@ async fn pushed_commits_send_two_exact_shas_and_no_patch() {
     assert_eq!(output.status.code(), Some(1));
     server.assert_no_requests();
 
-    for flags in [vec!["--commit", "HEAD"], vec!["--range", "main~1..main"]] {
+    let expected = json!({ "base_commit_sha": checkout.base, "head_commit_sha": head });
+    let exact = format!("{}..{head}", checkout.base);
+    for flags in [
+        vec!["--commit", "HEAD"],
+        vec!["--range", "main~1..main"],
+        vec!["--range", &exact],
+    ] {
+        let start = server.fixture.commit_requests.lock().unwrap().len();
         let output = checkout.review(&server, &[], &flags).await;
         assert!(
             output.status.success(),
             "{flags:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        assert_eq!(
+            &server.fixture.commit_requests.lock().unwrap()[start..],
+            std::slice::from_ref(&expected)
+        );
     }
-    let expected = json!({ "base_commit_sha": checkout.base, "head_commit_sha": head });
+    for (remote, provider, accepted) in [
+        ("git@gitlab.com:engineering/payments/web.git", None, true),
+        ("git@ghe.example:acme/web.git", None, true),
+        (
+            "https://source.example/engineering/payments/web.git",
+            Some("git"),
+            true,
+        ),
+        (
+            "https://other.example/engineering/payments/web.git",
+            Some("git"),
+            false,
+        ),
+    ] {
+        checkout.git(&["config", "remote.origin.url", remote]).await;
+        let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command
+            .current_dir(checkout.root())
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .args([
+                "--base-url",
+                &server.origin,
+                "--org",
+                ORG,
+                "review",
+                "--range",
+                "main~1..main",
+                "--no-wait",
+            ]);
+        if let Some(provider) = provider {
+            command.args(["--source-provider", provider]);
+        }
+        checkout.git_environment(&mut command);
+        let result = command.output().await.unwrap();
+        assert_eq!(
+            result.status.success(),
+            accepted,
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
     assert_eq!(
         *server.fixture.commit_requests.lock().unwrap(),
-        vec![expected.clone(), expected]
+        vec![expected; 6]
     );
     assert!(server.fixture.uploads.lock().unwrap().is_empty());
     server.close().await;

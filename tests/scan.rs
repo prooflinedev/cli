@@ -90,6 +90,16 @@ async fn serve(reply: Arc<dyn Fn() -> Response + Send + Sync>) -> (String, Fake)
             }),
         )
         .route(
+            &format!("/api/v1/organizations/{ORG}/scan-repository-source"),
+            get(|uri: axum::http::Uri| async move {
+                assert_eq!(
+                    uri.query(),
+                    Some("provider=gitlab&host=gitlab.com&full_name=acme%2Fteam%2Fweb")
+                );
+                Json(json!({"repository_id": REPOSITORY}))
+            }),
+        )
+        .route(
             &format!("/api/v1/organizations/{ORG}/repositories/{REPOSITORY}/scans"),
             post(scan),
         )
@@ -107,16 +117,11 @@ async fn serve(reply: Arc<dyn Fn() -> Response + Send + Sync>) -> (String, Fake)
 async fn cli(origin: &str, args: &[&str]) -> std::process::Output {
     let directory = tempfile::tempdir().unwrap();
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command.args(["--base-url", origin, "--org", ORG, "scan"]);
+    if !args.contains(&"--repo") {
+        command.args(["--repo", "acme/web"]);
+    }
     command
-        .args([
-            "--base-url",
-            origin,
-            "--org",
-            ORG,
-            "scan",
-            "--repo",
-            "acme/web",
-        ])
         .args(args)
         .env("PROOFLINE_TOKEN", TOKEN)
         .env(
@@ -206,7 +211,18 @@ async fn a_scan_only_sign_in_starts_the_scan_and_prints_its_link() {
             .into_response()
     });
     let (origin, fake) = serve(reply).await;
-    let output = cli(&origin, &["--ref", "main", "--budget", "1"]).await;
+    let output = cli(
+        &origin,
+        &[
+            "--repo",
+            "git@gitlab.com:acme/team/web.git",
+            "--ref",
+            "main",
+            "--budget",
+            "1",
+        ],
+    )
+    .await;
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(fake.bodies.lock().unwrap().len(), 1);
     assert!(

@@ -130,6 +130,8 @@ impl Selection {
 
 #[derive(Debug, Args)]
 pub(crate) struct HookArgs {
+    #[arg(long, env = "PROOFLINE_SOURCE_PROVIDER")]
+    source_provider: Option<crate::SourceProvider>,
     #[command(subcommand)]
     action: HookAction,
 }
@@ -315,7 +317,7 @@ async fn settings(dir: &Path, hook: Hook) -> anyhow::Result<Settings> {
 /// One ref line of Git's pre-push input that a push creates or updates.
 #[derive(Debug, PartialEq, Eq)]
 struct PushedRef {
-    local_ref: String,
+    remote_ref: String,
     local_sha: String,
     remote_sha: String,
 }
@@ -324,23 +326,26 @@ fn is_zero(sha: &str) -> bool {
     !sha.is_empty() && sha.bytes().all(|byte| byte == b'0')
 }
 
-/// The branches a push sends, from `<local ref> <local sha> <remote ref>
-/// <remote sha>` lines. Deletions and tags carry no change to review.
+/// The refs a push creates or updates, from `<local ref> <local sha> <remote
+/// ref> <remote sha>` lines, without deletions and pushes to tags, which
+/// carry no change to review. The remote ref says what a line updates:
+/// `HEAD:refs/tags/v1` pushes a tag, and a tag pushed to `refs/heads/release`
+/// creates a branch.
 fn pushed_refs(input: &str) -> anyhow::Result<Vec<PushedRef>> {
     let mut refs = Vec::new();
     for line in input.lines().filter(|line| !line.trim().is_empty()) {
         let fields: Vec<&str> = line.split(' ').collect();
-        let [local_ref, local_sha, _, remote_sha] = fields.as_slice() else {
+        let [_, local_sha, remote_ref, remote_sha] = fields.as_slice() else {
             bail!(
                 "Git's pre-push input has a line Proofline cannot read: {:?}",
                 one_line(line)
             );
         };
-        if is_zero(local_sha) || local_ref.starts_with("refs/tags/") {
+        if is_zero(local_sha) || remote_ref.starts_with("refs/tags/") {
             continue;
         }
         refs.push(PushedRef {
-            local_ref: (*local_ref).to_owned(),
+            remote_ref: (*remote_ref).to_owned(),
             local_sha: (*local_sha).to_owned(),
             remote_sha: (*remote_sha).to_owned(),
         });
@@ -402,9 +407,9 @@ async fn subjects(hook: Hook, here: &Path, remote: &str) -> anyhow::Result<(Vec<
                 };
                 subjects.push(Subject {
                     label: pushed
-                        .local_ref
+                        .remote_ref
                         .strip_prefix("refs/heads/")
-                        .unwrap_or(&pushed.local_ref)
+                        .unwrap_or(&pushed.remote_ref)
                         .to_owned(),
                     changes,
                 });
@@ -420,6 +425,7 @@ pub(crate) async fn run(
     token: Option<SecretString>,
     org: Option<Uuid>,
 ) -> anyhow::Result<Verdict> {
+    let source_provider = args.source_provider;
     let HookAction::Run { hook, args } = args.action;
     let action = hook.action();
     if std::env::var("PROOFLINE_HOOK").is_ok_and(|value| value == "off") {
@@ -435,7 +441,8 @@ pub(crate) async fn run(
     // repository even when the push goes to a URL rather than a remote.
     let remote = args.first().map_or("origin", String::as_str);
     let repository = RepositoryArgs {
-        repo: args.get(1).and_then(|url| git::full_name(url)),
+        repo: args.get(1).filter(|url| url.contains(':')).cloned(),
+        source_provider,
         remote: remote.to_owned(),
     };
     let (subjects, skipped) = subjects(hook, here, remote).await?;
@@ -837,20 +844,29 @@ mod tests {
             "refs/heads/new {a} refs/heads/new {zero}\n\
              refs/heads/main {b} refs/heads/main {a}\n\
              (delete) {zero} refs/heads/old {b}\n\
-             refs/tags/v1 {a} refs/tags/v1 {zero}\n"
+             (delete) {zero} refs/tags/v0 {b}\n\
+             refs/tags/v1 {a} refs/tags/v1 {zero}\n\
+             refs/tags/v1 {b} refs/tags/v1 {a}\n\
+             HEAD {a} refs/tags/v2 {zero}\n\
+             refs/tags/v1 {b} refs/heads/release {zero}\n"
         );
         assert_eq!(
             pushed_refs(&input).unwrap(),
             vec![
                 PushedRef {
-                    local_ref: "refs/heads/new".to_owned(),
+                    remote_ref: "refs/heads/new".to_owned(),
                     local_sha: a.clone(),
-                    remote_sha: zero,
+                    remote_sha: zero.clone(),
                 },
                 PushedRef {
-                    local_ref: "refs/heads/main".to_owned(),
-                    local_sha: b,
+                    remote_ref: "refs/heads/main".to_owned(),
+                    local_sha: b.clone(),
                     remote_sha: a,
+                },
+                PushedRef {
+                    remote_ref: "refs/heads/release".to_owned(),
+                    local_sha: b,
+                    remote_sha: zero,
                 },
             ]
         );

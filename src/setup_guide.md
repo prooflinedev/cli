@@ -21,6 +21,10 @@ If `proofline` is not on `PATH`, run it by the full path the installer printed.
 | `apply_change` | `proofline config apply CHANGE_ID` |
 | `request_review`, `get_review` | `proofline review --pr NUMBER` |
 
+For a review, keep the clone URL’s host and full namespace, including subgroups.
+On a private host, use `--source-provider github|gitlab|git`. For a pushed
+commit range, run `proofline review --range BASE..HEAD`.
+
 `FILE` is a JSON object with `operation`, `parameters`, `input`, `expected_revision`
 and `cited_files`. The command adds a new `request_id` each time it runs, so after
 an uncertain result read `proofline config get` before proposing again. A command

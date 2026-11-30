@@ -1247,6 +1247,18 @@ async fn departed() -> (Origin, Arc<Mutex<Vec<String>>>) {
             get(page),
         )
         .route(
+            &format!("/api/v1/organizations/{ORG}/review-repository-source"),
+            get(|uri: axum::http::Uri| async move {
+                if uri.query()
+                    == Some("provider=github&host=github.com&full_name=Acme%2FOld&history=true")
+                {
+                    Json(json!({"repository_id": DEPARTED_REPOSITORY})).into_response()
+                } else {
+                    StatusCode::NOT_FOUND.into_response()
+                }
+            }),
+        )
+        .route(
             &format!("/api/v1/organizations/{ORG}/repository-names"),
             get(|| async { Json(json!({ "repositories": [] })) }),
         )
@@ -1279,7 +1291,7 @@ async fn departed() -> (Origin, Arc<Mutex<Vec<String>>>) {
 async fn findings_of_a_departed_repository_still_resolve_through_its_reviews() {
     let (origin, reads) = departed().await;
     let origin = origin.to_string();
-    let run = |selector: [&'static str; 2], command: &'static str| {
+    let run = |selector: [&'static str; 2], command: &'static str, repo: &'static str| {
         let origin = origin.clone();
         async move {
             let mut args = vec!["proofline", "--base-url", &origin, "--org", ORG, command];
@@ -1287,7 +1299,7 @@ async fn findings_of_a_departed_repository_still_resolve_through_its_reviews() {
             if command == "review" {
                 args.push("--no-wait");
             }
-            args.extend(["--repo", "Acme/Old"]);
+            args.extend(["--repo", repo]);
             let cli = <proofline_cli::Cli as clap::Parser>::try_parse_from(args).unwrap();
             proofline_cli::run(cli, Some(SecretString::from(TOKEN))).await
         }
@@ -1308,7 +1320,7 @@ async fn findings_of_a_departed_repository_still_resolve_through_its_reviews() {
         ),
     ] {
         assert_eq!(
-            run(selector, "findings").await.unwrap(),
+            run(selector, "findings", "Acme/Old").await.unwrap(),
             proofline_cli::Verdict::NotComplete,
             "{selector:?}"
         );
@@ -1334,8 +1346,19 @@ async fn findings_of_a_departed_repository_still_resolve_through_its_reviews() {
             .unwrap(),
         proofline_cli::Verdict::NotComplete
     );
+    let remote = "git@github.com:Acme/Old.git";
+    for selector in [["--pr", "9"], ["--head", DEPARTED_HEAD]] {
+        assert_eq!(
+            run(selector, "findings", remote).await.unwrap(),
+            proofline_cli::Verdict::NotComplete
+        );
+    }
+    assert!(run(["--pr", "9"], "review", remote).await.is_err());
     // A new review needs a connected repository, which acme/old no longer is.
-    let refused = run(["--pr", "9"], "review").await.unwrap_err().to_string();
+    let refused = run(["--pr", "9"], "review", "Acme/Old")
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(
         refused.starts_with("Acme/Old is not a repository in organization"),
         "{refused}"
@@ -2701,14 +2724,20 @@ async fn history_and_run_send_the_matched_name_without_its_owner() {
         async move {
             let path = request.uri().path().to_owned();
             seen.lock().unwrap().push(path.clone());
-            // The server matches the name ignoring case.
+            if path == format!("{prefix}/review-repository-source") {
+                assert_eq!(request.uri().query(), Some("provider=github&host=github.com&full_name=owner%2Frepo&history=true"));
+                return Json(json!({"repository_id": REPOSITORY}));
+            }
             if path.eq_ignore_ascii_case(&format!("{prefix}/reviews/pr/Repo/7")) {
+                if let Some(query) = request.uri().query() {
+                    assert_eq!(query, format!("repository={REPOSITORY}"));
+                }
                 return Json(json!({
-                    "items": [{"run_number": 2}],
-                    "filters": {"repositories": [{"id": REPOSITORY, "name": "Owner/Repo"}]},
+                    "items": [{"id": SELECTED_REVIEW, "repository_id": REPOSITORY, "kind": "PULL_REQUEST", "status": "COMPLETED", "created_at": "2026-11-29", "pull_request_number": 7, "run_number": 2}],
+                    "filters": {"repositories": [{"id": REPOSITORY, "name": "Owner/Repo"}]}, "truncated": false,
                 }));
             }
-            if path.eq_ignore_ascii_case(&format!("{prefix}/reviews/pr/Repo/7/runs/2")) {
+            if path.eq_ignore_ascii_case(&format!("{prefix}/reviews/pr/Repo/7/runs/2")) || path == format!("{prefix}/reviews/{SELECTED_REVIEW}") {
                 return Json(json!({"run_number": 2}));
             }
             Json(json!({}))
@@ -2758,7 +2787,10 @@ async fn history_and_run_send_the_matched_name_without_its_owner() {
         ),
         (
             vec!["run", "--pr", "7", "--run", "2"],
-            vec![runs.clone(), run.clone()],
+            vec![
+                runs.clone(),
+                format!("/api/v1/organizations/{ORG}/reviews/{SELECTED_REVIEW}"),
+            ],
         ),
     ] {
         let output = cli_with_git(&origin, &args, checkout.path()).await;

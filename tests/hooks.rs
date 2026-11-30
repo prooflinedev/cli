@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use tokio::process::Command;
 
 const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
@@ -62,9 +63,12 @@ async fn serve_review(
 ) -> String {
     let app = Router::new()
         .route(
-            &format!("/api/v1/organizations/{ORG}/repository-names"),
-            get(|| async {
-                Json(json!({ "repositories": [{ "id": REPOSITORY, "full_name": "acme/web" }] }))
+            &format!("/api/v1/organizations/{ORG}/review-repository-source"),
+            get(|Query(query): Query<HashMap<String, String>>| async move {
+                assert_eq!(query["host"], "github.com");
+                assert_eq!(query["provider"], "github");
+                assert_eq!(query["full_name"], "acme/web");
+                Json(json!({ "repository_id": REPOSITORY }))
             }),
         )
         .route(
@@ -608,6 +612,90 @@ async fn each_pushed_branch_is_reviewed_against_the_commit_the_remote_has() {
             .as_str()
             .unwrap()
             .contains("-fn main() { pushed() }")
+    );
+}
+
+/// Real pushes through the installed hook: the destination ref, not the
+/// source, says whether a line is a branch to review or a tag to skip.
+#[tokio::test]
+async fn a_push_reviews_the_branches_it_updates_and_skips_tags_and_deletions() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "SERIOUS", false).await;
+    let remote = checkout.temporary.path().join("remote.git");
+    checkout
+        .git(&["init", "-q", "--bare", remote.to_str().unwrap()])
+        .await;
+    checkout
+        .git(&[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            remote.to_str().unwrap(),
+        ])
+        .await;
+    checkout
+        .git(&["push", "-q", "--no-verify", "origin", "main"])
+        .await;
+    let bin = checkout.temporary.path().join("bin");
+    tokio::fs::create_dir_all(&bin).await.unwrap();
+    tokio::fs::copy(
+        env!("CARGO_BIN_EXE_proofline"),
+        bin.join(format!("proofline{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .await
+    .unwrap();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    let install = checkout
+        .proofline(&origin, &["hooks", "install", "--pre-push"], "")
+        .await;
+    assert!(install.status.success(), "{}", stderr(&install));
+    checkout
+        .git(&["config", "proofline.hook.pre-push.onIncomplete", "block"])
+        .await;
+    let head = checkout
+        .commit("orders.rs", "fn main() { pushed() }\n")
+        .await;
+    checkout.git(&["tag", "v3", &head]).await;
+    let push = async |refspecs: &[&str]| {
+        uploads.lock().unwrap().clear();
+        let mut command = Command::new("git");
+        command
+            .args(["push", "-q", "origin"])
+            .args(refspecs)
+            .env("PATH", &path)
+            .env("PROOFLINE_BASE_URL", &origin)
+            .env("PROOFLINE_ORGANIZATION_ID", ORG)
+            .env("PROOFLINE_TOKEN", TOKEN);
+        checkout.environment(&mut command);
+        let output = command.output().await.unwrap();
+        assert!(output.status.success(), "{refspecs:?}: {}", stderr(&output));
+        uploads
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|upload| upload["base_commit_sha"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    // A revision pushed to a tag is no review, beside a branch or alone.
+    assert_eq!(push(&["HEAD:refs/tags/v1"]).await, Vec::<String>::new());
+    assert_eq!(
+        push(&["HEAD:refs/heads/feature", "HEAD:refs/tags/v2"]).await,
+        std::slice::from_ref(&checkout.base)
+    );
+    // A lightweight tag pushed as a new branch is reviewed as a new branch.
+    assert_eq!(
+        push(&["refs/tags/v3:refs/heads/release"]).await,
+        std::slice::from_ref(&checkout.base)
+    );
+    assert_eq!(
+        push(&[":refs/tags/v1", ":refs/heads/feature"]).await,
+        Vec::<String>::new()
     );
 }
 

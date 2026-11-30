@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use url::Url;
 use uuid::Uuid;
 
+use crate::RepositoryRead;
 use crate::github_actions::Renewal;
 use crate::model::{
     CommitDeployVerifications, CommitReviewRequest, CommitReviewResponse, CoverageUploadRequest,
@@ -524,6 +525,22 @@ impl Api {
             .await
     }
 
+    pub(crate) async fn scoped_history(
+        &self,
+        name: &str,
+        number: u64,
+        repository_id: Uuid,
+        cursor: Option<&str>,
+    ) -> Result<serde_json::Value, ApiError> {
+        let mut url = self.url_list_pull_request_reviews(name, &number.to_string());
+        url.query_pairs_mut()
+            .append_pair("repository", &repository_id.to_string());
+        if let Some(cursor) = cursor {
+            url.query_pairs_mut().append_pair("cursor", cursor);
+        }
+        self.get(url).await
+    }
+
     /// One pull request's review runs as received, with the review
     /// collection's filter choices read from them. The route matches the
     /// name without its owner.
@@ -632,6 +649,34 @@ impl Api {
     pub async fn repository_names(&self) -> Result<RepositoryNames, ApiError> {
         let raw = self.get(self.url_list_repositories()).await?;
         serde_json::from_value(raw).map_err(|error| self.http.protocol(error.to_string()))
+    }
+
+    /// Resolve a clone URL within this token's organization and repository scope.
+    pub(crate) async fn resolve_source(
+        &self,
+        provider: &str,
+        remote: &crate::git::RemoteRepository,
+        read: RepositoryRead,
+    ) -> Result<(String, Uuid), ApiError> {
+        #[derive(Deserialize)]
+        struct Address {
+            repository_id: Uuid,
+        }
+        let mut url = if read == RepositoryRead::Scan {
+            self.url(&["scan-repository-source"])
+        } else {
+            self.url(&["review-repository-source"])
+        };
+        url.query_pairs_mut()
+            .append_pair("provider", provider)
+            .append_pair("host", &remote.host)
+            .append_pair("full_name", &remote.full_name);
+        if read == RepositoryRead::History {
+            url.query_pairs_mut().append_pair("history", "true");
+        }
+        let reply = self.read(url, "application/json").await?;
+        let address: Address = self.decode(&reply.body)?;
+        Ok((remote.full_name.clone(), address.repository_id))
     }
 
     /// The same repositories for a token that may request scans, which need

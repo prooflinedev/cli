@@ -85,12 +85,15 @@ pub(crate) async fn run(
     args: &ScanArgs,
     request: &ScanRequest,
 ) -> anyhow::Result<Verdict> {
-    let (name, repository_id) = match crate::scannable_repository(api, &args.repository).await {
-        Err(error) if error.downcast_ref::<ApiError>().and_then(ApiError::status) == Some(403) => {
-            return Err(error.context(SCAN_SIGN_IN));
-        }
-        resolved => resolved?,
-    };
+    let (name, repository_id) =
+        match crate::resolve_repository(api, &args.repository, crate::RepositoryRead::Scan).await {
+            Err(error)
+                if error.downcast_ref::<ApiError>().and_then(ApiError::status) == Some(403) =>
+            {
+                return Err(error.context(SCAN_SIGN_IN));
+            }
+            resolved => resolved?,
+        };
     let name = text::terminal_safe(&name);
     let target = request
         .commit_sha
