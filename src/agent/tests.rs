@@ -79,6 +79,10 @@ fn origin() -> Origin {
     Origin::parse("https://proofline.sh").unwrap()
 }
 
+fn executable() -> PathBuf {
+    std::env::current_exe().unwrap().canonicalize().unwrap()
+}
+
 fn target(home: &Path, client: Client) -> PathBuf {
     home.join(client.relative_path())
 }
@@ -109,7 +113,7 @@ fn configuration(client: Client) -> Vec<u8> {
 fn assert_new_server(client: Client, server: &Value, selected_origin: &str) {
     assert_eq!(
         server["command"],
-        std::env::current_exe().unwrap().to_str().unwrap()
+        executable().to_str().unwrap()
     );
     assert_eq!(
         server["args"],
@@ -177,7 +181,7 @@ fn all_clients_preserve_private_settings_and_add_only_the_launcher() {
                     .unwrap();
                 assert_eq!(
                     server["command"].as_str(),
-                    std::env::current_exe().unwrap().to_str()
+                    executable().to_str()
                 );
                 assert_eq!(
                     server["args"]
