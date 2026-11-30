@@ -223,6 +223,34 @@ impl Layout {
         Ok(Saved::Installed)
     }
 
+    /// Replace an existing configuration with `bytes` while it still matches
+    /// the snapshot the user confirmed, keeping its permissions.
+    pub(super) fn replace(&self, before: &Snapshot, bytes: &[u8]) -> Result<(), InstallError> {
+        let lease = self.acquire_lock()?;
+        let current = self.read()?;
+        self.writable(&current)?;
+        if before.file.is_none()
+            || before.directories != current.directories
+            || !before.same_file(&current)
+        {
+            return Err(InstallError::Changed(self.target.clone()));
+        }
+        let temporary = self.temporary(bytes, current.file.as_ref())?;
+        let check = self.read().and_then(|latest| {
+            if current.directories != latest.directories || !current.same_file(&latest) {
+                return Err(InstallError::Changed(self.target.clone()));
+            }
+            self.check_lock(&lease)
+        });
+        if let Err(error) = check {
+            temporary.close().map_err(|error| {
+                InstallError::io("remove the temporary configuration", &self.parent, error)
+            })?;
+            return Err(error);
+        }
+        self.persist(temporary, true)
+    }
+
     fn original_directories(&self, before: &Snapshot, current: &Snapshot) -> bool {
         before.directories.iter().all(|(path, identity)| {
             identity.as_ref().is_none_or(|identity| {

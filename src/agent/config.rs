@@ -166,6 +166,211 @@ fn json(client: Client, original: Option<&[u8]>, origin: &Origin) -> Result<Upda
     Ok(Update::Change(bytes))
 }
 
+/// The proofline entry found in a configuration and the file without it.
+pub(super) struct Removal {
+    pub(super) entry: String,
+    pub(super) bytes: Vec<u8>,
+}
+
+impl fmt::Debug for Removal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Removal")
+            .field("entry", &self.entry.len())
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// Remove only the proofline server. `None` means there is nothing to remove.
+pub(super) fn remove(
+    client: Client,
+    original: Option<&[u8]>,
+) -> Result<Option<Removal>, InstallError> {
+    let Some(original) = original else {
+        return Ok(None);
+    };
+    match client {
+        Client::Codex => codex_remove(original),
+        Client::ClaudeCode | Client::Cursor | Client::Gemini | Client::Kiro => {
+            json_remove(client, original)
+        }
+    }
+}
+
+/// The `command` of an existing proofline server, when it has a string one.
+pub(super) fn recorded_command(client: Client, original: &[u8]) -> Option<String> {
+    let raw = std::str::from_utf8(original).ok()?;
+    match client {
+        Client::Codex => {
+            let document: DocumentMut = raw.parse().ok()?;
+            document
+                .get("mcp_servers")?
+                .get("proofline")?
+                .get("command")?
+                .as_str()
+                .map(str::to_owned)
+        }
+        Client::ClaudeCode | Client::Cursor | Client::Gemini | Client::Kiro => {
+            let document: BorrowedObject<'_> = serde_json::from_str(raw).ok()?;
+            let servers: BorrowedObject<'_> =
+                serde_json::from_str(document.member("mcpServers")?.get()).ok()?;
+            let server: Value = serde_json::from_str(servers.member("proofline")?.get()).ok()?;
+            server.get("command")?.as_str().map(str::to_owned)
+        }
+    }
+}
+
+fn codex_remove(original: &[u8]) -> Result<Option<Removal>, InstallError> {
+    let raw =
+        std::str::from_utf8(original).map_err(|_| InstallError::InvalidConfig(Client::Codex))?;
+    // TOML diagnostics quote private configuration lines. Keep them out of errors.
+    let mut document: DocumentMut = raw
+        .parse()
+        .map_err(|_| InstallError::InvalidConfig(Client::Codex))?;
+    let removed = match document.get_mut("mcp_servers") {
+        None => None,
+        Some(Item::Table(servers)) => servers.remove("proofline"),
+        Some(Item::Value(toml_edit::Value::InlineTable(servers))) => {
+            let last = servers
+                .iter()
+                .last()
+                .is_some_and(|(key, _)| key == "proofline");
+            let removed = servers.remove("proofline");
+            // The space before `}` belongs to the last value; keep it.
+            if last
+                && let Some(suffix) = removed
+                    .as_ref()
+                    .and_then(|server| server.decor().suffix().cloned())
+                && let Some((_, value)) = servers.iter_mut().last()
+            {
+                value.decor_mut().set_suffix(suffix);
+            }
+            removed.map(Item::Value)
+        }
+        Some(_) => {
+            return Err(InstallError::ConfigShape {
+                client: Client::Codex,
+                member: "mcp_servers",
+            });
+        }
+    };
+    let Some(server) = removed else {
+        return Ok(None);
+    };
+    let mut servers = Table::new();
+    servers.set_implicit(true);
+    servers.insert("proofline", server);
+    let mut entry = DocumentMut::new();
+    entry.insert("mcp_servers", Item::Table(servers));
+    Ok(Some(Removal {
+        entry: entry.to_string().trim_start().to_owned(),
+        bytes: document.to_string().into_bytes(),
+    }))
+}
+
+/// Cut the proofline member's bytes out of `mcpServers` and keep every other
+/// byte, so formatting, key order and number spelling stay as they were.
+fn json_remove(client: Client, original: &[u8]) -> Result<Option<Removal>, InstallError> {
+    let raw = std::str::from_utf8(original).map_err(|_| InstallError::InvalidConfig(client))?;
+    serde_json::from_str::<UniqueJson>(raw).map_err(|_| InstallError::InvalidConfig(client))?;
+    let document: BorrowedObject<'_> =
+        serde_json::from_str(raw).map_err(|_| InstallError::ConfigShape {
+            client,
+            member: "root",
+        })?;
+    let Some(object) = document.member("mcpServers") else {
+        return Ok(None);
+    };
+    let servers: BorrowedObject<'_> =
+        serde_json::from_str(object.get()).map_err(|_| InstallError::ConfigShape {
+            client,
+            member: "mcpServers",
+        })?;
+    let Some(index) = servers.0.iter().position(|(key, _)| key == "proofline") else {
+        return Ok(None);
+    };
+    let server = servers.0[index].1;
+    // Both values borrow from `raw`, so their addresses locate them in it.
+    let start = |value: &RawValue| value.get().as_ptr().addr() - raw.as_ptr().addr();
+    let end = |value: &RawValue| start(value) + value.get().len();
+    let (cut_from, cut_to) = match (index.checked_sub(1), servers.0.get(index + 1)) {
+        // `"a": 1, "proofline": {…}` loses its separator and member.
+        (Some(previous), _) => (end(servers.0[previous].1), end(server)),
+        // `{"proofline": {…}, "b": 2` keeps the layout after the comma.
+        (None, Some(_)) => {
+            let comma = original[end(server)..]
+                .iter()
+                .position(|byte| *byte == b',')
+                .ok_or(InstallError::InvalidConfig(client))?;
+            (start(object) + 1, end(server) + comma + 1)
+        }
+        // The only member leaves `{}`.
+        (None, None) => (start(object) + 1, end(object) - 1),
+    };
+    let entry = RawObject(vec![(
+        "mcpServers".to_owned(),
+        to_raw_value(&RawObject(vec![(
+            "proofline".to_owned(),
+            server.to_owned(),
+        )]))
+        .map_err(|_| InstallError::InvalidConfig(client))?,
+    )]);
+    let mut entry =
+        serde_json::to_string_pretty(&entry).map_err(|_| InstallError::InvalidConfig(client))?;
+    entry.push('\n');
+    Ok(Some(Removal {
+        entry,
+        bytes: [&original[..cut_from], &original[cut_to..]].concat(),
+    }))
+}
+
+/// Object members that borrow their raw values from the parsed text.
+struct BorrowedObject<'a>(Vec<(String, &'a RawValue)>);
+
+impl<'a> BorrowedObject<'a> {
+    fn member(&self, name: &str) -> Option<&'a RawValue> {
+        self.0
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| *value)
+    }
+}
+
+impl fmt::Debug for BorrowedObject<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BorrowedObject")
+            .field("members", &self.0.len())
+            .finish()
+    }
+}
+
+impl<'de> Deserialize<'de> for BorrowedObject<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(BorrowedObjectVisitor)
+    }
+}
+
+#[derive(Debug)]
+struct BorrowedObjectVisitor;
+
+impl<'de> Visitor<'de> for BorrowedObjectVisitor {
+    type Value = BorrowedObject<'de>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut values: A) -> Result<Self::Value, A::Error> {
+        let mut object = Vec::new();
+        while let Some(entry) = values.next_entry::<String, &'de RawValue>()? {
+            object.push(entry);
+        }
+        Ok(BorrowedObject(object))
+    }
+}
+
 struct RawObject(Vec<(String, Box<RawValue>)>);
 
 impl fmt::Debug for RawObject {
