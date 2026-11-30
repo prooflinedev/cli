@@ -179,6 +179,8 @@ fn cost(review: &ReviewDetail, state: Option<Outcome>) -> Option<String> {
     let so_far = if state.is_none() { " so far" } else { "" };
     let split = review
         .review_cost_microcredits
+        // A share outside the total names no real split.
+        .filter(|work| *work >= 0)
         .and_then(|work| {
             let walkthrough = total.checked_sub(work).filter(|rest| *rest > 0)?;
             Some(format!(
@@ -409,8 +411,9 @@ mod tests {
 
     #[test]
     fn an_inconsistent_review_share_prints_no_split() {
-        // Review work equal to or above the total leaves no walkthrough to name.
-        for work in [1_000, 2_000] {
+        // Review work below zero, or equal to or above the total, names no
+        // real walkthrough share, so only the total prints.
+        for work in [-1, -500, i64::MIN, 1_000, 2_000] {
             let detail = charged(1_000, Some(work), None);
             let text = review(&detail, outcome::terminal(&detail), &url());
             assert!(text.contains("\nCost: 0.001 credits\n"), "{text}");
