@@ -1369,6 +1369,445 @@ const CI_REPOSITORY: &str = "0190f3a0-0000-7000-8000-0000000000f0";
 const CI_REVIEW: &str = "0190f3a0-0000-7000-8000-0000000000f1";
 const CI_HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
 
+async fn ci_failures_output(review: Value) -> std::process::Output {
+    let app = Router::new().route(
+        &format!("/api/v1/organizations/{ORG}/reviews/{CI_REVIEW}"),
+        get(move |headers: HeaderMap| async move {
+            assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {TOKEN}"));
+            Json(review)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let output = cli(&origin, &["ci", "failures", "--review", CI_REVIEW]).await;
+    task.abort();
+    output
+}
+
+fn ci_failure_review() -> Value {
+    json!({
+        "id": CI_REVIEW, "kind": "PULL_REQUEST", "status": "COMPLETED",
+        "assessment_count": 0, "assessments": [], "head_commit_sha": CI_HEAD,
+        "open_items_observation": {
+            "observed_at": "2026-10-01T10:00:00Z", "head_state": "CURRENT",
+            "reviewed_head_sha": CI_HEAD, "current_head_sha": CI_HEAD,
+            "ci_failures": [{
+                "job_name": "linux-integration", "run_attempt": 2, "timed_out": false,
+                "failed_step": "Run integration tests", "attribution": "CAUSED_BY_CHANGE"
+            }]
+        }
+    })
+}
+
+#[tokio::test]
+async fn ci_failures_distinguishes_a_change_failure_from_a_pre_existing_failure() {
+    for (attribution, explanation) in [
+        ("CAUSED_BY_CHANGE", "caused by the change"),
+        ("PRE_EXISTING_ON_BASE", "already failing on the merge base"),
+    ] {
+        let mut review = ci_failure_review();
+        review["open_items_observation"]["ci_failures"][0]["attribution"] = json!(attribution);
+        let output = ci_failures_output(review).await;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        for value in [
+            CI_HEAD,
+            "2026-10-01T10:00:00Z",
+            "linux-integration",
+            "attempt 2",
+            "Run integration tests",
+            explanation,
+        ] {
+            assert!(text.contains(value), "missing {value}: {text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ci_failures_distinguishes_missing_observations_from_incomplete_diagnoses() {
+    let new_head = "dddddddddddddddddddddddddddddddddddddddd";
+    let mut review = ci_failure_review();
+    review
+        .as_object_mut()
+        .unwrap()
+        .remove("open_items_observation");
+    let output = ci_failures_output(review.clone()).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("No CI failure observation")
+    );
+
+    review["open_items_observation"] = json!({
+        "observed_at": "2026-10-01T10:00:00Z", "head_state": "OUTDATED",
+        "reviewed_head_sha": CI_HEAD, "current_head_sha": new_head,
+        "ci_failures_omitted": 2, "ci_runs_pending": 1, "ci_runs_unfinished": 3
+    });
+    let output = ci_failures_output(review.clone()).await;
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    for value in [
+        CI_HEAD,
+        new_head,
+        "PR head has moved",
+        "No CI job diagnoses are listed",
+        "Additional diagnosed jobs omitted: 2",
+        "Failed run attempts awaiting diagnosis: 1",
+        "Failed run attempts with unfinished diagnoses: 3",
+    ] {
+        assert!(text.contains(value), "missing {value}: {text}");
+    }
+
+    review["open_items_observation"] = json!({
+        "observed_at": "2026-10-01T10:00:00Z", "head_state": "UNKNOWN", "ci_failures": []
+    });
+    let output = ci_failures_output(review).await;
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("PR head could not be confirmed"));
+    assert!(text.contains("No CI job diagnoses are listed"));
+}
+
+#[tokio::test]
+async fn ci_failures_explains_an_unknown_cause_with_its_recorded_reason() {
+    let mut review = ci_failure_review();
+    let job = &mut review["open_items_observation"]["ci_failures"][0];
+    job["attribution"] = json!("UNKNOWN");
+    job["undiagnosed"] = json!("LOG_UNAVAILABLE");
+    let output = ci_failures_output(review).await;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("linux-integration"), "{text}");
+    assert!(text.contains("LOG_UNAVAILABLE"), "{text}");
+    assert!(text.to_lowercase().contains("no log"), "{text}");
+    assert!(!text.contains("caused by the change"), "{text}");
+}
+
+#[tokio::test]
+async fn ci_failures_preserves_a_withheld_timed_out_job_without_a_failed_step() {
+    let mut review = ci_failure_review();
+    let job = &mut review["open_items_observation"]["ci_failures"][0];
+    job["job_name"] = json!("<withheld>");
+    job["timed_out"] = json!(true);
+    job["failed_step"] = Value::Null;
+    let output = ci_failures_output(review).await;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("<withheld>"), "{text}");
+    assert!(text.to_lowercase().contains("timed out"), "{text}");
+    assert!(!text.contains("Failed step:"), "{text}");
+}
+
+#[tokio::test]
+async fn ci_failures_renders_future_causes_and_reasons_safely() {
+    let mut review = ci_failure_review();
+    review["open_items_observation"]["ci_failures"] = json!([
+        {
+            "job_name": "future-cause", "run_attempt": 1, "timed_out": false,
+            "failed_step": null, "attribution": "FUTURE_CAUSE"
+        },
+        {
+            "job_name": "future-reason", "run_attempt": 1, "timed_out": false,
+            "failed_step": null, "attribution": "UNKNOWN",
+            "undiagnosed": "FUTURE_REASON\u{1b}[2J"
+        }
+    ]);
+    let output = ci_failures_output(review).await;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    for value in [
+        "future-cause",
+        "FUTURE_CAUSE",
+        "future-reason",
+        "FUTURE_REASON",
+    ] {
+        assert!(text.contains(value), "missing {value}: {text}");
+    }
+    assert!(!text.contains('\u{1b}'), "{text}");
+    assert!(text.contains('\u{FFFD}'), "{text}");
+}
+
+/// A console that serves one review detail and records every request, so a
+/// test can confirm the exact id was read and nothing else was requested.
+async fn ci_failures_console(review: Value) -> (String, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let detail_seen = Arc::clone(&seen);
+    let other_seen = Arc::clone(&seen);
+    let app = Router::new()
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews/{CI_REVIEW}"),
+            get(move |headers: HeaderMap| {
+                let seen = Arc::clone(&detail_seen);
+                let review = review.clone();
+                async move {
+                    assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {TOKEN}"));
+                    seen.lock().unwrap().push("GET review".to_owned());
+                    Json(review)
+                }
+            }),
+        )
+        .fallback(move |request: axum::extract::Request| {
+            let seen = Arc::clone(&other_seen);
+            async move {
+                seen.lock()
+                    .unwrap()
+                    .push(format!("{} {}", request.method(), request.uri().path()));
+                StatusCode::NOT_FOUND
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (origin, seen)
+}
+
+#[tokio::test]
+async fn ci_failures_refuses_a_review_whose_id_differs_from_the_request() {
+    let mut review = ci_failure_review();
+    review["id"] = json!(OTHER_REVIEW_ID);
+    let (origin, requests) = ci_failures_console(review).await;
+    let output = cli(&origin, &["ci", "failures", "--review", CI_REVIEW]).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_ne!(output.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("requested review"), "{stderr}");
+    assert!(output.stdout.is_empty(), "{stderr}");
+    assert!(!stderr.contains(TOKEN));
+    assert_eq!(
+        *requests.lock().unwrap(),
+        ["GET review"],
+        "only the exact review id may be read, with no follow-up request"
+    );
+}
+
+#[tokio::test]
+async fn ci_failures_refuses_a_review_that_is_not_a_pull_request() {
+    let mut review = ci_failure_review();
+    review["kind"] = json!("DEPLOYMENT");
+    let output = ci_failures_output(review).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_ne!(output.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("DEPLOYMENT"), "{stderr}");
+    assert!(stderr.to_lowercase().contains("pull"), "{stderr}");
+    assert!(output.stdout.is_empty(), "{stderr}");
+}
+
+#[tokio::test]
+async fn ci_failures_distinguishes_a_malformed_observation_from_an_empty_one() {
+    for observation in [
+        json!("not an object"),
+        json!({"observed_at": "2026-10-01T10:00:00Z", "ci_failures": "not a list"}),
+        json!({
+            "observed_at": "2026-10-01T10:00:00Z", "head_state": "CURRENT",
+            "ci_failures": [{
+                "job_name": "x", "timed_out": false, "run_attempt": "two",
+                "attribution": "CAUSED_BY_CHANGE"
+            }]
+        }),
+    ] {
+        let mut review = ci_failure_review();
+        review["open_items_observation"] = observation;
+        let output = ci_failures_output(review).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_ne!(output.status.code(), Some(0), "{stderr}");
+        assert!(output.stdout.is_empty(), "{stderr}");
+        assert!(stderr.contains("observation"), "{stderr}");
+        assert!(
+            !stderr.contains("No CI job diagnoses are listed"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(TOKEN));
+    }
+}
+
+#[tokio::test]
+async fn ci_failures_keeps_refusals_and_outages_distinct_from_an_empty_observation() {
+    for (status, code) in [
+        (StatusCode::UNAUTHORIZED, 1),
+        (StatusCode::FORBIDDEN, 1),
+        (StatusCode::SERVICE_UNAVAILABLE, 4),
+    ] {
+        let app = Router::new().route(
+            &format!("/api/v1/organizations/{ORG}/reviews/{CI_REVIEW}"),
+            get(move || async move {
+                (
+                    status,
+                    Json(json!({"title": "Unavailable", "status": status.as_u16()})),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let output = cli(&origin, &["ci", "failures", "--review", CI_REVIEW]).await;
+        task.abort();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{status}: {stderr}");
+        assert!(
+            !stderr.contains("No CI failure observation"),
+            "{status}: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{status}: {stderr}");
+        assert!(!stderr.contains(TOKEN));
+    }
+}
+
+/// A console where a GitHub Actions job's only credential is its OIDC token:
+/// the runner issues one identity, the exchange grants a read token with no
+/// pull-request head, and the review detail is the one read. Every request is
+/// recorded so the transport can be checked exactly.
+async fn ci_failures_oidc_console(review: Value) -> (String, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let token_seen = Arc::clone(&seen);
+    let exchange_seen = Arc::clone(&seen);
+    let review_seen = Arc::clone(&seen);
+    let other_seen = Arc::clone(&seen);
+    let app = Router::new()
+        .route(
+            "/github/token",
+            get(
+                move |headers: HeaderMap,
+                      axum::extract::RawQuery(query): axum::extract::RawQuery| {
+                    let seen = Arc::clone(&token_seen);
+                    async move {
+                        assert_eq!(headers[header::AUTHORIZATION], "Bearer runner-secret");
+                        assert!(
+                            query.unwrap().contains("audience=http%3A%2F%2F"),
+                            "the token must be issued for this origin's CI routes"
+                        );
+                        seen.lock().unwrap().push("GET /github/token".to_owned());
+                        Json(json!({ "value": "signed-job-identity" }))
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/ci/github-actions/credentials",
+            post(move |headers: HeaderMap, uri: axum::http::Uri| {
+                let seen = Arc::clone(&exchange_seen);
+                async move {
+                    assert_eq!(headers[header::AUTHORIZATION], "Bearer signed-job-identity");
+                    assert!(
+                        uri.query().is_none(),
+                        "a diagnosis read must not verify a pull-request head"
+                    );
+                    seen.lock()
+                        .unwrap()
+                        .push("POST /api/v1/ci/github-actions/credentials".to_owned());
+                    Json(json!({
+                        "organization_id": ORG, "repository_id": CI_REPOSITORY,
+                        "token": TOKEN, "expires_at": "2099-01-01T00:00:00Z",
+                    }))
+                }
+            }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews/{CI_REVIEW}"),
+            get(move |headers: HeaderMap| {
+                let seen = Arc::clone(&review_seen);
+                let review = review.clone();
+                async move {
+                    assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {TOKEN}"));
+                    seen.lock().unwrap().push("GET review".to_owned());
+                    Json(review)
+                }
+            }),
+        )
+        .fallback(move |request: axum::extract::Request| {
+            let seen = Arc::clone(&other_seen);
+            async move {
+                seen.lock()
+                    .unwrap()
+                    .push(format!("{} {}", request.method(), request.uri().path()));
+                StatusCode::NOT_FOUND
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (origin, seen)
+}
+
+#[tokio::test]
+async fn ci_failures_reads_with_a_jobs_oidc_token_and_no_checkout() {
+    let (origin, requests) = ci_failures_oidc_console(ci_failure_review()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+            .args([
+                "--base-url",
+                &origin,
+                "--org",
+                ORG,
+                "ci",
+                "failures",
+                "--review",
+                CI_REVIEW,
+            ])
+            .env_remove("PROOFLINE_TOKEN")
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env_remove("COMMIT_SHA")
+            .env_remove("GITHUB_SHA")
+            .env_remove("GITHUB_EVENT_NAME")
+            .env_remove("GITHUB_EVENT_PATH")
+            .env(
+                "ACTIONS_ID_TOKEN_REQUEST_URL",
+                format!("{origin}/github/token?api-version=2.0"),
+            )
+            .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runner-secret")
+            .env("PATH", "")
+            .current_dir(directory.path())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("linux-integration"), "{text}");
+    for secret in ["runner-secret", "signed-job-identity", TOKEN] {
+        assert!(!stderr.contains(secret));
+        assert!(!text.contains(secret));
+    }
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [
+            "GET /github/token",
+            "POST /api/v1/ci/github-actions/credentials",
+            "GET review"
+        ],
+        "only an OIDC exchange and the one exact review read may happen"
+    );
+}
+
 #[derive(Debug, Clone, Copy)]
 struct CiCodeFinding {
     only: bool,
