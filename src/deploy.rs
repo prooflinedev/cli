@@ -78,8 +78,10 @@ pub(crate) struct CiDeployArgs {
     #[arg(long, value_name = "UUID")]
     environment_id: Option<Uuid>,
     /// Only deploys with this `CodePipeline` execution ID or Amplify job ID.
-    /// Proofline records a `CodePipeline` deploy after the execution succeeds.
-    /// A reader in that execution waits until its timeout.
+    /// Proofline records successful `CodePipeline` executions and failed,
+    /// stopped or cancelled ones tied to the ECS rollout that served the
+    /// commit. A reader inside a still-running execution finds no matching
+    /// deploy and waits until its timeout.
     #[arg(long, value_name = "ID")]
     aws_run: Option<String>,
     /// Only deploys of this GitHub deployment task, such as `deploy:web`.
@@ -502,7 +504,10 @@ async fn wait_with_output(
             };
             if args.aws_run.is_some() && selected.is_empty() {
                 say(
-                    "Proofline records a CodePipeline deploy after its execution succeeds. A reader inside that execution waits until its timeout. Read the checks from a later pipeline.",
+                    "Proofline records successful CodePipeline executions and failed, stopped \
+                     or cancelled ones tied to the ECS rollout that served the commit. A reader \
+                     inside a still-running execution finds no matching deploy and waits until \
+                     its timeout. Read the checks from a later pipeline.",
                 );
             }
             say(&ended);
