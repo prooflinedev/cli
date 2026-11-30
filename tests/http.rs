@@ -1201,14 +1201,14 @@ async fn the_first_review_of_an_unreviewed_repository_is_requested_by_name() {
 }
 
 const DEPARTED_REPOSITORY: &str = "0190f3a0-0000-7000-8000-0000000000ee";
-const DEPARTED_HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+// Match the head served by the shared detail fixture.
+const DEPARTED_HEAD: &str = CI_HEAD;
 
 /// A console where `acme/old` has left the installation but keeps an
 /// authorized review: `/repository-names` omits it, the review collection
 /// still names it. It records each review list and pull-request route read.
-async fn departed() -> (Origin, Arc<Mutex<Vec<String>>>) {
-    let page = || async {
-        Json(json!({
+async fn departed(summary_head: &str) -> (Origin, Arc<Mutex<Vec<String>>>) {
+    let page = Json(json!({
             // A newer audit at the same head, which no head
             // selection takes: its findings are in its report.
             "items": [{
@@ -1217,7 +1217,7 @@ async fn departed() -> (Origin, Arc<Mutex<Vec<String>>>) {
                 "audit_mode": "CODE_ONLY",
                 "status": "COMPLETED",
                 "created_at": "2026-10-02T00:00:00Z",
-                "head_commit_sha": DEPARTED_HEAD,
+                "head_commit_sha": summary_head.to_ascii_uppercase(),
                 "pull_request_number": null,
                 "repository_id": DEPARTED_REPOSITORY,
                 "run_number": 1,
@@ -1226,7 +1226,7 @@ async fn departed() -> (Origin, Arc<Mutex<Vec<String>>>) {
                 "kind": "PULL_REQUEST",
                 "status": "COMPLETED",
                 "created_at": "2026-10-01T00:00:00Z",
-                "head_commit_sha": DEPARTED_HEAD,
+                "head_commit_sha": summary_head.to_ascii_uppercase(),
                 "pull_request_number": 9,
                 "repository_id": DEPARTED_REPOSITORY,
                 "run_number": 1,
@@ -1238,13 +1238,16 @@ async fn departed() -> (Origin, Arc<Mutex<Vec<String>>>) {
                 "environments": [],
                 "authors": [],
             },
-        }))
-    };
+    }));
+    let serve_page = move || std::future::ready(page.clone());
     let app = Router::new()
-        .route(&format!("/api/v1/organizations/{ORG}/reviews"), get(page))
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews"),
+            get(serve_page.clone()),
+        )
         .route(
             &format!("/api/v1/organizations/{ORG}/reviews/pr/{{repository}}/{{number}}"),
-            get(page),
+            get(serve_page),
         )
         .route(
             &format!("/api/v1/organizations/{ORG}/review-repository-source"),
@@ -1289,7 +1292,7 @@ async fn departed() -> (Origin, Arc<Mutex<Vec<String>>>) {
 
 #[tokio::test]
 async fn findings_of_a_departed_repository_still_resolve_through_its_reviews() {
-    let (origin, reads) = departed().await;
+    let (origin, reads) = departed(DEPARTED_HEAD).await;
     let origin = origin.to_string();
     let run = |selector: [&'static str; 2], command: &'static str, repo: &'static str| {
         let origin = origin.clone();
@@ -2182,7 +2185,7 @@ async fn identity_console(
                     }],
                     "next_cursor": null,
                     "truncated": false,
-                    "filters": { "repositories": [], "environments": [], "authors": [] },
+                    "filters": { "repositories": [{ "id": CI_REPOSITORY, "name": "acme/app" }], "environments": [], "authors": [] },
                 }))
             }),
         )
@@ -2217,9 +2220,91 @@ async fn identity_console(
     origin
 }
 
+#[tokio::test]
+async fn findings_at_the_checkouts_head_refuses_a_detail_for_another_commit() {
+    let checkout = tempfile::tempdir().unwrap();
+    for args in [
+        &["init", "--quiet"][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "fixture",
+        ],
+        &["remote", "add", "origin", "https://github.com/acme/old.git"],
+    ] {
+        let status = tokio::process::Command::new("git")
+            .current_dir(checkout.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", checkout.path().join("empty.gitconfig"))
+            .args(args)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+    let head = tokio::process::Command::new("git")
+        .current_dir(checkout.path())
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .await
+        .unwrap();
+    assert!(head.status.success());
+    let head = String::from_utf8(head.stdout).unwrap();
+    let (origin, _) = departed(head.trim()).await;
+    let output = cli_with_git(
+        &origin.to_string(),
+        &["findings", "--json"],
+        checkout.path(),
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostic.contains(head.trim()) && diagnostic.contains(DEPARTED_HEAD),
+        "{diagnostic}"
+    );
+}
+
 const OTHER_REVIEW_ID: &str = "0190f3a0-0000-7000-8000-0000000000e1";
 const OTHER_HEAD_COMMIT: &str = "fedcba9876543210fedcba9876543210fedcba98";
 const OTHER_REPOSITORY_ID: &str = "0190f3a0-0000-7000-8000-0000000000f9";
+
+#[tokio::test]
+async fn findings_by_head_refuses_a_detail_for_another_commit() {
+    let origin = identity_console(
+        CI_REVIEW,
+        OTHER_HEAD_COMMIT,
+        "PULL_REQUEST",
+        CI_REPOSITORY,
+        "COMPLETED",
+    )
+    .await;
+    let output = cli(
+        &origin,
+        &[
+            "findings", "--repo", "acme/app", "--head", CI_HEAD, "--json",
+        ],
+    )
+    .await;
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(output.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostic.contains(CI_HEAD) && diagnostic.contains(OTHER_HEAD_COMMIT),
+        "{diagnostic}"
+    );
+}
 
 #[tokio::test]
 async fn ci_review_refuses_a_detail_that_mismatches_one_identity_field_at_a_time() {
