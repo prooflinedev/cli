@@ -19,6 +19,11 @@ const PAGED: &str = "2026-10-01T00:00:00Z";
 const MOVING_HORIZON: &str = "2026-10-02T00:00:00Z";
 const REPEATED_CURSOR: &str = "2026-10-03T00:00:00Z";
 const OLD_VERSION: &str = "2026-10-04T00:00:00Z";
+const API: &str = "0190f3a0-0000-7000-8000-0000000000a1";
+const WEB: &str = "0190f3a0-0000-7000-8000-0000000000a2";
+/// A repository the organization no longer owns: the export keeps its ID
+/// and drops its name.
+const DEPARTED: &str = "0190f3a0-0000-7000-8000-0000000000a3";
 
 fn row(repository: Option<&str>, status: &str, seconds: Option<u64>) -> Value {
     // Created at 10:00:00; the fixtures finish within the same day.
@@ -41,8 +46,17 @@ fn row(repository: Option<&str>, status: &str, seconds: Option<u64>) -> Value {
         "created_at": "2026-10-05T10:00:00Z",
         "completed_at": completed_at,
         "repository_full_name": repository,
-        "repository_id": null,
+        "repository_id": match repository {
+            Some("acme/api") => Some(API),
+            Some("acme/web") => Some(WEB),
+            _ => None,
+        },
     })
+}
+
+fn with(mut row: Value, field: &str, value: Value) -> Value {
+    row[field] = value;
+    row
 }
 
 fn page(rows: &[Value], horizon: &str, next: Option<&str>) -> Response {
@@ -105,6 +119,22 @@ async fn serve() -> (String, Arc<Mutex<Vec<Vec<(String, String)>>>>) {
                             row(Some("acme/api"), "INCOMPLETE", Some(900)),
                             row(Some("acme/web"), "COMPLETED", Some(3_725)),
                             row(None, "SUPERSEDED", None),
+                            // Not pull-request reviews: left out unless --kind selects them.
+                            with(
+                                row(Some("acme/api"), "FAILED", Some(30)),
+                                "kind",
+                                json!("REVISION_SCAN"),
+                            ),
+                            with(
+                                row(Some("acme/web"), "COMPLETED", Some(20)),
+                                "kind",
+                                json!("PATCH"),
+                            ),
+                            with(
+                                row(None, "COMPLETED", Some(90)),
+                                "repository_id",
+                                json!(DEPARTED),
+                            ),
                         ],
                         HORIZON,
                         None,
@@ -172,6 +202,17 @@ async fn stats_reads_every_page_and_reports_turnaround_per_repository() {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let group = |repository: &str, id: Option<&str>, counts: [u64; 6], turnaround: Value| {
+        let [reviews, completed, incomplete, failed, unfinished, other] = counts;
+        json!({
+            "repository": repository, "repository_id": id,
+            "reviews": reviews, "completed": completed, "incomplete": incomplete,
+            "failed": failed, "unfinished": unfinished, "other": other,
+            "seconds_to_complete": turnaround,
+        })
+    };
+    let only =
+        |seconds: u64| json!({"p50": seconds, "p90": seconds, "p99": seconds, "max": seconds});
     assert_eq!(
         report,
         json!({
@@ -179,32 +220,25 @@ async fn stats_reads_every_page_and_reports_turnaround_per_repository() {
             "to": TO,
             "settled_until": HORIZON,
             "pages": 2,
+            "kinds": ["PULL_REQUEST"],
+            "excluded_reviews": 2,
             "repositories": [
-                {
-                    "repository": "(no repository)",
-                    "reviews": 1, "completed": 0, "incomplete": 0, "failed": 0,
-                    "unfinished": 0, "other": 1,
-                    "seconds_to_complete": null,
-                },
-                {
-                    "repository": "acme/api",
-                    "reviews": 4, "completed": 3, "incomplete": 1, "failed": 0,
-                    "unfinished": 0, "other": 0,
-                    "seconds_to_complete": {"p50": 120, "p90": 600, "p99": 600, "max": 600},
-                },
-                {
-                    "repository": "acme/web",
-                    "reviews": 3, "completed": 1, "incomplete": 0, "failed": 1,
-                    "unfinished": 1, "other": 0,
-                    "seconds_to_complete": {"p50": 3725, "p90": 3725, "p99": 3725, "max": 3725},
-                },
+                group("(no repository)", None, [1, 0, 0, 0, 0, 1], Value::Null),
+                group(DEPARTED, Some(DEPARTED), [1, 1, 0, 0, 0, 0], only(90)),
+                group(
+                    "acme/api",
+                    Some(API),
+                    [4, 3, 1, 0, 0, 0],
+                    json!({"p50": 120, "p90": 600, "p99": 600, "max": 600}),
+                ),
+                group("acme/web", Some(WEB), [3, 1, 0, 1, 1, 0], only(3_725)),
             ],
-            "all": {
-                "repository": "all",
-                "reviews": 8, "completed": 4, "incomplete": 1, "failed": 1,
-                "unfinished": 1, "other": 1,
-                "seconds_to_complete": {"p50": 120, "p90": 3725, "p99": 3725, "max": 3725},
-            },
+            "all": group(
+                "all",
+                None,
+                [9, 5, 1, 1, 1, 1],
+                json!({"p50": 120, "p90": 3725, "p99": 3725, "max": 3725}),
+            ),
         })
     );
 
@@ -267,22 +301,55 @@ async fn stats_prints_a_table_with_readable_durations() {
                 "-"
             ],
             vec![
+                DEPARTED, "1", "1", "0", "0", "0", "0", "1m30s", "1m30s", "1m30s", "1m30s"
+            ],
+            vec![
                 "acme/api", "4", "3", "1", "0", "0", "0", "2m00s", "10m00s", "10m00s", "10m00s"
             ],
             vec![
                 "acme/web", "3", "1", "0", "1", "1", "0", "1h02m", "1h02m", "1h02m", "1h02m"
             ],
             vec![
-                "all", "8", "4", "1", "1", "1", "1", "2m00s", "1h02m", "1h02m", "1h02m"
+                "all", "9", "5", "1", "1", "1", "1", "2m00s", "1h02m", "1h02m", "1h02m"
             ],
         ],
         "{table}"
     );
     let progress = String::from_utf8_lossy(&output.stderr);
     assert!(
-        progress.contains(&format!("settled-until: {HORIZON}")),
+        progress.contains(&format!("settled-until: {HORIZON}"))
+            && progress.contains("left out 2 reviews of other kinds"),
         "{progress}"
     );
+}
+
+#[tokio::test]
+async fn stats_counts_the_kinds_that_kind_selects() {
+    let (origin, _) = serve().await;
+
+    let output = cli(
+        &origin,
+        &stats_args(
+            PAGED,
+            &["--kind", "pull_request", "--kind", "patch", "--json"],
+        ),
+    )
+    .await;
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["kinds"], json!(["PULL_REQUEST", "PATCH"]));
+    assert_eq!(report["excluded_reviews"], 1, "only the scan is left out");
+    let web = &report["repositories"][3];
+    assert_eq!(web["repository"], "acme/web");
+    assert_eq!([&web["reviews"], &web["completed"]], [4, 2]);
+    assert_eq!(web["seconds_to_complete"]["p50"], 20);
+    assert_eq!(report["all"]["reviews"], 10);
+    assert_eq!(report["all"]["seconds_to_complete"]["p50"], 90);
 }
 
 #[tokio::test]

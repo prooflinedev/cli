@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::Write as _;
 
 use anyhow::{Context as _, bail};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 
 use crate::github_actions::unix_seconds;
@@ -31,14 +31,46 @@ pub(crate) struct StatsArgs {
     /// Exclusive RFC3339 end of the window.
     #[arg(long)]
     to: String,
+    /// Review kind to count; repeat for several. Other kinds are left out,
+    /// so a scan or deployment never skews how long pull requests wait.
+    #[arg(long = "kind", value_enum, default_values_t = [Kind::PullRequest])]
+    kinds: Vec<Kind>,
     /// Print JSON instead of a table.
     #[arg(long)]
     json: bool,
 }
 
+/// What a review analyzes, as the `reviews` export's `kind` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+enum Kind {
+    PullRequest,
+    Deployment,
+    Patch,
+    Commit,
+    Files,
+    MergeGroup,
+    RevisionScan,
+}
+
+impl Kind {
+    const fn wire(self) -> &'static str {
+        match self {
+            Self::PullRequest => "PULL_REQUEST",
+            Self::Deployment => "DEPLOYMENT",
+            Self::Patch => "PATCH",
+            Self::Commit => "COMMIT",
+            Self::Files => "FILES",
+            Self::MergeGroup => "MERGE_GROUP",
+            Self::RevisionScan => "REVISION_SCAN",
+        }
+    }
+}
+
 /// The columns of a `reviews` export row that the report reads.
 #[derive(Debug, Deserialize)]
 struct Row {
+    kind: String,
     status: String,
     created_at: String,
     completed_at: Option<String>,
@@ -47,7 +79,18 @@ struct Row {
 }
 
 impl Row {
-    fn repository(&self) -> &str {
+    /// The stable repository ID groups reviews; the name is display data.
+    /// A review without an ID groups by its name, if it has one.
+    fn group_key(&self) -> (Option<&str>, Option<&str>) {
+        self.repository_id
+            .as_deref()
+            .map_or((None, self.repository_full_name.as_deref()), |id| {
+                (Some(id), None)
+            })
+    }
+
+    /// The repository's current name, else its ID, else no repository.
+    fn display_name(&self) -> &str {
         self.repository_full_name
             .as_deref()
             .or(self.repository_id.as_deref())
@@ -106,10 +149,11 @@ impl Group {
         self.seconds.extend(turnaround);
     }
 
-    fn summary(mut self, repository: String) -> Summary {
+    fn summary(mut self, repository: String, repository_id: Option<String>) -> Summary {
         self.seconds.sort_unstable();
         Summary {
             repository,
+            repository_id,
             reviews: self.reviews,
             completed: self.completed,
             incomplete: self.incomplete,
@@ -149,6 +193,7 @@ impl Turnaround {
 #[derive(Debug, Serialize)]
 struct Summary {
     repository: String,
+    repository_id: Option<String>,
     reviews: u64,
     completed: u64,
     incomplete: u64,
@@ -164,13 +209,19 @@ struct Report<'a> {
     to: &'a str,
     settled_until: String,
     pages: usize,
+    kinds: Vec<&'static str>,
+    excluded_reviews: u64,
     repositories: Vec<Summary>,
     all: Summary,
 }
 
 pub(crate) async fn run(api: &Api, args: &StatsArgs) -> anyhow::Result<Verdict> {
-    let mut repositories: BTreeMap<String, Group> = BTreeMap::new();
+    let kinds: Vec<&'static str> = args.kinds.iter().map(|kind| kind.wire()).collect();
+    // Keyed by (repository ID, name when there is no ID); holds the name shown.
+    let mut repositories: BTreeMap<(Option<String>, Option<String>), (String, Group)> =
+        BTreeMap::new();
     let mut all = Group::default();
+    let mut excluded_reviews = 0;
     let mut horizon: Option<String> = None;
     let mut cursors = HashSet::new();
     let mut cursor: Option<String> = None;
@@ -198,24 +249,36 @@ pub(crate) async fn run(api: &Api, args: &StatsArgs) -> anyhow::Result<Verdict> 
             }
             let row: Row = serde_json::from_slice(line)
                 .context("the export has a reviews row this CLI cannot read")?;
+            if !kinds.contains(&row.kind.as_str()) {
+                excluded_reviews += 1;
+                continue;
+            }
             let turnaround = row.turnaround()?;
             all.add(&row.status, turnaround);
+            let (id, name) = row.group_key();
             repositories
-                .entry(row.repository().to_owned())
-                .or_default()
+                .entry((id.map(str::to_owned), name.map(str::to_owned)))
+                .or_insert_with(|| (row.display_name().to_owned(), Group::default()))
+                .1
                 .add(&row.status, turnaround);
         }
         let Some(next) = page.next_cursor else {
+            let mut summaries: Vec<Summary> = repositories
+                .into_iter()
+                .map(|((id, _), (name, group))| group.summary(name, id))
+                .collect();
+            summaries.sort_by(|a, b| {
+                (&a.repository, &a.repository_id).cmp(&(&b.repository, &b.repository_id))
+            });
             let report = Report {
                 from: &args.from,
                 to: &args.to,
                 settled_until: page.settled_until,
                 pages,
-                repositories: repositories
-                    .into_iter()
-                    .map(|(repository, group)| group.summary(repository))
-                    .collect(),
-                all: all.summary(ALL.to_owned()),
+                kinds,
+                excluded_reviews,
+                repositories: summaries,
+                all: all.summary(ALL.to_owned(), None),
             };
             return print(&report, args.json);
         };
@@ -229,9 +292,11 @@ pub(crate) async fn run(api: &Api, args: &StatsArgs) -> anyhow::Result<Verdict> 
 
 fn print(report: &Report<'_>, json: bool) -> anyhow::Result<Verdict> {
     say(&format!(
-        "settled-until: {} ({} pages)",
+        "settled-until: {} ({} pages); counted {} reviews, left out {} reviews of other kinds",
         crate::text::one_line(&report.settled_until),
-        report.pages
+        report.pages,
+        report.kinds.join(", "),
+        report.excluded_reviews
     ));
     let mut stdout = std::io::stdout().lock();
     if json {
@@ -352,6 +417,7 @@ mod tests {
 
     fn row(status: &str, created_at: &str, completed_at: Option<&str>) -> Row {
         Row {
+            kind: "PULL_REQUEST".to_owned(),
             status: status.to_owned(),
             created_at: created_at.to_owned(),
             completed_at: completed_at.map(str::to_owned),
@@ -392,13 +458,33 @@ mod tests {
     }
 
     #[test]
-    fn a_row_without_a_repository_name_falls_back_to_its_id() {
+    fn reviews_group_by_repository_id_and_show_its_name() {
+        let id = "0190f3a0-0000-7000-8000-000000000022";
         let mut row = row("COMPLETED", "2026-10-05T10:00:00Z", None);
-        assert_eq!(row.repository(), NO_REPOSITORY);
-        row.repository_id = Some("0190f3a0-0000-7000-8000-000000000022".to_owned());
-        assert_eq!(row.repository(), "0190f3a0-0000-7000-8000-000000000022");
+        assert_eq!(row.group_key(), (None, None));
+        assert_eq!(row.display_name(), NO_REPOSITORY);
+
         row.repository_full_name = Some("acme/api".to_owned());
-        assert_eq!(row.repository(), "acme/api");
+        assert_eq!(row.group_key(), (None, Some("acme/api")));
+
+        row.repository_id = Some(id.to_owned());
+        assert_eq!(
+            row.group_key(),
+            (Some(id), None),
+            "the name never splits an ID"
+        );
+        assert_eq!(row.display_name(), "acme/api");
+
+        row.repository_full_name = None;
+        assert_eq!(row.display_name(), id);
+    }
+
+    #[test]
+    fn every_kind_names_its_export_value() {
+        for kind in Kind::value_variants() {
+            let flag = kind.to_possible_value().unwrap();
+            assert_eq!(kind.wire(), flag.get_name().to_ascii_uppercase());
+        }
     }
 
     #[test]
@@ -407,7 +493,7 @@ mod tests {
         for status in ["COMPLETED", "RUNNING", "PENDING", "EXCLUDED", "ARCHIVED"] {
             group.add(status, None);
         }
-        let summary = group.summary(ALL.to_owned());
+        let summary = group.summary(ALL.to_owned(), None);
         assert_eq!(
             [
                 summary.reviews,

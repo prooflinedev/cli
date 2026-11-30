@@ -146,7 +146,8 @@ enum Command {
     /// Reads every page of the `reviews` export for the window, then prints
     /// per repository the reviews by status and the p50, p90, p99 and
     /// longest time from creation to completion of its completed reviews.
-    /// It needs `analytics:read` and prints nothing unless every page reads.
+    /// It counts pull-request reviews unless `--kind` selects others. It
+    /// needs `analytics:read` and prints nothing unless every page reads.
     Stats(stats::StatsArgs),
     /// Print a shell completion script to standard output.
     ///
