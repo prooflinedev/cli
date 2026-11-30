@@ -974,11 +974,105 @@ async fn sarif_refuses_unpinned_or_unrecognized_records_before_writing_output() 
 }
 
 #[tokio::test]
+async fn a_retained_review_can_be_exported_at_the_callers_head_without_a_checkout() {
+    let console = Console::new(review(Vec::new()));
+    let origin = serve(console.clone()).await;
+    let output = cli(
+        &origin,
+        ORG,
+        TOKEN,
+        &[
+            "findings",
+            "--review",
+            REVIEW,
+            "--head",
+            &HEAD.to_ascii_uppercase(),
+            "--sarif",
+        ],
+    )
+    .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    report(&output, &schema());
+    console.assert_reads(1, ORG);
+}
+
+#[tokio::test]
+async fn a_pinned_read_refuses_the_wrong_head_before_polling_again() {
+    let mut running = review(Vec::new());
+    running["status"] = json!("RUNNING");
+    let console = Console::new(running);
+    let origin = serve(console.clone()).await;
+    let output = cli(
+        &origin,
+        ORG,
+        TOKEN,
+        &[
+            "findings",
+            "--review",
+            REVIEW,
+            "--head",
+            OTHER_COMMIT,
+            "--wait",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostic.contains(HEAD) && diagnostic.contains(OTHER_COMMIT),
+        "{diagnostic}"
+    );
+    console.assert_reads(1, ORG);
+}
+
+#[tokio::test]
+async fn a_missing_head_is_reported_before_any_pinned_findings_are_written() {
+    let mut detail = review(Vec::new());
+    detail.as_object_mut().unwrap().remove("head_commit_sha");
+    let console = Console::new(detail);
+    let origin = serve(console.clone()).await;
+    for format in [None, Some("--json"), Some("--sarif")] {
+        let mut args = vec!["findings", "--review", REVIEW, "--head", HEAD];
+        args.extend(format);
+        let output = cli(&origin, ORG, TOKEN, &args).await;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            diagnostic.contains(HEAD) && diagnostic.contains("head commit none"),
+            "{diagnostic}"
+        );
+    }
+    let unpinned = cli(
+        &origin,
+        ORG,
+        TOKEN,
+        &["findings", "--review", REVIEW, "--json"],
+    )
+    .await;
+    assert!(
+        unpinned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unpinned.stderr)
+    );
+    console.assert_reads(4, ORG);
+}
+
+#[tokio::test]
 async fn sarif_usage_errors_are_rejected_before_reading_a_review() {
     let console = Console::new(review(Vec::new()));
     let origin = serve(console.clone()).await;
     for args in [
         vec!["findings", "--sarif"],
+        vec!["findings", "--pr", "42", "--review", REVIEW],
+        vec!["findings", "--pr", "42", "--head", HEAD],
+        vec!["findings", "--review", REVIEW, "--head", "main"],
         vec!["findings", "--pr", "42", "--sarif"],
         vec!["findings", "--head", HEAD, "--sarif"],
         vec!["findings", "--review", REVIEW, "--json", "--sarif"],

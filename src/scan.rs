@@ -139,7 +139,7 @@ pub(crate) async fn run(
     }
     match show(
         api,
-        review_id,
+        review_id.into(),
         true,
         &args.output,
         OutputFormat::from_json(args.output.json),
