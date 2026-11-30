@@ -1,0 +1,160 @@
+{
+  "schema": "proofline.checkpoint-manifest.v1",
+  "task": "contact-display-name-migration",
+  "repository": {
+    "host": "github.com",
+    "full_name": "YOUR_USERNAME/proofline-migration-demo"
+  },
+  "milestones": [
+    {
+      "id": "expand",
+      "purpose": "Add the new field without breaking the baseline application.",
+      "depends_on": [],
+      "github": {
+        "workflow_path": ".github/workflows/acceptance.yml",
+        "event": "push"
+      },
+      "criteria": [
+        {
+          "id": "schema-upgrade",
+          "description": "The baseline database upgrades successfully.",
+          "required": true,
+          "job_name": "acceptance / schema-upgrade"
+        },
+        {
+          "id": "legacy-compatibility",
+          "description": "The baseline application still reads and writes.",
+          "required": true,
+          "job_name": "acceptance / legacy-compatibility"
+        },
+        {
+          "id": "tenant-isolation",
+          "description": "Tenant-scoped operations preserve other tenants' records.",
+          "required": true,
+          "job_name": "acceptance / tenant-isolation"
+        }
+      ],
+      "review": {
+        "required": false,
+        "accepted_source": "none"
+      }
+    },
+    {
+      "id": "backfill",
+      "purpose": "Populate display_name with a resumable tenant-scoped backfill.",
+      "depends_on": ["expand"],
+      "github": {
+        "workflow_path": ".github/workflows/acceptance.yml",
+        "event": "push"
+      },
+      "criteria": [
+        {
+          "id": "backfill-values",
+          "description": "Migrated values match the expected fixture data.",
+          "required": true,
+          "job_name": "acceptance / backfill-values"
+        },
+        {
+          "id": "backfill-idempotency",
+          "description": "Repeated execution leaves the intended state unchanged.",
+          "required": true,
+          "job_name": "acceptance / backfill-idempotency"
+        },
+        {
+          "id": "backfill-resume",
+          "description": "Interrupted work resumes without omitting records.",
+          "required": true,
+          "job_name": "acceptance / backfill-resume"
+        },
+        {
+          "id": "preserve-newer-values",
+          "description": "The backfill does not overwrite a newer value written during migration.",
+          "required": true,
+          "job_name": "acceptance / preserve-newer-values"
+        },
+        {
+          "id": "tenant-isolation",
+          "description": "Tenant A's backfill does not mutate tenant B's overlapping contact IDs.",
+          "required": true,
+          "job_name": "acceptance / tenant-isolation"
+        }
+      ],
+      "review": {
+        "required": false,
+        "accepted_source": "none"
+      }
+    },
+    {
+      "id": "switch",
+      "purpose": "Use the new field while retaining the declared external API contract.",
+      "depends_on": ["backfill"],
+      "github": {
+        "workflow_path": ".github/workflows/acceptance.yml",
+        "event": "push"
+      },
+      "criteria": [
+        {
+          "id": "new-reader",
+          "description": "The application uses the new field as intended.",
+          "required": true,
+          "job_name": "acceptance / new-reader"
+        },
+        {
+          "id": "transition-fallback",
+          "description": "Declared transitional records are handled correctly.",
+          "required": true,
+          "job_name": "acceptance / transition-fallback"
+        },
+        {
+          "id": "api-contract",
+          "description": "Existing clients receive the declared response contract.",
+          "required": true,
+          "job_name": "acceptance / api-contract"
+        },
+        {
+          "id": "tenant-isolation",
+          "description": "Tenant-scoped reads and writes remain isolated.",
+          "required": true,
+          "job_name": "acceptance / tenant-isolation"
+        }
+      ],
+      "review": {
+        "required": false,
+        "accepted_source": "none"
+      }
+    },
+    {
+      "id": "contract",
+      "purpose": "Remove old storage after legacy consumers are retired in the controlled test scenario.",
+      "depends_on": ["switch"],
+      "github": {
+        "workflow_path": ".github/workflows/acceptance.yml",
+        "event": "push"
+      },
+      "criteria": [
+        {
+          "id": "contract-upgrade",
+          "description": "The expanded and backfilled schema contracts successfully.",
+          "required": true,
+          "job_name": "acceptance / contract-upgrade"
+        },
+        {
+          "id": "api-contract",
+          "description": "Current application behavior preserves the required API contract.",
+          "required": true,
+          "job_name": "acceptance / api-contract"
+        },
+        {
+          "id": "tenant-isolation",
+          "description": "Tenant isolation holds after contraction.",
+          "required": true,
+          "job_name": "acceptance / tenant-isolation"
+        }
+      ],
+      "review": {
+        "required": false,
+        "accepted_source": "none"
+      }
+    }
+  ]
+}

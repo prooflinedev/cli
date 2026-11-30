@@ -53,8 +53,10 @@ fn main() -> ExitCode {
         // `--fail-on`: the review is complete and a finding reaches the
         // caller's threshold. `ci deploy`: a deploy failed or a check
         // recorded a regression.
-        Ok(Verdict::ThresholdReached | Verdict::Regressed) => ExitCode::from(3),
-        Ok(Verdict::Blocked) => ExitCode::FAILURE,
+        Ok(Verdict::ThresholdReached | Verdict::Regressed | Verdict::CheckpointFailed) => {
+            ExitCode::from(3)
+        }
+        Ok(Verdict::Blocked | Verdict::CheckpointRejected) => ExitCode::FAILURE,
         Err(error) => {
             eprintln!("proofline: {error:#}");
             ExitCode::FAILURE

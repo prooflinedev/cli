@@ -109,7 +109,7 @@ pub fn on_invocation() {
 
 /// Arguments whose commands print for a script, Git or a long-running
 /// session, so an update notice there would corrupt what they read.
-const QUIET_ARGUMENTS: [&str; 20] = [
+const QUIET_ARGUMENTS: [&str; 21] = [
     "reviews",
     "routing",
     "run",
@@ -130,6 +130,7 @@ const QUIET_ARGUMENTS: [&str; 20] = [
     "ci",
     "hook",
     "hooks",
+    "checkpoint",
 ];
 
 /// The newer cached version an invocation announces, if any.

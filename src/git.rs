@@ -21,6 +21,12 @@ pub enum GitError {
     UnknownRemote,
     #[error("{0:?} is not a full commit SHA")]
     NotSha(String),
+    #[error("{0:?} is not an ordinary repository-relative Git path")]
+    InvalidBlobPath(String),
+    #[error("{path:?} is not an ordinary file at commit {commit}")]
+    NotBlob { path: String, commit: String },
+    #[error("the Git blob {path:?} is larger than {limit} bytes")]
+    BlobTooLarge { path: String, limit: usize },
     #[error(
         "the checkout has no base to review against: set an upstream branch with `git branch --set-upstream-to`, or run `git remote set-head {0} --auto`"
     )]
@@ -60,6 +66,16 @@ pub enum GitError {
 pub struct PushedChange {
     pub base_commit_sha: String,
     pub head_commit_sha: String,
+}
+
+/// One ordinary file read from an immutable commit, without consulting the
+/// index or working tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommitBlob {
+    pub(crate) commit: String,
+    pub(crate) path: String,
+    pub(crate) object_id: String,
+    pub(crate) bytes: Vec<u8>,
 }
 
 /// The one commit `revision` names in the checkout at `dir`. A revision
@@ -203,6 +219,113 @@ async fn git_in(dir: &Path, index: Option<&Path>, args: &[&str]) -> Result<Vec<u
         });
     }
     Ok(output.stdout)
+}
+
+/// The repository root containing `dir`.
+pub(crate) async fn root(dir: &Path) -> Result<PathBuf, GitError> {
+    line_in(dir, &["rev-parse", "--show-toplevel"])
+        .await
+        .map(PathBuf::from)
+}
+
+/// Reads one ordinary blob at `revision`. The tree lookup and blob read are
+/// separate argument-vector Git calls, so a path is never interpreted as a
+/// revision expression or shell text.
+pub(crate) async fn blob_at_commit(
+    dir: &Path,
+    revision: &str,
+    path: &str,
+    limit: usize,
+) -> Result<CommitBlob, GitError> {
+    if path.is_empty()
+        || path.len() > 1_000
+        || path.starts_with('/')
+        || path.contains(['\0', '\\'])
+        || path.chars().any(char::is_control)
+        || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err(GitError::InvalidBlobPath(path.to_owned()));
+    }
+    let commit = resolve(dir, revision).await?;
+    let entries = git_in(
+        dir,
+        None,
+        &[
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            &commit,
+            "--",
+            path,
+        ],
+    )
+    .await?;
+    let mut object_id = None;
+    for entry in entries
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+    {
+        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+            return Err(GitError::NotBlob {
+                path: path.to_owned(),
+                commit,
+            });
+        };
+        if &entry[tab + 1..] != path.as_bytes() {
+            continue;
+        }
+        let metadata = String::from_utf8_lossy(&entry[..tab]);
+        let mut fields = metadata.split_ascii_whitespace();
+        let mode = fields.next();
+        let kind = fields.next();
+        let object = fields.next();
+        if matches!(mode, Some("100644" | "100755"))
+            && kind == Some("blob")
+            && fields.next().is_none()
+        {
+            object_id = object.map(str::to_owned);
+        }
+    }
+    let object_id = object_id.ok_or_else(|| GitError::NotBlob {
+        path: path.to_owned(),
+        commit: commit.clone(),
+    })?;
+    let bytes = git_in(dir, None, &["cat-file", "blob", &object_id]).await?;
+    if bytes.len() > limit {
+        return Err(GitError::BlobTooLarge {
+            path: path.to_owned(),
+            limit,
+        });
+    }
+    Ok(CommitBlob {
+        commit,
+        path: path.to_owned(),
+        object_id,
+        bytes,
+    })
+}
+
+/// Whether `ancestor` is an ancestor of `head`. Missing history is an error,
+/// not an assumed relationship.
+pub(crate) async fn is_ancestor(dir: &Path, ancestor: &str, head: &str) -> Result<bool, GitError> {
+    let ancestor = resolve(dir, ancestor).await?;
+    let head = resolve(dir, head).await?;
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["merge-base", "--is-ancestor", &ancestor, &head])
+        .output()
+        .await
+        .map_err(|error| GitError::Unavailable(error.to_string()))?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(GitError::Failed {
+            command: format!("merge-base --is-ancestor {ancestor} {head}"),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        }),
+    }
 }
 
 async fn line_in(dir: &Path, args: &[&str]) -> Result<String, GitError> {
@@ -559,6 +682,15 @@ pub(crate) async fn remote_repository(remote: &str) -> Result<RemoteRepository, 
     RemoteRepository::parse(&url).ok_or(GitError::UnknownRemote)
 }
 
+/// Coordinates of `remote` in the repository containing `dir`.
+pub(crate) async fn remote_repository_in(
+    dir: &Path,
+    remote: &str,
+) -> Result<RemoteRepository, GitError> {
+    let url = line_in(dir, &["remote", "get-url", "--", remote]).await?;
+    RemoteRepository::parse(&url).ok_or(GitError::UnknownRemote)
+}
+
 /// The checkout's `HEAD` commit.
 pub async fn head() -> Result<String, GitError> {
     let sha = git(&["rev-parse", "--verify", "HEAD^{commit}"]).await?;
@@ -737,6 +869,22 @@ mod tests {
                 "{unknown}"
             );
         }
+
+        std::fs::write(dir.join("manifest.json"), "{\"committed\":true}\n").unwrap();
+        run(dir, &["add", "manifest.json"]);
+        run(dir, &["commit", "-qm", "manifest"]);
+        let manifest_commit = run(dir, &["rev-parse", "HEAD"]).trim().to_owned();
+        std::fs::write(dir.join("manifest.json"), "working tree\n").unwrap();
+        let blob = blob_at_commit(dir, &manifest_commit, "manifest.json", 1_024)
+            .await
+            .unwrap();
+        assert_eq!(blob.bytes, b"{\"committed\":true}\n");
+        assert!(is_ancestor(dir, &root, &manifest_commit).await.unwrap());
+        assert!(!is_ancestor(dir, &manifest_commit, &root).await.unwrap());
+        assert!(matches!(
+            blob_at_commit(dir, &manifest_commit, "../manifest.json", 1_024).await,
+            Err(GitError::InvalidBlobPath(_))
+        ));
     }
 
     #[tokio::test]
