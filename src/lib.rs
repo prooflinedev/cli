@@ -24,6 +24,7 @@ mod sarif;
 mod scan;
 mod setup;
 mod severity;
+mod summary;
 pub mod text;
 mod tls;
 pub mod update;
@@ -233,6 +234,10 @@ struct CiReviewArgs {
     /// uploading `--sarif` to code scanning, this works on every GitHub plan.
     #[arg(long)]
     annotations: bool,
+    /// Also write the review as a Markdown job summary. Without a file path,
+    /// appends to `GITHUB_STEP_SUMMARY`; with a file path, writes that file.
+    #[arg(long, value_name = "FILE", num_args = 0..=1)]
+    summary: Option<Option<PathBuf>>,
     /// Print JSON instead of text.
     #[arg(long)]
     json: bool,
@@ -1603,6 +1608,10 @@ async fn ci_review(
     commit: &str,
     request: Option<&github_actions::ReviewRequest>,
 ) -> anyhow::Result<Verdict> {
+    let summary_target = summary::resolve_target(
+        args.summary.as_ref().map(|path| path.as_deref()),
+        std::env::var_os(summary::GITHUB_STEP_SUMMARY_ENV),
+    )?;
     let started = tokio::time::Instant::now();
     let deadline = poll_deadline(args.timeout)?;
     let (name, repository_id) = connected_repository(api, &args.repository).await?;
@@ -1628,8 +1637,20 @@ async fn ci_review(
         return Ok(Verdict::Unavailable);
     };
     confirm_ci_subject(&detail, commit, repository_id)?;
+    let verdict = ci_verdict(state, detail.open_items.as_ref(), args.fail_on);
     if let Some(path) = sarif_path {
         write_sarif(api, review_id, &detail, path).await?;
+    }
+    if let Some(target) = &summary_target {
+        let markdown = summary::render(
+            &detail,
+            state,
+            verdict,
+            args.fail_on,
+            &api.review_url(review_id),
+            summary::MAX_SUMMARY_BYTES,
+        );
+        summary::write_target(target, &markdown).await?;
     }
     if args.annotations {
         annotations::write(&detail, &mut std::io::stderr().lock())?;
@@ -1642,7 +1663,6 @@ async fn ci_review(
         state,
         OutputFormat::from_json(args.json),
     )?;
-    let verdict = ci_verdict(state, detail.open_items.as_ref(), args.fail_on);
     say_ci_ending(api, review_id, &detail, state, verdict, args.timeout);
     Ok(verdict)
 }
@@ -2164,6 +2184,7 @@ mod tests {
                 commit: None,
                 sarif: None,
                 annotations: false,
+                summary: None,
                 json: false,
                 timeout: 3,
                 fail_on: None,
@@ -2236,6 +2257,7 @@ mod tests {
             commit: None,
             sarif: None,
             annotations: false,
+            summary: None,
             json: false,
             timeout: 3,
             fail_on: None,
