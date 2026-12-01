@@ -2147,7 +2147,7 @@
             "description": "What this review's linked-issue receipt recorded, read from the\n receipt and never from current settings, so a later allowlist change\n does not alter it. Null when the review kept no receipt: a kind that\n reads no linked issues, a run that has not prepared its context yet,\n a run that predates receipts, or a receipt that does not decode. Null\n never means that no issue was captured."
           },
           "local_reverifications": {
-            "description": "For a patch review requested with `verify_finding_ids`, each finding\n it re-verifies against the patch and the outcome. The outcome is\n local: the pull request's finding is unchanged whatever it is. Absent\n otherwise.",
+            "description": "The findings named in `verify_finding_ids`, one per series. A patch\n review runs no assessment, so each outcome is `PENDING` and then\n `NOT_VERIFIED`. For a kept check, `stored_check` gives its command\n and last result. Absent without `verify_finding_ids`.",
             "items": {
               "$ref": "#/components/schemas/LocalReverification"
             },
@@ -2738,12 +2738,12 @@
           },
           {
             "const": "RUNTIME_REVISION_UNKNOWN",
-            "description": "A serving Cloud Run route names no revision the inventory holds, or\n an ECS service has no running task, more tasks than the reader\n reads, or a running container without an image digest.",
+            "description": "A serving Cloud Run route names no revision the inventory holds. On\n ECS, the check may be unable to confirm which tasks are serving. For\n example, tasks may be missing, too numerous to read, or inconsistent\n with the service record. The check may also be unable to confirm that\n a container is running or to read its image digest. The gap applies\n when every checked service is scaled to zero, or when a new settled\n primary deployment or task set reuses the pre-deploy primary's task\n definition on a service the serving read did not identify as idle.\n The gap also applies when GitHub does not establish the commit lineage\n needed to compare a running ECS image or a later candidate image.",
             "type": "string"
           },
           {
             "const": "RUNTIME_ROLLOUT_UNSETTLED",
-            "description": "An ECS service's rollout has not settled: its primary deployment's\n rollout is not complete, it has more than one deployment, or it runs\n fewer tasks than it wants. When nothing else decides the runtime read,\n the check reads once more, after the next inventory collection, and\n records this only from that read. A failed rollout or a ledger\n successor decides the check at the first read, which records this\n beside it.",
+            "description": "An ECS service's rollout has not settled. An ECS-controller service\n settles when exactly one deployment remains and that deployment is\n `PRIMARY` with a `COMPLETED` rollout or a rollout state ECS does not\n track. If the service wants any tasks, at least one must be running.\n It can settle with fewer tasks than it wants.\n A `CODE_DEPLOY` or `EXTERNAL` service settles when exactly one task\n set remains, that task set is `PRIMARY` and in `STEADY_STATE`, and\n the service runs at least its desired task count.\n When nothing else decides the runtime read,\n the check reads once more, after the next inventory collection, and\n records this only from that read. A failed rollout or a ledger\n successor decides the check at the first read, which records this\n beside it.",
             "type": "string"
           },
           {
@@ -4284,18 +4284,18 @@
         ]
       },
       "LocalReverification": {
-        "description": "One finding a patch review re-verified against the patch. The outcome is\n local: the pull request's finding is unchanged whatever it is.",
+        "description": "The status of one finding named in a patch review request. This status\n has no effect on the pull request's finding.",
         "properties": {
           "checks": {
-            "description": "Each deterministic check the finding cited and its result on the\n patched head. Empty until an outcome is recorded."
+            "description": "Empty because the patch review runs no checks."
           },
           "finding_id": {
-            "description": "The finding being re-verified against this patch.",
+            "description": "The named finding.",
             "format": "uuid",
             "type": "string"
           },
           "iteration": {
-            "description": "The request's number among the requests to re-verify the finding's\n series on this patch, at most 3.",
+            "description": "The request's number for the finding series on this patch, at most 3.",
             "format": "int32",
             "type": "integer"
           },
@@ -4328,7 +4328,7 @@
         "type": "object"
       },
       "LocalReverificationOutcome": {
-        "description": "`RESOLVED_VERIFIED` needs the re-investigation to reject the finding's\n hypothesis and every cited check to pass. `STILL_PRESENT`: the hypothesis\n is supported, or a check still finds the mechanism. `NOT_VERIFIED`:\n anything else, including a review that ended without an answer.\n `PENDING`: the review is still running.",
+        "description": "A patch review runs no assessment. A named finding is `PENDING` until\n the review ends, then `NOT_VERIFIED`. The review detail's `stored_check`\n still gives a kept check's command and last result.\n `RESOLVED_VERIFIED` and `STILL_PRESENT` remain in the response enum for\n compatibility.",
         "enum": [
           "RESOLVED_VERIFIED",
           "STILL_PRESENT",
@@ -4683,7 +4683,7 @@
           },
           "verify_finding_ids": {
             "default": [],
-            "description": "Open findings of one pull request in this repository to re-verify\n against the patch, at most 20. The review re-investigates each one\n and reports its outcome in `local_reverifications`; the pull\n request's findings are unchanged whatever it is. Requires an API\n token. Each finding's series takes at most 3 requests per patch, and\n the pull request at most 10 re-verification requests per hour,\n counted with those a coding agent makes through MCP.",
+            "description": "Up to 20 open findings of one pull request in this repository to list\n in `local_reverifications`. The patch review runs no assessment.\n Each outcome is `PENDING` while the review runs and `NOT_VERIFIED`\n when it ends. If a finding has a kept check, `stored_check` gives\n its command and last result. The field requires a personal API token.\n Each finding series allows 3 requests per patch, and each pull request\n allows 10 per hour, shared with pushed-head re-verification.",
             "items": {
               "format": "uuid",
               "type": "string"
@@ -4714,7 +4714,7 @@
             "type": "string"
           },
           "verify": {
-            "description": "Each finding of `verify_finding_ids` the review re-verifies, one per\n finding series. Empty without `verify_finding_ids`.",
+            "description": "The accepted findings from `verify_finding_ids`, one per series.\n The patch review runs no assessment. In the review detail,\n `local_reverifications` shows `PENDING` and then `NOT_VERIFIED`.\n For a kept check, `stored_check` gives its command and last result.\n Empty without `verify_finding_ids`.",
             "items": {
               "$ref": "#/components/schemas/PatchVerification"
             },
@@ -4738,15 +4738,15 @@
         "type": "string"
       },
       "PatchVerification": {
-        "description": "One finding a patch review re-verifies against the patch.",
+        "description": "One finding named in a patch review request.",
         "properties": {
           "finding_id": {
-            "description": "The finding being re-verified against this patch.",
+            "description": "The named finding.",
             "format": "uuid",
             "type": "string"
           },
           "iteration": {
-            "description": "This request's number among the requests to re-verify the finding's\n series on this patch, at most 3.",
+            "description": "This request's number for the finding series on this patch, at most 3.",
             "format": "int32",
             "type": "integer"
           }
@@ -8274,7 +8274,7 @@
     },
     "/api/v1/organizations/{org_id}/repositories/{repo_id}/patch-reviews": {
       "post": {
-        "description": "Reviews a unified diff against a commit GitHub has in the repository, and returns that patch's review when one exists. The review reads only that commit and the patch, and is never posted to a pull request. With `verify_finding_ids`, the review also re-verifies those open findings of one pull request against the patch and reports each outcome on the review, without changing the pull request's findings. Requires live GitHub read access; the same patch on the same base, re-verifying the same findings, always returns the same review.",
+        "description": "Reviews a unified diff against a commit GitHub has in the repository. The review reads only that commit and the patch, runs no assessment, and never posts to a pull request. With `verify_finding_ids`, the review detail lists one outcome for each named finding series, `PENDING` and then `NOT_VERIFIED`. For a kept check, `stored_check` gives its command and last result. Requires live GitHub read access. The same base, patch and set of findings return the same review.",
         "operationId": "request_patch_review",
         "parameters": [
           {
