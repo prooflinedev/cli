@@ -25,6 +25,7 @@ use crate::text::terminal_safe;
 pub const USER_AGENT: &str = concat!("proofline-cli/", env!("CARGO_PKG_VERSION"));
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
 const READ_ATTEMPTS: u32 = 4;
 const MAX_RETRY_AFTER: u64 = 60;
 
@@ -294,6 +295,7 @@ impl Http {
         let mut request = self
             .client
             .post(self.origin.join(["mcp"]))
+            .timeout(MCP_REQUEST_TIMEOUT)
             .bearer_auth(token.expose_secret())
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "application/json, text/event-stream")

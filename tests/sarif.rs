@@ -271,8 +271,9 @@ async fn code_results_keep_their_identity_and_cannot_complete_environment_assess
         1,
         true,
     ));
-    let catalog: Value = serde_json::from_str(include_str!("fixtures/risk-domains.json")).unwrap();
-    let categories: Vec<&str> = catalog["code"]
+    let vocabulary: Value =
+        serde_json::from_str(include_str!("fixtures/finding-vocabulary.json")).unwrap();
+    let categories: Vec<&str> = vocabulary["code_domains"]
         .as_array()
         .unwrap()
         .iter()
@@ -914,6 +915,44 @@ async fn sarif_authentication_and_scope_refusals_emit_no_result_or_fallback() {
 }
 
 #[tokio::test]
+async fn sarif_exports_the_four_level_severities() {
+    let vocabulary: Value =
+        serde_json::from_str(include_str!("fixtures/finding-vocabulary.json")).unwrap();
+    let severities = vocabulary["severities"].as_array().unwrap();
+    let levels = ["note", "warning", "error", "error"];
+    assert_eq!(severities.len(), levels.len());
+    let findings: Vec<_> = (0_u128..)
+        .zip(severities)
+        .map(|(index, level)| finding(index, level.as_str().unwrap(), Vec::new()))
+        .collect();
+    let expected: Vec<_> = findings
+        .iter()
+        .zip(levels)
+        .map(|(finding, level)| (finding["id"].as_str().unwrap().to_owned(), level))
+        .collect();
+    let console = Console::new(review(findings));
+    let output = export(&serve(console).await).await;
+    assert_eq!(output.status.code(), Some(0));
+    let document = report(&output, &schema());
+    let mut levels: Vec<(String, &str)> = document["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| {
+            (
+                result["properties"]["findingId"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                result["level"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    levels.sort();
+    assert_eq!(levels, expected);
+}
+
+#[tokio::test]
 async fn sarif_refuses_unpinned_or_unrecognized_records_before_writing_output() {
     let mut records = Vec::new();
     let mut wrong_review = review(Vec::new());
@@ -928,7 +967,7 @@ async fn sarif_refuses_unpinned_or_unrecognized_records_before_writing_output() 
     deployment["kind"] = json!("DEPLOYMENT_GATE");
     records.push((deployment, "requires a retained pull-request review"));
     for (field, value, expected) in [
-        ("severity", "CRITICAL", "unsupported severity"),
+        ("severity", "BLOCKER", "unsupported severity"),
         (
             "risk_domain",
             "unrecognized_domain",

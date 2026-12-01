@@ -70,10 +70,12 @@ pub struct Cli {
     #[arg(long, global = true, env = "PROOFLINE_BASE_URL", default_value = DEFAULT_ORIGIN)]
     base_url: String,
 
-    /// Organization ID. Required for a token from the environment; a browser sign-in
-    /// already names its organization. Native knowledge, fix and config commands
-    /// send this target per MCP call; the server authorizes it. The raw mcp bridge
-    /// preserves the caller's per-call target.
+    /// Organization ID. Required for a token from the environment, except by the
+    /// raw mcp bridge; a browser sign-in already names its organization. Native
+    /// knowledge, fix and config commands send this target per MCP call; the
+    /// server authorizes it. The raw mcp bridge relays each call's own target and
+    /// only checks this one against a stored sign-in. Any value given must be a
+    /// UUID.
     #[arg(long, global = true, env = "PROOFLINE_ORGANIZATION_ID")]
     org: Option<Uuid>,
 
@@ -628,8 +630,8 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         }
         Command::Mcp => {
             let http = Http::new(origin)?;
-            let credential = credentials::load(http.origin(), token, cli.org).await?;
-            mcp::run(&http, &credential.token).await?;
+            let token = credentials::load_token(http.origin(), token, cli.org).await?;
+            mcp::run(&http, &token).await?;
             Ok(Verdict::Done)
         }
         Command::Ci(CiCommand::Review(args)) => {
@@ -1381,11 +1383,13 @@ async fn read_review(
         _ => return read_review_once(api, review_id, sarif).await.map(Some),
     };
     let mut delay = FIRST_POLL_SECONDS;
+    // A request the deadline cuts off leaves the last read standing.
+    let mut last = None;
     loop {
         let Ok(read) =
             tokio::time::timeout_at(deadline, read_review_once(api, review_id, sarif)).await
         else {
-            return Ok(None);
+            return Ok(last);
         };
         let read = read?;
         let now = tokio::time::Instant::now();
@@ -1400,6 +1404,7 @@ async fn read_review(
         if tokio::time::Instant::now() >= deadline {
             return Ok(Some(read));
         }
+        last = Some(read);
         delay = (delay * 2).min(LONGEST_POLL_SECONDS);
     }
 }
@@ -1463,9 +1468,9 @@ async fn show(
         }
         Some(ended) => say_not_complete(ended),
         None if wait => say(&format!(
-            "The review was still {} after {} minutes; it continues at {}",
-            text::one_line(&detail.status),
+            "After {} minutes the review was {} when last read; see its current status at {}",
             output.timeout,
+            text::one_line(&detail.status),
             api.review_url(review_id)
         )),
         None => say("The review has not finished; pass --wait to wait for its result."),
@@ -1756,7 +1761,7 @@ fn say_ci_ending(
 ) {
     match state {
         None => say(&format!(
-            "The review was still {} after {timeout_minutes} minutes; it continues at {}",
+            "The {timeout_minutes}-minute limit has passed. The review was {} when last read and continues at {}",
             text::one_line(&detail.status),
             api.review_url(review_id)
         )),
@@ -2302,6 +2307,57 @@ mod tests {
         }
     }
 
+    /// Two reads answer, each with its own run, and the deadline cuts off
+    /// the third: the second answer is the one that stands. A hook measures
+    /// its findings; CI reports a review that did not finish as unavailable.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_the_deadline_cuts_off_leaves_the_latest_answer() {
+        let ticker = tokio::spawn(async {
+            for _ in 0..1_000_000 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let reads = Arc::new(Mutex::new(0_u64));
+        let counted = Arc::clone(&reads);
+        let app = Router::new().route(
+            &format!("/api/v1/organizations/{ORG}/reviews/{REQUESTED}"),
+            get(move || {
+                let reads = Arc::clone(&counted);
+                async move {
+                    let read = {
+                        let mut reads = reads.lock().unwrap();
+                        *reads += 1;
+                        *reads
+                    };
+                    if read > 2 {
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                    }
+                    Json(json!({
+                        "id": REQUESTED, "kind": "PULL_REQUEST", "status": "RUNNING",
+                        "head_commit_sha": HEAD, "pull_request_number": 12,
+                        "run_number": read, "assessment_count": 0, "assessments": [],
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = Http::new(Origin::parse(&origin).unwrap()).unwrap();
+        let api = Api::new(http, SecretString::from("token"), ORG.parse().unwrap());
+        // Reads start at 0, 5 and 15 seconds; the client's own request
+        // timeout is 30 seconds, so the deadline is what ends the third.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        let read = read_review(&api, REQUESTED.parse().unwrap(), Some(deadline), false).await;
+        ticker.abort();
+        let (raw, detail, state) = read.unwrap().expect("an answered read stands");
+        assert_eq!(*reads.lock().unwrap(), 3);
+        assert_eq!(detail.run_number, Some(2));
+        // JSON output prints the raw document, which must be the same read.
+        assert_eq!(raw["run_number"], 2);
+        assert!(state.is_none());
+    }
+
     /// A credential granted for 100 seconds is renewed at the first read past
     /// half its lifetime, with a newly issued identity, so the wait reads under the first and
     /// completes under the second, and the job still asks for one review. A
@@ -2484,6 +2540,39 @@ mod tests {
         assert_eq!(
             ci_verdict(Some(Outcome::Incomplete), None, serious),
             Verdict::NotComplete
+        );
+    }
+
+    /// Every visible long flag says what it takes in `--help`, so a new flag
+    /// cannot ship without a description. Clap's own `--help` and
+    /// `--version` describe themselves.
+    #[test]
+    fn every_visible_long_flag_has_help() {
+        fn walk(command: &clap::Command, path: &str, missing: &mut Vec<String>) {
+            for arg in command.get_arguments() {
+                let Some(long) = arg.get_long() else { continue };
+                if arg.is_hide_set() || matches!(long, "help" | "version") {
+                    continue;
+                }
+                if arg.get_help().is_none() && arg.get_long_help().is_none() {
+                    missing.push(format!("{path} --{long}"));
+                }
+            }
+            for child in command
+                .get_subcommands()
+                .filter(|child| !child.is_hide_set())
+            {
+                walk(child, &format!("{path} {}", child.get_name()), missing);
+            }
+        }
+        let mut command = <Cli as clap::CommandFactory>::command();
+        command.build();
+        let mut missing = Vec::new();
+        walk(&command, "proofline", &mut missing);
+        assert!(
+            missing.is_empty(),
+            "flags without help:\n{}",
+            missing.join("\n")
         );
     }
 }

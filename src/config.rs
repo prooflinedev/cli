@@ -25,15 +25,19 @@ pub(crate) const LOGIN: &str = "proofline login --scope reviews:read --scope fin
 pub(crate) enum Command {
     /// Read effective configuration and setup problems as JSON.
     Get {
+        /// Read the configuration of this Proofline environment.
         #[arg(long, value_name = "ID")]
         environment: Option<Uuid>,
+        /// Read the configuration of this repository.
         #[arg(long, value_name = "OWNER/NAME")]
         repo: Option<String>,
     },
     /// List configuration operations and their sensitivity as JSON.
     Operations {
+        /// Only operations in this area, such as `REPOSITORY_REVIEW_SETTINGS`.
         #[arg(long)]
         area: Option<String>,
+        /// Only operations on this subject, such as `repository`.
         #[arg(long)]
         subject: Option<String>,
     },

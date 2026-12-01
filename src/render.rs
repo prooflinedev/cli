@@ -49,7 +49,7 @@ fn assessment(out: &mut Vec<String>, assessment: &Assessment) {
     let name = one_line(&assessment.environment_display_name);
     let mut findings: Vec<&Finding> = assessment.findings.iter().collect();
     // Most severe first; a severity this CLI does not know prints last.
-    findings.sort_by_key(|item| Reverse(Severity::parse(&item.severity)));
+    findings.sort_by_key(|item| Reverse(Severity::display_rank(&item.severity)));
     match outcome::gap(assessment) {
         Some(reasons) => {
             out.push(format!(
@@ -75,7 +75,7 @@ fn assessment(out: &mut Vec<String>, assessment: &Assessment) {
 
 fn code_assessment(out: &mut Vec<String>, code: &CodeAssessment) {
     let mut findings: Vec<&Finding> = code.findings.iter().collect();
-    findings.sort_by_key(|item| Reverse(Severity::parse(&item.severity)));
+    findings.sort_by_key(|item| Reverse(Severity::display_rank(&item.severity)));
     match outcome::code_gap(code) {
         Some(reasons) => {
             out.push(format!(
@@ -311,18 +311,37 @@ mod tests {
     }
 
     #[test]
-    fn findings_print_most_severe_first_and_an_unknown_severity_last() {
-        let detail = sample(
-            "COMPLETED",
-            vec![
-                finding("WARNING", "second"),
-                finding("NOTE", "third"),
-                finding("SERIOUS", "first"),
-            ],
-        );
+    fn findings_print_by_all_four_levels_and_an_unknown_severity_last() {
+        // Each threshold level's lower severity comes first, so a renderer
+        // that ranks by threshold level keeps NOTE ahead of WARNING.
+        let unordered = |tag: &str| {
+            [
+                ("NOTE", "fourth"),
+                ("WARNING", "third"),
+                ("FUTURE", "fifth"),
+                ("SERIOUS", "second"),
+                ("CRITICAL", "first"),
+            ]
+            .map(|(severity, place)| finding(severity, &format!("{tag} {place}")))
+            .into_iter()
+            .collect::<Vec<_>>()
+        };
+        let mut detail = sample("COMPLETED", unordered("environment"));
+        detail.code_assessment = Some(crate::model::CodeAssessmentRead::Recorded(CodeAssessment {
+            id: uuid::Uuid::nil(),
+            status: crate::model::CodeAssessmentStatus::Completed,
+            base_commit_sha: "a".repeat(40),
+            head_commit_sha: detail.head_commit_sha.clone().unwrap(),
+            findings: unordered("code"),
+            incompleteness_kind: None,
+            reason_codes: None,
+        }));
         let text = review(&detail, None, &url());
-        let places = ["first", "second", "third"].map(|claim| text.find(claim).unwrap());
-        assert!(places.is_sorted(), "{text}");
+        for tag in ["environment", "code"] {
+            let places = ["first", "second", "third", "fourth", "fifth"]
+                .map(|place| text.find(&format!("{tag} {place}")).expect(&text));
+            assert!(places.is_sorted(), "{text}");
+        }
     }
 
     #[test]

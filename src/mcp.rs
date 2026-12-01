@@ -348,18 +348,18 @@ pub(crate) async fn run(http: &Http, token: &SecretString) -> Result<(), McpErro
         match relay(http, token, &mut session, &message, frame).await {
             Ok(Some(response)) => write(&mut output, &response).await?,
             Ok(None) => {}
-            // A client may probe before the handshake, as Claude Code does with
-            // `server/discover`. Refuse that message and keep the session.
-            Err(error @ McpError::Lifecycle) => {
-                if let Some(id) = &message.id {
-                    write(&mut output, &error.response(Some(id))).await?;
-                }
-            }
             Err(error) => {
                 if let Some(id) = &message.id {
                     write(&mut output, &error.response(Some(id))).await?;
                 }
-                return Err(error);
+                // A probe before the handshake or a timed-out request does not
+                // invalidate the session. A timeout does not replay the POST.
+                let keep_session = matches!(error, McpError::Lifecycle)
+                    || (message.id.is_some()
+                        && matches!(error, McpError::Http(McpHttpError::Timeout)));
+                if !keep_session {
+                    return Err(error);
+                }
             }
         }
     }

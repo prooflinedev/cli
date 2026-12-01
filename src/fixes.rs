@@ -8,8 +8,10 @@ use uuid::Uuid;
 pub(crate) enum FixCommand {
     /// List open ENV, migration compatibility and stored-check CODE findings at a pull request's live head, retaining availability and gaps.
     List {
+        /// Repository as owner/name.
         #[arg(long)]
         repo: String,
+        /// Pull request number.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         pr: u64,
     },
@@ -17,13 +19,16 @@ pub(crate) enum FixCommand {
     Context { finding_id: Uuid },
     /// Request re-verification after pushing this exact commit. Makes one attempt.
     Verify {
+        /// The review that holds the findings.
         #[arg(long)]
         review: Uuid,
+        /// 1 to 20 distinct finding IDs from that review.
         #[arg(long, num_args = 1..=20, required = true)]
         findings: Vec<Uuid>,
         /// Full pushed commit SHA; the server requires the pull request's live head.
         #[arg(long)]
         commit: String,
+        /// A note of 1 to 2,000 characters sent with the request.
         #[arg(long)]
         note: Option<String>,
     },

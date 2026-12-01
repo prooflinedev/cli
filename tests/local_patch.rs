@@ -30,6 +30,20 @@ struct Fixture {
     file_requests: Arc<Mutex<Vec<Value>>>,
     authorized: bool,
     findings: Vec<Value>,
+    /// With a value, a partial CODE assessment holds `findings`; see
+    /// `settled_review`.
+    partial_code: Option<PartialCode>,
+}
+
+/// The review around a partial CODE assessment.
+#[derive(Clone, Copy, Debug)]
+struct PartialCode {
+    /// One complete environment assessment without findings sits beside it.
+    environment: bool,
+    /// It is of the review's head commit, not another.
+    same_head: bool,
+    /// It is of the review's base commit, not another.
+    same_base: bool,
 }
 
 async fn observe(State(fixture): State<Fixture>, request: Request, next: Next) -> Response {
@@ -78,12 +92,16 @@ async fn upload(
     }))
 }
 
-/// A settled patch review that re-verified `FINDING` against the patch.
+/// A settled review that re-verified `FINDING`: of the pushed commit once one
+/// was requested, else of the patch. Its environment assessment holds the
+/// fixture's findings. With `partial_code` set, an `INCOMPLETE` code-only
+/// assessment holds them instead, as `PartialCode` describes.
 async fn settled_review(State(fixture): State<Fixture>, headers: HeaderMap) -> Json<Value> {
     assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {TOKEN}"));
-    Json(json!({
+    let commit = !fixture.commit_requests.lock().unwrap().is_empty();
+    let mut document = json!({
         "id": REVIEW,
-        "kind": "PATCH",
+        "kind": if commit { "COMMIT" } else { "PATCH" },
         "status": "COMPLETED",
         "assessment_count": 1,
         "assessments": [{
@@ -119,7 +137,28 @@ async fn settled_review(State(fixture): State<Fixture>, headers: HeaderMap) -> J
                 },
             },
         }],
-    }))
+    });
+    if let Some(PartialCode {
+        environment,
+        same_head,
+        same_base,
+    }) = fixture.partial_code
+    {
+        document["code_assessment"] = json!({
+            "id": FINDING,
+            "status": "INCOMPLETE",
+            "base_commit_sha": if same_base { "b" } else { "f" }.repeat(40),
+            "head_commit_sha": if same_head { "c" } else { "e" }.repeat(40),
+            "findings": fixture.findings,
+        });
+        if environment {
+            document["assessments"][0]["findings"] = json!([]);
+        } else {
+            document["assessments"] = json!([]);
+        }
+        document["assessment_count"] = json!(document["assessments"].as_array().unwrap().len());
+    }
+    Json(document)
 }
 
 async fn commit_review(
@@ -156,6 +195,14 @@ impl Server {
     }
 
     async fn with_findings(authorized: bool, findings: Vec<Value>) -> Self {
+        Self::serve(authorized, findings, None).await
+    }
+
+    async fn serve(
+        authorized: bool,
+        findings: Vec<Value>,
+        partial_code: Option<PartialCode>,
+    ) -> Self {
         let fixture = Fixture {
             requests: Arc::default(),
             uploads: Arc::default(),
@@ -163,6 +210,7 @@ impl Server {
             file_requests: Arc::default(),
             authorized,
             findings,
+            partial_code,
         };
         let app = Router::new()
             .route(
@@ -923,6 +971,67 @@ async fn fail_on_exits_three_for_a_pushed_commit_finding_at_the_threshold() {
             "{flags:?}: {stderr}"
         );
         assert_eq!(server.fixture.commit_requests.lock().unwrap().len(), 1);
+        server.close().await;
+    }
+    // A partial CODE assessment's open finding counts once an environment
+    // completes the review; alone, the review stays incomplete. One of
+    // another head or base commit counts for nothing.
+    for (partial, code) in [
+        (
+            PartialCode {
+                environment: true,
+                same_head: true,
+                same_base: true,
+            },
+            3,
+        ),
+        (
+            PartialCode {
+                environment: false,
+                same_head: true,
+                same_base: true,
+            },
+            2,
+        ),
+        (
+            PartialCode {
+                environment: true,
+                same_head: false,
+                same_base: true,
+            },
+            0,
+        ),
+        (
+            PartialCode {
+                environment: true,
+                same_head: true,
+                same_base: false,
+            },
+            0,
+        ),
+    ] {
+        let same_commits = partial.same_head && partial.same_base;
+        let partial = Some(partial);
+        let server = Server::serve(true, vec![finding("SERIOUS")], partial).await;
+        let flags = ["--fail-on", "serious", "--commit", "HEAD"];
+        let output = checkout.review_and_wait(&server, &[], &flags).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{partial:?}: {stderr}");
+        if !same_commits {
+            server.close().await;
+            continue;
+        }
+        // Either way the output keeps the partial record, its gap and the
+        // finding it recorded.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("Code-only: INCOMPLETE"),
+            "{partial:?}: {stdout}"
+        );
+        assert!(
+            stdout.contains("The pool outgrows the database's connection limit."),
+            "{partial:?}: {stdout}"
+        );
         server.close().await;
     }
     let server = Server::start(true).await;

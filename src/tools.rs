@@ -19,6 +19,7 @@ pub(crate) struct RerunArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct HistoryArgs {
+    /// Pull request number.
     #[arg(long)]
     pub pr: u64,
     #[command(flatten)]
@@ -73,6 +74,7 @@ pub(crate) struct ExportArgs {
     /// Exclusive RFC3339 end of the window.
     #[arg(long)]
     to: String,
+    /// Output format of the page.
     #[arg(long, value_enum, default_value = "ndjson")]
     format: Format,
     /// Opaque continuation from the preceding page; keep the same filters.
@@ -178,18 +180,26 @@ pub(crate) async fn export(api: &Api, args: &ExportArgs) -> anyhow::Result<Verdi
 
 #[derive(Debug, Args)]
 pub(crate) struct ListArgs {
+    /// Only this repository's reviews. An unfiltered page lists the IDs under
+    /// `filters.repositories`.
     #[arg(long)]
     pub repository_id: Option<Uuid>,
+    /// Search text, as the console's Reviews search takes it. A full head
+    /// commit SHA returns the latest run at that commit.
     #[arg(long)]
     pub search: Option<String>,
+    /// Continue from the `next_cursor` of the preceding page; keep the same
+    /// filters.
     #[arg(long)]
     pub cursor: Option<String>,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct RunArgs {
+    /// Pull request number.
     #[arg(long)]
     pub pr: u64,
+    /// The pull request's run number, as `proofline history` lists it.
     #[arg(long)]
     pub run: u64,
     #[command(flatten)]
@@ -203,8 +213,11 @@ pub(crate) enum SessionCommand {
     /// Start once with the digest of the prompt you reviewed. Vendor charges apply.
     Start {
         finding_id: Uuid,
+        /// An eligible connection that `proofline session prompt` lists.
         #[arg(long)]
         connection_id: Uuid,
+        /// The digest `proofline session prompt` returned with the prompt you
+        /// reviewed.
         #[arg(long)]
         prompt_digest: String,
     },

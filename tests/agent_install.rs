@@ -89,6 +89,47 @@ fn unattended_registration_preserves_settings_and_uses_the_installed_binary() {
 }
 
 #[test]
+fn install_messages_name_the_configuration_by_its_plain_path() {
+    let root = TempDir::new().unwrap();
+    // A space and a backslash would show as escapes in a quoted Debug path;
+    // Windows paths hold backslashes already.
+    let home = root.path().join(if cfg!(windows) {
+        "home with space"
+    } else {
+        "home with \\ space"
+    });
+    fs::create_dir_all(&home).unwrap();
+    let target = home.join(".claude.json");
+    let binary = Path::new(env!("CARGO_BIN_EXE_proofline"));
+    let install = || {
+        let output = command(binary, &home)
+            .args(["agent", "install", "claude-code", "--yes"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stderr).unwrap()
+    };
+
+    let installed = install();
+    assert!(
+        installed.contains(&format!("Added Proofline to {}. ", target.display())),
+        "{installed}"
+    );
+    let replay = install();
+    assert!(
+        replay.contains(&format!(
+            "A proofline entry already exists in {}; ",
+            target.display()
+        )),
+        "{replay}"
+    );
+}
+
+#[test]
 fn unattended_confirmation_keeps_refusals_and_manual_preview() {
     let home = TempDir::new().unwrap();
     let binary = Path::new(env!("CARGO_BIN_EXE_proofline"));

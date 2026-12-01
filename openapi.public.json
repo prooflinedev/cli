@@ -2013,7 +2013,7 @@
                 "type": "null"
               }
             ],
-            "description": "What paid for `cost_microcredits`, read from each debit's own funding\n records. Present exactly when `cost_microcredits` is."
+            "description": "What paid for `cost_microcredits`, read from each debit's own funding\n records, and the own-key equivalent beside it. Present exactly when\n `cost_microcredits` is."
           },
           "cost_microcredits": {
             "description": "The credits this run was charged so far, in microcredits, whoever\n paid: the plan, the free review month or the organization's credits.\n Null for a caller who is not a member of the organization.",
@@ -5383,7 +5383,7 @@
         "type": "object"
       },
       "ReviewCostFunding": {
-        "description": "What paid for a run's credit cost, as Usage splits a day. The three parts\n add up to the cost.",
+        "description": "What paid for a run's credit cost, as Usage splits a day. The plan, free\n review month and organization parts add up to the cost; the own-key\n equivalent is apart from it.",
         "properties": {
           "free_review_microcredits": {
             "description": "Paid by the free review month: the same organization's\n `free-review:{debit_id}` grants for the run's debits.",
@@ -5394,6 +5394,14 @@
             "description": "Taken from the organization's shared credit balance.",
             "format": "int64",
             "type": "integer"
+          },
+          "own_key_microcredits": {
+            "description": "The run's model usage on the organization's own provider key, priced\n at Proofline's credit tariff for comparison. It is reported apart from\n `cost_microcredits` and is no part of it. The provider bills that\n usage and it spends no credits; an own-key debit written before\n 2026-10-07T02:48:06Z also reduced the organization's credit balance\n and is still reported here, not in the cost. Null when the run used\n no own key.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "plan_microcredits": {
             "description": "Paid by the workspace allowance or the author's seat.",
@@ -7353,7 +7361,7 @@
   },
   "info": {
     "title": "Proofline Review API",
-    "version": "10.3.0"
+    "version": "10.4.0"
   },
   "openapi": "3.1.0",
   "paths": {

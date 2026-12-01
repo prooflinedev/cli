@@ -310,10 +310,16 @@ struct Finished {
 
 impl Bridge {
     fn start(origin: &str, organization: &str) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_proofline"))
-            .env_clear()
-            .env("PROOFLINE_TOKEN", TOKEN)
-            .env("PROOFLINE_ORGANIZATION_ID", organization)
+        Self::spawn(origin, Some(organization))
+    }
+
+    fn spawn(origin: &str, organization: Option<&str>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command.env_clear().env("PROOFLINE_TOKEN", TOKEN);
+        if let Some(organization) = organization {
+            command.env("PROOFLINE_ORGANIZATION_ID", organization);
+        }
+        let mut child = command
             .env("PATH", "")
             .current_dir(std::env::temp_dir())
             .args(["--base-url", origin, "mcp"])
@@ -348,9 +354,13 @@ impl Bridge {
     }
 
     async fn response(&mut self) -> Value {
+        self.response_within(WAIT).await
+    }
+
+    async fn response_within(&mut self, wait: Duration) -> Value {
         let mut line = Vec::new();
         let read = timeout(
-            WAIT,
+            wait,
             self.output.as_mut().unwrap().read_until(b'\n', &mut line),
         )
         .await
@@ -592,6 +602,28 @@ async fn empty_notification_acknowledgments_accept_response_media_types() {
     }
 }
 
+// A service account key cannot list organizations and a person's token can
+// reach several, so the bridge starts without asking which one. Its first
+// request is the caller's, and a call's own target passes unchanged.
+#[tokio::test]
+async fn the_bridge_needs_no_organization_and_relays_each_calls_target() {
+    let mut fixture = Fixture::start().await;
+    let mut bridge = Bridge::spawn(&fixture.origin, None);
+    negotiate(&mut bridge, &mut fixture, false).await;
+    let mut call = status_call(json!(2));
+    call["params"]["arguments"]["organization_id"] = json!("0199abcd-2000-7000-8000-000000000009");
+    exchange_value(
+        &mut bridge,
+        &mut fixture,
+        call,
+        status_result(json!(2), "RUNNING"),
+    )
+    .await;
+    let finished = bridge.finish(true).await;
+    assert!(finished.status.success(), "{:?}", finished.diagnostic);
+    assert_eq!(fixture.finish().await.len(), 3);
+}
+
 #[tokio::test]
 async fn negotiated_stdio_forwards_exact_messages_headers_and_machine_status_without_notification_output()
  {
@@ -710,6 +742,38 @@ async fn negotiated_stdio_forwards_exact_messages_headers_and_machine_status_wit
         fixture.finish().await.len(),
         2,
         "a negotiated ping does not unlock tools before initialized"
+    );
+}
+
+#[tokio::test]
+async fn a_request_timeout_keeps_the_stdio_session_open() {
+    let mut fixture = Fixture::start().await;
+    let mut bridge = Bridge::start(&fixture.origin, ORG);
+    negotiate(&mut bridge, &mut fixture, false).await;
+    let id = json!("slow read");
+    let started = tokio::time::Instant::now();
+    bridge.send(&status_call(id.clone())).await;
+    let (reply, headers, release) = Reply::json(&status_result(id.clone(), "RUNNING")).held();
+    fixture.request().await.respond(reply);
+    timeout(WAIT, headers).await.unwrap().unwrap();
+    let response = bridge.response_within(Duration::from_secs(45)).await;
+    let elapsed = started.elapsed();
+    release.send(()).unwrap();
+    assert_error(&response, &id, -32000, "timeout");
+
+    exchange_value(
+        &mut bridge,
+        &mut fixture,
+        status_call(json!(2)),
+        status_result(json!(2), "INCOMPLETE"),
+    )
+    .await;
+    assert!(bridge.finish(true).await.status.success());
+    assert!(elapsed >= Duration::from_secs(35));
+    assert_eq!(
+        fixture.finish().await.len(),
+        4,
+        "the timed-out POST is never retried"
     );
 }
 

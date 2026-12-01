@@ -32,10 +32,12 @@ const DOMAINS: [&str; 18] = [
     "observability",
     "source_coverage",
 ];
-// Baseline and quality code categories, the three deterministic CODE diff rules, and
-// committed_secret, which the reviewer no longer produces but recorded
-// findings keep.
-const CODE_DOMAINS: [&str; 20] = [
+// Baseline and quality code categories, then the deterministic and
+// rule-based CODE rules in the order they were added, which keeps earlier
+// rule indexes stable. committed_secret is no longer produced, but recorded
+// findings keep it. bin/check-client-contracts reads every rule's
+// RISK_DOMAIN from the control plane.
+const CODE_DOMAINS: [&str; 29] = [
     "logic",
     "edge_case",
     "error_handling",
@@ -56,6 +58,15 @@ const CODE_DOMAINS: [&str; 20] = [
     "removed_assertion",
     "debug_residue",
     "committed_secret",
+    "architecture_rule",
+    "deleted_test",
+    "duplicate_logic",
+    "license_policy",
+    "migration_compatibility",
+    "removed_import",
+    "repository_rule",
+    "stale_doc_comment",
+    "workflow_injection",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -138,6 +149,7 @@ struct NotificationProperties {
 enum Level {
     Error,
     Warning,
+    Note,
 }
 
 #[derive(Debug, Serialize)]
@@ -480,8 +492,9 @@ fn finding_result<'a>(
     head: &str,
 ) -> Result<FindingResult<'a>, SarifError> {
     let level = match finding.severity.as_str() {
-        "SERIOUS" => Level::Error,
+        "CRITICAL" | "SERIOUS" => Level::Error,
         "WARNING" => Level::Warning,
+        "NOTE" => Level::Note,
         _ => {
             return Err(SarifError::UnsupportedSeverity {
                 finding: finding.id,

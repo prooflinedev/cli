@@ -118,14 +118,7 @@ pub async fn load(
             source: Source::Environment,
         });
     }
-    let stored = read(origin)
-        .await?
-        .ok_or_else(|| CredentialError::Missing(origin.to_string()))?;
-    if let Some(requested) = organization
-        && requested != stored.organization_id
-    {
-        return Err(CredentialError::OtherOrganization(stored.organization_id));
-    }
+    let stored = stored_for(origin, organization).await?;
     Ok(Credential {
         token: SecretString::from(stored.token),
         organization_id: stored.organization_id,
@@ -133,6 +126,43 @@ pub async fn load(
         expires_at: stored.expires_at,
         source: Source::Keychain,
     })
+}
+
+/// Resolves only the token for `origin`, with no request. The raw MCP bridge
+/// relays each call's own target, so it needs no organization: a service
+/// account key cannot list organizations, and a person's token can reach
+/// several. A stored sign-in still refuses a different `organization`, as
+/// [`load`] does.
+pub async fn load_token(
+    origin: &Origin,
+    environment_token: Option<SecretString>,
+    organization: Option<Uuid>,
+) -> Result<SecretString, CredentialError> {
+    if let Some(token) = environment_token {
+        return Ok(token);
+    }
+    let stored = stored_for(origin, organization).await?;
+    Ok(SecretString::from(stored.token))
+}
+
+/// The sign-in stored for `origin`, refused when `organization` names another.
+async fn stored_for(
+    origin: &Origin,
+    organization: Option<Uuid>,
+) -> Result<Stored, CredentialError> {
+    let stored = read(origin)
+        .await?
+        .ok_or_else(|| CredentialError::Missing(origin.to_string()))?;
+    for_organization(stored, organization)
+}
+
+fn for_organization(stored: Stored, organization: Option<Uuid>) -> Result<Stored, CredentialError> {
+    match organization {
+        Some(requested) if requested != stored.organization_id => {
+            Err(CredentialError::OtherOrganization(stored.organization_id))
+        }
+        _ => Ok(stored),
+    }
 }
 
 /// A personal token belongs to one organization, and the console shows no
@@ -264,5 +294,31 @@ mod tests {
             user_bus_address(false, &directory.path().join("missing")),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod organization_tests {
+    use super::*;
+
+    fn stored(organization_id: Uuid) -> Stored {
+        Stored {
+            token: "t".into(),
+            organization_id,
+            scope: None,
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn a_stored_sign_in_refuses_another_organization() {
+        let signed_in = Uuid::from_u128(1);
+        let other = Uuid::from_u128(2);
+        assert!(for_organization(stored(signed_in), None).is_ok());
+        assert!(for_organization(stored(signed_in), Some(signed_in)).is_ok());
+        assert!(matches!(
+            for_organization(stored(signed_in), Some(other)),
+            Err(CredentialError::OtherOrganization(id)) if id == signed_in
+        ));
     }
 }

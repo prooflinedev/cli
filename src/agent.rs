@@ -105,31 +105,23 @@ enum InstallError {
         "the configuration exceeds the 1 MiB installer limit; use --print and add the entry manually"
     )]
     TooLarge,
-    #[error("refusing to write a configuration inside a Git working tree: {0:?}")]
+    #[error("refusing to write a configuration inside a Git working tree: {}", .0.display())]
     Repository(PathBuf),
-    #[error(
-        "could not determine whether {0:?} is inside a Git working tree; no configuration was written"
-    )]
+    #[error("could not determine whether {} is inside a Git working tree; no configuration was written", .0.display())]
     GitProbe(PathBuf),
-    #[error(
-        "git is not installed or not on PATH, and Proofline needs it to check that {0:?} is outside a Git working tree; install Git and run this command again. No configuration was written"
-    )]
+    #[error("git is not installed or not on PATH, and Proofline needs it to check that {} is outside a Git working tree; install Git and run this command again. No configuration was written", .0.display())]
     GitMissing(PathBuf),
-    #[error("refusing a symlink or non-directory configuration path: {0:?}")]
+    #[error("refusing a symlink or non-directory configuration path: {}", .0.display())]
     Directory(PathBuf),
-    #[error("refusing a symlink or non-regular configuration file: {0:?}")]
+    #[error("refusing a symlink or non-regular configuration file: {}", .0.display())]
     File(PathBuf),
-    #[error("the configuration is read-only: {0:?}")]
+    #[error("the configuration is read-only: {}", .0.display())]
     ReadOnly(PathBuf),
-    #[error(
-        "another Proofline installer holds the configuration lock: {0:?}; retry after it finishes"
-    )]
+    #[error("another Proofline installer holds the configuration lock: {}; retry after it finishes", .0.display())]
     Busy(PathBuf),
-    #[error(
-        "the configuration or its directory changed during installation: {0:?}; run the command again for a fresh preview"
-    )]
+    #[error("the configuration or its directory changed during installation: {}; run the command again for a fresh preview", .0.display())]
     Changed(PathBuf),
-    #[error("could not {operation} {path:?}: {source}")]
+    #[error("could not {operation} {}: {source}", .path.display())]
     Io {
         operation: &'static str,
         path: PathBuf,
@@ -229,9 +221,9 @@ fn install(
     layout.writable(&before)?;
     writeln!(
         diagnostics,
-        "Add this {0} server to {1:?}:\n{snippet}",
+        "Add this {0} server to {1}:\n{snippet}",
         args.client,
-        layout.target()
+        layout.target().display()
     )
     .map_err(|error| InstallError::console("show the proposed server entry", error))?;
     if !args.yes {
@@ -259,7 +251,7 @@ fn install(
             Ok(Outcome::Existing)
         }
         store::Saved::Installed => {
-            writeln!(diagnostics, "Added Proofline to {:?}. Sign in to the same console with `{}`, using the same `--base-url`; the coding agent uses the CLI's existing credential.", layout.target(), crate::config::LOGIN)
+            writeln!(diagnostics, "Added Proofline to {}. Sign in to the same console with `{}`, using the same `--base-url`; the coding agent uses the CLI's existing credential.", layout.target().display(), crate::config::LOGIN)
                 .map_err(|error| InstallError::console("report the saved configuration", error))?;
             Ok(Outcome::Installed)
         }
@@ -269,8 +261,8 @@ fn install(
 fn existing(layout: &store::Layout, diagnostics: &mut impl Write) -> Result<(), InstallError> {
     writeln!(
         diagnostics,
-        "A proofline entry already exists in {:?}; it stays unchanged.",
-        layout.target()
+        "A proofline entry already exists in {}; it stays unchanged.",
+        layout.target().display()
     )
     .map_err(|error| InstallError::console("report the existing entry", error))
 }

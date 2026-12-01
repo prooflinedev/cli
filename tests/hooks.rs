@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Query, State};
@@ -18,6 +19,9 @@ const REVIEW: &str = "0190f3a0-0000-7000-8000-000000000033";
 const TOKEN: &str = "hook-test-token";
 
 type Uploads = Arc<Mutex<Vec<Value>>>;
+/// Hook settings, the console's origin, the expected exit code and the
+/// messages the output must hold.
+type HookCase<'a> = (Vec<(&'a str, &'a str)>, &'a str, i32, &'a [&'a str]);
 
 /// One finding of `severity` in `lifecycle_state`, in the CODE lane's domain
 /// catalog when `code_only`.
@@ -61,6 +65,30 @@ async fn serve_review(
     findings: Value,
     code_status: Option<&'static str>,
 ) -> String {
+    serve_reads(
+        uploads,
+        status,
+        assessment_count,
+        findings,
+        code_status,
+        None,
+    )
+    .await
+}
+
+/// As [`serve_review`], but with `script` read `n` returns the findings at
+/// `script.1[n]` in place of `findings`, every read past that list waits past
+/// any hook timeout, and `script.0` counts the reads that started.
+async fn serve_reads(
+    uploads: Uploads,
+    status: &'static str,
+    assessment_count: u8,
+    findings: Value,
+    code_status: Option<&'static str>,
+    script: Option<(Arc<AtomicUsize>, Vec<Value>)>,
+) -> String {
+    let (reads, script) = script.unzip();
+    let reads = reads.unwrap_or_default();
     let app = Router::new()
         .route(
             &format!("/api/v1/organizations/{ORG}/review-repository-source"),
@@ -83,8 +111,18 @@ async fn serve_review(
         .route(
             &format!("/api/v1/organizations/{ORG}/reviews/{REVIEW}"),
             get(move || {
-                let findings = findings.clone();
+                let read = reads.fetch_add(1, Ordering::SeqCst);
+                // No script serves the default findings, each step its own, and a
+                // script that has run out stalls the read.
+                let (findings, stall) = match script.as_ref().map(|script| script.get(read)) {
+                    None => (findings.clone(), false),
+                    Some(Some(step)) => (step.clone(), false),
+                    Some(None) => (findings.clone(), true),
+                };
                 async move {
+                    if stall {
+                        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                    }
                     let mut document = json!({
                         "id": REVIEW,
                         "kind": "PATCH",
@@ -361,6 +399,14 @@ async fn the_exit_policy_blocks_only_on_request_and_never_reads_a_gap_as_clean()
         Some("COMPLETED"),
     )
     .await;
+    let resolved = serve_review(
+        Uploads::default(),
+        "COMPLETED",
+        1,
+        findings("SERIOUS", false, "RESOLVED"),
+        None,
+    )
+    .await;
     let code_partial = serve_review(
         Uploads::default(),
         "COMPLETED",
@@ -377,111 +423,145 @@ async fn the_exit_policy_blocks_only_on_request_and_never_reads_a_gap_as_clean()
         Some("INCOMPLETE"),
     )
     .await;
-    for (settings, server, code, expected) in [
+    let cases: Vec<HookCase<'_>> = vec![
         (
             vec![],
             origin.as_str(),
             0,
-            "SERIOUS  orders.rs:1  Orders are dropped on retry.",
+            &["SERIOUS  orders.rs:1  Orders are dropped on retry."],
         ),
         (
             vec![],
             code_origin.as_str(),
             0,
-            "Code-only: COMPLETED, 1 findings",
+            &["Code-only: COMPLETED, 1 findings"],
         ),
         (
             vec![("mode", "block")],
             code_origin.as_str(),
             1,
-            "a finding at or above SERIOUS",
+            &["a finding at or above SERIOUS"],
         ),
         (
             vec![("mode", "block")],
             code_warning.as_str(),
             0,
-            "Code-only: COMPLETED, 1 findings",
+            &["Code-only: COMPLETED, 1 findings"],
         ),
         (
             vec![("mode", "block"), ("failOn", "WARNING")],
             code_warning.as_str(),
             1,
-            "a finding at or above WARNING",
+            &["a finding at or above WARNING"],
         ),
         // As in `ci review`, a resolved CODE finding prints but is not open.
         (
             vec![("mode", "block")],
             code_resolved.as_str(),
             0,
-            "Code-only: COMPLETED, 1 findings",
+            &["Code-only: COMPLETED, 1 findings"],
         ),
-        // Severity blocks only a complete review. A partial CODE finding
-        // prints, and the commit proceeds unless `onIncomplete` is `block`.
+        // So does a resolved environment finding.
+        (
+            vec![("mode", "block")],
+            resolved.as_str(),
+            0,
+            &["COMPLETED, 1 findings"],
+        ),
+        // A partial CODE assessment cannot prove the code clean, but the
+        // open finding it recorded blocks as a complete one's does, whatever
+        // `onIncomplete` says.
         (
             vec![("mode", "block"), ("onIncomplete", "warn")],
             code_partial.as_str(),
-            0,
-            "SERIOUS  orders.rs:1  Orders are dropped on retry.",
+            1,
+            &["blocked this commit: a finding at or above SERIOUS."],
         ),
         (
             vec![("mode", "block"), ("onIncomplete", "block")],
             code_partial.as_str(),
             1,
-            "blocked this commit: no complete review.",
+            &["a finding at or above SERIOUS and no complete review."],
         ),
-        // A complete environment completes the review. The partial CODE
-        // finding beside it prints and still blocks nothing.
+        // A complete environment completes the review, so even
+        // `onIncomplete=block` names no gap. The partial CODE finding beside
+        // it prints and still blocks.
         (
-            vec![("mode", "block"), ("onIncomplete", "warn")],
+            vec![("mode", "block"), ("onIncomplete", "block")],
             code_partial_beside_environment.as_str(),
+            1,
+            &[
+                "Code-only: INCOMPLETE (incomplete: CODE_ASSESSMENT_STATE_UNAVAILABLE)",
+                "blocked this commit: a finding at or above SERIOUS.",
+            ],
+        ),
+        // In `warn` mode the partial finding prints and the commit proceeds.
+        (
+            vec![("onIncomplete", "warn")],
+            code_partial.as_str(),
             0,
-            "Code-only: INCOMPLETE (incomplete: CODE_ASSESSMENT_STATE_UNAVAILABLE)",
+            &["SERIOUS  orders.rs:1"],
         ),
         (
             vec![("mode", "block")],
             origin.as_str(),
             1,
-            "git commit --no-verify",
+            &["git commit --no-verify"],
         ),
         (
             vec![("failOn", "WARNING")],
             origin.as_str(),
             0,
-            "COMPLETED, 1 findings",
+            &["COMPLETED, 1 findings"],
         ),
         (
             vec![],
             unreachable,
             0,
-            "The commit proceeds without a complete review.",
+            &["The commit proceeds without a complete review."],
         ),
         (
             vec![("onIncomplete", "block")],
             unreachable,
             1,
-            "no complete review",
+            &["no complete review"],
         ),
         // A finding below `failOn` does not block.
         (
             vec![("mode", "block")],
             warning.as_str(),
             0,
-            "WARNING  orders.rs:1",
+            &["WARNING  orders.rs:1"],
         ),
         (
             vec![("mode", "block"), ("failOn", "WARNING")],
             warning.as_str(),
             1,
-            "a finding at or above WARNING",
+            &["a finding at or above WARNING"],
+        ),
+        // `failOn` names one of the two thresholds; the API's other
+        // finding levels are refused.
+        (
+            vec![("failOn", "NOTE")],
+            origin.as_str(),
+            1,
+            &["proofline.hook.pre-commit.failOn is \"NOTE\"; set it to SERIOUS or WARNING"],
+        ),
+        (
+            vec![("failOn", "CRITICAL")],
+            origin.as_str(),
+            1,
+            &["proofline.hook.pre-commit.failOn is \"CRITICAL\"; set it to SERIOUS or WARNING"],
         ),
         // A severity this CLI does not know is never below `failOn`.
         (
             vec![("mode", "block")],
             unknown.as_str(),
             1,
-            "a finding at or above SERIOUS",
+            &["a finding at or above SERIOUS"],
         ),
-    ] {
+    ];
+    for (settings, server, code, expected) in cases {
         // Fails harmlessly when the section is absent.
         let mut reset = Command::new("git");
         reset.args(["config", "--remove-section", "proofline.hook.pre-commit"]);
@@ -494,7 +574,9 @@ async fn the_exit_policy_blocks_only_on_request_and_never_reads_a_gap_as_clean()
         let output = checkout.proofline(server, &run, "").await;
         let text = stderr(&output);
         assert_eq!(output.status.code(), Some(code), "{settings:?}: {text}");
-        assert!(text.contains(expected), "{settings:?}: {text}");
+        for expected in expected {
+            assert!(text.contains(expected), "{settings:?}: {text}");
+        }
         // No CODE record here reads as clean. Only the complete environment
         // beside the partial CODE record has no findings.
         assert!(
@@ -507,6 +589,70 @@ async fn the_exit_policy_blocks_only_on_request_and_never_reads_a_gap_as_clean()
         .unwrap()
         .to_owned();
     assert!(staged.contains("+fn main() { retry() }"));
+}
+
+/// Runs the pre-commit hook against a running review whose reads return
+/// `script` in turn, with `mode=block`, `onIncomplete=warn` and an
+/// eight-second timeout. Returns the reads that started and the output.
+async fn time_out(script: Vec<Value>) -> (usize, Output) {
+    let checkout = Checkout::new().await;
+    tokio::fs::write(checkout.root().join("orders.rs"), "fn main() { retry() }\n")
+        .await
+        .unwrap();
+    checkout.git(&["add", "orders.rs"]).await;
+    // Reads start at 0 and 5 seconds; the next would start at 15.
+    for (key, value) in [
+        ("timeout", "8"),
+        ("mode", "block"),
+        ("onIncomplete", "warn"),
+    ] {
+        let key = format!("proofline.hook.pre-commit.{key}");
+        checkout.git(&["config", &key, value]).await;
+    }
+    let reads = Arc::new(AtomicUsize::new(0));
+    let origin = serve_reads(
+        Uploads::default(),
+        "RUNNING",
+        0,
+        json!([]),
+        Some("RUNNING"),
+        Some((reads.clone(), script)),
+    )
+    .await;
+    let output = checkout
+        .proofline(&origin, &["hook", "run", "pre-commit"], "")
+        .await;
+    (reads.load(Ordering::SeqCst), output)
+}
+
+// A read the timeout cuts off leaves the earlier one standing, so the
+// finding that read recorded still blocks.
+#[tokio::test]
+async fn a_finding_read_before_the_timeout_still_blocks() {
+    let (reads, output) = time_out(vec![findings("SERIOUS", true, "ACTIVE")]).await;
+    let text = stderr(&output);
+    // The timeout cut off a second read, not the pause before it.
+    assert_eq!(reads, 2, "{text}");
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("blocked this commit: a finding at or above SERIOUS."),
+        "{text}"
+    );
+    assert!(text.contains("was still running when last read"), "{text}");
+}
+
+// The timeout keeps the latest read, so a finding first recorded on a later
+// read blocks.
+#[tokio::test]
+async fn the_timeout_keeps_the_latest_read() {
+    let (reads, output) = time_out(vec![json!([]), findings("SERIOUS", true, "ACTIVE")]).await;
+    let text = stderr(&output);
+    assert_eq!(reads, 2, "{text}");
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("blocked this commit: a finding at or above SERIOUS."),
+        "{text}"
+    );
 }
 
 #[tokio::test]

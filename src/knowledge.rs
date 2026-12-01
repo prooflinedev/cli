@@ -9,6 +9,7 @@ type Request = (&'static str, Value);
 
 #[derive(Debug, Args)]
 pub(crate) struct Repository {
+    /// Repository as owner/name.
     #[arg(long)]
     repo: String,
     /// Full indexed commit SHA; omit to use the newest completed build.

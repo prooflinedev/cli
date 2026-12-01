@@ -19,10 +19,35 @@ impl Severity {
         }
     }
 
-    /// Reads the review API's spelling. `None` is a severity this CLI does
-    /// not know, which a newer server can send.
+    /// Reads the review API's spelling. The four-level scale counts
+    /// `CRITICAL` with `SERIOUS` and `NOTE` with `WARNING`. `None` is a
+    /// severity this CLI does not know, which a newer server can send.
     pub(crate) fn parse(severity: &str) -> Option<Self> {
         match severity {
+            "NOTE" | "WARNING" => Some(Self::Warning),
+            "SERIOUS" | "CRITICAL" => Some(Self::Serious),
+            _ => None,
+        }
+    }
+
+    /// Where a finding of `severity` prints, most severe highest. Display
+    /// keeps all four of the API's levels apart; thresholds compare two.
+    /// `None` is a severity this CLI does not know, which prints last.
+    pub(crate) fn display_rank(severity: &str) -> Option<u8> {
+        match severity {
+            "NOTE" => Some(0),
+            "WARNING" => Some(1),
+            "SERIOUS" => Some(2),
+            "CRITICAL" => Some(3),
+            _ => None,
+        }
+    }
+
+    /// Reads a threshold a person set, which names one of the two levels
+    /// exactly. The API's `NOTE` and `CRITICAL` are finding severities, not
+    /// thresholds.
+    pub(crate) fn parse_threshold(threshold: &str) -> Option<Self> {
+        match threshold {
             "WARNING" => Some(Self::Warning),
             "SERIOUS" => Some(Self::Serious),
             _ => None,
@@ -42,7 +67,21 @@ mod tests {
     use super::Severity::{Serious, Warning};
 
     #[test]
-    fn a_threshold_is_reached_by_its_own_severity_a_higher_one_and_an_unknown_one() {
+    fn the_api_spellings_map_onto_the_two_thresholds() {
+        use super::Severity;
+        assert_eq!(Severity::parse("CRITICAL"), Some(Serious));
+        assert_eq!(Severity::parse("SERIOUS"), Some(Serious));
+        assert_eq!(Severity::parse("WARNING"), Some(Warning));
+        assert_eq!(Severity::parse("NOTE"), Some(Warning));
+        assert_eq!(Severity::parse("FUTURE"), None);
+        assert_eq!(Severity::parse_threshold("SERIOUS"), Some(Serious));
+        assert_eq!(Severity::parse_threshold("WARNING"), Some(Warning));
+        assert_eq!(Severity::parse_threshold("CRITICAL"), None);
+        assert_eq!(Severity::parse_threshold("NOTE"), None);
+    }
+
+    #[test]
+    fn a_threshold_is_reached_by_its_own_level_a_higher_one_and_an_unknown_one() {
         for (threshold, severity, reached) in [
             (Warning, "WARNING", true),
             (Warning, "SERIOUS", true),
@@ -50,7 +89,7 @@ mod tests {
             (Serious, "SERIOUS", true),
             (Serious, "CRITICAL", true),
             (Warning, "NOTE", true),
-            (Serious, "NOTE", true),
+            (Serious, "NOTE", false),
             (Serious, "", true),
         ] {
             assert_eq!(

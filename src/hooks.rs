@@ -109,8 +109,10 @@ enum HooksAction {
 /// Which hooks to act on; neither flag means both.
 #[derive(Debug, Args)]
 struct Selection {
+    /// The pre-commit hook.
     #[arg(long)]
     pre_commit: bool,
+    /// The pre-push hook.
     #[arg(long)]
     pre_push: bool,
 }
@@ -130,6 +132,7 @@ impl Selection {
 
 #[derive(Debug, Args)]
 pub(crate) struct HookArgs {
+    /// Source provider. Defaults to GitLab on gitlab.com and GitHub on other hosts.
     #[arg(long, env = "PROOFLINE_SOURCE_PROVIDER")]
     source_provider: Option<crate::SourceProvider>,
     #[command(subcommand)]
@@ -285,7 +288,7 @@ async fn settings(dir: &Path, hook: Hook) -> anyhow::Result<Settings> {
     let (key_fail_on, fail_on) = value("failOn").await?;
     let fail_on = match fail_on {
         None => Severity::Serious,
-        Some(raw) => Severity::parse(&raw).with_context(|| {
+        Some(raw) => Severity::parse_threshold(&raw).with_context(|| {
             format!(
                 "{key_fail_on} is {:?}; set it to SERIOUS or WARNING",
                 one_line(&raw)
@@ -573,20 +576,6 @@ fn assessment_line(assessment: &Assessment, complete: bool) -> String {
     }
 }
 
-/// Whether the review has a finding at or above `fail_on`. A hook's review
-/// has no finding decisions, so its findings decide: a CODE finding counts
-/// only in a complete review and while it is not `RESOLVED`; an environment
-/// finding counts in any review.
-fn reaches_fail_on(detail: &ReviewDetail, complete: bool, fail_on: Severity) -> bool {
-    let code = outcome::code_assessment(detail)
-        .is_some_and(|code| complete && outcome::code_reaches(code, fail_on));
-    code || detail
-        .assessments
-        .iter()
-        .flat_map(|assessment| &assessment.findings)
-        .any(|finding| fail_on.reached_by(&finding.severity))
-}
-
 /// Prints a read review: its status, its CODE result and each environment,
 /// each followed by its findings.
 fn print_read(
@@ -599,7 +588,7 @@ fn print_read(
 ) {
     match state {
         None => say(&format!(
-            "Review of {label} still running: {url}. Read it later with `proofline findings --review {review_id}`."
+            "Review of {label} was still running when last read: {url}. Read it later with `proofline findings --review {review_id}`."
         )),
         Some(state) => say(&format!(
             "Proofline reviewed {label}: {} {url}",
@@ -665,7 +654,9 @@ fn conclude(
                 let complete = *state == Some(Outcome::Completed);
                 gap |= !complete;
                 print_read(label, *review_id, url, detail, *state, complete);
-                failing |= reaches_fail_on(detail, complete, settings.fail_on);
+                // A hook's review has no finding decisions, so its unresolved
+                // findings decide, whether or not the review is complete.
+                failing |= outcome::findings_reach(detail, settings.fail_on);
             }
         }
     }
@@ -761,23 +752,22 @@ mod tests {
     }
 
     #[test]
-    fn a_code_finding_reaches_fail_on_only_in_a_complete_review_and_while_open() {
+    fn an_open_code_finding_reaches_fail_on_even_when_the_code_lane_is_partial() {
         let open = review(
             Some(code("COMPLETED", None, &[finding("SERIOUS", "OPEN")])),
             &[],
         );
-        assert!(reaches_fail_on(&open, true, Severity::Serious));
-        assert!(!reaches_fail_on(&open, false, Severity::Serious));
+        assert!(outcome::findings_reach(&open, Severity::Serious));
         let warning = review(
             Some(code("COMPLETED", None, &[finding("WARNING", "OPEN")])),
             &[],
         );
-        assert!(!reaches_fail_on(&warning, true, Severity::Serious));
+        assert!(!outcome::findings_reach(&warning, Severity::Serious));
         let resolved = review(
             Some(code("COMPLETED", None, &[finding("SERIOUS", "RESOLVED")])),
             &[],
         );
-        assert!(!reaches_fail_on(&resolved, true, Severity::Warning));
+        assert!(!outcome::findings_reach(&resolved, Severity::Warning));
         let partial = review(
             Some(code(
                 "COMPLETED",
@@ -786,11 +776,23 @@ mod tests {
             )),
             &[],
         );
-        assert!(!reaches_fail_on(&partial, true, Severity::Warning));
+        assert!(outcome::findings_reach(&partial, Severity::Serious));
+        let partial_resolved = review(
+            Some(code(
+                "COMPLETED",
+                Some("TIME_BUDGET_EXHAUSTED"),
+                &[finding("SERIOUS", "RESOLVED")],
+            )),
+            &[],
+        );
+        assert!(!outcome::findings_reach(
+            &partial_resolved,
+            Severity::Warning
+        ));
     }
 
     #[test]
-    fn an_environment_finding_reaches_fail_on_in_any_review() {
+    fn an_open_environment_finding_reaches_fail_on_in_any_review() {
         let detail = review(
             None,
             &[environment(
@@ -799,13 +801,21 @@ mod tests {
                 &[finding("SERIOUS", "OPEN")],
             )],
         );
-        assert!(reaches_fail_on(&detail, false, Severity::Serious));
-        assert!(reaches_fail_on(&detail, true, Severity::Serious));
+        assert!(outcome::findings_reach(&detail, Severity::Serious));
         let warning = review(
             None,
             &[environment("COMPLETED", &[], &[finding("WARNING", "OPEN")])],
         );
-        assert!(!reaches_fail_on(&warning, true, Severity::Serious));
+        assert!(!outcome::findings_reach(&warning, Severity::Serious));
+        let resolved = review(
+            None,
+            &[environment(
+                "COMPLETED",
+                &[],
+                &[finding("SERIOUS", "RESOLVED")],
+            )],
+        );
+        assert!(!outcome::findings_reach(&resolved, Severity::Warning));
     }
 
     #[test]
