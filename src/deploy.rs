@@ -11,6 +11,7 @@ use anyhow::bail;
 use clap::{Args, ValueEnum};
 use uuid::Uuid;
 
+use crate::annotations;
 use crate::api::Api;
 use crate::github_actions::ProducingRun;
 use crate::model::{CommitDeploy, CommitDeployRollback, RollbackDeploy};
@@ -109,6 +110,12 @@ pub(crate) struct CiDeployArgs {
     /// check is due, and at least 30. `--until 1d` needs an explicit value.
     #[arg(long, value_name = "MINUTES")]
     timeout: Option<u64>,
+    /// Also print regressed or unestablished deploy checks as GitHub Actions
+    /// workflow commands (`::error` or `::warning`) on `stderr`, so they
+    /// appear on the run summary on every GitHub plan while keeping `--json`
+    /// output on `stdout` untouched.
+    #[arg(long)]
+    annotations: bool,
     /// Print the route's response as JSON instead of text.
     #[arg(long)]
     json: bool,
@@ -358,7 +365,15 @@ pub(crate) async fn wait(
     commit: &str,
     reader_run: Option<i64>,
 ) -> anyhow::Result<Verdict> {
-    wait_with_output(api, args, commit, reader_run, &mut std::io::stdout()).await
+    wait_with_output(
+        api,
+        args,
+        commit,
+        reader_run,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+    .await
 }
 
 async fn wait_with_output(
@@ -367,6 +382,7 @@ async fn wait_with_output(
     commit: &str,
     reader_run: Option<i64>,
     stdout: &mut impl Write,
+    stderr: &mut impl Write,
 ) -> anyhow::Result<Verdict> {
     let started = tokio::time::Instant::now();
     let started_unix = i64::try_from(crate::device::now()).unwrap_or(i64::MAX);
@@ -438,9 +454,18 @@ async fn wait_with_output(
             None => {}
         }
         let Some((raw, read)) = last.as_ref() else {
-            say(&format!(
+            let message = format!(
                 "Proofline did not answer a verification read for {name} at {commit} within {timeout_minutes} minutes. The result is not established."
-            ));
+            );
+            if args.annotations {
+                annotations::write_job(
+                    stderr,
+                    annotations::Level::Warning,
+                    &format!("Proofline deploy: {checkpoint}"),
+                    &message,
+                )?;
+            }
+            say(&message);
             return Ok(Verdict::NotComplete);
         };
         let selected: Vec<&CommitDeploy> = read
@@ -488,11 +513,26 @@ async fn wait_with_output(
                 .saturating_duration_since(started)
                 .as_secs()
                 .div_ceil(60);
-            let ended = match (ended_run, args.run) {
-                (Some((conclusion, _)), Some(run)) => {
+            let followed_unsuccessful =
+                ended_run.and_then(|(conclusion, _)| args.run.map(|run| (run, conclusion)));
+            if args.annotations {
+                write_annotations(
+                    stderr,
+                    verdict,
+                    &judged,
+                    read.deploys.len(),
+                    followed_unsuccessful,
+                    &name,
+                    commit,
+                    args.until,
+                    waited,
+                )?;
+            }
+            let ended = match followed_unsuccessful {
+                Some((run, conclusion)) => {
                     no_deploy_from_run(run, conclusion, &name, commit, waited)
                 }
-                _ => ending(
+                None => ending(
                     verdict,
                     &judged,
                     read.deploys.len(),
@@ -567,27 +607,28 @@ fn count(deploys: usize) -> String {
     }
 }
 
-/// The deploy's environment, task, run and attempts, as its lines start.
-fn label(deploy: &CommitDeploy) -> String {
+/// The deploy's environment, task, run and attempts without terminal folding.
+fn deploy_label(deploy: &CommitDeploy) -> String {
     if let (Some(provider), Some(run)) = (&deploy.aws_provider, &deploy.aws_run_id) {
         let name = match provider.as_str() {
             "AWS_CODEPIPELINE" => "CodePipeline",
             "AWS_AMPLIFY" => "Amplify",
             other => other,
         };
-        return format!("{} run {}", text::one_line(name), text::one_line(run));
+        return format!("{name} run {run}");
     }
-    let mut label = vec![
+    let mut parts = vec![
         deploy
             .github_environment
             .as_deref()
-            .map_or_else(|| "(no environment)".to_owned(), text::one_line),
+            .unwrap_or("(no environment)")
+            .to_owned(),
     ];
     if let Some(task) = &deploy.deployment_task {
-        label.push(text::one_line(task));
+        parts.push(task.clone());
     }
     if let Some(run) = deploy.workflow_run_id {
-        label.push(format!("run {run}"));
+        parts.push(format!("run {run}"));
     }
     if !deploy.workflow_run_attempts.is_empty() {
         let attempts: Vec<String> = deploy
@@ -595,9 +636,14 @@ fn label(deploy: &CommitDeploy) -> String {
             .iter()
             .map(i64::to_string)
             .collect();
-        label.push(format!("attempt {}", attempts.join(",")));
+        parts.push(format!("attempt {}", attempts.join(",")));
     }
-    label.join(" ")
+    parts.join(" ")
+}
+
+/// The deploy's environment, task, run and attempts, as its lines start.
+fn label(deploy: &CommitDeploy) -> String {
+    text::one_line(&deploy_label(deploy))
 }
 
 /// The later checkpoints than `until` that recorded `REGRESSED`. Any of them
@@ -606,6 +652,41 @@ fn later_regressions(deploy: &CommitDeploy, until: Until) -> impl Iterator<Item 
     Until::ALL.into_iter().filter(move |checkpoint| {
         *checkpoint > until && result_and_gaps(deploy, *checkpoint).0 == Some("REGRESSED")
     })
+}
+
+fn checkpoints_in_scope(deploy: &CommitDeploy, until: Until) -> impl Iterator<Item = Until> + '_ {
+    Until::ALL
+        .into_iter()
+        .filter(move |checkpoint| *checkpoint <= until)
+        .chain(later_regressions(deploy, until))
+}
+
+fn deploy_gaps(deploy: &CommitDeploy, until: Until) -> Vec<&str> {
+    let mut gaps = Vec::new();
+    for checkpoint in checkpoints_in_scope(deploy, until) {
+        for gap in result_and_gaps(deploy, checkpoint).1 {
+            if !gaps.contains(&gap.as_str()) {
+                gaps.push(gap.as_str());
+            }
+        }
+    }
+    gaps
+}
+
+fn regressed_checkpoints(deploy: &CommitDeploy) -> Vec<&str> {
+    let mut regressed: Vec<&str> = Until::ALL
+        .into_iter()
+        .filter(|checkpoint| result_and_gaps(deploy, *checkpoint).0 == Some("REGRESSED"))
+        .map(Until::api_name)
+        .collect();
+    for check in &deploy.checkpoints {
+        if check.result.as_deref() == Some("REGRESSED")
+            && !regressed.contains(&check.checkpoint.as_str())
+        {
+            regressed.push(check.checkpoint.as_str());
+        }
+    }
+    regressed
 }
 
 /// One line for each check of `deploy` through `until`, and for each later
@@ -630,11 +711,7 @@ fn write_lines(out: &mut impl Write, deploy: &CommitDeploy, until: Until) -> std
             "{label}: rolled back; the newest check found an earlier deploy serving again"
         )?;
     }
-    let printed = Until::ALL
-        .into_iter()
-        .filter(|checkpoint| *checkpoint <= until)
-        .chain(later_regressions(deploy, until));
-    for checkpoint in printed {
+    for checkpoint in checkpoints_in_scope(deploy, until) {
         let (result, gaps) = result_and_gaps(deploy, checkpoint);
         let result = result.map_or_else(|| "NOT_RECORDED".to_owned(), text::one_line);
         let gaps = if gaps.is_empty() {
@@ -654,24 +731,197 @@ fn write_lines(out: &mut impl Write, deploy: &CommitDeploy, until: Until) -> std
     Ok(())
 }
 
-/// `rollback; restores PAGE; rolls back PAGE, PAGE`, each deploy named by its
-/// page, else by its landing.
-fn rollback_line(rollback: &CommitDeployRollback) -> String {
-    let named = |deploy: &RollbackDeploy| {
+fn deploy_rollback(rollback: &CommitDeployRollback) -> String {
+    fn named(deploy: &RollbackDeploy) -> &str {
         deploy
             .deploy_url
             .as_deref()
             .or(deploy.landed_at.as_deref())
-            .map_or_else(|| "(no page)".to_owned(), text::one_line)
-    };
+            .unwrap_or("(no page)")
+    }
     let mut parts = vec!["rollback".to_owned()];
     if let Some(restores) = &rollback.restores {
         parts.push(format!("restores {}", named(restores)));
     }
     if !rollback.rolls_back.is_empty() {
-        let rolled_back: Vec<String> = rollback.rolls_back.iter().map(named).collect();
+        let rolled_back: Vec<&str> = rollback.rolls_back.iter().map(named).collect();
         parts.push(format!("rolls back {}", rolled_back.join(", ")));
     }
+    parts.join("; ")
+}
+
+/// `rollback; restores PAGE; rolls back PAGE, PAGE`, each deploy named by its
+/// page, else by its landing.
+fn rollback_line(rollback: &CommitDeployRollback) -> String {
+    text::one_line(&deploy_rollback(rollback))
+}
+
+fn append_deploy_details(parts: &mut Vec<String>, deploy: &CommitDeploy, until: Until) {
+    if let Some(rollback) = &deploy.rollback {
+        parts.push(deploy_rollback(rollback));
+    }
+    if deploy.rolled_back {
+        parts
+            .push("rolled back; the newest check found an earlier deploy serving again".to_owned());
+    }
+    let gaps = deploy_gaps(deploy, until);
+    if !gaps.is_empty() {
+        parts.push(format!("gaps {}", gaps.join(",")));
+    }
+    if let Some(url) = &deploy.deploy_url {
+        parts.push(url.clone());
+    }
+}
+
+fn write_annotations(
+    out: &mut impl Write,
+    verdict: Verdict,
+    judged: &[(&CommitDeploy, Reading)],
+    recorded: usize,
+    followed_unsuccessful: Option<(i64, &str)>,
+    name: &str,
+    commit: &str,
+    until: Until,
+    minutes: u64,
+) -> std::io::Result<()> {
+    match verdict {
+        Verdict::Regressed => {
+            for (deploy, reading) in judged {
+                if *reading != Reading::Regressed {
+                    continue;
+                }
+                let deploy_name = deploy_label(deploy);
+                let title = format!("Proofline deploy: {deploy_name}");
+                let message = regressed_annotation_message(deploy, &deploy_name, until);
+                annotations::write_job(out, annotations::Level::Error, &title, &message)?;
+            }
+        }
+        Verdict::NotComplete => {
+            if judged.is_empty() {
+                let title = format!("Proofline deploy: {}", until.api_name());
+                let message = match followed_unsuccessful {
+                    Some((run, conclusion)) => format!(
+                        "Run {run} concluded {conclusion} and recorded no deploy of {name} at {commit} that this job selects; Proofline waited {minutes} minutes for one. The result is not established."
+                    ),
+                    None if recorded > 0 => format!(
+                        "Proofline recorded {} of {name} at {commit}, and none matches --environment-id, --aws-run, --environment, --task, --deployment, --run or --attempt after {minutes} minutes. The result is not established.",
+                        count(recorded)
+                    ),
+                    None => format!(
+                        "No deploy of {name} at {commit} was recorded after {minutes} minutes. The result is not established."
+                    ),
+                };
+                annotations::write_job(out, annotations::Level::Warning, &title, &message)?;
+            } else {
+                for (deploy, reading) in judged {
+                    if *reading == Reading::NoRegression {
+                        continue;
+                    }
+                    let deploy_name = deploy_label(deploy);
+                    let title = format!("Proofline deploy: {deploy_name}");
+                    let message = not_established_annotation_message(
+                        deploy,
+                        *reading,
+                        &deploy_name,
+                        until,
+                        minutes,
+                    );
+                    annotations::write_job(out, annotations::Level::Warning, &title, &message)?;
+                }
+            }
+        }
+        Verdict::Done | Verdict::Unavailable | Verdict::ThresholdReached | Verdict::Blocked => {}
+    }
+    Ok(())
+}
+
+fn regressed_annotation_message(deploy: &CommitDeploy, deploy_name: &str, until: Until) -> String {
+    let regressed = regressed_checkpoints(deploy);
+    let summary = match (deploy.state == "FAILED", regressed.is_empty()) {
+        (true, true) => format!("{deploy_name} failed; state {}", deploy.state),
+        (true, false) => format!(
+            "{deploy_name} failed and recorded REGRESSED at {}; state {}",
+            regressed.join(", "),
+            deploy.state
+        ),
+        (false, false) => format!(
+            "{deploy_name} recorded REGRESSED at {}; state {}",
+            regressed.join(", "),
+            deploy.state
+        ),
+        (false, true) => format!("{deploy_name} recorded REGRESSED; state {}", deploy.state),
+    };
+    let mut parts = vec![summary];
+    append_deploy_details(&mut parts, deploy, until);
+    parts.join("; ")
+}
+
+fn not_established_annotation_message(
+    deploy: &CommitDeploy,
+    reading: Reading,
+    deploy_name: &str,
+    until: Until,
+    minutes: u64,
+) -> String {
+    let checkpoint = until.api_name();
+    let state = &deploy.state;
+    let summary = match reading {
+        Reading::Waiting => format!(
+            "{deploy_name}: the {checkpoint} check was not recorded after {minutes} minutes; state {state}; the result is not established"
+        ),
+        Reading::Superseded => {
+            let superseded_at: Vec<&str> = Until::ALL
+                .into_iter()
+                .filter(|check| {
+                    *check <= until && result_and_gaps(deploy, *check).0 == Some("SUPERSEDED")
+                })
+                .map(Until::api_name)
+                .collect();
+            format!(
+                "{deploy_name}: a later deploy replaced this deploy before the {checkpoint} check ({} SUPERSEDED); state {state}; the result is not established",
+                superseded_at.join(", ")
+            )
+        }
+        Reading::Unverified => format!(
+            "{deploy_name}: Proofline has no deploy checks for this deploy; state {state}; the result is not established"
+        ),
+        Reading::Inactive => format!(
+            "{deploy_name}: deploy never landed, so the {checkpoint} check will not be recorded; state {state}; the result is not established"
+        ),
+        Reading::Ended => format!(
+            "{deploy_name}: deploy checks ended without recording the {checkpoint} check; state {state}; the result is not established"
+        ),
+        Reading::UnknownState => format!(
+            "{deploy_name}: reads unknown state {state}; checks are not read as no regression and the result is not established"
+        ),
+        Reading::NotEstablished => {
+            let non_healthy: Vec<String> = Until::ALL
+                .into_iter()
+                .filter(|check| *check <= until)
+                .filter_map(|check| {
+                    let result = result_and_gaps(deploy, check).0;
+                    (result != Some("HEALTHY")).then(|| {
+                        format!("{} {}", check.api_name(), result.unwrap_or("NOT_RECORDED"))
+                    })
+                })
+                .collect();
+            if non_healthy.is_empty() {
+                format!(
+                    "{deploy_name}: check through {checkpoint} named a gap; state {state}; the result is not established"
+                )
+            } else {
+                format!(
+                    "{deploy_name}: check through {checkpoint} did not record HEALTHY ({}); state {state}; the result is not established",
+                    non_healthy.join(", ")
+                )
+            }
+        }
+        Reading::Regressed | Reading::NoRegression => {
+            format!("{deploy_name}: state {state}; the result is not established")
+        }
+    };
+    let mut parts = vec![summary];
+    append_deploy_details(&mut parts, deploy, until);
     parts.join("; ")
 }
 
@@ -757,10 +1007,9 @@ fn causes(judged: &[(&CommitDeploy, Reading)]) -> String {
         .iter()
         .filter(|(_, reading)| *reading == Reading::Regressed)
         .map(|(deploy, _)| {
-            let regressed: Vec<&str> = Until::ALL
+            let regressed: Vec<String> = regressed_checkpoints(deploy)
                 .into_iter()
-                .filter(|checkpoint| result_and_gaps(deploy, *checkpoint).0 == Some("REGRESSED"))
-                .map(Until::api_name)
+                .map(text::one_line)
                 .collect();
             let cause = match (deploy.state == "FAILED", regressed.is_empty()) {
                 (true, true) => "failed".to_owned(),
@@ -960,6 +1209,17 @@ mod tests {
         answers: Vec<(u16, Value)>,
         last_delay: Duration,
     ) -> (anyhow::Result<Verdict>, usize, Duration, Vec<u8>) {
+        let (verdict, reads, took, stdout, _) =
+            run_args_with_streams(reader_run, args, answers, last_delay).await;
+        (verdict, reads, took, stdout)
+    }
+
+    async fn run_args_with_streams(
+        reader_run: Option<i64>,
+        args: &CiDeployArgs,
+        answers: Vec<(u16, Value)>,
+        last_delay: Duration,
+    ) -> (anyhow::Result<Verdict>, usize, Duration, Vec<u8>, Vec<u8>) {
         // A paused clock jumps to the next timer whenever the runtime waits,
         // even on a loopback socket about to answer, which would fire the
         // client's request timeout. A 10 ms ticker bounds each jump.
@@ -974,11 +1234,13 @@ mod tests {
         let api = Api::new(http, SecretString::from("plp_stored"), organization);
         let started = tokio::time::Instant::now();
         let mut stdout = Vec::new();
-        let verdict = wait_with_output(&api, args, COMMIT, reader_run, &mut stdout).await;
+        let mut stderr = Vec::new();
+        let verdict =
+            wait_with_output(&api, args, COMMIT, reader_run, &mut stdout, &mut stderr).await;
         let took = started.elapsed();
         ticker.abort();
         let reads = *reads.lock().unwrap();
-        (verdict, reads, took, stdout)
+        (verdict, reads, took, stdout, stderr)
     }
 
     /// Each exit code from a stub console: 0 for a healthy landing with no
@@ -2009,5 +2271,284 @@ mod tests {
             Cli::try_parse_from(["proofline", "ci", "deploy", "--attempt", "2"]).is_err(),
             "--attempt names an attempt of --run"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn annotations_report_regressions_and_unestablished_checks_as_escaped_commands() {
+        async fn run_annotated(
+            args: &CiDeployArgs,
+            answers: Vec<(u16, Value)>,
+            delay: Duration,
+        ) -> (anyhow::Result<Verdict>, usize, Duration, Vec<u8>, Vec<u8>) {
+            run_args_with_streams(None, args, answers, delay).await
+        }
+        let commands = |stderr: &[u8]| -> Vec<String> {
+            String::from_utf8(stderr.to_vec())
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        };
+
+        // Opt-in: without `--annotations`, even a regression emits nothing.
+        let regressed_plain = recorded(&[deploy("deploy", &[1], &["REGRESSED"], &[])]);
+        let (verdict, _, _, _, stderr) = run_annotated(
+            &args(&["--timeout", "0"]),
+            vec![regressed_plain],
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(verdict.unwrap(), Verdict::Regressed);
+        assert!(stderr.is_empty());
+
+        // `Verdict::Done` (`HEALTHY`, no gaps, or gap only on a later checkpoint
+        // than `--until`) emits zero annotations even with `--annotations`.
+        let healthy = deploy("deploy", &[1], &["HEALTHY"], &[]);
+        let mut later_gap = healthy.clone();
+        for checkpoint in later_gap["checkpoints"].as_array_mut().unwrap() {
+            checkpoint["gaps"] = json!([]);
+        }
+        later_gap["checkpoints"][1]["gaps"] = json!(["SIGNAL_NO_DATA"]);
+        for answer in [
+            recorded(std::slice::from_ref(&healthy)),
+            recorded(&[later_gap]),
+        ] {
+            let (verdict, _, _, _, stderr) = run_annotated(
+                &args(&["--annotations", "--timeout", "0"]),
+                vec![answer],
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(verdict.unwrap(), Verdict::Done);
+            assert!(stderr.is_empty());
+        }
+
+        // `Verdict::Regressed`: emits one `::error` per regressed deploy (including
+        // later regressions after `--until`, failed deploys, AWS runs, rollback
+        // info, gaps, and `deploy_url`), skips healthy/waiting siblings, keeps
+        // `--json` on stdout valid, and escapes injection payloads.
+        let mut injected_later = deploy(
+            "deploy:api,100%\n::add-mask::secret",
+            &[1],
+            &["HEALTHY", "HEALTHY", "REGRESSED"],
+            &["METRIC_SPIKE:100%\r\n::error title=forged::bad"],
+        );
+        injected_later["github_environment"] = json!("prod:eu\u{1b}[2J\u{202E}");
+        injected_later["state"] = json!("INCOMPLETE");
+        injected_later["deploy_url"] =
+            json!("https://console.proofline.example/deploys/2?a=1%2&b=\n::notice::x");
+        injected_later["rollback"] = json!({
+            "restores": { "deploy_url": "https://console.proofline.example/deploys/0" },
+            "rolls_back": [{ "deploy_url": "https://console.proofline.example/deploys/1" }],
+        });
+        injected_later["rolled_back"] = json!(true);
+
+        let mut failed_only = deploy("deploy:worker", &[2], &["HEALTHY"], &[]);
+        failed_only["state"] = json!("FAILED");
+        failed_only["deploy_url"] = json!("https://console.proofline.example/deploys/3");
+
+        let aws_regressed = json!({
+            "environment_id": ORG,
+            "aws_provider": "AWS_AMPLIFY",
+            "aws_run_id": "job:42,100%\n::add-mask::aws",
+            "state": "FAILED",
+            "regressed": true,
+            "checkpoints": [{
+                "checkpoint": "LANDING",
+                "result": "REGRESSED",
+                "due_at": "2026-11-21T00:00:00Z",
+            }],
+            "gaps": [],
+            "deploy_url": "https://console.proofline.example/deploys/4",
+        });
+
+        let waiting_sibling = deploy("deploy:docs", &[1], &[], &[]);
+        let regressed_payload = recorded(&[
+            healthy.clone(),
+            waiting_sibling,
+            injected_later,
+            failed_only,
+            aws_regressed,
+        ]);
+        let (verdict, _, _, stdout, stderr) = run_annotated(
+            &args(&["--annotations", "--json", "--timeout", "0"]),
+            vec![regressed_payload.clone()],
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(verdict.unwrap(), Verdict::Regressed);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdout).unwrap(),
+            regressed_payload.1
+        );
+        let lines = commands(&stderr);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines.iter().all(|line| line.starts_with("::error title=")));
+        assert!(
+            lines[0].contains("title=Proofline deploy%3A prod%3Aeu\u{FFFD}[2J\u{FFFD} deploy%3Aapi%2C100%25%0A%3A%3Aadd-mask%3A%3Asecret run 7 attempt 1::"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains("recorded REGRESSED at HOUR_1; state INCOMPLETE; rollback; restores https://console.proofline.example/deploys/0; rolls back https://console.proofline.example/deploys/1; rolled back; the newest check found an earlier deploy serving again; gaps METRIC_SPIKE:100%25\u{FFFD}%0A::error title=forged::bad; https://console.proofline.example/deploys/2?a=1%252&b=%0A::notice::x"),
+            "{}",
+            lines[0]
+        );
+        assert_eq!(
+            lines[1],
+            "::error title=Proofline deploy%3A production deploy%3Aworker run 7 attempt 2::production deploy:worker run 7 attempt 2 failed; state FAILED; https://console.proofline.example/deploys/3"
+        );
+        assert_eq!(
+            lines[2],
+            "::error title=Proofline deploy%3A Amplify run job%3A42%2C100%25%0A%3A%3Aadd-mask%3A%3Aaws::Amplify run job:42,100%25%0A::add-mask::aws failed and recorded REGRESSED at LANDING; state FAILED; https://console.proofline.example/deploys/4"
+        );
+
+        // `Verdict::NotComplete`: every non-established reading gets a `::warning`,
+        // skipping healthy siblings.
+        let waiting = deploy("deploy:waiting", &[1], &[], &[]);
+        let superseded = deploy("deploy:superseded", &[1], &["SUPERSEDED"], &[]);
+        let mut unverified = deploy("deploy:unverified", &[1], &[], &[]);
+        unverified["state"] = json!("UNVERIFIED");
+        let mut inactive = deploy("deploy:inactive", &[1], &[], &[]);
+        inactive["state"] = json!("INACTIVE");
+        let mut ended = deploy("deploy:ended", &[1], &["HEALTHY"], &[]);
+        ended["state"] = json!("UNRECORDED");
+        ended["verification_ended"] = json!(true);
+        let mut unknown = deploy("deploy:unknown", &[1], &["HEALTHY", "HEALTHY"], &[]);
+        unknown["state"] = json!("ROLLING_OUT\n::add-mask::x");
+        let mut incomplete = deploy(
+            "deploy:incomplete",
+            &[1],
+            &["HEALTHY", "INCOMPLETE"],
+            &["SIGNAL_NO_DATA"],
+        );
+        incomplete["state"] = json!("INCOMPLETE");
+        let mut gap_only = deploy(
+            "deploy:gap",
+            &[1],
+            &["HEALTHY", "HEALTHY"],
+            &["RUNTIME_STALE"],
+        );
+        gap_only["state"] = json!("INCOMPLETE");
+        let healthy_20m = deploy("deploy:ok", &[1], &["HEALTHY", "HEALTHY"], &[]);
+
+        let (verdict, _, _, _, stderr) = run_annotated(
+            &args(&["--annotations", "--until", "20m", "--timeout", "0"]),
+            vec![recorded(&[
+                healthy_20m,
+                waiting,
+                superseded,
+                unverified,
+                inactive,
+                ended,
+                unknown,
+                incomplete,
+                gap_only,
+            ])],
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(verdict.unwrap(), Verdict::NotComplete);
+        let lines = commands(&stderr);
+        assert_eq!(lines.len(), 8, "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.starts_with("::warning title=Proofline deploy%3A "))
+        );
+        assert!(
+            lines[0].contains("was not recorded after 0 minutes") && lines[0].contains("deploys/1")
+        );
+        assert!(lines[1].contains("LANDING SUPERSEDED"));
+        assert!(lines[2].contains("no deploy checks"));
+        assert!(lines[3].contains("never landed"));
+        assert!(lines[4].contains("deploy checks ended without recording the MINUTES_20 check"));
+        assert!(lines[5].contains("reads unknown state ROLLING_OUT%0A::add-mask::x"));
+        assert!(
+            lines[6].contains("MINUTES_20 INCOMPLETE") && lines[6].contains("gaps SIGNAL_NO_DATA")
+        );
+        assert!(lines[7].contains("named a gap") && lines[7].contains("gaps RUNTIME_STALE"));
+
+        // Zero matching deploys: empty, filtered out when `recorded > 0`, followed
+        // unsuccessful `workflow_run`, and unanswered verification read.
+        let (verdict, _, _, _, stderr) = run_annotated(
+            &args(&["--annotations", "--timeout", "0"]),
+            vec![recorded(&[])],
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(verdict.unwrap(), Verdict::NotComplete);
+        assert_eq!(
+            commands(&stderr),
+            [
+                "::warning title=Proofline deploy%3A LANDING::No deploy of acme/app at 89abcdef0123456789abcdef0123456789abcdef was recorded after 0 minutes. The result is not established."
+            ]
+        );
+
+        let (verdict, _, _, _, stderr) = run_annotated(
+            &args(&["--annotations", "--task", "missing", "--timeout", "0"]),
+            vec![recorded(std::slice::from_ref(&healthy))],
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(verdict.unwrap(), Verdict::NotComplete);
+        assert_eq!(
+            commands(&stderr),
+            [
+                "::warning title=Proofline deploy%3A LANDING::Proofline recorded 1 deploy of acme/app at 89abcdef0123456789abcdef0123456789abcdef, and none matches --environment-id, --aws-run, --environment, --task, --deployment, --run or --attempt after 0 minutes. The result is not established."
+            ]
+        );
+
+        let payload = json!({ "workflow_run": {
+            "head_sha": COMMIT, "id": 7, "run_attempt": 1, "conclusion": "failure\n::add-mask::c"
+        } });
+        let mut followed = args(&["--annotations"]);
+        followed.follow(
+            &ProducingRun::parse(payload.to_string().as_bytes()).unwrap(),
+            false,
+        );
+        let (verdict, _, _, _, stderr) =
+            run_annotated(&followed, vec![recorded(&[])], Duration::ZERO).await;
+        assert_eq!(verdict.unwrap(), Verdict::NotComplete);
+        assert_eq!(
+            commands(&stderr),
+            [
+                "::warning title=Proofline deploy%3A LANDING::Run 7 concluded failure%0A::add-mask::c and recorded no deploy of acme/app at 89abcdef0123456789abcdef0123456789abcdef that this job selects; Proofline waited 5 minutes for one. The result is not established."
+            ]
+        );
+
+        let (verdict, _, _, _, stderr) = run_annotated(
+            &args(&["--annotations", "--timeout", "1"]),
+            vec![(503, json!({ "detail": "unavailable" }))],
+            Duration::from_secs(15),
+        )
+        .await;
+        assert_eq!(verdict.unwrap(), Verdict::NotComplete);
+        assert_eq!(
+            commands(&stderr),
+            [
+                "::warning title=Proofline deploy%3A LANDING::Proofline did not answer a verification read for acme/app at 89abcdef0123456789abcdef0123456789abcdef within 1 minutes. The result is not established."
+            ]
+        );
+
+        // Auth/usage refusals and transient unavailability errors emit nothing.
+        for answers in [
+            vec![(401, json!({ "detail": "unauthorized" }))],
+            vec![(403, json!({ "detail": "forbidden" }))],
+            vec![(503, json!({ "detail": "unavailable" }))],
+            vec![
+                recorded(&[deploy("deploy", &[1], &[], &[])]),
+                (502, json!({ "detail": "bad gateway" })),
+            ],
+        ] {
+            let (verdict, _, _, _, stderr) = run_annotated(
+                &args(&["--annotations", "--until", "20m"]),
+                answers,
+                Duration::ZERO,
+            )
+            .await;
+            assert!(verdict.is_err());
+            assert!(stderr.is_empty());
+        }
     }
 }

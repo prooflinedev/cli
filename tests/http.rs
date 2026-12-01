@@ -2581,6 +2581,278 @@ async fn ci_review_annotations_put_open_findings_on_the_diff_as_escaped_workflow
 }
 
 #[tokio::test]
+async fn ci_deploy_annotations_report_regressions_and_unestablished_deploys_as_escaped_commands() {
+    let response: Arc<Mutex<(StatusCode, Value)>> =
+        Arc::new(Mutex::new((StatusCode::OK, json!({}))));
+    let served = Arc::clone(&response);
+    let app = Router::new()
+        .route(
+            &format!("/api/v1/organizations/{ORG}/repository-names"),
+            get(|| async {
+                Json(json!({ "repositories": [{ "id": CI_REPOSITORY, "full_name": "acme/app" }] }))
+            }),
+        )
+        .route(
+            &format!(
+                "/api/v1/organizations/{ORG}/repositories/{CI_REPOSITORY}/commits/{CI_HEAD}/deploy-verifications"
+            ),
+            get(move || {
+                let served = Arc::clone(&served);
+                async move {
+                    let (status, body) = served.lock().unwrap().clone();
+                    (status, Json(body)).into_response()
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let commands = |output: &std::process::Output| -> Vec<String> {
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .filter(|line| line.starts_with("::"))
+            .map(str::to_owned)
+            .collect()
+    };
+
+    // Healthy deploy with no gaps: exit 0 and no annotations even with `--annotations`.
+    let healthy_body = json!({
+        "recorded": true,
+        "deploys": [{
+            "environment_id": "0190f3a0-0000-7000-8000-0000000000e0",
+            "github_environment": "production",
+            "deployment_task": "deploy:web",
+            "workflow_run_id": 7,
+            "workflow_run_attempts": [1],
+            "state": "VERIFIED",
+            "regressed": false,
+            "checkpoints": [{
+                "checkpoint": "LANDING",
+                "result": "HEALTHY",
+                "due_at": "2026-11-21T00:00:00Z",
+                "gaps": [],
+            }],
+            "gaps": [],
+            "deploy_url": "https://console.proofline.example/deploys/10",
+        }],
+    });
+    *response.lock().unwrap() = (StatusCode::OK, healthy_body.clone());
+    let healthy = cli(
+        &origin,
+        &[
+            "ci",
+            "deploy",
+            "--repo",
+            "acme/app",
+            "--commit",
+            CI_HEAD,
+            "--timeout",
+            "0",
+            "--json",
+            "--annotations",
+        ],
+    )
+    .await;
+    assert_eq!(healthy.status.code(), Some(0));
+    assert!(commands(&healthy).is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&healthy.stdout).unwrap(),
+        healthy_body
+    );
+
+    // Regression recorded after `--until` with injection payloads across
+    // environment, task, and gaps: opt-in by default, escaped `::error` with
+    // `--annotations`, and `stdout` stays valid JSON.
+    let regressed_body = json!({
+        "recorded": true,
+        "deploys": [{
+            "environment_id": "0190f3a0-0000-7000-8000-0000000000e0",
+            "github_environment": "prod:eu\r\n::add-mask::secret",
+            "deployment_task": "deploy:api,100%\u{1b}[31m",
+            "workflow_run_id": 7,
+            "workflow_run_attempts": [1],
+            "state": "NOT_YET_DUE",
+            "regressed": true,
+            "checkpoints": [
+                {
+                    "checkpoint": "LANDING",
+                    "result": "HEALTHY",
+                    "due_at": "2026-11-21T00:00:00Z",
+                    "gaps": [],
+                },
+                {
+                    "checkpoint": "MINUTES_20",
+                    "result": "HEALTHY",
+                    "due_at": "2026-11-21T00:20:00Z",
+                    "gaps": [],
+                },
+                {
+                    "checkpoint": "HOUR_1",
+                    "result": "REGRESSED",
+                    "due_at": "2026-11-21T01:00:00Z",
+                    "gaps": ["LATENCY_SPIKE:100%\n::add-mask::secret"],
+                },
+            ],
+            "gaps": [],
+            "deploy_url": "https://console.proofline.example/deploys/11",
+        }],
+    });
+    *response.lock().unwrap() = (StatusCode::OK, regressed_body.clone());
+    let plain = cli(
+        &origin,
+        &[
+            "ci",
+            "deploy",
+            "--repo",
+            "acme/app",
+            "--commit",
+            CI_HEAD,
+            "--timeout",
+            "0",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(plain.status.code(), Some(3));
+    assert!(commands(&plain).is_empty(), "annotations are opt-in");
+
+    let regressed = cli(
+        &origin,
+        &[
+            "ci",
+            "deploy",
+            "--repo",
+            "acme/app",
+            "--commit",
+            CI_HEAD,
+            "--timeout",
+            "0",
+            "--json",
+            "--annotations",
+        ],
+    )
+    .await;
+    assert_eq!(regressed.status.code(), Some(3));
+    assert_eq!(
+        commands(&regressed),
+        [
+            "::error title=Proofline deploy%3A prod%3Aeu\u{FFFD}%0A%3A%3Aadd-mask%3A%3Asecret deploy%3Aapi%2C100%25\u{FFFD}[31m run 7 attempt 1::prod:eu\u{FFFD}%0A::add-mask::secret deploy:api,100%25\u{FFFD}[31m run 7 attempt 1 recorded REGRESSED at HOUR_1; state NOT_YET_DUE; gaps LATENCY_SPIKE:100%25%0A::add-mask::secret; https://console.proofline.example/deploys/11",
+        ]
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&regressed.stdout).unwrap(),
+        regressed_body
+    );
+
+    // Non-established verdicts: `Ended` deploy and zero matching deploys both
+    // exit 2 and emit `::warning`.
+    let ended_body = json!({
+        "recorded": true,
+        "deploys": [{
+            "environment_id": "0190f3a0-0000-7000-8000-0000000000e0",
+            "github_environment": "production",
+            "deployment_task": "deploy:web",
+            "workflow_run_id": 7,
+            "workflow_run_attempts": [1],
+            "state": "UNRECORDED",
+            "regressed": false,
+            "verification_ended": true,
+            "checkpoints": [{
+                "checkpoint": "LANDING",
+                "result": "HEALTHY",
+                "due_at": "2026-11-21T00:00:00Z",
+                "gaps": [],
+            }],
+            "gaps": [],
+            "deploy_url": "https://console.proofline.example/deploys/12",
+        }],
+    });
+    *response.lock().unwrap() = (StatusCode::OK, ended_body.clone());
+    let ended = cli(
+        &origin,
+        &[
+            "ci",
+            "deploy",
+            "--repo",
+            "acme/app",
+            "--commit",
+            CI_HEAD,
+            "--until",
+            "20m",
+            "--timeout",
+            "0",
+            "--json",
+            "--annotations",
+        ],
+    )
+    .await;
+    assert_eq!(ended.status.code(), Some(2));
+    assert_eq!(
+        commands(&ended),
+        [
+            "::warning title=Proofline deploy%3A production deploy%3Aweb run 7 attempt 1::production deploy:web run 7 attempt 1: deploy checks ended without recording the MINUTES_20 check; state UNRECORDED; the result is not established; https://console.proofline.example/deploys/12",
+        ]
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&ended.stdout).unwrap(),
+        ended_body
+    );
+
+    let unmatched = cli(
+        &origin,
+        &[
+            "ci",
+            "deploy",
+            "--repo",
+            "acme/app",
+            "--commit",
+            CI_HEAD,
+            "--task",
+            "deploy:missing",
+            "--timeout",
+            "0",
+            "--json",
+            "--annotations",
+        ],
+    )
+    .await;
+    assert_eq!(unmatched.status.code(), Some(2));
+    assert_eq!(
+        commands(&unmatched),
+        [format!(
+            "::warning title=Proofline deploy%3A LANDING::Proofline recorded 1 deploy of acme/app at {CI_HEAD}, and none matches --environment-id, --aws-run, --environment, --task, --deployment, --run or --attempt after 0 minutes. The result is not established."
+        )]
+    );
+
+    // Server unavailability (exit 4) and auth refusal (exit 1) emit no annotations.
+    for (status, exit_code) in [
+        (StatusCode::SERVICE_UNAVAILABLE, 4),
+        (StatusCode::UNAUTHORIZED, 1),
+    ] {
+        *response.lock().unwrap() = (status, json!({ "detail": "no" }));
+        let output = cli(
+            &origin,
+            &[
+                "ci",
+                "deploy",
+                "--repo",
+                "acme/app",
+                "--commit",
+                CI_HEAD,
+                "--timeout",
+                "0",
+                "--json",
+                "--annotations",
+            ],
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(exit_code));
+        assert!(commands(&output).is_empty());
+    }
+}
+
+#[tokio::test]
 async fn native_tools_keep_tenant_paths_and_reruns_make_one_attempt() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&requests);
