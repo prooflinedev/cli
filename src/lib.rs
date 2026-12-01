@@ -639,10 +639,24 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         }
         Command::Ci(CiCommand::Review(args)) => {
             let commit = ci_commit(args.commit.as_deref())?;
+            let summary_target = summary::resolve_target(
+                args.summary.as_ref().map(|path| path.as_deref()),
+                std::env::var_os(summary::GITHUB_STEP_SUMMARY_ENV),
+            )?;
             let http = Http::new(origin)?;
             let event = std::env::var(github_actions::EVENT_NAME).unwrap_or_default();
             let issuer = github_actions::Issuer::from_environment();
-            let result = ci_job(http, token, issuer, &event, cli.org, &args, &commit).await;
+            let result = ci_job(
+                http,
+                token,
+                issuer,
+                &event,
+                cli.org,
+                &args,
+                &commit,
+                summary_target.as_ref(),
+            )
+            .await;
             ci_ending(result)
         }
         Command::Ci(CiCommand::Deploy(mut args)) => {
@@ -1534,6 +1548,7 @@ async fn ci_job(
     org: Option<Uuid>,
     args: &CiReviewArgs,
     commit: &str,
+    summary_target: Option<&summary::SummaryTarget>,
 ) -> anyhow::Result<Verdict> {
     let (api, request) = match (token, issuer) {
         (None, Some(issuer)) => {
@@ -1544,7 +1559,7 @@ async fn ci_job(
         }
         (token, _) => (connect(http, token, org).await?, None),
     };
-    ci_review(&api, args, commit, request.as_ref()).await
+    ci_review(&api, args, commit, request.as_ref(), summary_target).await
 }
 
 /// How long a pull-request job waits for the App's review of its head before
@@ -1607,11 +1622,8 @@ async fn ci_review(
     args: &CiReviewArgs,
     commit: &str,
     request: Option<&github_actions::ReviewRequest>,
+    summary_target: Option<&summary::SummaryTarget>,
 ) -> anyhow::Result<Verdict> {
-    let summary_target = summary::resolve_target(
-        args.summary.as_ref().map(|path| path.as_deref()),
-        std::env::var_os(summary::GITHUB_STEP_SUMMARY_ENV),
-    )?;
     let started = tokio::time::Instant::now();
     let deadline = poll_deadline(args.timeout)?;
     let (name, repository_id) = connected_repository(api, &args.repository).await?;
@@ -1641,16 +1653,18 @@ async fn ci_review(
     if let Some(path) = sarif_path {
         write_sarif(api, review_id, &detail, path).await?;
     }
-    if let Some(target) = &summary_target {
-        let markdown = summary::render(
-            &detail,
-            state,
-            verdict,
-            args.fail_on,
-            &api.review_url(review_id),
-            summary::MAX_SUMMARY_BYTES,
-        );
-        summary::write_target(target, &markdown).await?;
+    if let Some(target) = summary_target {
+        let gate = match (state, verdict, args.fail_on) {
+            (Some(Outcome::Completed), Verdict::ThresholdReached, Some(threshold)) => {
+                summary::GateVerdict::ThresholdReached(threshold)
+            }
+            (Some(Outcome::Completed), Verdict::Unavailable, Some(threshold)) => {
+                summary::GateVerdict::Unmeasured(threshold)
+            }
+            (Some(Outcome::Completed), Verdict::Done, Some(_)) => summary::GateVerdict::Passed,
+            _ => summary::GateVerdict::None,
+        };
+        summary::write_summary(target, &detail, state, gate, &api.review_url(review_id)).await?;
     }
     if args.annotations {
         annotations::write(&detail, &mut std::io::stderr().lock())?;
@@ -2196,7 +2210,7 @@ mod tests {
             };
             let token = stored_token.then(|| SecretString::from("plp_stored"));
             let org = stored_token.then(|| ORG.parse().unwrap());
-            let ended = ci_job(http, token, Some(issuer), event, org, &args, HEAD)
+            let ended = ci_job(http, token, Some(issuer), event, org, &args, HEAD, None)
                 .await
                 .unwrap();
             assert_eq!(ended, verdict, "{case}");
@@ -2267,7 +2281,17 @@ mod tests {
                 remote: "origin".to_owned(),
             },
         };
-        let verdict = ci_job(http, None, Some(issuer), "pull_request", None, &args, HEAD).await;
+        let verdict = ci_job(
+            http,
+            None,
+            Some(issuer),
+            "pull_request",
+            None,
+            &args,
+            HEAD,
+            None,
+        )
+        .await;
         ticker.abort();
         let received = received.lock().unwrap().clone();
         (verdict, received)
