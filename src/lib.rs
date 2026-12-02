@@ -2713,7 +2713,13 @@ async fn review_local(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
         ));
         return Ok(Verdict::Done);
     }
-    preflight::check(&changes, &args.allow_path)?;
+    preflight::check(
+        &changes,
+        preflight::Allowed {
+            paths: &args.allow_path,
+            by: preflight::Allowance::Flag,
+        },
+    )?;
     let (name, repository_id) = connected_repository(api, &args.repository).await?;
     let request = PatchReviewRequest {
         base_commit_sha: changes.base_commit_sha,
