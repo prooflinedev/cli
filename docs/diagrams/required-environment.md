@@ -5,16 +5,20 @@
 The webshop has a test shop called `staging` and a live shop called `production`. A release engineer configures CI once to require evidence that the review checked production. Developers see the result on each checkout pull request.
 
 ```mermaid
+---
+config:
+  htmlLabels: false
+---
 flowchart LR
     accTitle: Who uses the production review requirement?
     accDescr: The release engineer configures the requirement, CI checks the review for production coverage, and the checkout developer reads the result on the pull request.
     engineer["Release engineer"]
     ci["Webshop CI"]
-    developer["Checkout developer"]
-    subgraph workflow["Webshop pull-request workflow"]
-        policy(["Require evidence that the review<br/>checked the live shop"])
-        verify(["Check the review for<br/>production coverage"])
-        result(["Read the result and<br/>any failure reason"])
+    developer["Developer"]
+    subgraph workflow["Checkout pull request"]
+        policy(["Require production"])
+        verify(["Check coverage"])
+        result(["Read CI result"])
     end
     engineer --- policy
     ci --- verify
