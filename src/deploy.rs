@@ -473,7 +473,7 @@ async fn wait_with_output(
         }
         if let Some(verdict) = verdict {
             if args.json {
-                writeln!(stdout, "{}", serde_json::to_string_pretty(raw)?)?;
+                writeln!(stdout, "{}", crate::tools::pretty(raw)?)?;
             } else {
                 for deploy in &selected {
                     write_lines(stdout, deploy, args.until)?;

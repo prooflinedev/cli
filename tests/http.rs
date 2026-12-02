@@ -2159,6 +2159,19 @@ async fn identity_console(
     repository_id: &'static str,
     status: &'static str,
 ) -> String {
+    named_identity_console(id, head, kind, repository_id, status, "production").await
+}
+
+/// As [`identity_console`], with the assessment's environment named
+/// `environment`.
+async fn named_identity_console(
+    id: &'static str,
+    head: &'static str,
+    kind: &'static str,
+    repository_id: &'static str,
+    status: &'static str,
+    environment: &'static str,
+) -> String {
     let app = Router::new()
         .route(
             &format!("/api/v1/organizations/{ORG}/repository-names"),
@@ -2196,7 +2209,7 @@ async fn identity_console(
                     "assessment_count": 1,
                     "assessments": [{
                         "id": "0190f3a0-0000-7000-8000-0000000000f2",
-                        "environment_display_name": "production",
+                        "environment_display_name": environment,
                         "status": "COMPLETED",
                         "findings": [],
                         "checks": { "receipt_recorded": true, "status": "READY", "families": [] },
@@ -3678,4 +3691,112 @@ async fn config_proposal_targets_must_match_the_selected_organization() {
     );
     assert_eq!(server.requests()[0]["arguments"]["organization_id"], ORG);
     assert_eq!(server.frames.load(Ordering::SeqCst), 3);
+}
+
+/// Untrusted server text with every kind of terminal control that
+/// `serde_json` leaves raw: bidirectional controls, a C1 control (the 8-bit
+/// CSI) and DEL, next to a C0 escape it already escapes.
+const SPOOF: &str = "fix\u{202e}txt.exe\u{2066}x\u{2069}\u{61c}\u{200f} \u{9b}31m\u{7f}\u{1b}[2J";
+
+/// The characters `text::terminal_safe` replaces, other than the newline the
+/// pretty printer lays JSON out with.
+fn raw_terminal_controls(output: &str) -> Vec<char> {
+    output
+        .chars()
+        .filter(|character| {
+            (character.is_control() && *character != '\n')
+                || matches!(
+                    character,
+                    '\u{61c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect()
+}
+
+/// Commands that print the server's document (`reviews`, `routing`,
+/// `fix-prompt`) escape every terminal control left in a JSON string, not
+/// only the C0 range `serde_json` escapes, and keep the document's values.
+#[tokio::test]
+async fn raw_json_commands_escape_terminal_controls_and_keep_the_values() {
+    let document = json!({
+        "items": [{"pull_request_title": SPOOF, "pull_request_author_name": SPOOF}],
+        "next_cursor": null,
+        "untrusted_text": SPOOF,
+    });
+    let served = document.clone();
+    let app = Router::new().fallback(move || {
+        let served = served.clone();
+        async move { Json(served) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for args in [
+        vec!["reviews"],
+        vec!["routing", SELECTED_REVIEW],
+        vec!["fix-prompt", SELECTED_REVIEW],
+    ] {
+        let output = cli(&origin, &args).await;
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let raw = raw_terminal_controls(&stdout);
+        assert!(raw.is_empty(), "{args:?}: {raw:?} reached stdout");
+        assert!(stdout.contains(r"\u202e"), "{args:?}: {stdout}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&stdout).unwrap(),
+            document,
+            "{args:?}"
+        );
+    }
+    server.abort();
+}
+
+/// The SARIF file `ci review --sarif` writes escapes the same characters, so
+/// opening it in a terminal shows the escapes, and it parses to the
+/// environment name the server sent.
+#[tokio::test]
+async fn ci_review_sarif_file_escapes_terminal_controls_and_keeps_the_values() {
+    let origin = named_identity_console(
+        CI_REVIEW,
+        CI_HEAD,
+        "PULL_REQUEST",
+        CI_REPOSITORY,
+        "COMPLETED",
+        SPOOF,
+    )
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let sarif_path = directory.path().join("proofline.sarif");
+    let output = cli_in(
+        &origin,
+        &[
+            "ci",
+            "review",
+            "--repo",
+            "acme/app",
+            "--commit",
+            CI_HEAD,
+            "--timeout",
+            "0",
+            "--sarif",
+            sarif_path.to_str().unwrap(),
+        ],
+        directory.path(),
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let sarif = std::fs::read_to_string(&sarif_path)
+        .unwrap_or_else(|error| panic!("no SARIF file ({error}): {stderr}"));
+    let raw = raw_terminal_controls(&sarif);
+    assert!(raw.is_empty(), "{raw:?} reached the SARIF file");
+    assert!(sarif.contains(r"\u202e"), "{sarif}");
+    let document: Value = serde_json::from_str(&sarif).unwrap();
+    assert_eq!(
+        document["runs"][0]["properties"]["assessments"][0]["environment"], SPOOF,
+        "{sarif}"
+    );
 }
