@@ -586,6 +586,9 @@ enum Command {
 enum CiCommand {
     /// Wait for the pull-request review of the commit under test and report it.
     ///
+    /// On a `merge_group` event it waits for the merge-group review of the
+    /// commit GitHub's merge queue built instead.
+    ///
     /// The job authenticates with `PROOFLINE_TOKEN`. Without it, a GitHub Actions
     /// job that grants `id-token: write` exchanges its OIDC token for a one-hour
     /// token that reads its repository's reviews, and needs no organization ID.
@@ -651,7 +654,8 @@ enum CiCommand {
 #[derive(Debug, Args)]
 struct CiReviewArgs {
     /// Full commit SHA under test. Defaults to `COMMIT_SHA`, then the pull
-    /// request's head on a GitHub Actions pull-request event, then `GITHUB_SHA`.
+    /// request's head on a GitHub Actions pull-request event, then `GITHUB_SHA`,
+    /// which on a `merge_group` event is the commit the merge queue built.
     #[arg(long, value_name = "SHA")]
     commit: Option<String>,
     /// Also write the review as SARIF 2.1.0 to this file.
@@ -3150,14 +3154,62 @@ async fn ci_job(
         }
         (token, _) => (connect(http, token, org).await?, None),
     };
-    ci_review(&api, args, commit, request.as_ref(), color).await
+    let subject = CiSubject::for_event(event);
+    ci_review(&api, args, commit, subject, request.as_ref(), color).await
+}
+
+/// The review a CI job reads. A `merge_group` job tests the commit GitHub's
+/// merge queue built for a group of pull requests, which is never a pull
+/// request's head, so it reads that commit's `MERGE_GROUP` review. Every
+/// other job reads the pull-request review of its commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CiSubject {
+    PullRequest,
+    MergeGroup,
+}
+
+impl CiSubject {
+    fn for_event(event: &str) -> Self {
+        if event == "merge_group" {
+            Self::MergeGroup
+        } else {
+            Self::PullRequest
+        }
+    }
+
+    /// The review kind as the API spells it.
+    const fn kind(self) -> &'static str {
+        match self {
+            Self::PullRequest => "PULL_REQUEST",
+            Self::MergeGroup => "MERGE_GROUP",
+        }
+    }
+
+    const fn noun(self) -> &'static str {
+        match self {
+            Self::PullRequest => "pull-request",
+            Self::MergeGroup => "merge-group",
+        }
+    }
+
+    /// Which commits get a review of this kind.
+    const fn reviewed(self) -> &'static str {
+        match self {
+            Self::PullRequest => {
+                "Proofline reviews a commit once it is the head of an open pull request."
+            }
+            Self::MergeGroup => {
+                "Proofline reviews the commit GitHub's merge queue builds for a group of pull requests."
+            }
+        }
+    }
 }
 
 /// How long a pull-request job waits for the App's review of its head before
 /// it asks for one.
 const REQUEST_AFTER: Duration = Duration::from_secs(120);
 
-/// Confirms `detail` is actually the pull-request review of `commit` in
+/// Confirms `detail` is actually the `subject` review of `commit` in
 /// `repository_id` before it is allowed to decide a CI verdict or produce a
 /// SARIF artifact. [`read_review`] already confirms `detail` is the review
 /// requested by id; a search match on `commit` against a summary row does
@@ -3172,11 +3224,13 @@ const REQUEST_AFTER: Duration = Duration::from_secs(120);
 fn confirm_ci_subject(
     detail: &ReviewDetail,
     commit: &str,
+    subject: CiSubject,
     repository_id: Uuid,
 ) -> anyhow::Result<()> {
-    if detail.kind != "PULL_REQUEST" {
+    if detail.kind != subject.kind() {
         bail!(
-            "proofline asked for the pull-request review of {commit}, but the server returned a {} review",
+            "proofline asked for the {} review of {commit}, but the server returned a {} review",
+            subject.noun(),
             text::one_line(&detail.kind)
         );
     }
@@ -3203,15 +3257,16 @@ fn confirm_ci_subject(
     Ok(())
 }
 
-/// Waits for the review the App runs for the pull request whose head is
-/// `commit`, then reports it. With `request`, a job that has found no review
-/// after [`REQUEST_AFTER`] asks once for one and reports the review it gets;
-/// a refusal is reported and the wait goes on. Without it nothing is
-/// requested, so the job never starts a second review of the head.
+/// Waits for the `subject` review the App runs of `commit`, then reports it.
+/// With `request`, a job that has found no review after [`REQUEST_AFTER`]
+/// asks once for one and reports the review it gets; a refusal is reported
+/// and the wait goes on. Without it nothing is requested, so the job never
+/// starts a second review of the head.
 async fn ci_review(
     api: &Api,
     args: &CiReviewArgs,
     commit: &str,
+    subject: CiSubject,
     request: Option<&github_actions::ReviewRequest>,
     color: Color,
 ) -> anyhow::Result<Verdict> {
@@ -3225,6 +3280,7 @@ async fn ci_review(
         provider,
         repository_id,
         commit,
+        subject,
         args.timeout,
         started,
         deadline,
@@ -3241,7 +3297,7 @@ async fn ci_review(
         say_not_established(api, review_id, args.timeout);
         return Ok(Verdict::Unavailable);
     };
-    confirm_ci_subject(&detail, commit, repository_id)?;
+    confirm_ci_subject(&detail, commit, subject, repository_id)?;
     if let Some(path) = sarif_path {
         write_sarif(api, review_id, &detail, path).await?;
     }
@@ -3270,7 +3326,7 @@ async fn ci_review(
     Ok(verdict)
 }
 
-/// Polls for the newest `PULL_REQUEST` review whose head is `commit` until
+/// Polls for the newest `subject` review whose head is `commit` until
 /// `deadline`, asking once through `request` from [`REQUEST_AFTER`] past
 /// `started`. `None` means no review appeared, which it has already said.
 async fn wait_for_head_review(
@@ -3279,6 +3335,7 @@ async fn wait_for_head_review(
     provider: SourceProvider,
     repository_id: Uuid,
     commit: &str,
+    subject: CiSubject,
     timeout_minutes: u64,
     started: tokio::time::Instant,
     deadline: tokio::time::Instant,
@@ -3289,7 +3346,7 @@ async fn wait_for_head_review(
     let mut wait: Option<progress::Wait> = None;
     loop {
         let listing = latest(api, repository_id, commit, |item| {
-            item.kind == "PULL_REQUEST" && item.head_commit_sha.as_deref() == Some(commit)
+            item.kind == subject.kind() && item.head_commit_sha.as_deref() == Some(commit)
         });
         let found = match &wait {
             Some(wait) => wait.during(listing).await,
@@ -3300,7 +3357,14 @@ async fn wait_for_head_review(
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            say(&provider.no_ci_review(name, commit, timeout_minutes));
+            say(&match subject {
+                CiSubject::PullRequest => provider.no_ci_review(name, commit, timeout_minutes),
+                CiSubject::MergeGroup => format!(
+                    "No {} review of {name} has head commit {commit} after {timeout_minutes} minutes. {}",
+                    subject.noun(),
+                    subject.reviewed()
+                ),
+            });
             return Ok(None);
         }
         if now >= request_at
@@ -3442,14 +3506,14 @@ fn ci_verdict(
     }
 }
 
-/// How `review --fail-on` ends for a complete review. A pull request counts
-/// its open items, as `ci review` does; other reviews have no finding
-/// decisions, so their unresolved findings count, as in a Git hook.
+/// How `review --fail-on` ends for a complete review. A pull request or a
+/// merge group counts its open items, as `ci review` does; other reviews have
+/// no finding decisions, so their unresolved findings count, as in a Git hook.
 fn review_verdict(detail: &ReviewDetail, fail_on: Option<Severity>) -> Verdict {
     let Some(threshold) = fail_on else {
         return Verdict::Done;
     };
-    if detail.kind == "PULL_REQUEST" {
+    if matches!(detail.kind.as_str(), "PULL_REQUEST" | "MERGE_GROUP") {
         return ci_verdict(
             Some(Outcome::Completed),
             detail.open_items.as_ref(),
@@ -3484,7 +3548,8 @@ fn print_audit(
             });
             writeln!(stdout, "{}", serde_json::to_string_pretty(&document)?)?;
         }
-        // `read_review` refuses SARIF for any review but a pull request's.
+        // `read_review` refuses SARIF for any review but a pull request's or a
+        // merge group's.
         OutputFormat::Sarif | OutputFormat::Text => {
             write!(stdout, "{}", render::styled_audit(&url, style))?;
         }
@@ -4375,20 +4440,24 @@ mod tests {
             );
             assert_eq!(review_verdict(&review, None), Verdict::Done, "{kind}");
         }
-        // The finding was dismissed.
-        let dismissed = detail(
-            "PULL_REQUEST",
-            json!({ "open_findings": 0, "serious_findings": 0 }),
-        );
-        assert_eq!(review_verdict(&dismissed, serious), Verdict::Done);
-        let open = detail(
-            "PULL_REQUEST",
-            json!({ "open_findings": 1, "serious_findings": 1 }),
-        );
-        assert_eq!(review_verdict(&open, serious), Verdict::ThresholdReached);
-        let unmeasured = detail("PULL_REQUEST", serde_json::Value::Null);
-        assert_eq!(review_verdict(&unmeasured, serious), Verdict::Unavailable);
-        assert_eq!(review_verdict(&unmeasured, None), Verdict::Done);
+        for kind in ["PULL_REQUEST", "MERGE_GROUP"] {
+            // The finding was dismissed.
+            let dismissed = detail(kind, json!({ "open_findings": 0, "serious_findings": 0 }));
+            assert_eq!(review_verdict(&dismissed, serious), Verdict::Done, "{kind}");
+            let open = detail(kind, json!({ "open_findings": 1, "serious_findings": 1 }));
+            assert_eq!(
+                review_verdict(&open, serious),
+                Verdict::ThresholdReached,
+                "{kind}"
+            );
+            let unmeasured = detail(kind, serde_json::Value::Null);
+            assert_eq!(
+                review_verdict(&unmeasured, serious),
+                Verdict::Unavailable,
+                "{kind}"
+            );
+            assert_eq!(review_verdict(&unmeasured, None), Verdict::Done, "{kind}");
+        }
     }
 
     #[test]
@@ -4918,5 +4987,189 @@ mod tests {
             logout_notes(&origin, Removed::default(), false, false),
             ["No https://a.example token is stored on this computer."]
         );
+    }
+
+    /// A console that lists one completed review of `HEAD` with `listed` kind
+    /// and reads it back with `read` kind, its open items counting
+    /// `serious` serious findings.
+    async fn one_review_console(listed: &'static str, read: &'static str, serious: u64) -> String {
+        let app = Router::new()
+            .route(
+                &format!("/api/v1/organizations/{ORG}/repository-names"),
+                get(|| async {
+                    Json(json!({ "repositories": [{ "id": REPOSITORY, "full_name": "acme/app" }] }))
+                }),
+            )
+            .route(
+                &format!("/api/v1/organizations/{ORG}/reviews"),
+                get(move || async move {
+                    Json(json!({
+                        "items": [{
+                            "id": REQUESTED, "kind": listed, "status": "COMPLETED",
+                            "created_at": "2026-12-02T00:00:00Z", "head_commit_sha": HEAD,
+                            "pull_request_number": null, "repository_id": REPOSITORY,
+                            "run_number": 1,
+                        }],
+                        "next_cursor": null, "truncated": false,
+                        "filters": { "repositories": [], "environments": [], "authors": [] },
+                    }))
+                }),
+            )
+            .route(
+                &format!("/api/v1/organizations/{ORG}/reviews/{REQUESTED}"),
+                get(move || async move {
+                    Json(json!({
+                        "id": REQUESTED, "kind": read, "status": "COMPLETED",
+                        "head_commit_sha": HEAD, "pull_request_number": null, "run_number": 1,
+                        "merge_group_pull_request_numbers": [12, 13],
+                        "assessment_count": 1,
+                        "open_items": {
+                            "open_findings": serious, "serious_findings": serious,
+                            "accepted_risks": 0, "not_assessed": [],
+                        },
+                        "assessments": [{
+                            "id": "0190f3a0-0000-7000-8000-0000000000f2",
+                            "environment_display_name": "production",
+                            "status": "COMPLETED", "findings": [],
+                            "checks": { "receipt_recorded": true, "status": "READY", "families": [] },
+                        }],
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        origin
+    }
+
+    /// A `merge_group` job reads the `MERGE_GROUP` review of the commit the
+    /// queue built and gates on it as a pull-request job gates on its
+    /// review. Neither job takes the other kind's review of the same commit.
+    #[tokio::test(start_paused = true)]
+    async fn a_merge_group_job_reads_the_merge_group_review_of_its_commit() {
+        // As above, a 10 ms ticker bounds each jump of the paused clock.
+        let ticker = tokio::spawn(async {
+            for _ in 0..1_000_000 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        for (event, listed, read, serious, fail_on, expected) in [
+            (
+                "merge_group",
+                "MERGE_GROUP",
+                "MERGE_GROUP",
+                0,
+                None,
+                Ok(Verdict::Done),
+            ),
+            (
+                "merge_group",
+                "MERGE_GROUP",
+                "MERGE_GROUP",
+                0,
+                Some(Severity::Serious),
+                Ok(Verdict::Done),
+            ),
+            (
+                "merge_group",
+                "MERGE_GROUP",
+                "MERGE_GROUP",
+                1,
+                Some(Severity::Serious),
+                Ok(Verdict::ThresholdReached),
+            ),
+            (
+                "merge_group",
+                "PULL_REQUEST",
+                "PULL_REQUEST",
+                0,
+                None,
+                Ok(Verdict::Unavailable),
+            ),
+            (
+                "pull_request",
+                "MERGE_GROUP",
+                "MERGE_GROUP",
+                0,
+                None,
+                Ok(Verdict::Unavailable),
+            ),
+            (
+                "push",
+                "MERGE_GROUP",
+                "MERGE_GROUP",
+                0,
+                None,
+                Ok(Verdict::Unavailable),
+            ),
+            (
+                "pull_request",
+                "PULL_REQUEST",
+                "PULL_REQUEST",
+                0,
+                None,
+                Ok(Verdict::Done),
+            ),
+            (
+                "merge_group",
+                "MERGE_GROUP",
+                "PULL_REQUEST",
+                0,
+                None,
+                Err("asked for the merge-group review"),
+            ),
+        ] {
+            let case =
+                format!("{event}, listed {listed}, read {read}, {serious} serious, {fail_on:?}");
+            let origin = one_review_console(listed, read, serious).await;
+            let http = Http::new(Origin::parse(&origin).unwrap()).unwrap();
+            let args = CiReviewArgs {
+                commit: None,
+                sarif: None,
+                annotations: false,
+                json: false,
+                timeout: 3,
+                fail_on,
+                repository: RepositoryArgs {
+                    repo: Some("acme/app".to_owned()),
+                    source_provider: None,
+                    remote: "origin".to_owned(),
+                },
+            };
+            let ended = ci_job(
+                http,
+                Some(SecretString::from("plp_stored")),
+                None,
+                event,
+                Some(ORG.parse().unwrap()),
+                &args,
+                HEAD,
+                Color::Never,
+            )
+            .await;
+            match (ended, expected) {
+                (Ok(verdict), Ok(expected)) => assert_eq!(verdict, expected, "{case}"),
+                (Err(error), Err(expected)) => {
+                    assert!(format!("{error:#}").contains(expected), "{case}: {error:#}");
+                }
+                (ended, expected) => panic!("{case}: {ended:?}, expected {expected:?}"),
+            }
+        }
+        ticker.abort();
+    }
+
+    #[test]
+    fn only_a_merge_group_event_reads_the_merge_group_review() {
+        for (event, subject) in [
+            ("merge_group", CiSubject::MergeGroup),
+            ("pull_request", CiSubject::PullRequest),
+            ("pull_request_target", CiSubject::PullRequest),
+            ("push", CiSubject::PullRequest),
+            ("workflow_dispatch", CiSubject::PullRequest),
+            ("", CiSubject::PullRequest),
+            ("MERGE_GROUP", CiSubject::PullRequest),
+        ] {
+            assert_eq!(CiSubject::for_event(event), subject, "{event:?}");
+        }
     }
 }
