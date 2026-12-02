@@ -6,23 +6,31 @@ use std::cmp::Reverse;
 use url::Url;
 
 use crate::model::{
-    Assessment, CodeAssessment, Finding, LocalReverification, ReviewDetail, StoredCheck,
+    Assessment, CodeAssessment, EvidenceRef, Finding, LocalReverification, ReviewDetail,
+    StoredCheck,
 };
 use crate::outcome::{self, Outcome};
+use crate::sarif::{self, LocationStatus};
 use crate::severity::Severity;
 use crate::style::{Sgr, Style};
 use crate::text::{one_line, terminal_safe};
 
-pub(crate) fn location(finding: &Finding) -> Vec<String> {
+/// Each cited file as `path:lines`. A citation SARIF would not place at the
+/// review's head also says where it was read, so it never reads as head code.
+pub(crate) fn location(finding: &Finding, review: &ReviewDetail) -> Vec<String> {
     finding
         .evidence_refs
         .iter()
         .filter_map(|evidence| {
             let path = one_line(evidence.repository_path.as_deref()?);
-            Some(match (evidence.start_line, evidence.end_line) {
+            let place = match (evidence.start_line, evidence.end_line) {
                 (Some(start), Some(end)) if end > start => format!("{path}:{start}-{end}"),
                 (Some(start), _) => format!("{path}:{start}"),
                 (None, _) => path,
+            };
+            Some(match read_elsewhere(evidence, review) {
+                Some(source) => format!("{place} ({source})"),
+                None => place,
             })
         })
         .collect()
@@ -38,7 +46,34 @@ fn severity_sgr(severity: &str) -> Option<Sgr> {
     }
 }
 
-fn finding(out: &mut Vec<String>, finding: &Finding, style: Style) {
+/// Where `evidence` was read, when SARIF's rules say it was not a verified
+/// read of the review's head.
+fn read_elsewhere(evidence: &EvidenceRef, review: &ReviewDetail) -> Option<String> {
+    let head = review.head_commit_sha.as_deref().unwrap_or_default();
+    match sarif::code_location(evidence, head).err()? {
+        LocationStatus::CompanionRepository => {
+            Some(evidence.companion_repository.as_deref().map_or_else(
+                || "in a companion repository".to_owned(),
+                |name| format!("in {}", one_line(name)),
+            ))
+        }
+        LocationStatus::DifferentCommit => {
+            let commit = evidence.commit_sha.as_deref()?;
+            let side = match review.base_commit_sha.as_deref() {
+                Some(base) if base.eq_ignore_ascii_case(commit) => "base",
+                _ => "commit",
+            };
+            Some(format!(
+                "{side} {}",
+                one_line(commit.get(..12).unwrap_or(commit))
+            ))
+        }
+        LocationStatus::UnverifiedProvenance => Some("unverified".to_owned()),
+        _ => None,
+    }
+}
+
+fn finding(out: &mut Vec<String>, finding: &Finding, review: &ReviewDetail, style: Style) {
     out.push(format!(
         "  {:<8} {}  {}",
         style.paint_if(
@@ -48,7 +83,7 @@ fn finding(out: &mut Vec<String>, finding: &Finding, style: Style) {
         one_line(&finding.risk_domain),
         one_line(&finding.claim)
     ));
-    for place in location(finding) {
+    for place in location(finding, review) {
         out.push(format!(
             "           {} {place}",
             style.paint(Sgr::Dim, "at")
@@ -74,7 +109,7 @@ fn finding(out: &mut Vec<String>, finding: &Finding, style: Style) {
     ));
 }
 
-fn assessment(out: &mut Vec<String>, assessment: &Assessment, style: Style) {
+fn assessment(out: &mut Vec<String>, assessment: &Assessment, review: &ReviewDetail, style: Style) {
     let name = one_line(&assessment.environment_display_name);
     assessment_block(
         out,
@@ -82,17 +117,24 @@ fn assessment(out: &mut Vec<String>, assessment: &Assessment, style: Style) {
         &one_line(&assessment.status),
         outcome::gap(assessment),
         &assessment.findings,
+        review,
         style,
     );
 }
 
-fn code_assessment(out: &mut Vec<String>, code: &CodeAssessment, style: Style) {
+fn code_assessment(
+    out: &mut Vec<String>,
+    code: &CodeAssessment,
+    review: &ReviewDetail,
+    style: Style,
+) {
     assessment_block(
         out,
         "Code-only",
         code.status.as_str(),
         outcome::code_gap(code),
         &code.findings,
+        review,
         style,
     );
 }
@@ -103,6 +145,7 @@ fn assessment_block(
     status: &str,
     gap: Option<Vec<String>>,
     findings: &[Finding],
+    review: &ReviewDetail,
     style: Style,
 ) {
     if let Some(reasons) = gap {
@@ -134,7 +177,7 @@ fn assessment_block(
     // Most severe first; a severity this CLI does not know prints last.
     ordered.sort_by_key(|item| Reverse(Severity::display_rank(&item.severity)));
     for item in ordered {
-        finding(out, item, style);
+        finding(out, item, review, style);
     }
 }
 
@@ -294,7 +337,7 @@ pub(crate) fn styled_review(
     }
     if let Some(code) = outcome::code_assessment(review) {
         out.push(String::new());
-        code_assessment(&mut out, code, style);
+        code_assessment(&mut out, code, review, style);
     } else if outcome::code_unavailable(review) {
         out.push(format!(
             "{} (CODE_ASSESSMENT_UNAVAILABLE)",
@@ -313,7 +356,7 @@ pub(crate) fn styled_review(
     }
     for item in &review.assessments {
         out.push(String::new());
-        assessment(&mut out, item, style);
+        assessment(&mut out, item, review, style);
     }
     reverifications(&mut out, &review.local_reverifications);
     out.push(String::new());
@@ -323,7 +366,7 @@ pub(crate) fn styled_review(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Checks, EvidenceRef};
+    use crate::model::Checks;
 
     fn sample(status: &str, findings: Vec<Finding>) -> ReviewDetail {
         ReviewDetail {
@@ -536,6 +579,55 @@ mod tests {
         let text = review(&detail, None, &url());
         assert!(
             text.contains("           id: 01234567-89ab-cdef-0123-456789abcdef\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_citation_off_the_reviewed_head_says_where_it_was_read() {
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let base = "a".repeat(40);
+        let cited = |commit: Option<&str>, companion: Option<&str>, provenance: &str| {
+            let mut reference = finding("SERIOUS", "x").evidence_refs.remove(0);
+            reference.kind = "repository_file".to_owned();
+            reference.provenance_status = Some(provenance.to_owned());
+            reference.commit_sha = commit.map(str::to_owned);
+            reference.companion_repository = companion.map(str::to_owned);
+            reference
+        };
+        let verified = "VERIFIED_REPOSITORY_READ";
+        let mut unnamed = cited(Some(head), None, verified);
+        unnamed.kind = "companion_repository_file".to_owned();
+        let mut item = finding("SERIOUS", "lost order");
+        item.evidence_refs = vec![
+            cited(Some(head), None, verified),
+            cited(Some(&head.to_ascii_uppercase()), None, verified),
+            cited(None, None, verified),
+            cited(Some(&base), None, verified),
+            cited(Some(&"f".repeat(40)), None, verified),
+            cited(Some(head), Some("acme/\u{1b}[2Jcontracts"), verified),
+            unnamed,
+            cited(Some(head), None, "LEGACY_UNSTRUCTURED"),
+        ];
+        let mut detail = sample("COMPLETED", vec![item]);
+        detail.base_commit_sha = Some(base);
+        let text = review(&detail, None, &url());
+        let places: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("at "))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                "src/orders.rs:10-14",
+                "src/orders.rs:10-14",
+                "src/orders.rs:10-14",
+                "src/orders.rs:10-14 (base aaaaaaaaaaaa)",
+                "src/orders.rs:10-14 (commit ffffffffffff)",
+                "src/orders.rs:10-14 (in acme/\u{FFFD}[2Jcontracts)",
+                "src/orders.rs:10-14 (in a companion repository)",
+                "src/orders.rs:10-14 (unverified)",
+            ],
             "{text}"
         );
     }
