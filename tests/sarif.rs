@@ -953,6 +953,27 @@ async fn sarif_exports_the_four_level_severities() {
 }
 
 #[tokio::test]
+async fn sarif_exports_a_merge_group_review_of_the_queued_commit() {
+    let mut document = review(vec![finding(1, "WARNING", Vec::new())]);
+    document["kind"] = json!("MERGE_GROUP");
+    document["pull_request_number"] = Value::Null;
+    document["merge_group_pull_request_numbers"] = json!([12, 13]);
+    let output = export(&serve(Console::new(document)).await).await;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let exported = report(&output, &schema());
+    assert_eq!(exported["runs"][0]["results"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        exported["runs"][0]["properties"]["headCommitSha"],
+        json!(HEAD)
+    );
+}
+
+#[tokio::test]
 async fn sarif_refuses_unpinned_or_unrecognized_records_before_writing_output() {
     let mut records = Vec::new();
     let mut wrong_review = review(Vec::new());
@@ -965,7 +986,10 @@ async fn sarif_refuses_unpinned_or_unrecognized_records_before_writing_output() 
     }
     let mut deployment = review(Vec::new());
     deployment["kind"] = json!("DEPLOYMENT_GATE");
-    records.push((deployment, "requires a retained pull-request review"));
+    records.push((
+        deployment,
+        "requires a retained pull-request or merge-group review",
+    ));
     for (field, value, expected) in [
         ("severity", "BLOCKER", "unsupported severity"),
         (

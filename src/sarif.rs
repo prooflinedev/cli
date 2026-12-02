@@ -1,4 +1,4 @@
-//! Read-only SARIF 2.1.0 for one retained pull-request review. This closed
+//! Read-only SARIF 2.1.0 for one retained pull-request or merge-group review. This closed
 //! projection never serializes the raw API document or World evidence values.
 
 use std::collections::BTreeSet;
@@ -76,11 +76,11 @@ pub(super) enum SarifError {
     )]
     WrongReview { requested: Uuid, returned: Uuid },
     #[error(
-        "review {review} has kind {kind}; SARIF export requires a retained pull-request review"
+        "review {review} has kind {kind}; SARIF export requires a retained pull-request or merge-group review"
     )]
     UnsupportedSubject { review: Uuid, kind: String },
     #[error(
-        "review {0} does not record a full commit SHA; SARIF export requires an immutable pull-request head"
+        "review {0} does not record a full commit SHA; SARIF export requires an immutable head commit"
     )]
     MissingHead(Uuid),
     #[error("finding {finding} has unsupported severity {severity}; SARIF export refused")]
@@ -326,7 +326,9 @@ pub(super) fn validate_subject(detail: &ReviewDetail, requested: Uuid) -> Result
             returned,
         });
     }
-    if detail.kind != "PULL_REQUEST" {
+    // A merge-group review is of one immutable commit too: the one GitHub's
+    // merge queue built for its pull requests.
+    if !matches!(detail.kind.as_str(), "PULL_REQUEST" | "MERGE_GROUP") {
         return Err(SarifError::UnsupportedSubject {
             review: detail.id,
             kind: crate::text::one_line(&detail.kind),
