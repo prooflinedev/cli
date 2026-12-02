@@ -2198,6 +2198,13 @@
             },
             "type": "array"
           },
+          "model_budget_bounds": {
+            "description": "The distinct bounds the review's `MODEL_BUDGET_EXHAUSTED` causes\n recorded, in name order: who controls the model limit that stopped\n it. Absent when it counts no such cause or none recorded a bound; no\n bound is inferred from status prose.",
+            "items": {
+              "$ref": "#/components/schemas/ModelBudgetBound"
+            },
+            "type": "array"
+          },
           "open_items": {
             "anyOf": [
               {
@@ -4418,6 +4425,15 @@
         ],
         "type": "object"
       },
+      "ModelBudgetBound": {
+        "description": "Who controls the model bound that stopped a code assessment. Persisted\n independently of its explanatory sentence; old records remain unknown.",
+        "enum": [
+          "ORGANIZATION_CREDITS",
+          "CODE_REVIEW_CEILING",
+          "DEPLOYMENT"
+        ],
+        "type": "string"
+      },
       "ModelWarning": {
         "description": "Why a review started now would run without its model.",
         "properties": {
@@ -5995,6 +6011,13 @@
             },
             "type": "array"
           },
+          "model_budget_bounds": {
+            "description": "The distinct bounds the review's `MODEL_BUDGET_EXHAUSTED` causes\n recorded, in name order: who controls the model limit that stopped\n it. Absent when it counts no such cause or none recorded a bound; no\n bound is inferred from status prose.",
+            "items": {
+              "$ref": "#/components/schemas/ModelBudgetBound"
+            },
+            "type": "array"
+          },
           "public_key": {
             "description": "The review's stable public address: `rev_` followed by its identifier without hyphens.",
             "type": "string"
@@ -7417,7 +7440,7 @@
   },
   "info": {
     "title": "Proofline Review API",
-    "version": "10.6.0"
+    "version": "10.7.0"
   },
   "openapi": "3.1.0",
   "paths": {
