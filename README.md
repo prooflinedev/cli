@@ -59,7 +59,7 @@ The existing review identity and completeness checks still run first. Only after
 
 With `--json`, the review document and its completeness `outcome` are unchanged. The command can therefore exit 2 even when the review says `COMPLETED`, just as it can exit 3 under `--fail-on`. Always read the process exit code. This option applies to pull-request reviews; it does not verify a deployment or establish that a change is safe.
 
-See [a staging-only review](docs/diagrams/staging-only-review.svg) and [a review that checked production](docs/diagrams/production-checked.svg) for examples of the CI exit codes.
+See [who configures this check and what happens on a checkout pull request](docs/diagrams/required-environment.md).
 
 For a CodePipeline execution or Amplify job, run `proofline ci deploy --commit SHA --aws-run ID` in a later pipeline. Add `--environment-id UUID` to select its Proofline environment. The output names the AWS provider and run ID. Proofline records successful CodePipeline executions and failed, stopped or cancelled ones it ties to the ECS rollout that served the commit. A reader inside a still-running execution finds no matching deploy, waits until its timeout and exits 2. On a GitHub `workflow_run` event, an explicit `--aws-run` disables the default Actions run and attempt filters.
 
