@@ -327,29 +327,33 @@ mod tests {
     fn a_merge_group_review_names_the_queued_pull_requests() {
         let mut detail = sample("COMPLETED", Vec::new());
         detail.kind = "MERGE_GROUP".to_owned();
-        detail.pull_request_number = None;
-        for (numbers, repository, expected) in [
+        for (pull_request, numbers, repository, expected) in [
             (
+                Some(42),
                 Some(vec![12, 13]),
                 Some("acme/web"),
                 "acme/web merge group of #12, #13 run 2 at 0123456789ab: COMPLETED",
             ),
             (
+                None,
                 Some(Vec::new()),
                 Some("acme/web"),
                 "acme/web merge group run 2 at 0123456789ab: COMPLETED",
             ),
             (
+                Some(42),
                 None,
                 Some("acme/web"),
                 "acme/web merge group run 2 at 0123456789ab: COMPLETED",
             ),
             (
+                Some(42),
                 Some(vec![7]),
                 None,
                 "merge group of #7 run 2 at 0123456789ab: COMPLETED",
             ),
         ] {
+            detail.pull_request_number = pull_request;
             detail.merge_group_pull_request_numbers = numbers;
             detail.repository_full_name = repository.map(str::to_owned);
             let text = review(&detail, outcome::terminal(&detail), &url());
