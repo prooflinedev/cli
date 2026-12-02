@@ -587,7 +587,8 @@ enum CiCommand {
     /// Wait for the pull-request review of the commit under test and report it.
     ///
     /// On a `merge_group` event it waits for the merge-group review of the
-    /// commit GitHub's merge queue built instead.
+    /// commit under test instead, which is the commit GitHub's merge queue
+    /// built unless `--commit` or `COMMIT_SHA` names another.
     ///
     /// The job authenticates with `PROOFLINE_TOKEN`. Without it, a GitHub Actions
     /// job that grants `id-token: write` exchanges its OIDC token for a one-hour
