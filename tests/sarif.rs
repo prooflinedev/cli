@@ -598,6 +598,46 @@ async fn code_results_keep_their_identity_and_cannot_complete_environment_assess
 }
 
 #[tokio::test]
+async fn text_output_says_where_each_citation_sarif_does_not_place_was_read() {
+    let at = |commit: &str| {
+        let mut reference = code("src/orders.rs", 10, Some(14));
+        reference["commit_sha"] = json!(commit);
+        reference
+    };
+    let mut companion = at(HEAD);
+    companion["kind"] = json!("companion_repository_file");
+    companion["companion_repository"] = json!("acme/contracts");
+    let mut unverified = at(HEAD);
+    unverified["provenance_status"] = json!("LEGACY_UNSTRUCTURED");
+    let references = vec![at(HEAD), at(BASE), at(OTHER_COMMIT), companion, unverified];
+    let mut document = review(vec![finding(1, "SERIOUS", references)]);
+    document["base_commit_sha"] = json!(BASE);
+    let origin = serve(Console::new(document)).await;
+    let output = cli(&origin, ORG, TOKEN, &["findings", "--review", REVIEW]).await;
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    let places: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("at "))
+        .collect();
+    assert_eq!(
+        places,
+        [
+            "src/orders.rs:10-14",
+            "src/orders.rs:10-14 (base 89abcdef0123)",
+            "src/orders.rs:10-14 (commit fedcba987654)",
+            "src/orders.rs:10-14 (in acme/contracts)",
+            "src/orders.rs:10-14 (unverified)",
+        ],
+        "{text}"
+    );
+    // The same review's SARIF places only the read at the head.
+    let sarif = report(&export(&origin).await, &schema());
+    let locations = &sarif["runs"][0]["results"][0]["locations"];
+    assert_eq!(locations.as_array().unwrap().len(), 1, "{sarif}");
+}
+
+#[tokio::test]
 async fn sarif_retains_identity_and_filters_locations_at_the_recorded_head() {
     let mut references = vec![
         code("src/orders #100%.rs", 10, Some(14)),
