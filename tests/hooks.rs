@@ -672,6 +672,30 @@ async fn allow_path_lets_later_commits_past_a_refusal_in_unpushed_history() {
             .git(&["config", "--unset", "--fixed-value", key, invalid])
             .await;
     }
+
+    // A value that is not UTF-8 is refused by name too. Read lossily, it
+    // would match any path whose invalid bytes read the same way.
+    let mut config = tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(checkout.root().join(".git/config"))
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::write_all(
+        &mut config,
+        b"[proofline \"hook.pre-commit\"]\n\tallowPath = config\xff.rs\n",
+    )
+    .await
+    .unwrap();
+    drop(config);
+    let not_utf8 = checkout.proofline(&origin, &run, "").await;
+    let text = stderr(&not_utf8);
+    assert_eq!(not_utf8.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(&format!(
+            "{key} is \"config\u{FFFD}.rs\", which is not UTF-8; set it to an exact repository-relative path from the refusal"
+        )),
+        "{text}"
+    );
     assert_eq!(uploads.lock().unwrap().len(), 1);
 }
 

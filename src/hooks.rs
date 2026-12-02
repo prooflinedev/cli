@@ -315,12 +315,22 @@ async fn settings(dir: &Path, hook: Hook) -> anyhow::Result<Settings> {
     // A pre-commit patch holds every unpushed commit, so a file refused once
     // is refused at each later commit until it is allowed here or pushed.
     let key_allow = format!("proofline.hook.{}.allowPath", hook.name());
-    let allow_paths = git::config_all(dir, &key_allow).await?;
-    if let Some(path) = allow_paths.iter().find(|path| !preflight::exact_path(path)) {
-        bail!(
-            "{key_allow} is {:?}; set it to an exact repository-relative path from the refusal",
-            one_line(path)
-        );
+    // A value that is not UTF-8 is refused rather than read lossily: a
+    // refused patch's paths may be read lossily too, and two different paths
+    // could then match one value.
+    let mut allow_paths = Vec::new();
+    for value in git::config_all(dir, &key_allow).await? {
+        match value {
+            Ok(path) if preflight::exact_path(&path) => allow_paths.push(path),
+            Ok(path) => bail!(
+                "{key_allow} is {:?}; set it to an exact repository-relative path from the refusal",
+                one_line(&path)
+            ),
+            Err(lossy) => bail!(
+                "{key_allow} is {:?}, which is not UTF-8; set it to an exact repository-relative path from the refusal",
+                one_line(&lossy)
+            ),
+        }
     }
     Ok(Settings {
         mode: mode(value("mode").await?)?,
