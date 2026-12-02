@@ -125,7 +125,7 @@ pub(crate) async fn upload(
         .await?;
     let mut stdout = std::io::stdout().lock();
     if args.json {
-        writeln!(stdout, "{}", serde_json::to_string(&result)?)?;
+        writeln!(stdout, "{}", crate::tools::compact(&result)?)?;
     } else {
         writeln!(
             stdout,

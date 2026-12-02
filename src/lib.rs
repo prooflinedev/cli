@@ -1030,7 +1030,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
     {
         let document = result::schema()?;
         let mut stdout = std::io::stdout().lock();
-        writeln!(stdout, "{}", serde_json::to_string_pretty(&document)?)?;
+        writeln!(stdout, "{}", tools::pretty(&document)?)?;
         return Ok(Verdict::Done);
     }
     match &cli.command {
@@ -1262,7 +1262,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let (raw, stopped) = api.stop_review(args.review_id).await?;
             let mut stdout = std::io::stdout().lock();
             if args.json {
-                writeln!(stdout, "{}", serde_json::to_string(&raw)?)?;
+                writeln!(stdout, "{}", tools::compact(&raw)?)?;
             } else {
                 writeln!(stdout, "Stopped review {}.", stopped.review_id)?;
             }
@@ -2813,7 +2813,7 @@ async fn finish(
             if let Some(warning) = model_warning {
                 acknowledgment["model_warning"] = serde_json::to_value(warning)?;
             }
-            writeln!(stdout, "{}", serde_json::to_string_pretty(&acknowledgment)?)?;
+            writeln!(stdout, "{}", tools::pretty(&acknowledgment)?)?;
         } else {
             writeln!(stdout, "{url}")?;
         }
@@ -3326,7 +3326,7 @@ async fn write_sarif(
         api.organization_id(),
         api.review_url(review_id).as_str(),
     )?;
-    tokio::fs::write(path, serde_json::to_vec_pretty(&document)?)
+    tokio::fs::write(path, tools::pretty(&document)?)
         .await
         .with_context(|| format!("could not write SARIF to {}", path.display()))
 }
@@ -3438,7 +3438,7 @@ fn print_audit(
                 "review_url": url.as_str(),
                 "review": raw,
             });
-            writeln!(stdout, "{}", serde_json::to_string_pretty(&document)?)?;
+            writeln!(stdout, "{}", tools::pretty(&document)?)?;
         }
         // `read_review` refuses SARIF for any review but a pull request's.
         OutputFormat::Sarif | OutputFormat::Text => {
@@ -3468,7 +3468,7 @@ fn print_review(
                 "review_url": api.review_url(detail.id).as_str(),
                 "review": raw,
             });
-            writeln!(stdout, "{}", serde_json::to_string_pretty(&document)?)?;
+            writeln!(stdout, "{}", tools::pretty(&document)?)?;
         }
         OutputFormat::Sarif => {
             let document = sarif::review(
@@ -3477,7 +3477,7 @@ fn print_review(
                 api.organization_id(),
                 api.review_url(requested_review).as_str(),
             )?;
-            writeln!(stdout, "{}", serde_json::to_string_pretty(&document)?)?;
+            writeln!(stdout, "{}", tools::pretty(&document)?)?;
         }
         OutputFormat::Text => {
             write!(

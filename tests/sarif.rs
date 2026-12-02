@@ -1141,3 +1141,62 @@ async fn sarif_usage_errors_are_rejected_before_reading_a_review() {
     }
     assert!(console.requests.lock().unwrap().is_empty());
 }
+
+/// Finding text is untrusted, and `serde_json` escapes only U+0000 to U+001F.
+/// JSON and SARIF output therefore write the other characters that
+/// `text::terminal_safe` keeps from a terminal (DEL, C1 controls and
+/// bidirectional controls) as `\u` escapes, so the document parses to the
+/// server's values without those characters reaching the terminal raw.
+#[tokio::test]
+async fn json_and_sarif_output_escape_terminal_controls_and_keep_the_values() {
+    const SPOOF: &str = "Safe\u{202e}txt.exe\u{2066}x\u{2069}\u{61c}\u{200f} \u{9b}31m\u{7f}";
+    let mut recorded = finding(1, "SERIOUS", vec![code("src/orders.rs", 10, Some(14))]);
+    recorded["claim"] = json!(SPOOF);
+    recorded["impact"] = json!(SPOOF);
+    recorded["remediation"] = json!(SPOOF);
+    let mut document = review(vec![recorded]);
+    document["assessments"][0]["environment_display_name"] = json!(SPOOF);
+    let console = Console::new(document.clone());
+    let origin = serve(console.clone()).await;
+    let schema = schema();
+    for format in ["--json", "--sarif"] {
+        let output = cli(
+            &origin,
+            ORG,
+            TOKEN,
+            &["findings", "--review", REVIEW, format],
+        )
+        .await;
+        let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+        let raw: Vec<char> = stdout
+            .chars()
+            .filter(|character| {
+                (character.is_control() && *character != '\n')
+                    || matches!(
+                        character,
+                        '\u{61c}'
+                            | '\u{200e}'..='\u{200f}'
+                            | '\u{202a}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}'
+                    )
+            })
+            .collect();
+        assert!(raw.is_empty(), "{format}: {raw:?} reached stdout");
+        for escape in [
+            r"\u202e", r"\u2066", r"\u2069", r"\u061c", r"\u200f", r"\u009b", r"\u007f",
+        ] {
+            assert!(stdout.contains(escape), "{format}: no {escape} in {stdout}");
+        }
+        if format == "--json" {
+            let parsed: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(parsed["review"], document);
+        } else {
+            let parsed = report(&output, &schema);
+            assert_eq!(
+                parsed["runs"][0]["properties"]["assessments"][0]["environment"],
+                SPOOF
+            );
+        }
+    }
+    console.assert_reads(2, ORG);
+}
