@@ -1507,7 +1507,7 @@
             ]
           },
           "reason_codes": {
-            "description": "Public causes of an `INCOMPLETE` code assessment: `OUT_OF_CREDITS`\n when credits refused its model, and `MODEL_ANSWER_WITHHELD` when the\n credential mask withheld its model's answer after the source was read.\n Absent otherwise; other recorded details stay private.",
+            "description": "Public causes of an `INCOMPLETE` code assessment: `OUT_OF_CREDITS`\n when credits refused its model, `MODEL_ANSWER_WITHHELD` when the\n credential mask withheld its model's answer after the source was read,\n `SPEND_LIMIT_REACHED` when a monthly spend limit refused it,\n `GITHUB_REFUSED` when GitHub refused its read of the repository, and\n `MODEL_<cause>` when its model binding did not resolve. Absent\n otherwise; other recorded details stay private.",
             "items": {
               "type": "string"
             },
