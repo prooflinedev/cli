@@ -356,6 +356,29 @@ async fn required_environment_reports_gaps_without_changing_the_default_path() {
 }
 
 #[tokio::test]
+async fn required_environment_rejects_positional_environment_arrays() {
+    for evidence in [
+        json!([["production", "CHECKED", null, false, false]]),
+        json!([
+            environment("production", "CHECKED"),
+            ["staging", "CHECKED", null, false, false]
+        ]),
+    ] {
+        let mut document = review();
+        document["environments"] = evidence;
+        let console = console(vec![document]).await;
+        let ordinary = run(&console, &[]).await;
+        assert_eq!(ordinary.status.code(), Some(0));
+        let required = run(&console, &["--require-environment", "production"]).await;
+        let stderr = String::from_utf8_lossy(&required.stderr);
+        assert_eq!(required.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains("could not be read"), "{stderr}");
+        assert_eq!(ordinary.stdout, required.stdout);
+        assert_eq!(console.requests.lock().unwrap().len(), 6);
+    }
+}
+
+#[tokio::test]
 async fn required_environment_does_not_treat_code_only_as_environment_evidence() {
     let mut document = review();
     document.as_object_mut().unwrap().remove("environments");

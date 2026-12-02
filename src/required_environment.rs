@@ -73,6 +73,12 @@ pub(crate) fn check(review: &Value, key: &str) -> Result<(), Gap> {
         .get("environments")
         .filter(|value| !value.is_null())
         .ok_or(Gap::Unavailable)?;
+    let entries = evidence.as_array().ok_or(Gap::Malformed)?;
+    // Serde also accepts positional arrays for derived structs. The API
+    // requires objects with named evidence fields, including unrelated entries.
+    if entries.iter().any(|entry| !entry.is_object()) {
+        return Err(Gap::Malformed);
+    }
     let environments = Vec::<Environment>::deserialize(evidence).map_err(|_| Gap::Malformed)?;
     let mut matching = environments
         .into_iter()
@@ -178,6 +184,22 @@ mod tests {
             environment[field] = value;
             assert_eq!(
                 check(&json!({"environments": [environment]}), "production"),
+                Err(Gap::Malformed)
+            );
+        }
+    }
+
+    #[test]
+    fn positional_environment_arrays_are_malformed() {
+        for evidence in [
+            json!([["production", "CHECKED", null, false, false]]),
+            json!([
+                checked("production"),
+                ["staging", "CHECKED", null, false, false]
+            ]),
+        ] {
+            assert_eq!(
+                check(&json!({"environments": evidence}), "production"),
                 Err(Gap::Malformed)
             );
         }
