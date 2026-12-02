@@ -10,14 +10,18 @@ use uuid::Uuid;
 use crate::api::{Http, McpHttpError};
 use crate::credentials::Credential;
 
-const FRAME_LIMIT: usize = 8192;
+/// The largest input line the bridge accepts. The server's tool schemas allow
+/// strings of up to 65,536 characters (`review_rule.create`'s `ast_rule`), and
+/// JSON can spell each one as a six-byte `\uXXXX` escape, so 1 MiB holds any
+/// call they accept with room for the envelope.
+const FRAME_LIMIT: usize = 1024 * 1024;
 const PROTOCOL: &str = "2025-11-25";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum McpError {
     #[error(transparent)]
     Http(#[from] McpHttpError),
-    #[error("MCP input exceeds 8192 bytes")]
+    #[error("MCP input exceeds {FRAME_LIMIT} bytes")]
     TooLarge,
     #[error("MCP input is not UTF-8")]
     Utf8,
@@ -245,7 +249,8 @@ impl Session {
 }
 
 async fn read_frame(input: &mut BufReader<Stdin>) -> Result<Option<Vec<u8>>, McpError> {
-    let mut frame = Vec::with_capacity(FRAME_LIMIT);
+    // Grown as the line arrives: most frames are far below the limit.
+    let mut frame = Vec::new();
     loop {
         let available = input.fill_buf().await.map_err(|_| McpError::Input)?;
         if available.is_empty() {
@@ -324,7 +329,7 @@ async fn write(output: &mut Stdout, response: &Value) -> Result<(), McpError> {
 }
 
 pub(crate) async fn run(http: &Http, token: &SecretString) -> Result<(), McpError> {
-    let mut input = BufReader::with_capacity(FRAME_LIMIT, tokio::io::stdin());
+    let mut input = BufReader::new(tokio::io::stdin());
     let mut output = tokio::io::stdout();
     let mut session = Session::New;
     loop {
@@ -456,19 +461,12 @@ mod tests {
         origin::Origin,
     };
 
-    #[tokio::test]
-    async fn native_call_preserves_a_resolved_device_credential_target() {
-        let organization_id = Uuid::parse_str("0190f3a0-0000-7000-8000-000000000001").unwrap();
-        // The credential loader returns this stored organization when no --org
-        // is supplied. Native calls must target it just as environment calls do.
-        let credential = Credential {
-            token: SecretString::from("pld_device_fixture"),
-            organization_id,
-            scope: Some("reviews:read knowledge:read".to_owned()),
-            expires_at: None,
-            source: Source::Keychain,
-        };
-        let seen = Arc::new(Mutex::new(Vec::new()));
+    type Seen = Arc<Mutex<Vec<Value>>>;
+
+    /// A stand-in MCP server that completes the handshake and records the
+    /// params of each `tools/call`.
+    async fn serve_tools() -> (Origin, Seen, tokio::task::JoinHandle<()>) {
+        let seen = Seen::default();
         let observed = Arc::clone(&seen);
         let app = Router::new().route(
             "/mcp",
@@ -492,6 +490,51 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = Origin::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (origin, seen, server)
+    }
+
+    /// `proofline ask` sends its question through the same bounded transport.
+    /// A full-length `ask_codebase` question in a CJK script is about 12 KB.
+    #[tokio::test]
+    async fn a_native_call_carries_a_full_length_question_in_a_cjk_script() {
+        let organization_id = Uuid::parse_str("0190f3a0-0000-7000-8000-000000000001").unwrap();
+        let credential = Credential {
+            token: SecretString::from("pld_device_fixture"),
+            organization_id,
+            scope: Some("knowledge:read".to_owned()),
+            expires_at: None,
+            source: Source::Keychain,
+        };
+        let (origin, seen, server) = serve_tools().await;
+        let question = "代".repeat(4000);
+        call(
+            &Http::new(origin).unwrap(),
+            &credential,
+            "ask_codebase",
+            json!({"repository":"owner/name","question":question}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            seen.lock().unwrap()[0]["arguments"]["question"],
+            json!(question)
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn native_call_preserves_a_resolved_device_credential_target() {
+        let organization_id = Uuid::parse_str("0190f3a0-0000-7000-8000-000000000001").unwrap();
+        // The credential loader returns this stored organization when no --org
+        // is supplied. Native calls must target it just as environment calls do.
+        let credential = Credential {
+            token: SecretString::from("pld_device_fixture"),
+            organization_id,
+            scope: Some("reviews:read knowledge:read".to_owned()),
+            expires_at: None,
+            source: Source::Keychain,
+        };
+        let (origin, seen, server) = serve_tools().await;
         let result = call(
             &Http::new(origin).unwrap(),
             &credential,
