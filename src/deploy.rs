@@ -613,7 +613,10 @@ fn later_regressions(deploy: &CommitDeploy, until: Until) -> impl Iterator<Item 
 /// gap codes, and the deploy's page. A rollback first gets one line naming the
 /// page of the deploy it restores, when the read names one, and of each deploy
 /// it rolls back. A deploy whose newest check found an earlier deploy serving
-/// again first gets a `rolled back` line. Neither changes a result.
+/// again first gets a `rolled back` line. A regressed deploy rolled back by a
+/// later rollback deploy first gets a `rolled back by` line naming that
+/// rollback deploy by its page, or by its landing time when no page is
+/// returned. None changes a result.
 fn write_lines(out: &mut impl Write, deploy: &CommitDeploy, until: Until) -> std::io::Result<()> {
     let label = label(deploy);
     let page = deploy
@@ -628,6 +631,13 @@ fn write_lines(out: &mut impl Write, deploy: &CommitDeploy, until: Until) -> std
         writeln!(
             out,
             "{label}: rolled back; the newest check found an earlier deploy serving again"
+        )?;
+    }
+    if let Some(by) = &deploy.rolled_back_by {
+        writeln!(
+            out,
+            "{label}: rolled back by the deploy of {}",
+            rollback_target(by)
         )?;
     }
     let printed = Until::ALL
@@ -654,22 +664,30 @@ fn write_lines(out: &mut impl Write, deploy: &CommitDeploy, until: Until) -> std
     Ok(())
 }
 
+/// One rollback target, named by its page when available, else its landing.
+fn rollback_target(deploy: &RollbackDeploy) -> String {
+    deploy
+        .deploy_url
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            deploy
+                .landed_at
+                .as_deref()
+                .filter(|value| !value.is_empty())
+        })
+        .map_or_else(|| "(no page)".to_owned(), text::one_line)
+}
+
 /// `rollback; restores PAGE; rolls back PAGE, PAGE`, each deploy named by its
 /// page, else by its landing.
 fn rollback_line(rollback: &CommitDeployRollback) -> String {
-    let named = |deploy: &RollbackDeploy| {
-        deploy
-            .deploy_url
-            .as_deref()
-            .or(deploy.landed_at.as_deref())
-            .map_or_else(|| "(no page)".to_owned(), text::one_line)
-    };
     let mut parts = vec!["rollback".to_owned()];
     if let Some(restores) = &rollback.restores {
-        parts.push(format!("restores {}", named(restores)));
+        parts.push(format!("restores {}", rollback_target(restores)));
     }
     if !rollback.rolls_back.is_empty() {
-        let rolled_back: Vec<String> = rollback.rolls_back.iter().map(named).collect();
+        let rolled_back: Vec<String> = rollback.rolls_back.iter().map(rollback_target).collect();
         parts.push(format!("rolls back {}", rolled_back.join(", ")));
     }
     parts.join("; ")
@@ -1317,7 +1335,58 @@ mod tests {
         assert!(!lines(&observed).contains("rolled back;"));
         let older = deploy("deploy", &[1], &["HEALTHY"], &[]);
         assert!(older.get("rolled_back").is_none());
+        assert!(older.get("rolled_back_by").is_none());
         assert_eq!(lines(&older).lines().count(), 1);
+        // A regressed deploy rolled back by a later rollback deploy prints one
+        // `rolled back by` line before its checks, naming the rollback deploy
+        // by its page or by its landing time when no page is returned, without
+        // changing exit code, `--json` output or any other line (#52774).
+        let mut by_page = deploy("deploy", &[1], &["HEALTHY", "REGRESSED"], &[]);
+        by_page["rolled_back_by"] = json!({
+            "commit_sha": COMMIT,
+            "landed_at": "2026-11-19T11:30:00Z",
+            "deploy_url": "https://console.proofline.example/deploys/10",
+        });
+        let (verdict, _, _, json_out) = run_args_with_delay(
+            None,
+            &args(&["--json"]),
+            vec![recorded(std::slice::from_ref(&by_page))],
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(verdict.unwrap(), Verdict::Regressed);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&json_out).unwrap(),
+            recorded(std::slice::from_ref(&by_page)).1
+        );
+        let printed = lines(&by_page);
+        let printed_lines: Vec<&str> = printed.lines().collect();
+        assert_eq!(printed_lines.len(), 3, "{printed_lines:?}");
+        assert_eq!(
+            printed_lines[0],
+            "production deploy run 7 attempt 1: rolled back by the deploy of \
+             https://console.proofline.example/deploys/10"
+        );
+        assert!(
+            printed_lines[1].contains("LANDING HEALTHY"),
+            "{printed_lines:?}"
+        );
+        assert!(
+            printed_lines[2].contains("MINUTES_20 REGRESSED"),
+            "{printed_lines:?}"
+        );
+        let mut by_landing = by_page.clone();
+        by_landing["rolled_back_by"]["deploy_url"] = Value::Null;
+        assert_eq!(
+            lines(&by_landing).lines().next(),
+            Some(
+                "production deploy run 7 attempt 1: rolled back by the deploy of 2026-11-19T11:30:00Z"
+            )
+        );
+        let mut absent = by_page;
+        absent.as_object_mut().unwrap().remove("rolled_back_by");
+        assert!(!lines(&absent).contains("rolled back by"));
+        assert_eq!(lines(&absent).lines().count(), 2);
         for (status, exit_four) in [(401, false), (403, false), (503, true)] {
             let (verdict, ..) = run(None, &[], vec![(status, json!({ "detail": "no" }))]).await;
             let error = verdict.unwrap_err();

@@ -203,11 +203,15 @@ enum CiCommand {
     /// `--environment`, `--environment-id`, `--aws-run`, `--task`,
     /// `--deployment`, `--run` and `--attempt` select, and waits until each
     /// has recorded the `--until` check. It then prints one line for each
-    /// deploy and check through `--until`: the checkpoint, its result, the
-    /// checkpoint's gap codes and the deploy's page. Older servers supply
-    /// the deploy-wide gaps for every check. Authentication is as for
-    /// `ci review`, so a GitHub Actions job granted `id-token: write` needs no
-    /// stored secret.
+    /// deploy and check through `--until`, and for each later check that
+    /// recorded REGRESSED: the checkpoint, its result, the checkpoint's gap
+    /// codes and the deploy's page. A rollback deploy first gets a line
+    /// naming the deploys it restores and rolls back, and a deploy whose
+    /// newest check found an earlier deploy serving again first gets a
+    /// `rolled back` line. Older servers supply the deploy-wide gaps for every
+    /// check. A last line on stderr names the reason for the exit.
+    /// Authentication is as for `ci review`, so a GitHub Actions job granted
+    /// `id-token: write` needs no stored secret.
     ///
     /// Exit codes:
     ///   0  each check through `--until` recorded HEALTHY with no gap
@@ -215,12 +219,15 @@ enum CiCommand {
     ///   3  a selected deploy failed or recorded REGRESSED
     ///   2  not established: a check through `--until` is INCOMPLETE,
     ///      SUPERSEDED or names a gap, a selected deploy is UNVERIFIED,
-    ///      INACTIVE or in an unknown state, the check is not recorded by
-    ///      `--timeout`, no selected deploy is recorded, or the followed run
-    ///      did not succeed and recorded no selected deploy
+    ///      INACTIVE or in an unknown state, a deploy's verification ended
+    ///      before recording the `--until` check, the check is not recorded
+    ///      by `--timeout`, `--timeout` passed before any read answered, no
+    ///      selected deploy is recorded, or the followed run did not succeed
+    ///      and recorded no selected deploy
     ///   1  a usage, authentication or authorization error, including a
-    ///      reader waiting for its own GitHub Actions run
-    ///   4  Proofline could not be reached or failed
+    ///      reader waiting for its own GitHub Actions run, or a read Proofline
+    ///      still refused with 429 after the retries
+    ///   4  Proofline could not be reached or failed transiently
     #[command(verbatim_doc_comment)]
     Deploy(deploy::CiDeployArgs),
 }

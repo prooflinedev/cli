@@ -446,6 +446,11 @@ pub struct CommitDeploy {
     /// deploy again. Absent from older servers, which read as false.
     #[serde(default)]
     pub rolled_back: bool,
+    /// Present on a regressed deploy when a later rollback deploy of the same
+    /// task rolled it back within 30 days. Absent from older servers and when
+    /// no recorded rollback deploy rolled this deploy back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolled_back_by: Option<RollbackDeploy>,
     /// Whether the deploy's verification ended, so a check it has not
     /// recorded never will be. Absent from older servers, which read as
     /// false and leave a missing check to the wait.
