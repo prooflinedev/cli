@@ -34,20 +34,17 @@ pub fn one_line(text: &str) -> String {
     terminal_safe(text).replace(['\n', '\t'], " ")
 }
 
-/// Writes each character [`terminal_safe`] replaces that a serialized JSON
-/// document still holds raw as a `\u` escape. `serde_json` escapes only
-/// U+0000 to U+001F, so DEL, C1 controls and bidirectional controls in a
-/// string would otherwise reach the terminal. Outside its strings a
-/// serialized document holds only ASCII punctuation, digits, letters and
-/// whitespace, so every such character is inside a string, where the escape
-/// decodes to the same character: the document keeps its values. A raw
-/// newline is the pretty printer's layout and stays.
+/// Writes what [`terminal_safe`] replaces (DEL, C1 and bidirectional controls,
+/// which `serde_json` leaves raw) as JSON `\u` escapes, so values are kept.
+/// JSON whitespace (space, tab, newline, carriage return) stays as it is.
 pub fn json_safe(json: &str) -> String {
     use std::fmt::Write as _;
 
     let mut escaped = String::with_capacity(json.len());
     for character in json.chars() {
-        if (character.is_control() && character != '\n') || is_bidi_control(character) {
+        if (character.is_control() && !matches!(character, '\t' | '\n' | '\r'))
+            || is_bidi_control(character)
+        {
             // Every such character is in the Basic Multilingual Plane, so one
             // escape holds it. Writing to a `String` cannot fail.
             let _ = write!(escaped, "\\u{:04x}", u32::from(character));
@@ -128,5 +125,15 @@ mod tests {
     fn json_without_terminal_controls_is_unchanged() {
         let json = r#"{"name":"Café — résumé","escaped":"\u001b[2J\n"}"#;
         assert_eq!(json_safe(json), json);
+    }
+
+    #[test]
+    fn json_whitespace_between_tokens_stays_raw() {
+        let json = "{\r\n\t\"a\" :\t[1,\r\n 2]\n}";
+        assert_eq!(json_safe(json), json);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json_safe(json)).unwrap(),
+            serde_json::json!({"a": [1, 2]})
+        );
     }
 }
