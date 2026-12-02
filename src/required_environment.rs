@@ -62,6 +62,8 @@ impl Gap {
             "Required environment `{}` was not established: {why}.",
             text::one_line(key)
         )
+        // Actions' legacy command parser also searches within a line.
+        .replace("##[", "##\\[")
     }
 }
 
@@ -264,6 +266,40 @@ mod tests {
         assert_eq!(message.lines().count(), 1);
         assert!(!message.chars().any(|c| c.is_control() || c == '\u{202e}'));
         assert!(message.starts_with("Required environment `"));
+    }
+
+    #[test]
+    fn diagnostics_do_not_form_legacy_workflow_commands() {
+        // Actions' legacy parser finds ##[ anywhere, then reads a command
+        // name through the next space or ]. A fixed line prefix is not enough.
+        // https://github.com/actions/runner/blob/main/src/Runner.Common/ActionCommand.cs
+        fn legacy_command(message: &str) -> Option<&str> {
+            let (_, rest) = message.split_once("##[")?;
+            let (info, _) = rest.split_once(']')?;
+            let command = info.split(' ').next()?;
+            ["warning", "error", "notice"]
+                .contains(&command)
+                .then_some(command)
+        }
+
+        let hostile = "production##[warning]forged";
+        // Confirm this consumer-rule check catches an embedded command.
+        assert_eq!(
+            legacy_command(&format!("prefix {hostile}")),
+            Some("warning")
+        );
+        for (key, state, reason) in [
+            (hostile, "NOT_CHECKED", None),
+            ("production", hostile, None),
+            ("production", "NOT_CHECKED", Some(hostile)),
+        ] {
+            let message = Gap::Unchecked {
+                state: state.to_owned(),
+                reason: reason.map(str::to_owned),
+            }
+            .message(key);
+            assert_eq!(legacy_command(&message), None, "{message}");
+        }
     }
 
     #[test]
