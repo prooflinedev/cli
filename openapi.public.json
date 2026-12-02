@@ -883,6 +883,17 @@
             "description": "Whether the deploy's newest recorded check found its service serving\n an earlier deploy again, as its console page reads it. A later check\n that finds none clears it, while `regressed` keeps an earlier\n regression. Older responses omit it, which reads as false.",
             "type": "boolean"
           },
+          "rolled_back_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CommitRollbackDeploy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Present on a regressed deploy that a later deploy rolled back: the\n first later deploy of the same task, within 30 days, that is a\n rollback naming this deploy, as the deploy's console page reads it.\n Absent on a deploy that is not regressed, one a later forward deploy\n replaced, and when the rollback is unrecorded. It changes neither\n `state` nor any count, and says nothing about recovery."
+          },
           "state": {
             "allOf": [
               {
@@ -7361,7 +7372,7 @@
   },
   "info": {
     "title": "Proofline Review API",
-    "version": "10.4.0"
+    "version": "10.5.0"
   },
   "openapi": "3.1.0",
   "paths": {

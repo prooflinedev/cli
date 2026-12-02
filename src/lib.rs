@@ -200,9 +200,10 @@ enum CiCommand {
     /// under test and exit by what the checks recorded.
     ///
     /// It reads the deploys of the commit in the repository, keeps those that
-    /// `--environment`, `--task`, `--deployment`, `--run` and `--attempt` select, and waits
-    /// until each has recorded the `--until` check. It then prints one line for
-    /// each deploy and check through `--until`: the checkpoint, its result, the
+    /// `--environment`, `--environment-id`, `--aws-run`, `--task`,
+    /// `--deployment`, `--run` and `--attempt` select, and waits until each
+    /// has recorded the `--until` check. It then prints one line for each
+    /// deploy and check through `--until`: the checkpoint, its result, the
     /// checkpoint's gap codes and the deploy's page. Older servers supply
     /// the deploy-wide gaps for every check. Authentication is as for
     /// `ci review`, so a GitHub Actions job granted `id-token: write` needs no
@@ -213,9 +214,12 @@ enum CiCommand {
     ///      on every selected deploy: no regression observed
     ///   3  a selected deploy failed or recorded REGRESSED
     ///   2  not established: a check through `--until` is INCOMPLETE,
-    ///      SUPERSEDED or names a gap, the check is not recorded by `--timeout`, or no
-    ///      selected deploy is recorded
-    ///   1  a usage, authentication or authorization error
+    ///      SUPERSEDED or names a gap, a selected deploy is UNVERIFIED,
+    ///      INACTIVE or in an unknown state, the check is not recorded by
+    ///      `--timeout`, no selected deploy is recorded, or the followed run
+    ///      did not succeed and recorded no selected deploy
+    ///   1  a usage, authentication or authorization error, including a
+    ///      reader waiting for its own GitHub Actions run
     ///   4  Proofline could not be reached or failed
     #[command(verbatim_doc_comment)]
     Deploy(deploy::CiDeployArgs),
