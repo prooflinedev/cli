@@ -21,7 +21,7 @@ use crate::model::{
 };
 use crate::origin::Origin;
 use crate::outcome::{self, Outcome};
-use crate::render::location;
+use crate::render::{CommitPair, location};
 use crate::severity::Severity;
 use crate::text::one_line;
 use crate::{RepositoryArgs, Verdict, connect, connected_repository, preflight, read_review, say};
@@ -531,12 +531,14 @@ fn first_sentence(text: &str) -> String {
         .to_owned()
 }
 
-fn print_findings(findings: &[Finding], detail: &ReviewDetail) {
+fn print_findings(findings: &[Finding], commits: CommitPair<'_>) {
     for finding in findings {
         say(&format!(
             "    {:<8} {}  {}",
             one_line(&finding.severity),
-            location(finding, detail).first().map_or("", String::as_str),
+            location(finding, commits)
+                .first()
+                .map_or("", String::as_str),
             first_sentence(&finding.claim)
         ));
     }
@@ -597,13 +599,13 @@ fn print_read(
     }
     if let Some(code) = outcome::code_assessment(detail) {
         say(&code_line(code, complete));
-        print_findings(&code.findings, detail);
+        print_findings(&code.findings, CommitPair::code(code));
     } else if outcome::code_unavailable(detail) {
         say("  Code-only: incomplete (CODE_ASSESSMENT_UNAVAILABLE)");
     }
     for assessment in &detail.assessments {
         say(&assessment_line(assessment, complete));
-        print_findings(&assessment.findings, detail);
+        print_findings(&assessment.findings, CommitPair::review(detail));
     }
 }
 
