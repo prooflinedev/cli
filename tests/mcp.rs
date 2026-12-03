@@ -310,12 +310,24 @@ struct Finished {
 
 impl Bridge {
     fn start(origin: &str, organization: &str) -> Self {
-        Self::spawn(origin, Some(organization))
+        Self::spawn(origin, Some(organization), None)
     }
 
-    fn spawn(origin: &str, organization: Option<&str>) -> Self {
+    /// A bridge whose MCP requests time out after `deadline` instead of the
+    /// shipped 35 seconds. Only a debug build reads the override.
+    fn with_deadline(origin: &str, organization: &str, deadline: Duration) -> Self {
+        Self::spawn(origin, Some(organization), Some(deadline))
+    }
+
+    fn spawn(origin: &str, organization: Option<&str>, deadline: Option<Duration>) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
         command.env_clear().env("PROOFLINE_TOKEN", TOKEN);
+        if let Some(deadline) = deadline {
+            command.env(
+                "PROOFLINE_TEST_MCP_REQUEST_TIMEOUT_MS",
+                deadline.as_millis().to_string(),
+            );
+        }
         if let Some(organization) = organization {
             command.env("PROOFLINE_ORGANIZATION_ID", organization);
         }
@@ -608,7 +620,7 @@ async fn empty_notification_acknowledgments_accept_response_media_types() {
 #[tokio::test]
 async fn the_bridge_needs_no_organization_and_relays_each_calls_target() {
     let mut fixture = Fixture::start().await;
-    let mut bridge = Bridge::spawn(&fixture.origin, None);
+    let mut bridge = Bridge::spawn(&fixture.origin, None, None);
     negotiate(&mut bridge, &mut fixture, false).await;
     let mut call = status_call(json!(2));
     call["params"]["arguments"]["organization_id"] = json!("0199abcd-2000-7000-8000-000000000009");
@@ -748,13 +760,17 @@ async fn negotiated_stdio_forwards_exact_messages_headers_and_machine_status_wit
 #[tokio::test]
 async fn a_request_timeout_keeps_the_stdio_session_open() {
     let mut fixture = Fixture::start().await;
-    let mut bridge = Bridge::start(&fixture.origin, ORG);
+    let deadline = Duration::from_secs(2);
+    let mut bridge = Bridge::with_deadline(&fixture.origin, ORG, deadline);
     negotiate(&mut bridge, &mut fixture, false).await;
     let id = json!("slow read");
-    let started = tokio::time::Instant::now();
     bridge.send(&status_call(id.clone())).await;
     let (reply, headers, release) = Reply::json(&status_result(id.clone(), "RUNNING")).held();
-    fixture.request().await.respond(reply);
+    let request = fixture.request().await;
+    // The bridge's deadline started just before the fixture got the POST, so
+    // the time from here falls a little short of it when it fires on time.
+    let started = tokio::time::Instant::now();
+    request.respond(reply);
     timeout(WAIT, headers).await.unwrap().unwrap();
     let response = bridge.response_within(Duration::from_secs(45)).await;
     let elapsed = started.elapsed();
@@ -769,7 +785,17 @@ async fn a_request_timeout_keeps_the_stdio_session_open() {
     )
     .await;
     assert!(bridge.finish(true).await.status.success());
-    assert!(elapsed >= Duration::from_secs(35));
+    // Only a debug build reads the override; a release test run keeps 35 s.
+    let expected = if cfg!(debug_assertions) {
+        deadline
+    } else {
+        Duration::from_secs(35)
+    };
+    let slack = Duration::from_millis(500);
+    assert!(
+        elapsed + slack >= expected && elapsed < expected + slack * 4,
+        "the POST timed out after {elapsed:?}, not {expected:?}"
+    );
     assert_eq!(
         fixture.finish().await.len(),
         4,

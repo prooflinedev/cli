@@ -26,8 +26,23 @@ pub const USER_AGENT: &str = concat!("proofline-cli/", env!("CARGO_PKG_VERSION")
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
+/// Debug builds only: the bridge tests shorten [`MCP_REQUEST_TIMEOUT`] through
+/// this variable rather than wait 35 seconds for it. Release builds never read it.
+#[cfg(debug_assertions)]
+const MCP_TEST_TIMEOUT_MS: &str = "PROOFLINE_TEST_MCP_REQUEST_TIMEOUT_MS";
 const READ_ATTEMPTS: u32 = 4;
 const MAX_RETRY_AFTER: u64 = 60;
+
+fn mcp_request_timeout() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(millis) = std::env::var(MCP_TEST_TIMEOUT_MS)
+        .ok()
+        .and_then(|millis| millis.parse().ok())
+    {
+        return Duration::from_millis(millis);
+    }
+    MCP_REQUEST_TIMEOUT
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -295,7 +310,7 @@ impl Http {
         let mut request = self
             .client
             .post(self.origin.join(["mcp"]))
-            .timeout(MCP_REQUEST_TIMEOUT)
+            .timeout(mcp_request_timeout())
             .bearer_auth(token.expose_secret())
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "application/json, text/event-stream")
