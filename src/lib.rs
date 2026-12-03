@@ -5,6 +5,7 @@
 mod agent;
 mod annotations;
 pub mod api;
+mod compare;
 mod config;
 mod coverage;
 pub mod credentials;
@@ -172,6 +173,8 @@ enum Command {
     Stop(StopArgs),
     /// Show the findings of the latest review of a commit or pull request.
     Findings(FindingsArgs),
+    /// Compare two retained reviews of the same pull request without rerunning them.
+    Compare(compare::CompareArgs),
     /// Forward a coding agent's stdio messages to this console's MCP server.
     Mcp,
     /// Commands for a CI job.
@@ -482,6 +485,15 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         writeln!(stdout, "{}", serde_json::to_string_pretty(&document)?)?;
         return Ok(Verdict::Done);
     }
+    if let Command::Compare(args) = &cli.command {
+        args.validate()?;
+        if args.schema {
+            let document = compare::schema()?;
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "{}", serde_json::to_string_pretty(&document)?)?;
+            return Ok(Verdict::Done);
+        }
+    }
     match &cli.command {
         Command::Completions { shell } => {
             completions(*shell, &mut std::io::stdout().lock())?;
@@ -638,6 +650,10 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             }
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             findings(&api, &args).await
+        }
+        Command::Compare(args) => {
+            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            compare::run(&api, &args).await
         }
         Command::Mcp => {
             let http = Http::new(origin)?;
