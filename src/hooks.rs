@@ -370,6 +370,12 @@ enum Report {
     Nothing,
     /// No review result, and why.
     Unreviewed(String),
+    /// The server accepted the patch, but no read of its review answered.
+    Unread {
+        review_id: Uuid,
+        url: String,
+        reason: String,
+    },
     /// The review as last read; `state` is `None` while it runs.
     Read {
         review_id: Uuid,
@@ -505,19 +511,30 @@ async fn request(
             verify_finding_ids: Vec::new(),
         };
         let requested = api.request_patch_review(repository_id, &request).await?;
-        let (_, detail, state) = read_review(api, requested.review_id, Some(deadline), false)
-            .await?
-            .context("Proofline did not answer a read of the review before the deadline")?;
-        anyhow::Ok((requested.review_id, detail, state))
+        anyhow::Ok(requested.review_id)
     };
-    match requested.await {
-        Ok((review_id, detail, state)) => Report::Read {
-            review_id,
-            url: api.review_url(review_id),
-            detail: Box::new(detail),
-            state,
-        },
-        Err(error) => Report::Unreviewed(format!("{error:#}")),
+    let review_id = match requested.await {
+        Ok(review_id) => review_id,
+        Err(error) => return Report::Unreviewed(format!("{error:#}")),
+    };
+    // The review exists from here on, so every report names it.
+    let url = api.review_url(review_id);
+    let reason = match read_review(api, review_id, Some(deadline), false).await {
+        Ok(Some((_, detail, state))) => {
+            return Report::Read {
+                review_id,
+                url,
+                detail: Box::new(detail),
+                state,
+            };
+        }
+        Ok(None) => "Proofline did not answer a read of the review before the deadline".to_owned(),
+        Err(error) => format!("{error:#}"),
+    };
+    Report::Unread {
+        review_id,
+        url: url.to_string(),
+        reason,
     }
 }
 
@@ -642,6 +659,17 @@ fn conclude(
                 gap = true;
                 say(&format!(
                     "Proofline could not review {label}: {}",
+                    one_line(reason)
+                ));
+            }
+            Report::Unread {
+                review_id,
+                url,
+                reason,
+            } => {
+                gap = true;
+                say(&format!(
+                    "Proofline could not read the review of {label}: {}. It continues at {url}; read it later with `proofline findings --review {review_id}`.",
                     one_line(reason)
                 ));
             }
