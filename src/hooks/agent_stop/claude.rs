@@ -1,79 +1,50 @@
-//! Claude Code's side of the stop hook: the Stop input it sends and the
-//! one JSON reply it reads. Supporting another agent means another module
-//! like this one; the review decisions stay in the parent.
+//! Claude Code's stop hook contract: `cwd` and `stop_hook_active` in, one
+//! JSON object out, with `decision: "block"` and `reason` to keep the agent
+//! working and `systemMessage` for the developer.
 
-use std::io::Write as _;
 use std::path::PathBuf;
 
-use anyhow::Context as _;
-use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt as _;
+use serde::Deserialize;
+use serde_json::{Map, Value};
 
-/// The most hook input this reads; Claude Code's Stop input is far smaller.
-const MAX_INPUT_BYTES: u64 = 1024 * 1024;
+use super::agents::{StopInput, StopReply};
 
-/// The part of Claude Code's Stop input this hook uses.
+/// The part of the stop input this hook uses.
 #[derive(Debug, Deserialize)]
-pub(super) struct StopInput {
-    pub(super) cwd: Option<PathBuf>,
-    /// True when the agent is already continuing because a stop hook held the
-    /// turn open: this hook then never holds it open again.
+struct Input {
+    cwd: Option<PathBuf>,
     #[serde(default)]
-    pub(super) stop_hook_active: bool,
+    stop_hook_active: bool,
 }
 
-/// The one JSON object the hook prints. Empty means "say nothing".
-#[derive(Debug, Default, Serialize, PartialEq, Eq)]
-pub(super) struct StopReply {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) decision: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) reason: Option<String>,
-    #[serde(rename = "systemMessage", skip_serializing_if = "Option::is_none")]
-    pub(super) system_message: Option<String>,
+pub(super) fn decode(raw: &[u8]) -> Option<StopInput> {
+    let input: Input = serde_json::from_slice(raw).ok()?;
+    Some(StopInput {
+        cwd: input.cwd,
+        active: input.stop_hook_active,
+    })
 }
 
-impl StopReply {
-    pub(super) fn silent() -> Self {
-        Self::default()
-    }
+pub(super) fn encode(reply: &StopReply) -> Value {
+    reply_with(reply, "block")
+}
 
-    pub(super) fn note(message: impl Into<String>) -> Self {
-        Self {
-            system_message: Some(message.into()),
-            ..Self::default()
+/// The reply in Claude Code's shape, with `decision` as the agent that
+/// shares it spells "keep working".
+pub(super) fn reply_with(reply: &StopReply, decision: &str) -> Value {
+    let mut object = Map::new();
+    match reply {
+        StopReply::Silent => {}
+        StopReply::Note(message) => {
+            object.insert("systemMessage".to_owned(), message.clone().into());
+        }
+        StopReply::Block { reason, message } => {
+            object.insert("decision".to_owned(), decision.into());
+            object.insert("reason".to_owned(), reason.clone().into());
+            object.insert("systemMessage".to_owned(), message.clone().into());
         }
     }
-
-    pub(super) fn block(reason: String, message: impl Into<String>) -> Self {
-        Self {
-            decision: Some("block"),
-            reason: Some(reason),
-            system_message: Some(message.into()),
-        }
-    }
-}
-
-pub(super) async fn read_input() -> Option<StopInput> {
-    let mut raw = Vec::new();
-    tokio::io::stdin()
-        .take(MAX_INPUT_BYTES)
-        .read_to_end(&mut raw)
-        .await
-        .ok()?;
-    serde_json::from_slice(&raw).ok()
-}
-
-/// Prints `reply` as the one line Claude Code reads.
-pub(super) fn print(reply: &StopReply) -> anyhow::Result<()> {
-    let mut line = serde_json::to_string(reply).context("could not encode the hook reply")?;
-    line.push('\n');
-    let mut stdout = std::io::stdout().lock();
-    stdout
-        .write_all(line.as_bytes())
-        .and_then(|()| stdout.flush())
-        .context("could not write the hook reply")?;
-    Ok(())
+    Value::Object(object)
 }
 
 #[cfg(test)]
@@ -84,21 +55,21 @@ mod tests {
 
     #[test]
     fn input_ignores_unknown_fields_and_defaults_the_continuation_flag() {
-        let input: StopInput =
-            serde_json::from_value(json!({ "cwd": "/repo", "session_id": "s", "extra": 1 }))
-                .unwrap();
+        let input = decode(br#"{ "cwd": "/repo", "session_id": "s", "extra": 1 }"#).unwrap();
         assert_eq!(input.cwd, Some(PathBuf::from("/repo")));
-        assert!(!input.stop_hook_active);
+        assert!(!input.active);
+        assert!(decode(b"not json").is_none());
     }
 
     #[test]
-    fn replies_serialise_to_claude_codes_field_names() {
+    fn replies_use_claude_codes_field_names() {
+        assert_eq!(encode(&StopReply::silent()), json!({}));
         assert_eq!(
-            serde_json::to_value(StopReply::silent()).unwrap(),
-            json!({})
+            encode(&StopReply::note("n")),
+            json!({ "systemMessage": "n" })
         );
         assert_eq!(
-            serde_json::to_value(StopReply::block("why".to_owned(), "note")).unwrap(),
+            encode(&StopReply::block("why".to_owned(), "note")),
             json!({ "decision": "block", "reason": "why", "systemMessage": "note" })
         );
     }

@@ -111,20 +111,27 @@ enum InstallError {
         "CLAUDE_CONFIG_DIR selects custom configuration; use --print and configure Claude Code manually"
     )]
     CustomClaudeHome,
-    #[error("--review-hook is available for claude-code only")]
+    #[error(
+        "--review-hook supports claude-code, codex, gemini and cursor; Kiro's stop hook has no documented way for a command to keep the agent working"
+    )]
     ReviewHookClient,
     #[error(
-        "Claude Code's settings already run a Proofline review hook with other settings; remove it with `proofline agent uninstall claude-code --review-hook` and the options it was installed with, then install again. The configuration stays unchanged"
+        "{0} runs hooks as one shell string, and how to quote a path in it on Windows is not documented; use --print and add the review hook by hand"
+    )]
+    ShellHookWindows(Client),
+    #[error(
+        "GEMINI_CLI_HOME selects a different directory; use --print and add the review hook to that user configuration manually"
+    )]
+    CustomGeminiHome,
+    #[error(
+        "the agent's settings already run a Proofline review hook with other settings; remove it with `proofline agent uninstall <agent> --review-hook` and the options it was installed with, then install again. The configuration stays unchanged"
     )]
     ReviewHookDiffers,
     #[error(
         "could not use {}: {problem}. The file stays unchanged; use --print and add the review hook by hand",
         path.display()
     )]
-    Settings {
-        path: PathBuf,
-        problem: &'static str,
-    },
+    Settings { path: PathBuf, problem: String },
     #[error("could not find an absolute user home directory")]
     Home,
     #[error(
@@ -204,24 +211,41 @@ pub(crate) async fn run(args: AgentArgs, origin: Origin) -> anyhow::Result<()> {
     tokio::task::spawn_blocking(move || {
         let home = std::env::home_dir().ok_or(InstallError::Home)?;
         let custom_claude_home = std::env::var_os("CLAUDE_CONFIG_DIR").is_some();
+        let custom_gemini_home = std::env::var_os("GEMINI_CLI_HOME").is_some();
+        let codex_home = std::env::var_os("CODEX_HOME");
         let stdin = io::stdin();
         let stdout = io::stdout();
         let stderr = io::stderr();
         let args = match args.command {
             AgentCommand::Install(args) => args,
             AgentCommand::Uninstall(args) => {
-                if args.client != Client::ClaudeCode {
+                if config::hook_file(args.client).is_none() {
                     return Err(InstallError::ReviewHookClient);
                 }
-                if custom_claude_home {
+                if args.client == Client::ClaudeCode && custom_claude_home {
                     return Err(InstallError::CustomClaudeHome);
+                }
+                if args.client == Client::Gemini && custom_gemini_home {
+                    return Err(InstallError::CustomGeminiHome);
+                }
+                if args.client == Client::Codex
+                    && codex_home
+                        .as_deref()
+                        .is_some_and(|selected| Path::new(selected) != home.join(".codex"))
+                {
+                    return Err(InstallError::CustomCodexHome);
+                }
+                if cfg!(windows) && config::takes_a_shell_string(args.client) {
+                    return Err(InstallError::ShellHookWindows(args.client));
                 }
                 return uninstall(&home, &args, &origin, &mut stdin.lock(), &mut stderr.lock());
             }
         };
-        let codex_home = std::env::var_os("CODEX_HOME");
         if args.client == Client::ClaudeCode && !args.print && custom_claude_home {
             return Err(InstallError::CustomClaudeHome);
+        }
+        if args.review_hook && args.client == Client::Gemini && !args.print && custom_gemini_home {
+            return Err(InstallError::CustomGeminiHome);
         }
         install(
             &home,
@@ -247,13 +271,15 @@ fn install(
     output: &mut impl Write,
     diagnostics: &mut impl Write,
 ) -> Result<Outcome, InstallError> {
-    if args.review_hook && args.client != Client::ClaudeCode {
-        return Err(InstallError::ReviewHookClient);
-    }
-    let (snippet, relative, what) = if args.review_hook {
+    let hook_file = if args.review_hook {
+        Some(config::hook_file(args.client).ok_or(InstallError::ReviewHookClient)?)
+    } else {
+        None
+    };
+    let (snippet, relative, what) = if let Some(file) = hook_file {
         (
-            config::review_hook_snippet(origin, args.max_findings)?,
-            config::CLAUDE_SETTINGS,
+            config::review_hook_snippet(args.client, origin, args.max_findings)?,
+            file,
             "review hook",
         )
     } else {
@@ -263,10 +289,10 @@ fn install(
             "server",
         )
     };
-    let settings = home.join(config::CLAUDE_SETTINGS);
+    let settings = home.join(relative);
     let prepare = |current: Option<&[u8]>| {
         if args.review_hook {
-            config::add_review_hook(current, &settings, origin, args.max_findings)
+            config::add_review_hook(args.client, current, &settings, origin, args.max_findings)
         } else {
             config::prepare(args.client, current, origin)
         }
@@ -279,6 +305,9 @@ fn install(
     }
     if !home.is_absolute() {
         return Err(InstallError::Home);
+    }
+    if args.review_hook && cfg!(windows) && config::takes_a_shell_string(args.client) {
+        return Err(InstallError::ShellHookWindows(args.client));
     }
     if args.client == Client::Codex
         && codex_home.is_some_and(|selected| Path::new(selected) != home.join(".codex"))
@@ -308,7 +337,12 @@ fn install(
             Ok(Outcome::Existing)
         }
         store::Saved::Installed if args.review_hook => {
-            writeln!(diagnostics, "Added the Proofline review hook to {}. When Claude Code stops in a repository connected to Proofline, the hook reviews its local changes; sign in with `{}` first.", layout.target().display(), crate::config::LOGIN)
+            let trust = if args.client == Client::Codex {
+                " Codex runs it only once you trust it: open `/hooks` in Codex, and again after any reinstall."
+            } else {
+                ""
+            };
+            writeln!(diagnostics, "Added the Proofline review hook to {}. When {} stops in a repository connected to Proofline, the hook reviews its local changes; sign in with `{}` first.{trust}", layout.target().display(), args.client, crate::config::LOGIN)
                 .map_err(|error| InstallError::console("report the saved configuration", error))?;
             Ok(Outcome::Installed)
         }
@@ -357,13 +391,15 @@ fn uninstall(
     if !home.is_absolute() {
         return Err(InstallError::Home);
     }
-    let layout = store::Layout::new(home, config::CLAUDE_SETTINGS)?;
+    let file = config::hook_file(args.client).ok_or(InstallError::ReviewHookClient)?;
+    let layout = store::Layout::new(home, file)?;
     let before = layout.read()?;
     let report = |diagnostics: &mut dyn Write, message: String| {
         writeln!(diagnostics, "{message}")
             .map_err(|error| InstallError::console("report the configuration", error))
     };
     let bytes = match config::remove_review_hook(
+        args.client,
         before.bytes(),
         layout.target(),
         origin,
@@ -408,7 +444,13 @@ fn uninstall(
     let edited = std::cell::Cell::new(false);
     let prepare = |current: Option<&[u8]>| {
         Ok(
-            match config::remove_review_hook(current, layout.target(), origin, args.max_findings)? {
+            match config::remove_review_hook(
+                args.client,
+                current,
+                layout.target(),
+                origin,
+                args.max_findings,
+            )? {
                 config::Removal::Change(bytes) => config::Update::Change(bytes),
                 config::Removal::Absent => config::Update::Existing,
                 config::Removal::Edited => {

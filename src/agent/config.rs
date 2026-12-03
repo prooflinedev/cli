@@ -16,7 +16,8 @@ use super::{Client, InstallError};
 use crate::origin::Origin;
 
 pub(super) use self::settings::{
-    CLAUDE_SETTINGS, Removal, add_review_hook, remove_review_hook, review_hook_snippet,
+    Removal, add_review_hook, hook_file, remove_review_hook, review_hook_snippet,
+    takes_a_shell_string,
 };
 
 pub(super) enum Update {

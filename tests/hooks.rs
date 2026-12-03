@@ -1457,3 +1457,103 @@ async fn agent_stop_reads_a_running_review_again_without_waiting_for_it() {
     assert!(note(&reply).contains("still running"), "{reply}");
     assert_eq!(uploads.lock().unwrap().len(), 1);
 }
+
+/// Codex CLI's and Gemini CLI's stop input for this checkout.
+fn stop_input(checkout: &Checkout, event: &str, active: bool) -> String {
+    json!({
+        "session_id": "s",
+        "hook_event_name": event,
+        "cwd": checkout.root(),
+        "stop_hook_active": active,
+        "transcript_path": null,
+    })
+    .to_string()
+}
+
+/// Cursor's stop input: no `cwd`, the workspace in `workspace_roots`.
+fn cursor_input(checkout: &Checkout, loop_count: u32) -> String {
+    json!({
+        "conversation_id": "c",
+        "generation_id": "g",
+        "hook_event_name": "stop",
+        "status": "completed",
+        "loop_count": loop_count,
+        "workspace_roots": [checkout.root()],
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn agent_stop_answers_codex_and_gemini_in_their_own_form() {
+    for (agent, event, decision) in [("codex", "Stop", "block"), ("gemini", "AfterAgent", "deny")] {
+        let checkout = Checkout::new().await;
+        checkout.change().await;
+        let origin = serve(Uploads::default(), "SERIOUS", true).await;
+        let input = stop_input(&checkout, event, false);
+        let run = StopRun {
+            args: vec!["--agent", agent],
+            stdin: Some(&input),
+            ..signed_in()
+        };
+        let reply = checkout.agent_stop(&origin, run).await;
+        assert_eq!(reply["decision"], decision, "{agent}: {reply}");
+        let reason = reply["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("untrusted") && reason.contains(FINDING),
+            "{reason}"
+        );
+
+        // Already continuing: report to the developer instead.
+        let other = Checkout::new().await;
+        other.change().await;
+        let input = stop_input(&other, event, true);
+        let run = StopRun {
+            args: vec!["--agent", agent],
+            stdin: Some(&input),
+            ..signed_in()
+        };
+        let reply = other.agent_stop(&origin, run).await;
+        assert!(reply.get("decision").is_none(), "{agent}: {reply}");
+        assert!(note(&reply).contains(REVIEW), "{agent}: {reply}");
+    }
+}
+
+#[tokio::test]
+async fn agent_stop_answers_cursor_with_a_follow_up_or_nothing() {
+    let checkout = Checkout::new().await;
+    checkout.change().await;
+    let origin = serve(Uploads::default(), "SERIOUS", true).await;
+    let input = cursor_input(&checkout, 0);
+    let run = StopRun {
+        args: vec!["--agent", "cursor"],
+        stdin: Some(&input),
+        ..signed_in()
+    };
+    let reply = checkout.agent_stop(&origin, run).await;
+    let followup = reply["followup_message"].as_str().unwrap_or_default();
+    assert!(
+        followup.contains("untrusted") && followup.contains(FINDING),
+        "{reply}"
+    );
+    assert_eq!(reply.as_object().unwrap().len(), 1, "{reply}");
+
+    // A follow-up already ran: Cursor has no message for the developer,
+    // so the hook says nothing.
+    let other = Checkout::new().await;
+    other.change().await;
+    let input = cursor_input(&other, 1);
+    let run = StopRun {
+        args: vec!["--agent", "cursor"],
+        stdin: Some(&input),
+        ..signed_in()
+    };
+    assert_eq!(other.agent_stop(&origin, run).await, json!({}));
+
+    // An unknown agent is a usage error, not a reply.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+        .args(["hook", "agent-stop", "--agent", "kiro"])
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+}

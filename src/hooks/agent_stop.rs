@@ -10,7 +10,11 @@
 //! A small record in the checkout's Git directory remembers the last changes
 //! reviewed, so the same changes are never reviewed or handed back twice.
 
+mod agents;
 mod claude;
+mod codex;
+mod cursor;
+mod gemini;
 mod policy;
 mod record;
 
@@ -21,7 +25,7 @@ use clap::Args;
 use secrecy::SecretString;
 use uuid::Uuid;
 
-use self::claude::StopReply;
+use self::agents::{Agent, StopReply};
 use self::policy::Policy;
 use self::record::{Handed, Record, fingerprint, now};
 use super::{Mode, read_lines};
@@ -50,6 +54,9 @@ pub(crate) struct AgentStopArgs {
     /// or `PROOFLINE_AGENT_HOOK_MAX_FINDINGS`].
     #[arg(long, value_name = "N")]
     max_findings: Option<String>,
+    /// The coding agent running the hook, which sets its input and reply.
+    #[arg(long, value_enum, default_value = "claude-code")]
+    agent: Agent,
 }
 
 pub(super) async fn run(
@@ -60,7 +67,7 @@ pub(super) async fn run(
     org: Option<Uuid>,
 ) -> anyhow::Result<Verdict> {
     let reply = decide(&args, source_provider, origin, token, org).await;
-    claude::print(&reply)?;
+    args.agent.print(&reply)?;
     Ok(Verdict::Done)
 }
 
@@ -76,7 +83,7 @@ async fn decide(
     if std::env::var("PROOFLINE_HOOK").is_ok_and(|value| value == "off") {
         return StopReply::silent();
     }
-    let Some(input) = claude::read_input().await else {
+    let Some(input) = args.agent.read_input().await else {
         return StopReply::note(
             "Proofline could not read the hook input, so it did not review the changes.",
         );
@@ -107,7 +114,7 @@ async fn decide(
     let mut record = Record::load(&git_dir).await;
     let stop = Stop {
         policy: &policy,
-        active: input.stop_hook_active,
+        active: input.active,
         source_provider,
         origin,
         token,

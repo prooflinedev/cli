@@ -823,6 +823,7 @@ fn an_overlong_answer_and_unknown_client_or_output_flag_cannot_write() {
 fn added(original: Option<&Value>, max: Option<u8>) -> Value {
     let bytes = original.map(|value| serde_json::to_vec(value).unwrap());
     match super::config::add_review_hook(
+        Client::ClaudeCode,
         bytes.as_deref(),
         Path::new(".claude/settings.json"),
         &origin(),
@@ -838,6 +839,7 @@ fn added(original: Option<&Value>, max: Option<u8>) -> Value {
 fn removed(document: &Value, max: Option<u8>) -> super::config::Removal {
     let bytes = serde_json::to_vec(document).unwrap();
     super::config::remove_review_hook(
+        Client::ClaudeCode,
         Some(&bytes),
         Path::new(".claude/settings.json"),
         &origin(),
@@ -863,6 +865,7 @@ fn the_review_hook_joins_existing_stop_groups_and_leaves_with_them_intact() {
     assert!(!hook.to_string().contains(PRIVATE));
     assert!(matches!(
         super::config::add_review_hook(
+            Client::ClaudeCode,
             Some(&serde_json::to_vec(&document).unwrap()),
             Path::new(".claude/settings.json"),
             &origin(),
@@ -903,6 +906,7 @@ fn removing_the_review_hook_drops_only_what_it_emptied_and_keeps_edits() {
     ));
     assert!(matches!(
         super::config::remove_review_hook(
+            Client::ClaudeCode,
             None,
             Path::new(".claude/settings.json"),
             &origin(),
@@ -923,6 +927,7 @@ fn review_hook_edits_refuse_invalid_shapes_and_duplicate_members() {
     ] {
         assert!(
             super::config::add_review_hook(
+                Client::ClaudeCode,
                 Some(invalid),
                 Path::new(".claude/settings.json"),
                 &origin(),
@@ -932,6 +937,7 @@ fn review_hook_edits_refuse_invalid_shapes_and_duplicate_members() {
         );
         assert!(
             super::config::remove_review_hook(
+                Client::ClaudeCode,
                 Some(invalid),
                 Path::new(".claude/settings.json"),
                 &origin(),
