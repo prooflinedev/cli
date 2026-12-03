@@ -137,6 +137,15 @@ fn entries(baseline: &ReviewDetail, target: &ReviewDetail) -> Vec<Entry> {
     )
 }
 
+fn environment_entries(baseline: &ReviewDetail, target: &ReviewDetail) -> Vec<Entry> {
+    compare_lane(
+        environment_state(baseline),
+        environment_state(target),
+        &no_evidence(),
+        &no_evidence(),
+    )
+}
+
 #[test]
 fn opaque_fingerprints_are_exact_and_whitespace_only_is_unmatchable() {
     let baseline = code_review(vec![
@@ -200,6 +209,219 @@ fn identity_coverage_distinguishes_empty_complete_and_unavailable() {
     assert_eq!(state.side.fingerprint_coverage, FingerprintCoverage::None);
     assert_eq!(state.side.visible_occurrences, None);
     assert_eq!(state.side.reason_codes, ["CODE_ASSESSMENT_UNAVAILABLE"]);
+}
+
+#[test]
+fn environment_state_distinguishes_unavailable_from_complete_empty_assessment() {
+    let unavailable = environment_review(Vec::new(), 0);
+    let unavailable_state = environment_state(&unavailable);
+    assert!(unavailable_state.side.assessment_ids.is_empty());
+    assert_eq!(
+        unavailable_state.side.completeness,
+        Completeness::Unavailable
+    );
+    assert_eq!(
+        unavailable_state.side.fingerprint_coverage,
+        FingerprintCoverage::None
+    );
+    assert_eq!(unavailable_state.side.visible_occurrences, None);
+    assert_eq!(
+        unavailable_state.side.reason_codes,
+        ["ENVIRONMENT_ASSESSMENT_UNAVAILABLE"]
+    );
+
+    let complete_empty = environment_review(vec![complete_assessment(4, Vec::new())], 1);
+    let complete_state = environment_state(&complete_empty);
+    assert_eq!(complete_state.side.completeness, Completeness::Complete);
+    assert_eq!(
+        complete_state.side.fingerprint_coverage,
+        FingerprintCoverage::Complete
+    );
+    assert_eq!(complete_state.side.visible_occurrences, Some(0));
+    assert!(complete_state.side.reason_codes.is_empty());
+}
+
+#[test]
+fn unavailable_environment_side_blocks_pairing_in_both_directions() {
+    let available = environment_review(
+        vec![complete_assessment(
+            5,
+            vec![finding(50, Some("environment-only"), "NEW")],
+        )],
+        1,
+    );
+    let unavailable = environment_review(Vec::new(), 0);
+
+    for (baseline, target) in [(&available, &unavailable), (&unavailable, &available)] {
+        let report_entries = environment_entries(baseline, target);
+        assert_eq!(report_entries.len(), 1);
+        let entry = &report_entries[0];
+        assert_eq!(entry.comparison_kind, ComparisonKind::Unmatchable);
+        assert_eq!(entry.reason_codes, ["ENVIRONMENT_ASSESSMENT_UNAVAILABLE"]);
+        assert!(entry.field_changes.is_empty());
+        assert_eq!(entry.lifecycle_delta, LifecycleDelta::NotApplicable);
+        assert_eq!(entry.evidence_delta.status, EvidenceStatus::NotCompared);
+        assert!(entry.evidence_delta.added.is_empty());
+        assert!(entry.evidence_delta.removed.is_empty());
+    }
+}
+
+#[test]
+fn duplicate_fingerprints_keep_complete_coverage_and_unrelated_one_sided_findings() {
+    let code_baseline = code_review(vec![
+        finding(80, Some("duplicate"), "NEW"),
+        finding(81, Some("duplicate"), "NEW"),
+        finding(82, Some("baseline-only"), "NEW"),
+    ]);
+    let code_target = code_review(vec![finding(83, Some("duplicate"), "UNCHANGED")]);
+    assert_eq!(
+        code_state(&code_baseline).side.fingerprint_coverage,
+        FingerprintCoverage::Complete
+    );
+    assert_eq!(
+        code_state(&code_target).side.fingerprint_coverage,
+        FingerprintCoverage::Complete
+    );
+    let code_entries = entries(&code_baseline, &code_target);
+    assert!(code_entries.iter().any(|entry| {
+        entry.fingerprint.as_deref() == Some("duplicate")
+            && entry.comparison_kind == ComparisonKind::Ambiguous
+            && entry.reason_codes == ["DUPLICATE_FINGERPRINT"]
+    }));
+    assert!(code_entries.iter().any(|entry| {
+        entry.fingerprint.as_deref() == Some("baseline-only")
+            && entry.comparison_kind == ComparisonKind::OnlyInBaseline
+            && entry.reason_codes.is_empty()
+    }));
+
+    let code_reverse_baseline = code_review(vec![finding(84, Some("duplicate"), "NEW")]);
+    let code_reverse_target = code_review(vec![
+        finding(85, Some("duplicate"), "UNCHANGED"),
+        finding(86, Some("duplicate"), "UNCHANGED"),
+        finding(87, Some("target-only"), "NEW"),
+    ]);
+    assert_eq!(
+        code_state(&code_reverse_baseline).side.fingerprint_coverage,
+        FingerprintCoverage::Complete
+    );
+    assert_eq!(
+        code_state(&code_reverse_target).side.fingerprint_coverage,
+        FingerprintCoverage::Complete
+    );
+    let code_reverse_entries = entries(&code_reverse_baseline, &code_reverse_target);
+    assert!(code_reverse_entries.iter().any(|entry| {
+        entry.fingerprint.as_deref() == Some("duplicate")
+            && entry.comparison_kind == ComparisonKind::Ambiguous
+    }));
+    assert!(code_reverse_entries.iter().any(|entry| {
+        entry.fingerprint.as_deref() == Some("target-only")
+            && entry.comparison_kind == ComparisonKind::OnlyInTarget
+            && entry.reason_codes.is_empty()
+    }));
+
+    let environment_baseline = environment_review(
+        vec![complete_assessment(
+            88,
+            vec![
+                finding(880, Some("duplicate"), "NEW"),
+                finding(881, Some("duplicate"), "NEW"),
+                finding(882, Some("baseline-only"), "NEW"),
+            ],
+        )],
+        1,
+    );
+    let environment_target = environment_review(
+        vec![complete_assessment(
+            89,
+            vec![finding(883, Some("duplicate"), "UNCHANGED")],
+        )],
+        1,
+    );
+    assert_eq!(
+        environment_state(&environment_baseline)
+            .side
+            .fingerprint_coverage,
+        FingerprintCoverage::Complete
+    );
+    assert_eq!(
+        environment_state(&environment_target)
+            .side
+            .fingerprint_coverage,
+        FingerprintCoverage::Complete
+    );
+    let environment_report_entries =
+        environment_entries(&environment_baseline, &environment_target);
+    assert!(environment_report_entries.iter().any(|entry| {
+        entry.fingerprint.as_deref() == Some("duplicate")
+            && entry.comparison_kind == ComparisonKind::Ambiguous
+    }));
+    assert!(environment_report_entries.iter().any(|entry| {
+        entry.fingerprint.as_deref() == Some("baseline-only")
+            && entry.comparison_kind == ComparisonKind::OnlyInBaseline
+            && entry.reason_codes.is_empty()
+    }));
+
+    let environment_reverse_baseline = environment_review(
+        vec![complete_assessment(
+            90,
+            vec![finding(884, Some("duplicate"), "NEW")],
+        )],
+        1,
+    );
+    let environment_reverse_target = environment_review(
+        vec![complete_assessment(
+            91,
+            vec![
+                finding(885, Some("duplicate"), "UNCHANGED"),
+                finding(886, Some("duplicate"), "UNCHANGED"),
+                finding(887, Some("target-only"), "NEW"),
+            ],
+        )],
+        1,
+    );
+    assert_eq!(
+        environment_state(&environment_reverse_baseline)
+            .side
+            .fingerprint_coverage,
+        FingerprintCoverage::Complete
+    );
+    assert_eq!(
+        environment_state(&environment_reverse_target)
+            .side
+            .fingerprint_coverage,
+        FingerprintCoverage::Complete
+    );
+    let environment_reverse_entries =
+        environment_entries(&environment_reverse_baseline, &environment_reverse_target);
+    assert!(environment_reverse_entries.iter().any(|entry| {
+        entry.fingerprint.as_deref() == Some("duplicate")
+            && entry.comparison_kind == ComparisonKind::Ambiguous
+    }));
+    assert!(environment_reverse_entries.iter().any(|entry| {
+        entry.fingerprint.as_deref() == Some("target-only")
+            && entry.comparison_kind == ComparisonKind::OnlyInTarget
+            && entry.reason_codes.is_empty()
+    }));
+
+    let mixed_duplicate_and_missing_target = code_review(vec![
+        finding(92, Some("duplicate"), "UNCHANGED"),
+        finding(93, Some("duplicate"), "UNCHANGED"),
+        finding(94, None, "NEW"),
+    ]);
+    let mixed_entries = entries(
+        &code_review(vec![finding(95, Some("baseline-only"), "NEW")]),
+        &mixed_duplicate_and_missing_target,
+    );
+    assert!(mixed_entries.iter().any(|entry| {
+        entry.fingerprint.as_deref() == Some("baseline-only")
+            && entry.comparison_kind == ComparisonKind::Unmatchable
+            && entry.reason_codes == ["TARGET_IDENTITY_INCOMPLETE"]
+    }));
+    assert!(mixed_entries.iter().any(|entry| {
+        entry.fingerprint.is_none()
+            && entry.comparison_kind == ComparisonKind::Unmatchable
+            && entry.reason_codes == ["FINGERPRINT_UNAVAILABLE"]
+    }));
 }
 
 #[test]
@@ -306,7 +528,7 @@ fn duplicate_occurrence_and_assessment_ids_are_hard_errors() {
     assert!(
         error
             .to_string()
-            .contains("duplicate Code finding occurrence ID")
+            .contains("duplicate CODE finding occurrence ID")
     );
 
     let duplicate_assessment = environment_review(

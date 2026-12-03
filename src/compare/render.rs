@@ -73,14 +73,14 @@ fn text(report: &Report) -> String {
         for (label, side) in [("baseline", &lane.baseline), ("target", &lane.target)] {
             if side.completeness != Completeness::Complete {
                 lines.push(format!(
-                    "{name} {label}: {:?} ({})",
-                    side.completeness,
+                    "{name} {label}: {} ({})",
+                    completeness_name(side.completeness),
                     one_line(&side.reason_codes.join(", "))
                 ));
             } else if side.fingerprint_coverage != FingerprintCoverage::Complete {
                 lines.push(format!(
-                    "{name} {label}: fingerprint coverage {:?}; identity comparison is partial",
-                    side.fingerprint_coverage
+                    "{name} {label}: fingerprint coverage {}; identity comparison is partial",
+                    coverage_name(side.fingerprint_coverage)
                 ));
             } else if side.visible_occurrences == Some(0) {
                 lines.push(format!(
@@ -143,6 +143,9 @@ fn text(report: &Report) -> String {
                         .map(|change| change.field)
                         .collect();
                     lines.push(format!("    fields changed: {}", fields.join(", ")));
+                    if let Some(changes) = enum_field_changes(&entry.field_changes) {
+                        lines.push(format!("    enum fields changed: {changes}"));
+                    }
                 }
                 if entry.evidence_delta.status == EvidenceStatus::Changed {
                     lines.push(format!("    published evidence references: {} added, {} removed (contents not fetched)", entry.evidence_delta.added.len(), entry.evidence_delta.removed.len()));
@@ -246,11 +249,43 @@ fn occurrence_line(
     }
 }
 
-const fn lane_name(lane: Lane) -> &'static str {
+pub(super) const fn lane_name(lane: Lane) -> &'static str {
     match lane {
         Lane::Code => "CODE",
         Lane::Environment => "ENVIRONMENT",
     }
+}
+
+const fn completeness_name(completeness: Completeness) -> &'static str {
+    match completeness {
+        Completeness::Complete => "COMPLETE",
+        Completeness::Gapped => "GAPPED",
+        Completeness::Unavailable => "UNAVAILABLE",
+    }
+}
+
+const fn coverage_name(coverage: FingerprintCoverage) -> &'static str {
+    match coverage {
+        FingerprintCoverage::Complete => "COMPLETE",
+        FingerprintCoverage::Partial => "PARTIAL",
+        FingerprintCoverage::None => "NONE",
+    }
+}
+
+fn enum_field_changes(changes: &[super::FieldChange]) -> Option<String> {
+    let values = changes
+        .iter()
+        .filter(|change| matches!(change.field, "severity" | "lifecycle_state"))
+        .map(|change| {
+            format!(
+                "{}: {} -> {}",
+                change.field,
+                one_line(change.before.as_deref().unwrap_or("not retained")),
+                one_line(change.after.as_deref().unwrap_or("not retained"))
+            )
+        })
+        .collect::<Vec<_>>();
+    (!values.is_empty()).then_some(values.join(", "))
 }
 
 const fn lifecycle_name(lifecycle: LifecycleDelta) -> &'static str {
@@ -278,8 +313,12 @@ const fn section_rank(entry: &Entry) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_json, findings, occurrence_line};
-    use crate::compare::{Lane, OccurrenceRef};
+    use super::{escape_json, findings, occurrence_line, text};
+    use crate::compare::{
+        ComparisonKind, Completeness, EvidenceDelta, EvidenceStatus, FieldChange,
+        FingerprintCoverage, Lane, LaneReport, LaneSide, LifecycleDelta, OccurrenceRef, Outcome,
+        Report, Snapshot, Summary,
+    };
 
     #[test]
     fn json_escapes_controls_without_changing_decoded_values() {
@@ -319,6 +358,163 @@ mod tests {
             let text = lines.join("\n");
             assert!(text.contains(expected));
             assert!(!text.contains(excluded));
+        }
+    }
+
+    fn lane_side(
+        completeness: Completeness,
+        fingerprint_coverage: FingerprintCoverage,
+        reason_codes: &[&str],
+    ) -> LaneSide {
+        LaneSide {
+            assessment_ids: Vec::new(),
+            completeness,
+            fingerprint_coverage,
+            visible_occurrences: Some(1),
+            reason_codes: reason_codes
+                .iter()
+                .map(|reason| (*reason).to_owned())
+                .collect(),
+        }
+    }
+
+    fn report(lane_reports: Vec<LaneReport>, entries: Vec<super::super::Entry>) -> Report {
+        Report {
+            schema: "test",
+            outcome: Outcome::Partial,
+            baseline: Snapshot {
+                review_url: "baseline".to_owned(),
+                review: serde_json::json!({
+                    "repository_full_name": "repo",
+                    "pull_request_number": 1
+                }),
+            },
+            target: Snapshot {
+                review_url: "target".to_owned(),
+                review: serde_json::json!({
+                    "repository_full_name": "repo",
+                    "pull_request_number": 1
+                }),
+            },
+            lane_reports,
+            entries,
+            summary: Summary::default(),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn text_uses_json_names_for_lane_completeness_and_coverage() {
+        let output = text(&report(
+            vec![
+                LaneReport {
+                    lane: Lane::Code,
+                    comparison_scope: "CODE_ONLY",
+                    baseline: lane_side(
+                        Completeness::Gapped,
+                        FingerprintCoverage::Complete,
+                        &["GAP"],
+                    ),
+                    target: lane_side(
+                        Completeness::Unavailable,
+                        FingerprintCoverage::None,
+                        &["MISSING"],
+                    ),
+                },
+                LaneReport {
+                    lane: Lane::Environment,
+                    comparison_scope: "REVIEW_WIDE",
+                    baseline: lane_side(Completeness::Complete, FingerprintCoverage::Partial, &[]),
+                    target: lane_side(Completeness::Complete, FingerprintCoverage::None, &[]),
+                },
+            ],
+            Vec::new(),
+        ));
+
+        assert!(output.contains("CODE baseline: GAPPED (GAP)"));
+        assert!(output.contains("CODE target: UNAVAILABLE (MISSING)"));
+        assert!(output.contains(
+            "ENVIRONMENT baseline: fingerprint coverage PARTIAL; identity comparison is partial"
+        ));
+        assert!(output.contains(
+            "ENVIRONMENT target: fingerprint coverage NONE; identity comparison is partial"
+        ));
+        assert!(!output.contains("Gapped"));
+        assert!(!output.contains("Unavailable"));
+        assert!(!output.contains("Partial"));
+    }
+
+    #[test]
+    fn text_displays_safe_enum_changes_without_other_changed_values() {
+        let entry = super::super::Entry {
+            lane: Lane::Code,
+            comparison_kind: ComparisonKind::Matched,
+            fingerprint: Some("fingerprint".to_owned()),
+            match_basis: "FINGERPRINT",
+            baseline: Vec::new(),
+            target: Vec::new(),
+            lifecycle_delta: LifecycleDelta::Persisting,
+            field_changes: vec![
+                FieldChange {
+                    field: "severity",
+                    before: Some("HIGH\u{1b}[31m".to_owned()),
+                    after: Some("LOW\nvalue".to_owned()),
+                },
+                FieldChange {
+                    field: "claim",
+                    before: Some("claim before".to_owned()),
+                    after: Some("claim after".to_owned()),
+                },
+                FieldChange {
+                    field: "impact",
+                    before: Some("impact before".to_owned()),
+                    after: Some("impact after".to_owned()),
+                },
+                FieldChange {
+                    field: "remediation",
+                    before: Some("remediation before".to_owned()),
+                    after: Some("remediation after".to_owned()),
+                },
+                FieldChange {
+                    field: "lifecycle_state",
+                    before: Some("NEW\u{202e}".to_owned()),
+                    after: Some("RESOLVED".to_owned()),
+                },
+            ],
+            evidence_delta: EvidenceDelta {
+                status: EvidenceStatus::Unchanged,
+                added: Vec::new(),
+                removed: Vec::new(),
+            },
+            reason_codes: Vec::new(),
+        };
+        let output = text(&report(
+            vec![LaneReport {
+                lane: Lane::Code,
+                comparison_scope: "CODE_ONLY",
+                baseline: lane_side(Completeness::Complete, FingerprintCoverage::Complete, &[]),
+                target: lane_side(Completeness::Complete, FingerprintCoverage::Complete, &[]),
+            }],
+            vec![entry],
+        ));
+
+        assert!(
+            output
+                .contains("fields changed: severity, claim, impact, remediation, lifecycle_state")
+        );
+        assert!(output.contains(
+            "enum fields changed: severity: HIGH�[31m -> LOW value, lifecycle_state: NEW� -> RESOLVED"
+        ));
+        assert!(!output.contains('\u{1b}'));
+        for value in [
+            "claim before",
+            "claim after",
+            "impact before",
+            "impact after",
+            "remediation before",
+            "remediation after",
+        ] {
+            assert!(!output.contains(value));
         }
     }
 }

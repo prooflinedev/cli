@@ -1295,3 +1295,453 @@ async fn malformed_json_or_transport_error_never_emits_a_partial_report() {
     assert!(output.stdout.is_empty(), "{output:?}");
     assert_eq!(server.console.requests().len(), 2);
 }
+
+fn post_retirement_environment_review(id: &str, findings: Vec<Value>) -> Value {
+    let mut review = environment_review(id, findings, "COMPLETED");
+    review["assessments"][0]["checks"] = json!({
+        "receipt_recorded": false,
+        "status": "UNAVAILABLE",
+        "families": [],
+    });
+    review
+}
+
+fn missing_environment_review(id: &str) -> Value {
+    let mut review = environment_review(id, Vec::new(), "COMPLETED");
+    review["assessment_count"] = 0.into();
+    review["assessments"] = json!([]);
+    review["environment_display_names"] = json!([]);
+    review["subjects"] = json!([]);
+    review
+}
+
+fn comparison_lane<'a>(report: &'a Value, lane: &str) -> &'a Value {
+    report["lane_reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["lane"] == lane)
+        .unwrap_or_else(|| panic!("missing {lane} lane report: {report:#}"))
+}
+
+fn assert_comparison_schema(report: &Value) {
+    let schema = comparison_schema();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    validator
+        .validate(report)
+        .unwrap_or_else(|error| panic!("comparison report is not schema-valid: {error}"));
+}
+
+async fn assert_partial_environment_case(
+    label: &str,
+    mutate: ReviewMutation,
+    expected_reason: &str,
+) {
+    let baseline = post_retirement_environment_review(
+        BASE_REVIEW,
+        vec![review_finding(
+            BASE_FINDING,
+            Some("fp-env-gap"),
+            "Baseline environment finding",
+            "NEW",
+            vec![evidence("src/env.rs", BASE)],
+        )],
+    );
+    let mut target = post_retirement_environment_review(
+        TARGET_REVIEW,
+        vec![review_finding(
+            TARGET_FINDING,
+            Some("fp-env-gap"),
+            "Target environment finding",
+            "UNCHANGED",
+            vec![evidence("src/env.rs", HEAD)],
+        )],
+    );
+    mutate(&mut target);
+    validate_public_review(&baseline);
+    validate_public_review(&target);
+    let server = TestServer::start(Console::new([
+        (uuid(BASE_REVIEW), baseline),
+        (uuid(TARGET_REVIEW), target),
+    ]))
+    .await;
+    let output = cli(
+        &server.origin,
+        &[
+            "compare",
+            "--base-review",
+            BASE_REVIEW,
+            "--review",
+            TARGET_REVIEW,
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(2), "{label}: {output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["outcome"], "PARTIAL", "{label}: {report:#}");
+    assert_eq!(
+        comparison_lane(&report, "ENVIRONMENT")["target"]["completeness"],
+        "GAPPED",
+        "{label}: {report:#}"
+    );
+    assert!(
+        comparison_lane(&report, "ENVIRONMENT")["target"]["reason_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == expected_reason),
+        "{label}: expected {expected_reason}, report {report:#}"
+    );
+    assert_comparison_schema(&report);
+}
+
+#[tokio::test]
+async fn completed_post_retirement_environment_records_compare_without_legacy_receipts() {
+    let baseline = post_retirement_environment_review(
+        BASE_REVIEW,
+        vec![review_finding(
+            BASE_FINDING,
+            Some("fp-post-retirement"),
+            "Baseline environment finding",
+            "NEW",
+            vec![evidence("src/env.rs", BASE)],
+        )],
+    );
+    let target = post_retirement_environment_review(
+        TARGET_REVIEW,
+        vec![review_finding(
+            TARGET_FINDING,
+            Some("fp-post-retirement"),
+            "Target environment finding",
+            "RESOLVED",
+            vec![evidence("src/env.rs", HEAD)],
+        )],
+    );
+    validate_public_review(&baseline);
+    validate_public_review(&target);
+    let server = TestServer::start(Console::new([
+        (uuid(BASE_REVIEW), baseline),
+        (uuid(TARGET_REVIEW), target),
+    ]))
+    .await;
+    let output = cli(
+        &server.origin,
+        &[
+            "compare",
+            "--base-review",
+            BASE_REVIEW,
+            "--review",
+            TARGET_REVIEW,
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["outcome"], "COMPLETE");
+    let environment = comparison_lane(&report, "ENVIRONMENT");
+    assert_eq!(environment["baseline"]["completeness"], "COMPLETE");
+    assert_eq!(environment["target"]["completeness"], "COMPLETE");
+    assert!(
+        environment["baseline"]["reason_codes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let entry = report_entry(&report, "fp-post-retirement");
+    assert_eq!(entry["comparison_kind"], "MATCHED");
+    assert_eq!(entry["lifecycle_delta"], "RESOLUTION_RECORDED");
+    assert_eq!(entry["evidence_delta"]["status"], "CHANGED");
+    assert!(
+        !entry["reason_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "CHECK_RECEIPT_ABSENT")
+    );
+    assert_comparison_schema(&report);
+
+    for status in [
+        "PENDING",
+        "SUPERSEDED",
+        "STOPPED",
+        "NOT_ATTEMPTED",
+        "UNAVAILABLE",
+    ] {
+        let mut empty_baseline = post_retirement_environment_review(BASE_REVIEW, Vec::new());
+        let mut empty_target = post_retirement_environment_review(TARGET_REVIEW, Vec::new());
+        empty_baseline["assessments"][0]["checks"]["status"] = status.into();
+        empty_target["assessments"][0]["checks"]["status"] = status.into();
+        validate_public_review(&empty_baseline);
+        validate_public_review(&empty_target);
+        let server = TestServer::start(Console::new([
+            (uuid(BASE_REVIEW), empty_baseline),
+            (uuid(TARGET_REVIEW), empty_target),
+        ]))
+        .await;
+        let output = cli(
+            &server.origin,
+            &[
+                "compare",
+                "--base-review",
+                BASE_REVIEW,
+                "--review",
+                TARGET_REVIEW,
+                "--json",
+            ],
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(0), "{status}: {output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["outcome"], "COMPLETE");
+        assert_eq!(report["entries"].as_array().unwrap().len(), 0);
+        let environment = comparison_lane(&report, "ENVIRONMENT");
+        assert_eq!(environment["baseline"]["completeness"], "COMPLETE");
+        assert_eq!(environment["target"]["completeness"], "COMPLETE");
+        assert_eq!(environment["baseline"]["visible_occurrences"], 0);
+        assert_eq!(environment["target"]["visible_occurrences"], 0);
+        assert_comparison_schema(&report);
+    }
+}
+
+#[tokio::test]
+async fn incomplete_or_contradictory_environment_records_remain_partial() {
+    let cases: [(&str, ReviewMutation, &str); 10] = [
+        (
+            "pending assessment",
+            |review: &mut Value| {
+                review["assessments"][0]["status"] = "PENDING".into();
+            },
+            "CHECK_RECEIPT_ABSENT",
+        ),
+        (
+            "failed assessment",
+            |review: &mut Value| {
+                review["assessments"][0]["status"] = "FAILED".into();
+            },
+            "CHECK_RECEIPT_ABSENT",
+        ),
+        (
+            "incomplete assessment",
+            |review: &mut Value| {
+                review["assessments"][0]["status"] = "INCOMPLETE".into();
+            },
+            "CHECK_RECEIPT_ABSENT",
+        ),
+        (
+            "assessment reason code",
+            |review: &mut Value| {
+                review["assessments"][0]["reason_codes"] = json!(["EVIDENCE_UNAVAILABLE"]);
+            },
+            "EVIDENCE_UNAVAILABLE",
+        ),
+        (
+            "assessment incompleteness kind",
+            |review: &mut Value| {
+                review["assessments"][0]["incompleteness_kind"] = "POLICY_EXCLUDED".into();
+            },
+            "POLICY_EXCLUDED",
+        ),
+        (
+            "release evidence gap",
+            |review: &mut Value| {
+                review["assessments"][0]["release_evidence_gap"] = "RELEASE_SET_UNAVAILABLE".into();
+            },
+            "RELEASE_SET_UNAVAILABLE",
+        ),
+        (
+            "contradictory legacy receipt status",
+            |review: &mut Value| {
+                review["assessments"][0]["checks"]["status"] = "READY".into();
+            },
+            "CHECK_RECEIPT_ABSENT",
+        ),
+        (
+            "unknown no-receipt status",
+            |review: &mut Value| {
+                review["assessments"][0]["checks"]["status"] = "FUTURE_STATUS".into();
+            },
+            "CHECK_RECEIPT_ABSENT",
+        ),
+        (
+            "legacy partial receipt",
+            |review: &mut Value| {
+                review["assessments"][0]["checks"] = json!({
+                    "receipt_recorded": true,
+                    "status": "READY",
+                    "families": [{
+                        "name": "legacy-check",
+                        "outcome": "UNRESOLVED",
+                        "lifecycle": "GATING",
+                        "files": [],
+                    }],
+                });
+            },
+            "CHECKS_UNRESOLVED",
+        ),
+        (
+            "families without a receipt",
+            |review: &mut Value| {
+                review["assessments"][0]["checks"]["families"] = json!([{
+                    "name": "legacy-check",
+                    "outcome": "READY",
+                    "lifecycle": "GATING",
+                    "files": [],
+                }]);
+            },
+            "CHECK_RECEIPT_ABSENT",
+        ),
+    ];
+    for (label, mutate, expected_reason) in cases {
+        assert_partial_environment_case(label, mutate, expected_reason).await;
+    }
+}
+
+#[tokio::test]
+async fn missing_environment_assessments_are_unavailable_in_either_direction() {
+    for missing_baseline in [true, false] {
+        let (baseline, target) = if missing_baseline {
+            (
+                missing_environment_review(BASE_REVIEW),
+                post_retirement_environment_review(TARGET_REVIEW, Vec::new()),
+            )
+        } else {
+            (
+                post_retirement_environment_review(BASE_REVIEW, Vec::new()),
+                missing_environment_review(TARGET_REVIEW),
+            )
+        };
+        validate_public_review(&baseline);
+        validate_public_review(&target);
+        let server = TestServer::start(Console::new([
+            (uuid(BASE_REVIEW), baseline),
+            (uuid(TARGET_REVIEW), target),
+        ]))
+        .await;
+        let output = cli(
+            &server.origin,
+            &[
+                "compare",
+                "--base-review",
+                BASE_REVIEW,
+                "--review",
+                TARGET_REVIEW,
+                "--json",
+            ],
+        )
+        .await;
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "missing_baseline={missing_baseline}: {output:?}"
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["outcome"], "PARTIAL");
+        let environment = comparison_lane(&report, "ENVIRONMENT");
+        let expected_baseline = if missing_baseline {
+            "UNAVAILABLE"
+        } else {
+            "COMPLETE"
+        };
+        let expected_target = if missing_baseline {
+            "COMPLETE"
+        } else {
+            "UNAVAILABLE"
+        };
+        assert_eq!(environment["baseline"]["completeness"], expected_baseline);
+        assert_eq!(environment["target"]["completeness"], expected_target);
+        assert_comparison_schema(&report);
+    }
+}
+
+#[tokio::test]
+async fn duplicate_fingerprint_groups_do_not_poison_unrelated_one_sided_findings() {
+    let baseline = code_review(
+        BASE_REVIEW,
+        vec![
+            review_finding(
+                "0190f3a0-0000-7000-8000-000000000071",
+                Some("duplicate"),
+                "duplicate one",
+                "NEW",
+                vec![],
+            ),
+            review_finding(
+                "0190f3a0-0000-7000-8000-000000000072",
+                Some("duplicate"),
+                "duplicate two",
+                "NEW",
+                vec![],
+            ),
+            review_finding(
+                "0190f3a0-0000-7000-8000-000000000073",
+                Some("only-baseline"),
+                "baseline-only",
+                "NEW",
+                vec![],
+            ),
+        ],
+    );
+    let target = code_review(
+        TARGET_REVIEW,
+        vec![
+            review_finding(
+                "0190f3a0-0000-7000-8000-000000000074",
+                Some("duplicate"),
+                "duplicate three",
+                "NEW",
+                vec![],
+            ),
+            review_finding(
+                "0190f3a0-0000-7000-8000-000000000075",
+                Some("duplicate"),
+                "duplicate four",
+                "NEW",
+                vec![],
+            ),
+            review_finding(
+                "0190f3a0-0000-7000-8000-000000000076",
+                Some("only-target"),
+                "target-only",
+                "NEW",
+                vec![],
+            ),
+        ],
+    );
+    validate_public_review(&baseline);
+    validate_public_review(&target);
+    let server = TestServer::start(Console::new([
+        (uuid(BASE_REVIEW), baseline),
+        (uuid(TARGET_REVIEW), target),
+    ]))
+    .await;
+    let output = cli(
+        &server.origin,
+        &[
+            "compare",
+            "--base-review",
+            BASE_REVIEW,
+            "--review",
+            TARGET_REVIEW,
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["outcome"], "PARTIAL");
+    assert_eq!(
+        report_entry(&report, "duplicate")["comparison_kind"],
+        "AMBIGUOUS"
+    );
+    assert_eq!(
+        report_entry(&report, "only-baseline")["comparison_kind"],
+        "ONLY_IN_BASELINE"
+    );
+    assert_eq!(
+        report_entry(&report, "only-target")["comparison_kind"],
+        "ONLY_IN_TARGET"
+    );
+    assert_comparison_schema(&report);
+}

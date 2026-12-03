@@ -109,9 +109,6 @@ fn validate_supported_review(review: &ReviewDetail) -> Result<()> {
 fn validate_pair(base: &ReviewDetail, target: &ReviewDetail) -> Result<()> {
     if base.repository_id != target.repository_id
         || base.pull_request_number != target.pull_request_number
-        || base.repository_id.is_none()
-        || base.pull_request_number.is_none()
-        || base.pull_request_number.is_some_and(|number| number <= 0)
     {
         bail!(
             "compare currently supports two retained PULL_REQUEST reviews of the same repository and pull request"
@@ -302,8 +299,6 @@ fn build_report(
     target_raw: Value,
     target: ReviewDetail,
 ) -> Result<Report> {
-    let base_evidence = raw_evidence(&base_raw, &base)?;
-    let target_evidence = raw_evidence(&target_raw, &target)?;
     let base_code = code_state(&base);
     let target_code = code_state(&target);
     let base_environment = environment_state(&base);
@@ -314,6 +309,8 @@ fn build_report(
     reject_duplicate_occurrences(&target_code.occurrences, Lane::Code)?;
     reject_duplicate_occurrences(&base_environment.occurrences, Lane::Environment)?;
     reject_duplicate_occurrences(&target_environment.occurrences, Lane::Environment)?;
+    let base_evidence = raw_evidence(&base_raw, &base)?;
+    let target_evidence = raw_evidence(&target_raw, &target)?;
 
     let mut lane_reports = Vec::new();
     let mut entries = Vec::new();
@@ -476,6 +473,20 @@ fn code_state(review: &ReviewDetail) -> LaneState<'_> {
 fn environment_state(review: &ReviewDetail) -> LaneState<'_> {
     let lane = Lane::Environment;
     let mut reasons = review_reasons(review);
+    if review.assessments.is_empty() && review.assessment_count == 0 {
+        reasons.push("ENVIRONMENT_ASSESSMENT_UNAVAILABLE".to_owned());
+        return LaneState {
+            lane,
+            side: LaneSide {
+                assessment_ids: Vec::new(),
+                completeness: Completeness::Unavailable,
+                fingerprint_coverage: FingerprintCoverage::None,
+                visible_occurrences: None,
+                reason_codes: sorted_reasons(reasons),
+            },
+            occurrences: Vec::new(),
+        };
+    }
     let assessment_ids = review
         .assessments
         .iter()
@@ -483,7 +494,7 @@ fn environment_state(review: &ReviewDetail) -> LaneState<'_> {
         .collect::<Vec<_>>();
     let occurrences = environment_occurrences(&review.assessments);
     for assessment in &review.assessments {
-        if let Some(gaps) = outcome::gap(assessment) {
+        if let Some(gaps) = environment_gap(assessment) {
             reasons.extend(gaps);
         }
     }
@@ -506,13 +517,35 @@ fn environment_state(review: &ReviewDetail) -> LaneState<'_> {
     }
 }
 
+/// Current ENV assessments no longer record deterministic check receipts.
+/// Their own completion and gap metadata govern comparison when no legacy
+/// check result is present; recorded receipts retain the shared evaluator.
+fn environment_gap(assessment: &Assessment) -> Option<Vec<String>> {
+    let checks = &assessment.checks;
+    let completed_without_legacy_checks = assessment.status == "COMPLETED"
+        && !checks.receipt_recorded
+        && checks.families.is_empty()
+        && matches!(
+            checks.status.as_str(),
+            "PENDING" | "SUPERSEDED" | "STOPPED" | "NOT_ATTEMPTED" | "UNAVAILABLE"
+        )
+        && assessment.reason_codes.as_ref().is_none_or(Vec::is_empty)
+        && assessment.incompleteness_kind.is_none()
+        && assessment.release_evidence_gap.is_none();
+    if completed_without_legacy_checks {
+        None
+    } else {
+        outcome::gap(assessment)
+    }
+}
+
 fn reject_duplicate_occurrences(occurrences: &[Occurrence<'_>], lane: Lane) -> Result<()> {
     let mut seen = BTreeSet::new();
     for occurrence in occurrences {
         if !seen.insert(occurrence.finding.id) {
             bail!(
-                "duplicate {:?} finding occurrence ID {} in one retained review",
-                lane,
+                "duplicate {} finding occurrence ID {} in one retained review",
+                render::lane_name(lane),
                 occurrence.finding.id
             );
         }
@@ -575,16 +608,10 @@ fn environment_occurrences<'a>(assessments: &'a [Assessment]) -> Vec<Occurrence<
 }
 
 fn fingerprint_coverage(occurrences: &[Occurrence<'_>]) -> FingerprintCoverage {
-    let mut seen = BTreeSet::new();
-    let mut usable = 0usize;
-    for occurrence in occurrences {
-        if let Some(fingerprint) = usable_fingerprint(occurrence.finding) {
-            usable += 1;
-            if !seen.insert(fingerprint) {
-                return FingerprintCoverage::Partial;
-            }
-        }
-    }
+    let usable = occurrences
+        .iter()
+        .filter(|occurrence| usable_fingerprint(occurrence.finding).is_some())
+        .count();
     if usable == occurrences.len() {
         FingerprintCoverage::Complete
     } else if usable == 0 {
