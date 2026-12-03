@@ -8873,6 +8873,19 @@
             "style": "form"
           },
           {
+            "description": "Use the weekly summary’s run and environment-assessment counting rules.",
+            "in": "query",
+            "name": "weekly_runs",
+            "schema": {
+              "description": "Use the weekly summary’s run and environment-assessment counting rules.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
             "in": "path",
             "name": "org_id",
             "required": true,
@@ -9152,6 +9165,19 @@
               "description": "One review status: `PENDING`, `RUNNING`, `COMPLETED`, `INCOMPLETE`,\n `FAILED`, `SUPERSEDED`, `STOPPED` or `EXCLUDED`.",
               "type": [
                 "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Use the weekly summary’s run and environment-assessment counting rules.",
+            "in": "query",
+            "name": "weekly_runs",
+            "schema": {
+              "description": "Use the weekly summary’s run and environment-assessment counting rules.",
+              "type": [
+                "boolean",
                 "null"
               ]
             },
