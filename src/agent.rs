@@ -1,6 +1,7 @@
 //! User-level configuration for the existing credential-free MCP launcher.
 
 mod config;
+mod status;
 mod store;
 
 #[cfg(test)]
@@ -18,30 +19,39 @@ use crate::origin::Origin;
 #[derive(Debug, Args)]
 pub(crate) struct AgentArgs {
     #[command(subcommand)]
-    command: AgentCommand,
+    pub(crate) command: AgentCommand,
 }
 
 #[derive(Debug, Subcommand)]
-enum AgentCommand {
+pub(crate) enum AgentCommand {
     /// Add Proofline to a coding agent's user configuration after confirmation.
     Install(InstallArgs),
+    /// Inspect a coding agent's existing user configuration for Proofline registration structure.
+    Status(StatusArgs),
 }
 
 #[derive(Debug, Args)]
-struct InstallArgs {
+pub(crate) struct StatusArgs {
+    /// Coding agent whose user configuration is inspected.
+    #[arg(value_enum)]
+    pub(crate) client: Client,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct InstallArgs {
     /// Coding agent whose user configuration receives the MCP server.
     #[arg(value_enum)]
-    client: Client,
+    pub(crate) client: Client,
     /// Print the credential-free server entry without writing any file.
     #[arg(long)]
-    print: bool,
+    pub(crate) print: bool,
     /// Save the previewed entry without an interactive confirmation.
     #[arg(long, conflicts_with = "print")]
-    yes: bool,
+    pub(crate) yes: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Client {
+pub(crate) enum Client {
     #[value(alias = "claude")]
     ClaudeCode,
     Codex,
@@ -158,33 +168,41 @@ enum Outcome {
     Installed,
 }
 
-pub(crate) async fn run(args: AgentArgs, origin: Origin) -> anyhow::Result<()> {
-    tokio::task::spawn_blocking(move || {
-        let AgentCommand::Install(args) = args.command;
-        let home = std::env::home_dir().ok_or(InstallError::Home)?;
-        let codex_home = std::env::var_os("CODEX_HOME");
-        if args.client == Client::ClaudeCode
-            && !args.print
-            && std::env::var_os("CLAUDE_CONFIG_DIR").is_some()
-        {
-            return Err(InstallError::CustomClaudeHome);
+pub(crate) async fn run(args: AgentArgs, origin: Origin) -> anyhow::Result<crate::Verdict> {
+    match args.command {
+        AgentCommand::Install(args) => {
+            tokio::task::spawn_blocking(move || {
+                let home = std::env::home_dir().ok_or(InstallError::Home)?;
+                let codex_home = std::env::var_os("CODEX_HOME");
+                if args.client == Client::ClaudeCode
+                    && !args.print
+                    && std::env::var_os("CLAUDE_CONFIG_DIR").is_some()
+                {
+                    return Err(InstallError::CustomClaudeHome);
+                }
+                let stdin = io::stdin();
+                let stdout = io::stdout();
+                let stderr = io::stderr();
+                install(
+                    &home,
+                    codex_home.as_deref(),
+                    &args,
+                    &origin,
+                    &mut stdin.lock(),
+                    &mut stdout.lock(),
+                    &mut stderr.lock(),
+                )
+            })
+            .await
+            .map_err(InstallError::Task)??;
+            Ok(crate::Verdict::Done)
         }
-        let stdin = io::stdin();
-        let stdout = io::stdout();
-        let stderr = io::stderr();
-        install(
-            &home,
-            codex_home.as_deref(),
-            &args,
-            &origin,
-            &mut stdin.lock(),
-            &mut stdout.lock(),
-            &mut stderr.lock(),
-        )
-    })
-    .await
-    .map_err(InstallError::Task)??;
-    Ok(())
+        AgentCommand::Status(args) => status_run(args.client),
+    }
+}
+
+pub(crate) fn status_run(client: Client) -> anyhow::Result<crate::Verdict> {
+    status::run(client)
 }
 
 fn install(

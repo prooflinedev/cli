@@ -52,6 +52,239 @@ pub(super) fn prepare(
     }
 }
 
+pub(super) fn inspect_registration(client: Client, bytes: &[u8]) -> super::status::Status {
+    match client {
+        Client::Codex => inspect_codex(bytes),
+        Client::ClaudeCode | Client::Cursor | Client::Gemini | Client::Kiro => {
+            inspect_json(client, bytes)
+        }
+    }
+}
+
+fn inspect_json(client: Client, bytes: &[u8]) -> super::status::Status {
+    use super::status::Status;
+    if serde_json::from_slice::<UniqueJson>(bytes).is_err() {
+        return Status::Invalid("could not parse configuration file as valid JSON.");
+    }
+    let document: Value = match serde_json::from_slice(bytes) {
+        Ok(v) => v,
+        Err(_) => return Status::Invalid("could not parse configuration file as valid JSON."),
+    };
+    let Some(root) = document.as_object() else {
+        return Status::Invalid("configuration root must be a JSON object.");
+    };
+    let Some(servers) = root.get("mcpServers") else {
+        return Status::Missing("No Proofline MCP server is registered in the configuration.");
+    };
+    let Some(servers_obj) = servers.as_object() else {
+        return Status::Invalid("mcpServers member must be an object.");
+    };
+    let Some(proofline) = servers_obj.get("proofline") else {
+        return Status::Missing("No Proofline MCP server is registered in the configuration.");
+    };
+    validate_json_proofline(client, proofline)
+}
+
+const INVALID_ENV_ENTRY: &str = "env contains an invalid environment entry.";
+
+fn valid_env_entry(key: &str, value: &str) -> bool {
+    !key.is_empty() && !key.contains('\0') && !key.contains('=') && !value.contains('\0')
+}
+
+fn validate_json_proofline(_client: Client, proofline: &Value) -> super::status::Status {
+    use super::status::Status;
+    let Some(obj) = proofline.as_object() else {
+        return Status::Invalid("Proofline registration must be an object.");
+    };
+    if let Some(transport) = obj.get("type")
+        && transport.as_str() != Some("stdio")
+    {
+        return Status::Invalid("Proofline registration type must be \"stdio\".");
+    }
+    let Some(cmd) = obj.get("command") else {
+        return Status::Invalid("Proofline registration must include a command field.");
+    };
+    let Some(cmd_str) = cmd.as_str() else {
+        return Status::Invalid("command field must be a string.");
+    };
+    if cmd_str.trim().is_empty() {
+        return Status::Invalid("command field must be a non-empty string.");
+    }
+    if cmd_str.contains('\0') {
+        return Status::Invalid("command field contains an invalid NUL character.");
+    }
+    if let Some(args) = obj.get("args") {
+        let Some(arr) = args.as_array() else {
+            return Status::Invalid("args field must be an array of strings.");
+        };
+        for arg in arr {
+            let Some(arg_str) = arg.as_str() else {
+                return Status::Invalid("args elements must be strings.");
+            };
+            if arg_str.contains('\0') {
+                return Status::Invalid("args elements must not contain NUL characters.");
+            }
+        }
+    }
+    if let Some(env) = obj.get("env") {
+        let Some(map) = env.as_object() else {
+            return Status::Invalid("env field must be an object.");
+        };
+        for (k, v) in map {
+            let Some(val_str) = v.as_str() else {
+                return Status::Invalid(INVALID_ENV_ENTRY);
+            };
+            if !valid_env_entry(k, val_str) {
+                return Status::Invalid(INVALID_ENV_ENTRY);
+            }
+        }
+    }
+    Status::Valid
+}
+
+fn inspect_codex(bytes: &[u8]) -> super::status::Status {
+    use super::status::Status;
+    let Ok(raw) = std::str::from_utf8(bytes) else {
+        return Status::Invalid("configuration file must be valid UTF-8.");
+    };
+    let Ok(document) = raw.parse::<DocumentMut>() else {
+        return Status::Invalid("could not parse configuration file as valid TOML.");
+    };
+    let Some(servers) = document.get("mcp_servers") else {
+        return Status::Missing("No Proofline MCP server is registered in the configuration.");
+    };
+    match servers {
+        Item::Table(servers_tbl) => {
+            let Some(proofline) = servers_tbl.get("proofline") else {
+                return Status::Missing(
+                    "No Proofline MCP server is registered in the configuration.",
+                );
+            };
+            match proofline {
+                Item::Table(p) => validate_toml_table(p),
+                Item::Value(toml_edit::Value::InlineTable(p)) => validate_toml_inline(p),
+                _ => Status::Invalid("Proofline registration must be a table."),
+            }
+        }
+        Item::Value(toml_edit::Value::InlineTable(servers_tbl)) => {
+            let Some(proofline) = servers_tbl.get("proofline") else {
+                return Status::Missing(
+                    "No Proofline MCP server is registered in the configuration.",
+                );
+            };
+            match proofline {
+                toml_edit::Value::InlineTable(p) => validate_toml_inline(p),
+                _ => Status::Invalid("Proofline registration must be a table."),
+            }
+        }
+        _ => Status::Invalid("mcp_servers member must be a table."),
+    }
+}
+
+fn validate_toml_table(proofline: &Table) -> super::status::Status {
+    use super::status::Status;
+    let Some(cmd_item) = proofline.get("command") else {
+        return Status::Invalid("Proofline registration must include a command field.");
+    };
+    let Some(cmd_val) = cmd_item.as_value() else {
+        return Status::Invalid("command field must be a string.");
+    };
+    let Some(cmd_str) = cmd_val.as_str() else {
+        return Status::Invalid("command field must be a string.");
+    };
+    if cmd_str.trim().is_empty() {
+        return Status::Invalid("command field must be a non-empty string.");
+    }
+    if cmd_str.contains('\0') {
+        return Status::Invalid("command field contains an invalid NUL character.");
+    }
+    if let Some(args_item) = proofline.get("args") {
+        let Some(args_val) = args_item.as_value() else {
+            return Status::Invalid("args field must be an array of strings.");
+        };
+        let Some(arr) = args_val.as_array() else {
+            return Status::Invalid("args field must be an array of strings.");
+        };
+        for arg in arr {
+            let Some(arg_str) = arg.as_str() else {
+                return Status::Invalid("args elements must be strings.");
+            };
+            if arg_str.contains('\0') {
+                return Status::Invalid("args elements must not contain NUL characters.");
+            }
+        }
+    }
+    if let Some(env_item) = proofline.get("env") {
+        match env_item {
+            Item::Table(tbl) => {
+                for (k, v) in tbl {
+                    let Some(val_str) = v.as_value().and_then(|v| v.as_str()) else {
+                        return Status::Invalid(INVALID_ENV_ENTRY);
+                    };
+                    if !valid_env_entry(k, val_str) {
+                        return Status::Invalid(INVALID_ENV_ENTRY);
+                    }
+                }
+            }
+            Item::Value(toml_edit::Value::InlineTable(tbl)) => {
+                for (k, v) in tbl {
+                    let Some(val_str) = v.as_str() else {
+                        return Status::Invalid(INVALID_ENV_ENTRY);
+                    };
+                    if !valid_env_entry(k, val_str) {
+                        return Status::Invalid(INVALID_ENV_ENTRY);
+                    }
+                }
+            }
+            _ => return Status::Invalid("env field must be a table."),
+        }
+    }
+    Status::Valid
+}
+
+fn validate_toml_inline(proofline: &InlineTable) -> super::status::Status {
+    use super::status::Status;
+    let Some(cmd_val) = proofline.get("command") else {
+        return Status::Invalid("Proofline registration must include a command field.");
+    };
+    let Some(cmd_str) = cmd_val.as_str() else {
+        return Status::Invalid("command field must be a string.");
+    };
+    if cmd_str.trim().is_empty() {
+        return Status::Invalid("command field must be a non-empty string.");
+    }
+    if cmd_str.contains('\0') {
+        return Status::Invalid("command field contains an invalid NUL character.");
+    }
+    if let Some(args_val) = proofline.get("args") {
+        let Some(arr) = args_val.as_array() else {
+            return Status::Invalid("args field must be an array of strings.");
+        };
+        for arg in arr {
+            let Some(arg_str) = arg.as_str() else {
+                return Status::Invalid("args elements must be strings.");
+            };
+            if arg_str.contains('\0') {
+                return Status::Invalid("args elements must not contain NUL characters.");
+            }
+        }
+    }
+    if let Some(env_val) = proofline.get("env") {
+        let Some(tbl) = env_val.as_inline_table() else {
+            return Status::Invalid("env field must be a table.");
+        };
+        for (k, v) in tbl {
+            let Some(val_str) = v.as_str() else {
+                return Status::Invalid(INVALID_ENV_ENTRY);
+            };
+            if !valid_env_entry(k, val_str) {
+                return Status::Invalid(INVALID_ENV_ENTRY);
+            }
+        }
+    }
+    Status::Valid
+}
+
 fn arguments(origin: &Origin) -> [String; 3] {
     ["--base-url".to_owned(), origin.as_key(), "mcp".to_owned()]
 }

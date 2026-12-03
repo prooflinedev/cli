@@ -7,12 +7,7 @@ use proofline_cli::{Cli, Verdict, run};
 use secrecy::SecretString;
 
 fn main() -> ExitCode {
-    if let Err(error) = use_user_session_bus() {
-        eprintln!("proofline: could not connect to the user session bus: {error}");
-        return ExitCode::FAILURE;
-    }
-    proofline_cli::update::on_invocation();
-    let cli = match Cli::try_parse() {
+    let mut cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {
             if error.print().is_err() {
@@ -28,6 +23,34 @@ fn main() -> ExitCode {
             };
         }
     };
+
+    if cli.is_agent_status() {
+        return match proofline_cli::run_agent_status(cli) {
+            Ok(Verdict::Done) => ExitCode::SUCCESS,
+            Ok(_) => ExitCode::FAILURE,
+            Err(error) => {
+                eprintln!("proofline: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if let Err(error) = cli.resolve_environment() {
+        if error.print().is_err() {
+            // A closed stream leaves nothing to report the failure to.
+        }
+        return if error.use_stderr() {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
+
+    if let Err(error) = use_user_session_bus() {
+        eprintln!("proofline: could not connect to the user session bus: {error}");
+        return ExitCode::FAILURE;
+    }
+    proofline_cli::update::on_invocation();
     // Read here rather than through clap, so the value never appears in help.
     let token = std::env::var("PROOFLINE_TOKEN")
         .ok()
