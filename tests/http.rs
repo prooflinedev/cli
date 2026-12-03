@@ -1368,6 +1368,11 @@ async fn findings_of_a_departed_repository_still_resolve_through_its_reviews() {
 const CI_REPOSITORY: &str = "0190f3a0-0000-7000-8000-0000000000f0";
 const CI_REVIEW: &str = "0190f3a0-0000-7000-8000-0000000000f1";
 const CI_HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
+/// The earlier review of `CI_HEAD` that `ci_console` reruns as `CI_REVIEW`.
+const CI_RERUN_SOURCE: &str = "0190f3a0-0000-7000-8000-0000000000f6";
+/// An earlier review of another head whose rerun `ci_console` also answers
+/// with `CI_REVIEW`, as a server that mixed up subjects would.
+const CI_RERUN_OTHER_HEAD: &str = "0190f3a0-0000-7000-8000-0000000000f7";
 
 #[derive(Debug, Clone, Copy)]
 struct CiCodeFinding {
@@ -1387,9 +1392,26 @@ struct CiCodeFinding {
 /// finding and SERIOUS otherwise, and the review counts `open` as its open
 /// and serious findings. As on the server, the counts hold both lanes under
 /// their decisions: `[0, 0]` beside a listed finding means a person dismissed
-/// it. It also accepts a review request for pull request 12, which answers
-/// with `CI_REVIEW`. Every request path is recorded, so a test can tell that
+/// it. It also accepts a review request for pull request 12 and reruns of
+/// `CI_RERUN_SOURCE` and `CI_RERUN_OTHER_HEAD`, which all answer with
+/// `CI_REVIEW`. Every request path is recorded, so a test can tell that
 /// nothing was requested.
+/// A completed earlier run of pull request 12 at `head`, the review a rerun
+/// repeats.
+fn rerun_source(id: &str, head: &str) -> Value {
+    json!({
+        "id": id,
+        "kind": "PULL_REQUEST",
+        "status": "COMPLETED",
+        "head_commit_sha": head,
+        "pull_request_number": 12,
+        "repository_id": CI_REPOSITORY,
+        "run_number": 1,
+        "assessment_count": 0,
+        "assessments": [],
+    })
+}
+
 async fn ci_console(
     kind: &'static str,
     status: StatusCode,
@@ -1488,6 +1510,27 @@ async fn ci_console(
                     "existing": true,
                     "automatic_reviews_paused": false,
                 }))
+            }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews/{CI_RERUN_SOURCE}/rerun"),
+            post(|| async { Json(json!({ "review_id": CI_REVIEW })) }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews/{CI_RERUN_OTHER_HEAD}/rerun"),
+            post(|| async { Json(json!({ "review_id": CI_REVIEW })) }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews/{CI_RERUN_SOURCE}"),
+            get(|| async { Json(rerun_source(CI_RERUN_SOURCE, CI_HEAD)) }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews/{CI_RERUN_OTHER_HEAD}"),
+            get(|| async {
+                Json(rerun_source(
+                    CI_RERUN_OTHER_HEAD,
+                    "fedcba9876543210fedcba9876543210fedcba98",
+                ))
             }),
         )
         .route(
@@ -1971,10 +2014,12 @@ async fn ci_review_fail_on_exits_three_for_an_open_finding_of_a_complete_review(
             code_finding,
         )
         .await;
-        // `review --pr` measures a pull-request review as `ci review` does.
-        let commands: [&[&str]; 2] = [
+        // `review --pr` measures a pull-request review as `ci review` does,
+        // and `rerun` measures the review it starts the same way.
+        let commands: [&[&str]; 3] = [
             &["ci", "review", "--repo", "acme/app", "--commit", CI_HEAD],
             &["review", "--repo", "acme/app", "--pr", "12"],
+            &["rerun", CI_RERUN_SOURCE],
         ];
         for (command, (fail_on, code)) in commands.into_iter().flat_map(|command| {
             [None, Some("warning"), Some("serious")]
@@ -2028,6 +2073,54 @@ async fn ci_review_fail_on_exits_three_for_an_open_finding_of_a_complete_review(
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("warning, serious"));
     assert!(requests.lock().unwrap().is_empty());
+    // A rerun that returns before its result has nothing to measure, so
+    // `--fail-on` with `--no-wait` is a usage error and nothing is rerun.
+    let output = cli(
+        &origin,
+        &[
+            "rerun",
+            CI_RERUN_SOURCE,
+            "--no-wait",
+            "--fail-on",
+            "serious",
+        ],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--no-wait"));
+    assert!(requests.lock().unwrap().is_empty());
+    // A rerun the server reports at another head than the review it repeats
+    // is not measured: nothing is printed and it exits 4, never 0, whatever
+    // its findings.
+    let output = cli(
+        &origin,
+        &[
+            "rerun",
+            CI_RERUN_OTHER_HEAD,
+            "--fail-on",
+            "serious",
+            "--json",
+        ],
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(4), "{stderr}");
+    assert!(stderr.contains("returned head commit"), "{stderr}");
+    assert!(stderr.contains("It is not a pass"), "{stderr}");
+    assert!(output.stdout.is_empty());
+    // The original is read before the one rerun is requested.
+    let requests = requests.lock().unwrap();
+    let rerun = format!("/reviews/{CI_RERUN_OTHER_HEAD}");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|path| path.contains(&rerun))
+            .collect::<Vec<_>>(),
+        [
+            &format!("GET /api/v1/organizations/{ORG}{rerun}"),
+            &format!("POST /api/v1/organizations/{ORG}{rerun}/rerun"),
+        ],
+    );
 }
 
 /// A console whose search page names `CI_REVIEW` as the pull-request review of

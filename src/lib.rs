@@ -1447,6 +1447,28 @@ async fn show(
     format: OutputFormat,
     fail_on: Option<Severity>,
 ) -> anyhow::Result<Verdict> {
+    show_subject(api, review_id, wait, output, format, fail_on, None).await
+}
+
+/// The pull-request head and repository a review must be of, as
+/// [`confirm_ci_subject`] checks them.
+pub(crate) struct Subject {
+    pub(crate) commit: String,
+    pub(crate) repository_id: Uuid,
+}
+
+/// [`show`], refusing to report a review that is not of `subject`. A review
+/// of another subject prints nothing and is not established, so it can never
+/// read as a clean result.
+async fn show_subject(
+    api: &Api,
+    review_id: Uuid,
+    wait: bool,
+    output: &OutputArgs,
+    format: OutputFormat,
+    fail_on: Option<Severity>,
+    subject: Option<&Subject>,
+) -> anyhow::Result<Verdict> {
     let deadline = if wait {
         Some(poll_deadline(output.timeout)?)
     } else {
@@ -1457,6 +1479,15 @@ async fn show(
         say_not_established(api, review_id, output.timeout);
         return Ok(Verdict::Unavailable);
     };
+    if let Some(subject) = subject
+        && let Err(error) = confirm_ci_subject(&detail, &subject.commit, subject.repository_id)
+    {
+        say(&format!(
+            "{error:#}, so the review at {} is not measured. It is not a pass.",
+            api.review_url(review_id)
+        ));
+        return Ok(Verdict::Unavailable);
+    }
     // `audit_mode` marks an audit, as on a listed review (`ReviewSummary`).
     if raw.get("audit_mode").is_some_and(|mode| !mode.is_null()) {
         print_audit(api, raw, &detail, format)?;
