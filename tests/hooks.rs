@@ -689,21 +689,29 @@ async fn a_finding_cited_off_the_reviewed_head_says_where_it_was_read() {
 }
 
 #[tokio::test]
-async fn a_code_finding_cited_at_its_assessments_head_prints_a_plain_location() {
+async fn a_code_finding_in_the_hook_line_is_read_against_its_assessments_commits() {
     let checkout = Checkout::new().await;
     tokio::fs::write(checkout.root().join("orders.rs"), "fn main() { retry() }\n")
         .await
         .unwrap();
     checkout.git(&["add", "orders.rs"]).await;
+    let cite = |commit: &str| {
+        json!([{
+            "kind": "repository_file",
+            "label": "orders.rs:1",
+            "provenance_status": "VERIFIED_REPOSITORY_READ",
+            "repository_path": "orders.rs",
+            "start_line": 1,
+            "commit_sha": commit,
+        }])
+    };
     let mut cited = findings("SERIOUS", true, "ACTIVE");
-    cited[0]["evidence_refs"] = json!([{
-        "kind": "repository_file",
-        "label": "orders.rs:1",
-        "provenance_status": "VERIFIED_REPOSITORY_READ",
-        "repository_path": "orders.rs",
-        "start_line": 1,
-        "commit_sha": CODE_HEAD,
-    }]);
+    cited[0]["evidence_refs"] = cite(CODE_HEAD);
+    let mut at_base = cited[0].clone();
+    at_base["id"] = json!("0190f3a0-0000-7000-8000-000000000056");
+    at_base["claim"] = json!("Refunds skip the ledger.");
+    at_base["evidence_refs"] = cite(PATCH_BASE);
+    cited.as_array_mut().unwrap().push(at_base);
     // The patch review records no head; its CODE record does.
     let origin = serve_review(Uploads::default(), "COMPLETED", 0, cited, Some("COMPLETED")).await;
     let output = checkout
@@ -713,6 +721,10 @@ async fn a_code_finding_cited_at_its_assessments_head_prints_a_plain_location() 
     assert_eq!(output.status.code(), Some(0), "{text}");
     assert!(
         text.contains("SERIOUS  orders.rs:1  Orders are dropped on retry."),
+        "{text}"
+    );
+    assert!(
+        text.contains("SERIOUS  orders.rs:1 (base 0123456789ab)  Refunds skip the ledger."),
         "{text}"
     );
 }
