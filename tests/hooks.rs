@@ -761,6 +761,52 @@ async fn each_pushed_branch_is_reviewed_against_the_commit_the_remote_has() {
     );
 }
 
+/// A commit that git renders as a binary diff is refused by name before any
+/// upload, whatever its content holds.
+#[tokio::test]
+async fn a_pre_push_hook_names_a_binary_diffed_file_without_uploading_it() {
+    let checkout = Checkout::new().await;
+    let private = "-----BEGIN PRIVATE KEY-----";
+    let mut bytes = format!("{private}\nsecretmaterial\n").into_bytes();
+    bytes.push(0);
+    tokio::fs::write(checkout.root().join("cert.pem"), &bytes)
+        .await
+        .unwrap();
+    checkout.git(&["add", "cert.pem"]).await;
+    checkout.git(&["commit", "-qm", "cert.pem"]).await;
+    let head = checkout.git(&["rev-parse", "HEAD"]).await;
+    let unreachable = "http://127.0.0.1:9";
+    let input = format!(
+        "refs/heads/main {head} refs/heads/main {}\n",
+        checkout.base
+    );
+    let output = checkout
+        .proofline(
+            unreachable,
+            &[
+                "hook",
+                "run",
+                "pre-push",
+                "origin",
+                "https://github.com/acme/web.git",
+            ],
+            &input,
+        )
+        .await;
+    let text = stderr(&output);
+    assert!(
+        text.contains(
+            "Proofline could not review main: local patch includes \"cert.pem\" as a binary diff the preflight cannot inspect",
+        ),
+        "{text}"
+    );
+    assert!(!text.contains(private), "{text}");
+    assert!(
+        text.contains("The push proceeds without a complete review."),
+        "{text}"
+    );
+}
+
 /// Real pushes through the installed hook: the destination ref, not the
 /// source, says whether a line is a branch to review or a tag to skip.
 #[tokio::test]
