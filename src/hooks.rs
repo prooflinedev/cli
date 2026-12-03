@@ -549,9 +549,9 @@ fn first_sentence(text: &str) -> String {
         .to_owned()
 }
 
-fn print_findings(findings: &[Finding]) {
+fn finding_lines(findings: &[Finding], lines: &mut Vec<String>) {
     for finding in findings {
-        say(&format!(
+        lines.push(format!(
             "    {:<8} {}  {}",
             one_line(&finding.severity),
             location(finding).first().map_or("", String::as_str),
@@ -594,35 +594,33 @@ fn assessment_line(assessment: &Assessment, complete: bool) -> String {
     }
 }
 
-/// Prints a read review: its status, its CODE result and each environment,
-/// each followed by its findings.
-fn print_read(
+/// The lines of a read review: its status, its CODE result and each
+/// environment, each followed by its findings.
+fn read_lines(
     label: &str,
     review_id: Uuid,
     url: &Url,
     detail: &ReviewDetail,
     state: Option<Outcome>,
     complete: bool,
-) {
-    match state {
-        None => say(&format!(
+) -> Vec<String> {
+    let mut lines = vec![state.map_or_else(
+        || format!(
             "Review of {label} was still running when last read: {url}. Read it later with `proofline findings --review {review_id}`."
-        )),
-        Some(state) => say(&format!(
-            "Proofline reviewed {label}: {} {url}",
-            state.as_str()
-        )),
-    }
+        ),
+        |state| format!("Proofline reviewed {label}: {} {url}", state.as_str()),
+    )];
     if let Some(code) = outcome::code_assessment(detail) {
-        say(&code_line(code, complete));
-        print_findings(&code.findings);
+        lines.push(code_line(code, complete));
+        finding_lines(&code.findings, &mut lines);
     } else if outcome::code_unavailable(detail) {
-        say("  Code-only: incomplete (CODE_ASSESSMENT_UNAVAILABLE)");
+        lines.push("  Code-only: incomplete (CODE_ASSESSMENT_UNAVAILABLE)".to_owned());
     }
     for assessment in &detail.assessments {
-        say(&assessment_line(assessment, complete));
-        print_findings(&assessment.findings);
+        lines.push(assessment_line(assessment, complete));
+        finding_lines(&assessment.findings, &mut lines);
     }
+    lines
 }
 
 /// Why the hook refuses: `block` refuses a finding at or above `failOn`, and
@@ -671,7 +669,9 @@ fn conclude(
             } => {
                 let complete = *state == Some(Outcome::Completed);
                 gap |= !complete;
-                print_read(label, *review_id, url, detail, *state, complete);
+                for line in read_lines(label, *review_id, url, detail, *state, complete) {
+                    say(&line);
+                }
                 // A hook's review has no finding decisions, so its unresolved
                 // findings decide, whether or not the review is complete.
                 failing |= outcome::findings_reach(detail, settings.fail_on);
