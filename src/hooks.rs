@@ -275,13 +275,31 @@ struct Settings {
     timeout: Duration,
 }
 
+/// What a hook does when `git config` names nothing for it.
+#[derive(Debug, Clone, Copy)]
+struct Defaults {
+    mode: Mode,
+    timeout_seconds: u64,
+}
+
 async fn settings(dir: &Path, hook: Hook) -> anyhow::Result<Settings> {
-    let value = async |name: &str| {
-        let key = format!("proofline.hook.{}.{name}", hook.name());
+    let defaults = Defaults {
+        mode: Mode::Warn,
+        timeout_seconds: hook.default_timeout_seconds(),
+    };
+    hook_settings(dir, hook.name(), defaults).await
+}
+
+/// The settings under `proofline.hook.<name>.*`, shared by the Git hooks and
+/// the agent stop hook so each key parses and fails the same way.
+async fn hook_settings(dir: &Path, name: &str, defaults: Defaults) -> anyhow::Result<Settings> {
+    let value = async |key: &str| {
+        let key = format!("proofline.hook.{name}.{key}");
         git::config(dir, &key).await.map(|value| (key, value))
     };
-    let mode = |(key, value): (String, Option<String>)| match value.as_deref() {
-        None | Some("warn") => Ok(Mode::Warn),
+    let mode = |(key, value): (String, Option<String>), default: Mode| match value.as_deref() {
+        None => Ok(default),
+        Some("warn") => Ok(Mode::Warn),
         Some("block") => Ok(Mode::Block),
         Some(other) => bail!("{key} is {:?}; set it to warn or block", one_line(other)),
     };
@@ -297,7 +315,7 @@ async fn settings(dir: &Path, hook: Hook) -> anyhow::Result<Settings> {
     };
     let (key_timeout, timeout) = value("timeout").await?;
     let seconds = match timeout {
-        None => hook.default_timeout_seconds(),
+        None => defaults.timeout_seconds,
         Some(raw) => raw
             .parse::<u64>()
             .ok()
@@ -310,9 +328,9 @@ async fn settings(dir: &Path, hook: Hook) -> anyhow::Result<Settings> {
             })?,
     };
     Ok(Settings {
-        mode: mode(value("mode").await?)?,
+        mode: mode(value("mode").await?, defaults.mode)?,
         fail_on,
-        on_incomplete: mode(value("onIncomplete").await?)?,
+        on_incomplete: mode(value("onIncomplete").await?, Mode::Warn)?,
         timeout: Duration::from_secs(seconds),
     })
 }
