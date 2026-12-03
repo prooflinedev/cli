@@ -74,7 +74,12 @@ fn unattended_registration_preserves_settings_and_uses_the_installed_binary() {
             assert_eq!(config, serde_json::from_str::<Value>(&original).unwrap());
             server
         };
-        assert_eq!(server["command"], executable.to_str().unwrap());
+        assert_eq!(
+            Path::new(server["command"].as_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            executable
+        );
         assert_eq!(
             server["args"],
             json!(["--base-url", "https://proofline.sh", "mcp"])
@@ -99,7 +104,7 @@ fn install_messages_name_the_configuration_by_its_plain_path() {
         "home with \\ space"
     });
     fs::create_dir_all(&home).unwrap();
-    let target = home.join(".claude.json");
+    let target = home.canonicalize().unwrap().join(".claude.json");
     let binary = Path::new(env!("CARGO_BIN_EXE_proofline"));
     let install = || {
         let output = command(binary, &home)
