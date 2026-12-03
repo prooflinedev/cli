@@ -12,10 +12,13 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
 use tempfile::NamedTempFile;
 
-use super::{Client, InstallError, config};
-use crate::origin::Origin;
+use super::{InstallError, config};
 
 const MAX_BYTES: u64 = 1024 * 1024;
+
+/// An edit of one configuration file: the file's bytes, or `None` when it does
+/// not exist, to what they become.
+pub(super) type Prepare<'a> = dyn Fn(Option<&[u8]>) -> Result<config::Update, InstallError> + 'a;
 const LOCK_NAME: &str = ".proofline-agent-install.lock";
 
 #[derive(Debug)]
@@ -23,7 +26,6 @@ pub(super) struct Layout {
     home: PathBuf,
     parent: PathBuf,
     target: PathBuf,
-    client: Client,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -129,17 +131,17 @@ pub(super) enum Saved {
 }
 
 impl Layout {
-    pub(super) fn new(home: &Path, client: Client) -> Result<Self, InstallError> {
+    /// The configuration at `relative` under the user home.
+    pub(super) fn new(home: &Path, relative: &str) -> Result<Self, InstallError> {
         let home = home
             .canonicalize()
             .map_err(|error| InstallError::io("resolve the user home", home, error))?;
-        let target = home.join(client.relative_path());
+        let target = home.join(relative);
         let parent = target.parent().ok_or(InstallError::Home)?.to_owned();
         Ok(Self {
             home,
             parent,
             target,
-            client,
         })
     }
 
@@ -166,17 +168,17 @@ impl Layout {
         Ok(())
     }
 
+    /// Writes `bytes` once the file still matches `before`. `prepare` is the
+    /// edit that produced them, run again on the file as it is now: when it
+    /// finds nothing left to change, nothing is written.
     pub(super) fn save(
         &self,
         before: &Snapshot,
         bytes: &[u8],
-        origin: &Origin,
+        prepare: &Prepare<'_>,
     ) -> Result<Saved, InstallError> {
         let after_prompt = self.read()?;
-        if matches!(
-            config::prepare(self.client, after_prompt.bytes(), origin)?,
-            config::Update::Existing
-        ) {
+        if matches!(prepare(after_prompt.bytes())?, config::Update::Existing) {
             return Ok(Saved::Existing);
         }
         self.writable(&after_prompt)?;
@@ -196,10 +198,7 @@ impl Layout {
         }
         let lease = self.acquire_lock()?;
         let current = self.read()?;
-        if matches!(
-            config::prepare(self.client, current.bytes(), origin)?,
-            config::Update::Existing
-        ) {
+        if matches!(prepare(current.bytes())?, config::Update::Existing) {
             return Ok(Saved::Existing);
         }
         self.writable(&current)?;

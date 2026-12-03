@@ -1,5 +1,7 @@
 //! Add one server while retaining the user's other configuration.
 
+mod settings;
+
 use std::collections::HashSet;
 use std::fmt;
 
@@ -12,6 +14,11 @@ use toml_edit::{Array, DocumentMut, InlineTable, Item, Table};
 
 use super::{Client, InstallError};
 use crate::origin::Origin;
+
+pub(super) use self::settings::{
+    Removal, add_review_hook, hook_file, remove_review_hook, review_hook_snippet,
+    takes_a_shell_string,
+};
 
 pub(super) enum Update {
     Existing,

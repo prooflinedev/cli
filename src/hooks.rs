@@ -4,6 +4,8 @@
 //! the developer's exit policy. A review that did not complete is printed as
 //! not reviewed, never as clean.
 
+mod agent_stop;
+
 use std::path::Path;
 use std::time::Duration;
 
@@ -148,6 +150,9 @@ enum HookAction {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Review the checkout when a coding agent stops, and answer the agent's
+    /// Stop hook with one JSON object on standard output.
+    AgentStop(agent_stop::AgentStopArgs),
 }
 
 pub(crate) async fn manage(args: HooksArgs) -> anyhow::Result<()> {
@@ -275,13 +280,31 @@ struct Settings {
     timeout: Duration,
 }
 
+/// What a hook does when `git config` names nothing for it.
+#[derive(Debug, Clone, Copy)]
+struct Defaults {
+    mode: Mode,
+    timeout_seconds: u64,
+}
+
 async fn settings(dir: &Path, hook: Hook) -> anyhow::Result<Settings> {
-    let value = async |name: &str| {
-        let key = format!("proofline.hook.{}.{name}", hook.name());
+    let defaults = Defaults {
+        mode: Mode::Warn,
+        timeout_seconds: hook.default_timeout_seconds(),
+    };
+    hook_settings(dir, hook.name(), defaults).await
+}
+
+/// The settings under `proofline.hook.<name>.*`, shared by the Git hooks and
+/// the agent stop hook so each key parses and fails the same way.
+async fn hook_settings(dir: &Path, name: &str, defaults: Defaults) -> anyhow::Result<Settings> {
+    let value = async |key: &str| {
+        let key = format!("proofline.hook.{name}.{key}");
         git::config(dir, &key).await.map(|value| (key, value))
     };
-    let mode = |(key, value): (String, Option<String>)| match value.as_deref() {
-        None | Some("warn") => Ok(Mode::Warn),
+    let mode = |(key, value): (String, Option<String>), default: Mode| match value.as_deref() {
+        None => Ok(default),
+        Some("warn") => Ok(Mode::Warn),
         Some("block") => Ok(Mode::Block),
         Some(other) => bail!("{key} is {:?}; set it to warn or block", one_line(other)),
     };
@@ -297,7 +320,7 @@ async fn settings(dir: &Path, hook: Hook) -> anyhow::Result<Settings> {
     };
     let (key_timeout, timeout) = value("timeout").await?;
     let seconds = match timeout {
-        None => hook.default_timeout_seconds(),
+        None => defaults.timeout_seconds,
         Some(raw) => raw
             .parse::<u64>()
             .ok()
@@ -310,9 +333,9 @@ async fn settings(dir: &Path, hook: Hook) -> anyhow::Result<Settings> {
             })?,
     };
     Ok(Settings {
-        mode: mode(value("mode").await?)?,
+        mode: mode(value("mode").await?, defaults.mode)?,
         fail_on,
-        on_incomplete: mode(value("onIncomplete").await?)?,
+        on_incomplete: mode(value("onIncomplete").await?, Mode::Warn)?,
         timeout: Duration::from_secs(seconds),
     })
 }
@@ -429,7 +452,12 @@ pub(crate) async fn run(
     org: Option<Uuid>,
 ) -> anyhow::Result<Verdict> {
     let source_provider = args.source_provider;
-    let HookAction::Run { hook, args } = args.action;
+    let (hook, args) = match args.action {
+        HookAction::Run { hook, args } => (hook, args),
+        HookAction::AgentStop(stop) => {
+            return agent_stop::run(stop, source_provider, origin, token, org).await;
+        }
+    };
     let action = hook.action();
     if std::env::var("PROOFLINE_HOOK").is_ok_and(|value| value == "off") {
         say(&format!(
@@ -531,9 +559,9 @@ fn first_sentence(text: &str) -> String {
         .to_owned()
 }
 
-fn print_findings(findings: &[Finding]) {
+fn finding_lines(findings: &[Finding], lines: &mut Vec<String>) {
     for finding in findings {
-        say(&format!(
+        lines.push(format!(
             "    {:<8} {}  {}",
             one_line(&finding.severity),
             location(finding).first().map_or("", String::as_str),
@@ -576,35 +604,33 @@ fn assessment_line(assessment: &Assessment, complete: bool) -> String {
     }
 }
 
-/// Prints a read review: its status, its CODE result and each environment,
-/// each followed by its findings.
-fn print_read(
+/// The lines of a read review: its status, its CODE result and each
+/// environment, each followed by its findings.
+fn read_lines(
     label: &str,
     review_id: Uuid,
     url: &Url,
     detail: &ReviewDetail,
     state: Option<Outcome>,
     complete: bool,
-) {
-    match state {
-        None => say(&format!(
+) -> Vec<String> {
+    let mut lines = vec![state.map_or_else(
+        || format!(
             "Review of {label} was still running when last read: {url}. Read it later with `proofline findings --review {review_id}`."
-        )),
-        Some(state) => say(&format!(
-            "Proofline reviewed {label}: {} {url}",
-            state.as_str()
-        )),
-    }
+        ),
+        |state| format!("Proofline reviewed {label}: {} {url}", state.as_str()),
+    )];
     if let Some(code) = outcome::code_assessment(detail) {
-        say(&code_line(code, complete));
-        print_findings(&code.findings);
+        lines.push(code_line(code, complete));
+        finding_lines(&code.findings, &mut lines);
     } else if outcome::code_unavailable(detail) {
-        say("  Code-only: incomplete (CODE_ASSESSMENT_UNAVAILABLE)");
+        lines.push("  Code-only: incomplete (CODE_ASSESSMENT_UNAVAILABLE)".to_owned());
     }
     for assessment in &detail.assessments {
-        say(&assessment_line(assessment, complete));
-        print_findings(&assessment.findings);
+        lines.push(assessment_line(assessment, complete));
+        finding_lines(&assessment.findings, &mut lines);
     }
+    lines
 }
 
 /// Why the hook refuses: `block` refuses a finding at or above `failOn`, and
@@ -653,7 +679,9 @@ fn conclude(
             } => {
                 let complete = *state == Some(Outcome::Completed);
                 gap |= !complete;
-                print_read(label, *review_id, url, detail, *state, complete);
+                for line in read_lines(label, *review_id, url, detail, *state, complete) {
+                    say(&line);
+                }
                 // A hook's review has no finding decisions, so its unresolved
                 // findings decide, whether or not the review is complete.
                 failing |= outcome::findings_reach(detail, settings.fail_on);
