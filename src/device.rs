@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::api::{ApiError, Http, Reply};
 use crate::credentials::{Credential, Source};
+use crate::text::terminal_safe;
 
 pub mod clerk;
 
@@ -49,6 +50,33 @@ struct TokenBody {
 #[derive(Deserialize)]
 struct OAuthError {
     error: String,
+    error_description: Option<String>,
+}
+
+impl OAuthError {
+    /// The refusal in the server's own words: its description, else its code.
+    fn refusal(self, http: &Http, reply: &Reply) -> ApiError {
+        let detail = self
+            .error_description
+            .as_deref()
+            .filter(|description| !description.trim().is_empty())
+            .unwrap_or(&self.error);
+        ApiError::Problem {
+            origin: http.origin().to_string(),
+            status: reply.status.as_u16(),
+            detail: terminal_safe(detail),
+            code: Some(self.error),
+            problem_type: None,
+            configuration: None,
+        }
+    }
+}
+
+/// Sign-in refusals use OAuth's error body (RFC 6749 section 5.2), not the
+/// API's problem details.
+fn refused(http: &Http, reply: &Reply) -> ApiError {
+    serde_json::from_slice::<OAuthError>(&reply.body)
+        .map_or_else(|_| http.problem(reply), |error| error.refusal(http, reply))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -121,7 +149,7 @@ pub async fn start(
     }
     let (reply, _) = http.send(http.post(url).json(&body)).await?;
     if !reply.status.is_success() {
-        return Err(http.problem(&reply).into());
+        return Err(refused(http, &reply).into());
     }
     let body: ChallengeBody =
         serde_json::from_slice(&reply.body).map_err(|error| http.protocol(error.to_string()))?;
@@ -160,7 +188,7 @@ pub async fn finish(
             Some("access_denied") => Err(DeviceError::Refused(
                 "the approving user no longer has access to that organization".to_owned(),
             )),
-            _ => Err(http.problem(&reply).into()),
+            _ => Err(refused(http, &reply).into()),
         }
     })
     .await?
