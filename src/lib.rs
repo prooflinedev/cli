@@ -5,6 +5,7 @@
 mod agent;
 mod annotations;
 pub mod api;
+mod checkpoint;
 mod config;
 mod coverage;
 pub mod credentials;
@@ -90,6 +91,9 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Bind milestone policy to one exact GitHub Actions run attempt.
+    #[command(subcommand)]
+    Checkpoint(checkpoint::Command),
     /// Read, propose and apply configuration through the hosted tools.
     #[command(subcommand)]
     Config(config::Command),
@@ -467,6 +471,10 @@ pub enum Verdict {
     Blocked,
     /// A deploy failed or one of its checks recorded a regression.
     Regressed,
+    /// Required checkpoint evidence established that its declared policy failed.
+    CheckpointFailed,
+    /// Checkpoint identity or protocol validation rejected the supplied evidence.
+    CheckpointRejected,
 }
 
 /// Runs one command. `token` is `PROOFLINE_TOKEN`, read by the caller.
@@ -493,6 +501,9 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             return Ok(Verdict::Done);
         }
         _ => {}
+    }
+    if let Command::Checkpoint(command) = cli.command {
+        return checkpoint::run(command).await;
     }
     let origin = Origin::parse(&cli.base_url)?;
     match cli.command {
@@ -685,6 +696,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             Ok(Verdict::Done)
         }
         Command::Hook(args) => hooks::run(args, origin, token, cli.org).await,
+        Command::Checkpoint(_) => unreachable!("checkpoint commands return before origin parsing"),
     }
 }
 
@@ -1473,7 +1485,12 @@ async fn show(
                 Verdict::Unavailable => say(
                     "Proofline returned the completed review without `open_items`, so --fail-on could not be measured. It is not a pass.",
                 ),
-                Verdict::Done | Verdict::NotComplete | Verdict::Blocked | Verdict::Regressed => {}
+                Verdict::Done
+                | Verdict::NotComplete
+                | Verdict::Blocked
+                | Verdict::Regressed
+                | Verdict::CheckpointFailed
+                | Verdict::CheckpointRejected => {}
             }
             return Ok(verdict);
         }
@@ -1783,7 +1800,12 @@ fn say_ci_ending(
             Verdict::Unavailable => say(
                 "Proofline returned the completed review without `open_items`, so --fail-on could not be measured. It is not a pass.",
             ),
-            Verdict::Done | Verdict::NotComplete | Verdict::Blocked | Verdict::Regressed => {}
+            Verdict::Done
+            | Verdict::NotComplete
+            | Verdict::Blocked
+            | Verdict::Regressed
+            | Verdict::CheckpointFailed
+            | Verdict::CheckpointRejected => {}
         },
         Some(ended) => say_not_complete(ended),
     }

@@ -59,6 +59,8 @@ fn arguments(origin: &Origin) -> [String; 3] {
 fn executable() -> Result<String, InstallError> {
     std::env::current_exe()
         .map_err(InstallError::Executable)?
+        .canonicalize()
+        .map_err(InstallError::Executable)?
         .into_os_string()
         .into_string()
         .map_err(|_| InstallError::ExecutableEncoding)
