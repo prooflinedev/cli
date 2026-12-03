@@ -2661,12 +2661,12 @@
         "oneOf": [
           {
             "const": "VERIFIED",
-            "description": "All four checks recorded `HEALTHY` or `REGRESSED` and none names a\n gap, a change-check gap included.",
+            "description": "All four checks recorded `HEALTHY` or `REGRESSED` and none names a\n gap, a change-check gap included, and none attributes a failed ECS\n rollout to the deploy.",
             "type": "string"
           },
           {
             "const": "VERIFIED_UNTIL_SUPERSEDED",
-            "description": "A later deploy of the same task replaced this one after its landing\n check, and every check before then recorded `HEALTHY` or `REGRESSED`\n and names no gap, a change-check gap included.\n The verification observed the deploy for as long as it\n ran; the next deploy's own verification covers the time after.",
+            "description": "A later deploy of the same task replaced this one after its landing\n check, and every check before then recorded `HEALTHY` or `REGRESSED`\n and names no gap, a change-check gap included, and no check\n attributes a failed ECS rollout to the deploy.\n The verification observed the deploy for as long as it\n ran; the next deploy's own verification covers the time after.",
             "type": "string"
           },
           {
@@ -2696,7 +2696,7 @@
           },
           {
             "const": "FAILED",
-            "description": "The latest status of one of the deploy's GitHub deployments is\n `failure` or `error`, even after it landed; in an Actions run, the\n deployment of the latest attempt of one of its jobs.",
+            "description": "The latest status of one of the deploy's GitHub deployments is\n `failure` or `error`, even after it landed; in an Actions run, the\n deployment of the latest attempt of one of its jobs. Also a deploy,\n whatever its provider reported, one of whose checks attributed a\n failed ECS rollout to it (`ECS_ROLLOUT_FAILED`).",
             "type": "string"
           },
           {
