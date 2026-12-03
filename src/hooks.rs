@@ -4,6 +4,8 @@
 //! the developer's exit policy. A review that did not complete is printed as
 //! not reviewed, never as clean.
 
+mod agent_stop;
+
 use std::path::Path;
 use std::time::Duration;
 
@@ -148,6 +150,9 @@ enum HookAction {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Review the checkout when a coding agent stops, and answer the agent's
+    /// Stop hook with one JSON object on standard output.
+    AgentStop(agent_stop::AgentStopArgs),
 }
 
 pub(crate) async fn manage(args: HooksArgs) -> anyhow::Result<()> {
@@ -447,7 +452,12 @@ pub(crate) async fn run(
     org: Option<Uuid>,
 ) -> anyhow::Result<Verdict> {
     let source_provider = args.source_provider;
-    let HookAction::Run { hook, args } = args.action;
+    let (hook, args) = match args.action {
+        HookAction::Run { hook, args } => (hook, args),
+        HookAction::AgentStop(stop) => {
+            return agent_stop::run(stop, source_provider, origin, token, org).await;
+        }
+    };
     let action = hook.action();
     if std::env::var("PROOFLINE_HOOK").is_ok_and(|value| value == "off") {
         say(&format!(

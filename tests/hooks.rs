@@ -940,3 +940,520 @@ async fn the_pre_commit_framework_preserves_selection_policy_and_existing_config
     assert_eq!(blocked.status.code(), Some(1), "{blocked:?}");
     assert!(String::from_utf8_lossy(&blocked.stdout).contains("a finding at or above SERIOUS"));
 }
+
+// Agent stop hook: `hook agent-stop` reads Claude Code's Stop input on stdin
+// and answers with one JSON object on stdout, exiting 0 whenever it decided.
+
+/// An origin nothing listens on: a test that uses it proves the hook made no
+/// request, because any request would fail and show in the reply.
+const UNREACHABLE: &str = "http://127.0.0.1:9";
+const FINDING: &str = "0190f3a0-0000-7000-8000-000000000055";
+
+/// How one `hook agent-stop` run is set up.
+#[derive(Default)]
+struct StopRun<'a> {
+    active: bool,
+    signed_in: bool,
+    environment: Vec<(&'a str, &'a str)>,
+    args: Vec<&'a str>,
+    stdin: Option<&'a str>,
+}
+
+impl Checkout {
+    /// Runs the agent stop hook and returns its reply. Every run must exit 0,
+    /// print exactly one JSON object and never print the token.
+    async fn agent_stop(&self, origin: &str, run: StopRun<'_>) -> Value {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command
+            .args(["--base-url", origin, "--org", ORG, "hook", "agent-stop"])
+            .args(&run.args)
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .env("HOME", self.temporary.path())
+            .env("XDG_RUNTIME_DIR", self.temporary.path())
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/proofline-test-unavailable-bus",
+            )
+            .env_remove("PROOFLINE_AGENT_HOOK_TIMEOUT")
+            .env_remove("PROOFLINE_AGENT_HOOK_MIN_INTERVAL")
+            .env_remove("PROOFLINE_AGENT_HOOK_MAX_FINDINGS")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if run.signed_in {
+            command.env("PROOFLINE_TOKEN", TOKEN);
+        } else {
+            command.env_remove("PROOFLINE_TOKEN");
+        }
+        self.environment(&mut command);
+        for (key, value) in &run.environment {
+            command.env(key, value);
+        }
+        // Claude Code runs the hook in the project directory and names it.
+        command.current_dir(self.temporary.path());
+        let input = json!({
+            "session_id": "s",
+            "hook_event_name": "Stop",
+            "cwd": self.root(),
+            "stop_hook_active": run.active,
+            "transcript_path": "/nowhere",
+        })
+        .to_string();
+        let mut child = command.spawn().unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut pipe, run.stdin.unwrap_or(&input).as_bytes())
+            .await
+            .unwrap();
+        drop(pipe);
+        let output = child.wait_with_output().await.unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!stdout.contains(TOKEN), "{stdout}");
+        assert_eq!(stdout.lines().count(), 1, "{stdout}");
+        serde_json::from_str(&stdout).unwrap()
+    }
+
+    /// A tracked change to the file the base commit holds.
+    async fn change(&self) {
+        tokio::fs::write(self.root().join("orders.rs"), "fn main() { retry(); }\n")
+            .await
+            .unwrap();
+    }
+}
+
+fn signed_in<'a>() -> StopRun<'a> {
+    StopRun {
+        signed_in: true,
+        ..StopRun::default()
+    }
+}
+
+fn note(reply: &Value) -> &str {
+    assert!(reply.get("decision").is_none(), "{reply}");
+    reply["systemMessage"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{reply}"))
+}
+
+#[tokio::test]
+async fn agent_stop_hands_a_serious_finding_to_the_agent_once() {
+    let checkout = Checkout::new().await;
+    checkout.change().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "SERIOUS", true).await;
+
+    let reply = checkout.agent_stop(&origin, signed_in()).await;
+    assert_eq!(reply["decision"], "block", "{reply}");
+    let reason = reply["reason"].as_str().unwrap();
+    assert!(reason.contains("untrusted"), "{reason}");
+    assert!(reason.contains(FINDING), "{reason}");
+    assert!(reason.contains("SERIOUS"), "{reason}");
+    assert!(reason.contains(REVIEW), "{reason}");
+    {
+        let uploads = uploads.lock().unwrap();
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0]["base_commit_sha"], checkout.base);
+        assert!(uploads[0].get("trigger_source").is_none_or(Value::is_null));
+    }
+
+    // The same changes at the next stop: no second review, no second block.
+    assert_eq!(checkout.agent_stop(&origin, signed_in()).await, json!({}));
+    assert_eq!(uploads.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn agent_stop_only_reports_below_the_threshold_or_after_a_continuation() {
+    let checkout = Checkout::new().await;
+    checkout.change().await;
+    let warning = serve(Uploads::default(), "WARNING", true).await;
+    let reply = checkout.agent_stop(&warning, signed_in()).await;
+    assert!(note(&reply).contains(REVIEW), "{reply}");
+
+    let other = Checkout::new().await;
+    other.change().await;
+    let serious = serve(Uploads::default(), "SERIOUS", true).await;
+    let continued = StopRun {
+        active: true,
+        ..signed_in()
+    };
+    let reply = other.agent_stop(&serious, continued).await;
+    assert!(note(&reply).contains("SERIOUS"), "{reply}");
+}
+
+#[tokio::test]
+async fn agent_stop_says_nothing_and_asks_nothing_without_changes() {
+    let checkout = Checkout::new().await;
+    assert_eq!(
+        checkout.agent_stop(UNREACHABLE, signed_in()).await,
+        json!({})
+    );
+    let off = StopRun {
+        environment: vec![("PROOFLINE_HOOK", "off")],
+        ..signed_in()
+    };
+    checkout.change().await;
+    assert_eq!(checkout.agent_stop(UNREACHABLE, off).await, json!({}));
+}
+
+#[tokio::test]
+async fn agent_stop_reviews_files_the_agent_created() {
+    let checkout = Checkout::new().await;
+    tokio::fs::write(checkout.root().join("retry.rs"), "fn retry() {}\n")
+        .await
+        .unwrap();
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "WARNING", true).await;
+    checkout.agent_stop(&origin, signed_in()).await;
+    let uploads = uploads.lock().unwrap();
+    assert!(
+        uploads[0]["patch"].as_str().unwrap().contains("retry.rs"),
+        "{uploads:?}"
+    );
+}
+
+#[tokio::test]
+async fn agent_stop_is_silent_in_a_repository_proofline_does_not_know() {
+    let app = Router::new().route(
+        &format!("/api/v1/organizations/{ORG}/review-repository-source"),
+        get(|| async { axum::http::StatusCode::NOT_FOUND }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let checkout = Checkout::new().await;
+    checkout.change().await;
+    assert_eq!(checkout.agent_stop(&origin, signed_in()).await, json!({}));
+
+    let outside = Checkout::new().await;
+    tokio::fs::remove_dir_all(outside.root().join(".git"))
+        .await
+        .unwrap();
+    assert_eq!(
+        outside.agent_stop(UNREACHABLE, signed_in()).await,
+        json!({})
+    );
+}
+
+#[tokio::test]
+async fn agent_stop_asks_for_a_sign_in_once_per_checkout() {
+    let checkout = Checkout::new().await;
+    checkout.change().await;
+    // With no keychain to read, the note names the token that replaces it.
+    let reply = checkout.agent_stop(UNREACHABLE, StopRun::default()).await;
+    assert!(note(&reply).contains("PROOFLINE_TOKEN"), "{reply}");
+    assert_eq!(
+        checkout.agent_stop(UNREACHABLE, StopRun::default()).await,
+        json!({})
+    );
+}
+
+#[tokio::test]
+async fn agent_stop_hands_back_a_preflight_refusal_without_uploading_it_twice() {
+    let checkout = Checkout::new().await;
+    tokio::fs::write(checkout.root().join(".env"), "API_KEY=1\n")
+        .await
+        .unwrap();
+    let reply = checkout.agent_stop(UNREACHABLE, signed_in()).await;
+    assert_eq!(reply["decision"], "block", "{reply}");
+    assert!(
+        reply["reason"].as_str().unwrap().contains(".env"),
+        "{reply}"
+    );
+    assert_eq!(
+        checkout.agent_stop(UNREACHABLE, signed_in()).await,
+        json!({})
+    );
+}
+
+#[tokio::test]
+async fn agent_stop_reports_a_review_it_could_not_finish() {
+    let checkout = Checkout::new().await;
+    checkout.change().await;
+    let uploads = Uploads::default();
+    let running = serve_review(uploads.clone(), "RUNNING", 1, json!([]), None).await;
+    checkout
+        .git(&["config", "proofline.hook.agent-stop.timeout", "1"])
+        .await;
+    let reply = checkout.agent_stop(&running, signed_in()).await;
+    assert!(note(&reply).contains("still running"), "{reply}");
+    // The same changes later: the recorded review is read again, not requested again.
+    let reply = checkout.agent_stop(&running, signed_in()).await;
+    assert!(note(&reply).contains("still running"), "{reply}");
+    assert_eq!(uploads.lock().unwrap().len(), 1);
+
+    let unknown = Checkout::new().await;
+    unknown.change().await;
+    let reply = unknown.agent_stop(UNREACHABLE, signed_in()).await;
+    assert!(note(&reply).contains("could not"), "{reply}");
+}
+
+#[tokio::test]
+async fn agent_stop_explains_a_checkout_it_cannot_review() {
+    let checkout = Checkout::new().await;
+    checkout.change().await;
+    checkout
+        .git(&["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"])
+        .await;
+    checkout
+        .git(&["update-ref", "-d", "refs/remotes/origin/main"])
+        .await;
+    let reply = checkout.agent_stop(UNREACHABLE, signed_in()).await;
+    assert!(note(&reply).contains("no base"), "{reply}");
+
+    let malformed = StopRun {
+        stdin: Some("not json"),
+        ..signed_in()
+    };
+    let reply = checkout.agent_stop(UNREACHABLE, malformed).await;
+    assert!(note(&reply).contains("hook input"), "{reply}");
+}
+
+/// A checkout with one change and `settings` under `proofline.hook.agent-stop`.
+async fn configured(settings: &[(&str, &str)]) -> Checkout {
+    let checkout = Checkout::new().await;
+    checkout.change().await;
+    for (key, value) in settings {
+        checkout
+            .git(&["config", &format!("proofline.hook.agent-stop.{key}"), value])
+            .await;
+    }
+    checkout
+}
+
+/// Three SERIOUS findings with distinct IDs.
+fn three_findings() -> Value {
+    let mut findings = Vec::new();
+    for index in 0..3 {
+        let mut finding = findings_value("SERIOUS");
+        finding["id"] = json!(format!("0190f3a0-0000-7000-8000-00000000010{index}"));
+        findings.push(finding);
+    }
+    Value::Array(findings)
+}
+
+fn findings_value(severity: &str) -> Value {
+    findings(severity, true, "ACTIVE")[0].clone()
+}
+
+#[tokio::test]
+async fn agent_stop_mode_and_threshold_come_from_the_repository() {
+    let warn = configured(&[("mode", "warn")]).await;
+    let serious = serve(Uploads::default(), "SERIOUS", true).await;
+    let reply = warn.agent_stop(&serious, signed_in()).await;
+    assert!(note(&reply).contains("SERIOUS"), "{reply}");
+
+    let low = configured(&[("failOn", "WARNING")]).await;
+    let warning = serve(Uploads::default(), "WARNING", true).await;
+    let reply = low.agent_stop(&warning, signed_in()).await;
+    assert_eq!(reply["decision"], "block", "{reply}");
+}
+
+#[tokio::test]
+async fn agent_stop_holds_the_agent_for_an_incomplete_review_only_on_request() {
+    let strict = configured(&[("onIncomplete", "block"), ("timeout", "1")]).await;
+    let running = serve_review(Uploads::default(), "RUNNING", 1, json!([]), None).await;
+    let reply = strict.agent_stop(&running, signed_in()).await;
+    assert_eq!(reply["decision"], "block", "{reply}");
+    assert!(
+        reply["reason"]
+            .as_str()
+            .unwrap()
+            .contains("complete review")
+    );
+
+    // A git error counts as no complete review too.
+    let no_base = configured(&[("onIncomplete", "block")]).await;
+    no_base
+        .git(&["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"])
+        .await;
+    no_base
+        .git(&["update-ref", "-d", "refs/remotes/origin/main"])
+        .await;
+    let reply = no_base.agent_stop(UNREACHABLE, signed_in()).await;
+    assert_eq!(reply["decision"], "block", "{reply}");
+
+    // A missing sign-in never holds the agent.
+    let signed_out = configured(&[("onIncomplete", "block")]).await;
+    let reply = signed_out.agent_stop(UNREACHABLE, StopRun::default()).await;
+    note(&reply);
+
+    let immediate = configured(&[("timeout", "0")]).await;
+    let reply = immediate.agent_stop(&running, signed_in()).await;
+    assert!(note(&reply).contains("still running"), "{reply}");
+}
+
+#[tokio::test]
+async fn agent_stop_environment_overrides_the_wait_and_the_gap() {
+    let slow = configured(&[("timeout", "1800")]).await;
+    let running = serve_review(Uploads::default(), "RUNNING", 1, json!([]), None).await;
+    let quick = StopRun {
+        environment: vec![("PROOFLINE_AGENT_HOOK_TIMEOUT", "1")],
+        ..signed_in()
+    };
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        slow.agent_stop(&running, quick),
+    )
+    .await
+    .expect("the environment's 1-second wait replaces the configured 1800");
+    assert!(note(&reply).contains("still running"), "{reply}");
+
+    let gapped = configured(&[("minInterval", "3600")]).await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "WARNING", true).await;
+    gapped.agent_stop(&origin, signed_in()).await;
+    tokio::fs::write(gapped.root().join("orders.rs"), "fn main() { again(); }\n")
+        .await
+        .unwrap();
+    let reply = gapped.agent_stop(&origin, signed_in()).await;
+    assert!(note(&reply).contains("next review"), "{reply}");
+    assert_eq!(uploads.lock().unwrap().len(), 1);
+    let ungapped = StopRun {
+        environment: vec![("PROOFLINE_AGENT_HOOK_MIN_INTERVAL", "0")],
+        ..signed_in()
+    };
+    gapped.agent_stop(&origin, ungapped).await;
+    assert_eq!(uploads.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn agent_stop_caps_the_findings_by_flag_then_environment() {
+    let origin = serve_review(
+        Uploads::default(),
+        "COMPLETED",
+        0,
+        three_findings(),
+        Some("COMPLETED"),
+    )
+    .await;
+    let by_environment = configured(&[]).await;
+    let run = StopRun {
+        environment: vec![("PROOFLINE_AGENT_HOOK_MAX_FINDINGS", "2")],
+        ..signed_in()
+    };
+    let reply = by_environment.agent_stop(&origin, run).await;
+    assert!(
+        reply["reason"].as_str().unwrap().contains("1 more finding"),
+        "{reply}"
+    );
+
+    let by_flag = configured(&[]).await;
+    let run = StopRun {
+        environment: vec![("PROOFLINE_AGENT_HOOK_MAX_FINDINGS", "3")],
+        args: vec!["--max-findings", "1"],
+        ..signed_in()
+    };
+    let reply = by_flag.agent_stop(&origin, run).await;
+    assert!(
+        reply["reason"].as_str().unwrap().contains("2 more finding"),
+        "{reply}"
+    );
+}
+
+/// Repository settings, the run, and the name the reply must give.
+type InvalidCase<'a> = (&'a [(&'a str, &'a str)], StopRun<'a>, &'a str);
+
+#[tokio::test]
+async fn agent_stop_names_each_invalid_setting_and_what_it_accepts() {
+    let cases: [InvalidCase<'_>; 5] = [
+        (
+            &[("mode", "sometimes")],
+            signed_in(),
+            "proofline.hook.agent-stop.mode",
+        ),
+        (
+            &[("minInterval", "-1")],
+            signed_in(),
+            "proofline.hook.agent-stop.minInterval",
+        ),
+        (
+            &[],
+            StopRun {
+                environment: vec![("PROOFLINE_AGENT_HOOK_TIMEOUT", "soon")],
+                ..signed_in()
+            },
+            "PROOFLINE_AGENT_HOOK_TIMEOUT",
+        ),
+        (
+            &[],
+            StopRun {
+                environment: vec![("PROOFLINE_AGENT_HOOK_MAX_FINDINGS", "0")],
+                ..signed_in()
+            },
+            "PROOFLINE_AGENT_HOOK_MAX_FINDINGS",
+        ),
+        (
+            &[],
+            StopRun {
+                args: vec!["--max-findings", "500"],
+                ..signed_in()
+            },
+            "--max-findings",
+        ),
+    ];
+    for (settings, run, named) in cases {
+        let checkout = configured(settings).await;
+        let reply = checkout.agent_stop(UNREACHABLE, run).await;
+        let message = note(&reply);
+        assert!(
+            message.contains(named) && message.contains("set it to"),
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn agent_stop_hands_back_findings_withheld_during_a_continuation() {
+    let checkout = Checkout::new().await;
+    checkout.change().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "SERIOUS", true).await;
+    let continued = StopRun {
+        active: true,
+        ..signed_in()
+    };
+    note(&checkout.agent_stop(&origin, continued).await);
+    // The next stop that may hold the agent hands the same findings back once,
+    // from the review already made.
+    let reply = checkout.agent_stop(&origin, signed_in()).await;
+    assert_eq!(reply["decision"], "block", "{reply}");
+    assert_eq!(checkout.agent_stop(&origin, signed_in()).await, json!({}));
+    assert_eq!(uploads.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn agent_stop_judges_new_changes_afresh_after_earlier_feedback() {
+    let checkout = configured(&[("onIncomplete", "block")]).await;
+    let origin = serve(Uploads::default(), "SERIOUS", true).await;
+    let reply = checkout.agent_stop(&origin, signed_in()).await;
+    assert_eq!(reply["decision"], "block", "{reply}");
+    // New changes, and Proofline cannot be reached: the earlier feedback
+    // does not stop the repository's onIncomplete=block from applying.
+    tokio::fs::write(
+        checkout.root().join("orders.rs"),
+        "fn main() { later(); }\n",
+    )
+    .await
+    .unwrap();
+    let reply = checkout.agent_stop(UNREACHABLE, signed_in()).await;
+    assert_eq!(reply["decision"], "block", "{reply}");
+}
+
+#[tokio::test]
+async fn agent_stop_reads_a_running_review_again_without_waiting_for_it() {
+    let checkout = configured(&[("timeout", "1")]).await;
+    let uploads = Uploads::default();
+    let running = serve_review(uploads.clone(), "RUNNING", 1, json!([]), None).await;
+    checkout.agent_stop(&running, signed_in()).await;
+    checkout
+        .git(&["config", "proofline.hook.agent-stop.timeout", "1800"])
+        .await;
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        checkout.agent_stop(&running, signed_in()),
+    )
+    .await
+    .expect("a review recorded earlier is read once, not waited for");
+    assert!(note(&reply).contains("still running"), "{reply}");
+    assert_eq!(uploads.lock().unwrap().len(), 1);
+}

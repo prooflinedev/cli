@@ -538,6 +538,16 @@ pub async fn config(dir: &Path, key: &str) -> Result<Option<String>, GitError> {
     }
 }
 
+/// The checkout's own Git directory, or `None` when `dir` is not in a
+/// repository. Each linked worktree has its own.
+pub async fn git_dir(dir: &Path) -> Result<Option<PathBuf>, GitError> {
+    match line_in(dir, &["rev-parse", "--absolute-git-dir"]).await {
+        Ok(path) => Ok(Some(PathBuf::from(path))),
+        Err(GitError::Failed { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// The directory Git runs this repository's hooks from. Linked worktrees
 /// share it.
 pub async fn hooks_dir(dir: &Path) -> Result<PathBuf, GitError> {
