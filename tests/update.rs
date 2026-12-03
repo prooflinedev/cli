@@ -51,3 +51,42 @@ fn cached_update_preserves_schema_help_and_source_installation() {
         b"keep this installed CLI"
     );
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn redirected_windows_commands_defer_discovery_without_recording_an_attempt() {
+    for existing in [None, Some(br#"{"checked":1,"latest":"9.0.0"}"#.as_slice())] {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = directory.path().join("proofline/update.json");
+        if let Some(bytes) = existing {
+            std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+            std::fs::write(&cache, bytes).unwrap();
+        }
+        for args in [
+            &["--version"][..],
+            &["--help"][..],
+            &["--base-url", "invalid", "compare", "--schema"][..],
+        ] {
+            let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+            command
+                .args(args)
+                .env_remove("PROOFLINE_NO_UPDATE_CHECK")
+                .env_remove("PROOFLINE_TOKEN")
+                .env("HOME", directory.path())
+                .env("XDG_CACHE_HOME", directory.path())
+                .env("LOCALAPPDATA", directory.path())
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(std::time::Duration::from_secs(5), command.output())
+                .await
+                .expect("a captured command must not wait for update discovery")
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+            if args.contains(&"--schema") {
+                let schema: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert!(schema["properties"].is_object());
+            }
+            assert_eq!(std::fs::read(&cache).ok().as_deref(), existing);
+        }
+    }
+}
