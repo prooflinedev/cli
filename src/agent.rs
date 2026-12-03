@@ -1,4 +1,5 @@
-//! User-level configuration for the existing credential-free MCP launcher.
+//! User-level configuration for the existing credential-free MCP launcher,
+//! and for the Claude Code Stop hook that runs `proofline hook agent-stop`.
 
 mod config;
 mod store;
@@ -25,6 +26,9 @@ pub(crate) struct AgentArgs {
 enum AgentCommand {
     /// Add Proofline to a coding agent's user configuration after confirmation.
     Install(InstallArgs),
+    /// Remove the review hook `agent install --review-hook` wrote, after
+    /// confirmation.
+    Uninstall(UninstallArgs),
 }
 
 #[derive(Debug, Args)]
@@ -37,6 +41,29 @@ struct InstallArgs {
     print: bool,
     /// Save the previewed entry without an interactive confirmation.
     #[arg(long, conflicts_with = "print")]
+    yes: bool,
+    /// Add the review hook to Claude Code's settings instead of the MCP
+    /// server: Proofline reviews the checkout's changes when the agent stops.
+    #[arg(long)]
+    review_hook: bool,
+    /// The most findings the review hook hands the agent in full, 1 to 100.
+    #[arg(long, value_name = "N", requires = "review_hook", value_parser = clap::value_parser!(u8).range(1..=100))]
+    max_findings: Option<u8>,
+}
+
+#[derive(Debug, Args)]
+struct UninstallArgs {
+    /// Coding agent whose user configuration holds the entry.
+    #[arg(value_enum)]
+    client: Client,
+    /// Remove the review hook; the MCP server entry is not removed here.
+    #[arg(long, required = true)]
+    review_hook: bool,
+    /// The `--max-findings` the hook was installed with, so the entry matches.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=100))]
+    max_findings: Option<u8>,
+    /// Remove the entry without an interactive confirmation.
+    #[arg(long)]
     yes: bool,
 }
 
@@ -84,6 +111,20 @@ enum InstallError {
         "CLAUDE_CONFIG_DIR selects custom configuration; use --print and configure Claude Code manually"
     )]
     CustomClaudeHome,
+    #[error("--review-hook is available for claude-code only")]
+    ReviewHookClient,
+    #[error(
+        "Claude Code's settings already run a Proofline review hook with other settings; remove it with `proofline agent uninstall claude-code --review-hook` and the options it was installed with, then install again. The configuration stays unchanged"
+    )]
+    ReviewHookDiffers,
+    #[error(
+        "could not use {}: {problem}. The file stays unchanged; use --print and add the review hook by hand",
+        path.display()
+    )]
+    Settings {
+        path: PathBuf,
+        problem: &'static str,
+    },
     #[error("could not find an absolute user home directory")]
     Home,
     #[error(
@@ -156,22 +197,32 @@ enum Outcome {
     Cancelled,
     Existing,
     Installed,
+    Removed,
 }
 
 pub(crate) async fn run(args: AgentArgs, origin: Origin) -> anyhow::Result<()> {
     tokio::task::spawn_blocking(move || {
-        let AgentCommand::Install(args) = args.command;
         let home = std::env::home_dir().ok_or(InstallError::Home)?;
-        let codex_home = std::env::var_os("CODEX_HOME");
-        if args.client == Client::ClaudeCode
-            && !args.print
-            && std::env::var_os("CLAUDE_CONFIG_DIR").is_some()
-        {
-            return Err(InstallError::CustomClaudeHome);
-        }
+        let custom_claude_home = std::env::var_os("CLAUDE_CONFIG_DIR").is_some();
         let stdin = io::stdin();
         let stdout = io::stdout();
         let stderr = io::stderr();
+        let args = match args.command {
+            AgentCommand::Install(args) => args,
+            AgentCommand::Uninstall(args) => {
+                if args.client != Client::ClaudeCode {
+                    return Err(InstallError::ReviewHookClient);
+                }
+                if custom_claude_home {
+                    return Err(InstallError::CustomClaudeHome);
+                }
+                return uninstall(&home, &args, &origin, &mut stdin.lock(), &mut stderr.lock());
+            }
+        };
+        let codex_home = std::env::var_os("CODEX_HOME");
+        if args.client == Client::ClaudeCode && !args.print && custom_claude_home {
+            return Err(InstallError::CustomClaudeHome);
+        }
         install(
             &home,
             codex_home.as_deref(),
@@ -196,7 +247,30 @@ fn install(
     output: &mut impl Write,
     diagnostics: &mut impl Write,
 ) -> Result<Outcome, InstallError> {
-    let snippet = config::snippet(args.client, origin)?;
+    if args.review_hook && args.client != Client::ClaudeCode {
+        return Err(InstallError::ReviewHookClient);
+    }
+    let (snippet, relative, what) = if args.review_hook {
+        (
+            config::review_hook_snippet(origin, args.max_findings)?,
+            config::CLAUDE_SETTINGS,
+            "review hook",
+        )
+    } else {
+        (
+            config::snippet(args.client, origin)?,
+            args.client.relative_path(),
+            "server",
+        )
+    };
+    let settings = home.join(config::CLAUDE_SETTINGS);
+    let prepare = |current: Option<&[u8]>| {
+        if args.review_hook {
+            config::add_review_hook(current, &settings, origin, args.max_findings)
+        } else {
+            config::prepare(args.client, current, origin)
+        }
+    };
     if args.print {
         output
             .write_all(snippet.as_bytes())
@@ -211,50 +285,169 @@ fn install(
     {
         return Err(InstallError::CustomCodexHome);
     }
-    let layout = store::Layout::new(home, args.client.relative_path())?;
+    let layout = store::Layout::new(home, relative)?;
     let before = layout.read()?;
-    let config::Update::Change(bytes) = config::prepare(args.client, before.bytes(), origin)?
-    else {
+    let config::Update::Change(bytes) = prepare(before.bytes())? else {
         existing(&layout, diagnostics)?;
         return Ok(Outcome::Existing);
     };
     layout.writable(&before)?;
     writeln!(
         diagnostics,
-        "Add this {0} server to {1}:\n{snippet}",
+        "Add this {0} {what} to {1}:\n{snippet}",
         args.client,
         layout.target().display()
     )
     .map_err(|error| InstallError::console("show the proposed server entry", error))?;
-    if !args.yes {
-        write!(diagnostics, "Write this entry? [y/N] ")
-            .and_then(|()| diagnostics.flush())
-            .map_err(|error| InstallError::console("ask for confirmation", error))?;
-        let mut answer = String::new();
-        input
-            .take(65)
-            .read_line(&mut answer)
-            .map_err(|error| InstallError::console("read confirmation", error))?;
-        if answer.len() > 64
-            || !answer.ends_with('\n')
-            || !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-        {
-            writeln!(diagnostics, "No configuration was written.").map_err(|error| {
-                InstallError::console("report the unchanged configuration", error)
-            })?;
-            return Ok(Outcome::Cancelled);
-        }
+    if !args.yes && !confirm(input, diagnostics, "Write this entry?")? {
+        return Ok(Outcome::Cancelled);
     }
-    let prepare = |current: Option<&[u8]>| config::prepare(args.client, current, origin);
     match layout.save(&before, &bytes, &prepare)? {
         store::Saved::Existing => {
             existing(&layout, diagnostics)?;
             Ok(Outcome::Existing)
         }
+        store::Saved::Installed if args.review_hook => {
+            writeln!(diagnostics, "Added the Proofline review hook to {}. When Claude Code stops in a repository connected to Proofline, the hook reviews its local changes; sign in with `{}` first.", layout.target().display(), crate::config::LOGIN)
+                .map_err(|error| InstallError::console("report the saved configuration", error))?;
+            Ok(Outcome::Installed)
+        }
         store::Saved::Installed => {
             writeln!(diagnostics, "Added Proofline to {}. Sign in to the same console with `{}`, using the same `--base-url`; the coding agent uses the CLI's existing credential.", layout.target().display(), crate::config::LOGIN)
                 .map_err(|error| InstallError::console("report the saved configuration", error))?;
             Ok(Outcome::Installed)
+        }
+    }
+}
+
+/// Asks `question` and reads a y/yes answer; anything else writes nothing.
+fn confirm(
+    input: &mut impl BufRead,
+    diagnostics: &mut impl Write,
+    question: &str,
+) -> Result<bool, InstallError> {
+    write!(diagnostics, "{question} [y/N] ")
+        .and_then(|()| diagnostics.flush())
+        .map_err(|error| InstallError::console("ask for confirmation", error))?;
+    let mut answer = String::new();
+    input
+        .take(65)
+        .read_line(&mut answer)
+        .map_err(|error| InstallError::console("read confirmation", error))?;
+    if answer.len() > 64
+        || !answer.ends_with('\n')
+        || !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    {
+        writeln!(diagnostics, "No configuration was written.")
+            .map_err(|error| InstallError::console("report the unchanged configuration", error))?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Removes the exact review hook `install --review-hook` writes for this
+/// executable, base URL and cap, and nothing else.
+fn uninstall(
+    home: &Path,
+    args: &UninstallArgs,
+    origin: &Origin,
+    input: &mut impl BufRead,
+    diagnostics: &mut impl Write,
+) -> Result<Outcome, InstallError> {
+    if !home.is_absolute() {
+        return Err(InstallError::Home);
+    }
+    let layout = store::Layout::new(home, config::CLAUDE_SETTINGS)?;
+    let before = layout.read()?;
+    let report = |diagnostics: &mut dyn Write, message: String| {
+        writeln!(diagnostics, "{message}")
+            .map_err(|error| InstallError::console("report the configuration", error))
+    };
+    let bytes = match config::remove_review_hook(
+        before.bytes(),
+        layout.target(),
+        origin,
+        args.max_findings,
+    )? {
+        config::Removal::Change(bytes) => bytes,
+        config::Removal::Absent => {
+            report(
+                diagnostics,
+                format!(
+                    "No Proofline review hook is installed in {}.",
+                    layout.target().display()
+                ),
+            )?;
+            return Ok(Outcome::Existing);
+        }
+        config::Removal::Edited => {
+            report(
+                diagnostics,
+                format!(
+                    "The Proofline review hook in {} is not the entry this command writes (its path, base URL or --max-findings differ), so it was left unchanged.",
+                    layout.target().display()
+                ),
+            )?;
+            return Ok(Outcome::Existing);
+        }
+    };
+    layout.writable(&before)?;
+    if !args.yes
+        && !confirm(
+            input,
+            diagnostics,
+            &format!(
+                "Remove the Proofline review hook from {}?",
+                layout.target().display()
+            ),
+        )?
+    {
+        return Ok(Outcome::Cancelled);
+    }
+    // The file can change while the prompt waits; remember why nothing was removed.
+    let edited = std::cell::Cell::new(false);
+    let prepare = |current: Option<&[u8]>| {
+        Ok(
+            match config::remove_review_hook(current, layout.target(), origin, args.max_findings)? {
+                config::Removal::Change(bytes) => config::Update::Change(bytes),
+                config::Removal::Absent => config::Update::Existing,
+                config::Removal::Edited => {
+                    edited.set(true);
+                    config::Update::Existing
+                }
+            },
+        )
+    };
+    match layout.save(&before, &bytes, &prepare)? {
+        store::Saved::Existing if edited.get() => {
+            report(
+                diagnostics,
+                format!(
+                    "The Proofline review hook in {} changed while waiting and is not the entry this command writes, so it was left unchanged.",
+                    layout.target().display()
+                ),
+            )?;
+            Ok(Outcome::Existing)
+        }
+        store::Saved::Existing => {
+            report(
+                diagnostics,
+                format!(
+                    "No Proofline review hook is installed in {}.",
+                    layout.target().display()
+                ),
+            )?;
+            Ok(Outcome::Existing)
+        }
+        store::Saved::Installed => {
+            report(
+                diagnostics,
+                format!(
+                    "Removed the Proofline review hook from {}.",
+                    layout.target().display()
+                ),
+            )?;
+            Ok(Outcome::Removed)
         }
     }
 }

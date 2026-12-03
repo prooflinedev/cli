@@ -51,6 +51,8 @@ fn invoke(
             client,
             print,
             yes: false,
+            review_hook: false,
+            max_findings: None,
         },
         origin,
         input,
@@ -815,5 +817,127 @@ fn an_overlong_answer_and_unknown_client_or_output_flag_cannot_write() {
         "https://proofline.sh/?token=private",
     ] {
         assert!(Origin::parse(invalid).is_err());
+    }
+}
+
+fn added(original: Option<&Value>, max: Option<u8>) -> Value {
+    let bytes = original.map(|value| serde_json::to_vec(value).unwrap());
+    match super::config::add_review_hook(
+        bytes.as_deref(),
+        Path::new(".claude/settings.json"),
+        &origin(),
+        max,
+    )
+    .unwrap()
+    {
+        super::config::Update::Change(bytes) => serde_json::from_slice(&bytes).unwrap(),
+        super::config::Update::Existing => panic!("expected a change"),
+    }
+}
+
+fn removed(document: &Value, max: Option<u8>) -> super::config::Removal {
+    let bytes = serde_json::to_vec(document).unwrap();
+    super::config::remove_review_hook(
+        Some(&bytes),
+        Path::new(".claude/settings.json"),
+        &origin(),
+        max,
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_review_hook_joins_existing_stop_groups_and_leaves_with_them_intact() {
+    let original = json!({
+        "theme": "dark",
+        "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "notify"}]}], "PreToolUse": []},
+        "privateSetting": PRIVATE,
+    });
+    let document = added(Some(&original), None);
+    let keys: Vec<&String> = document.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["theme", "hooks", "privateSetting"]);
+    assert_eq!(document["hooks"]["Stop"].as_array().unwrap().len(), 2);
+    assert_eq!(document["hooks"]["Stop"][0], original["hooks"]["Stop"][0]);
+    let hook = &document["hooks"]["Stop"][1]["hooks"][0];
+    assert_eq!(hook["timeout"], 1860);
+    assert!(!hook.to_string().contains(PRIVATE));
+    assert!(matches!(
+        super::config::add_review_hook(
+            Some(&serde_json::to_vec(&document).unwrap()),
+            Path::new(".claude/settings.json"),
+            &origin(),
+            None
+        )
+        .unwrap(),
+        super::config::Update::Existing
+    ));
+
+    let super::config::Removal::Change(bytes) = removed(&document, None) else {
+        panic!("expected the hook to be removed");
+    };
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), original);
+}
+
+#[test]
+fn removing_the_review_hook_drops_only_what_it_emptied_and_keeps_edits() {
+    let created = added(None, Some(4));
+    assert_eq!(created["hooks"]["Stop"][0]["hooks"][0]["args"][5], "4");
+    let super::config::Removal::Change(bytes) = removed(&created, Some(4)) else {
+        panic!("expected the hook to be removed");
+    };
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({}));
+
+    assert!(matches!(
+        removed(&created, None),
+        super::config::Removal::Edited
+    ));
+    let mut edited = created;
+    edited["hooks"]["Stop"][0]["hooks"][0]["timeout"] = json!(60);
+    assert!(matches!(
+        removed(&edited, Some(4)),
+        super::config::Removal::Edited
+    ));
+    assert!(matches!(
+        removed(&json!({"hooks": {}}), None),
+        super::config::Removal::Absent
+    ));
+    assert!(matches!(
+        super::config::remove_review_hook(
+            None,
+            Path::new(".claude/settings.json"),
+            &origin(),
+            None
+        )
+        .unwrap(),
+        super::config::Removal::Absent
+    ));
+}
+
+#[test]
+fn review_hook_edits_refuse_invalid_shapes_and_duplicate_members() {
+    for invalid in [
+        &b"{\"hooks\": {}, \"hooks\": {}}"[..],
+        b"{\"hooks\": []}",
+        b"{\"hooks\": {\"Stop\": {}}}",
+        b"[]",
+    ] {
+        assert!(
+            super::config::add_review_hook(
+                Some(invalid),
+                Path::new(".claude/settings.json"),
+                &origin(),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            super::config::remove_review_hook(
+                Some(invalid),
+                Path::new(".claude/settings.json"),
+                &origin(),
+                None
+            )
+            .is_err()
+        );
     }
 }
