@@ -241,8 +241,10 @@ struct CiReviewArgs {
     /// Also write the review as SARIF 2.1.0 to this file.
     #[arg(long, value_name = "FILE")]
     sarif: Option<PathBuf>,
-    /// Also print each finding that is not resolved as a GitHub Actions
-    /// annotation on stderr, so it shows on the pull request's diff. Unlike
+    /// Also print findings that are not resolved as GitHub Actions
+    /// annotations on stderr, so they show on the pull request's diff. GitHub
+    /// shows 10 error, 10 warning and 10 notice annotations per step; past
+    /// that the most severe are kept and a notice counts the rest. Unlike
     /// uploading `--sarif` to code scanning, this works on every GitHub plan.
     #[arg(long)]
     annotations: bool,
@@ -1648,7 +1650,11 @@ async fn ci_review(
         write_sarif(api, review_id, &detail, path).await?;
     }
     if args.annotations {
-        annotations::write(&detail, &mut std::io::stderr().lock())?;
+        annotations::write(
+            &detail,
+            api.review_url(review_id).as_str(),
+            &mut std::io::stderr().lock(),
+        )?;
     }
     print_review(
         api,

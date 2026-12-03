@@ -2440,6 +2440,68 @@ async fn ci_review_accepts_a_review_whose_detail_names_the_repository_by_its_new
     assert_eq!(result["review"]["repository_full_name"], "acme/renamed");
 }
 
+/// A console with one `PULL_REQUEST` review of `CI_HEAD` in `acme/app`,
+/// complete, whose production assessment lists `findings` and whose counts
+/// are `open_items`. Returns the console's origin.
+async fn annotations_console(findings: Value, open_items: Value) -> String {
+    let app = Router::new()
+        .route(
+            &format!("/api/v1/organizations/{ORG}/repository-names"),
+            get(|| async {
+                Json(json!({ "repositories": [{ "id": CI_REPOSITORY, "full_name": "acme/app" }] }))
+            }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews"),
+            get(|| async {
+                Json(json!({
+                    "items": [{
+                        "id": CI_REVIEW,
+                        "kind": "PULL_REQUEST",
+                        "status": "COMPLETED",
+                        "created_at": "2026-10-01T00:00:00Z",
+                        "head_commit_sha": CI_HEAD,
+                        "pull_request_number": 12,
+                        "repository_id": CI_REPOSITORY,
+                        "run_number": 1,
+                    }],
+                    "next_cursor": null,
+                    "truncated": false,
+                    "filters": { "repositories": [], "environments": [], "authors": [] },
+                }))
+            }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews/{CI_REVIEW}"),
+            get(move || {
+                let (findings, open_items) = (findings.clone(), open_items.clone());
+                async move {
+                    Json(json!({
+                        "id": CI_REVIEW,
+                        "kind": "PULL_REQUEST",
+                        "status": "COMPLETED",
+                        "head_commit_sha": CI_HEAD,
+                        "pull_request_number": 12,
+                        "run_number": 1,
+                        "assessment_count": 1,
+                        "open_items": open_items,
+                        "assessments": [{
+                            "id": "0190f3a0-0000-7000-8000-0000000000f2",
+                            "environment_display_name": "production",
+                            "status": "COMPLETED",
+                            "findings": findings,
+                            "checks": { "receipt_recorded": true, "status": "READY", "families": [] },
+                        }],
+                    }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    origin
+}
+
 #[tokio::test]
 async fn ci_review_annotations_put_open_findings_on_the_diff_as_escaped_workflow_commands() {
     let finding = |id: &str, severity: &str, lifecycle_state: &str, claim: &str, refs: Value| {
@@ -2490,66 +2552,16 @@ async fn ci_review_annotations_put_open_findings_on_the_diff_as_escaped_workflow
             json!([]),
         ),
     ]);
-    let app = Router::new()
-        .route(
-            &format!("/api/v1/organizations/{ORG}/repository-names"),
-            get(|| async {
-                Json(json!({ "repositories": [{ "id": CI_REPOSITORY, "full_name": "acme/app" }] }))
-            }),
-        )
-        .route(
-            &format!("/api/v1/organizations/{ORG}/reviews"),
-            get(|| async {
-                Json(json!({
-                    "items": [{
-                        "id": CI_REVIEW,
-                        "kind": "PULL_REQUEST",
-                        "status": "COMPLETED",
-                        "created_at": "2026-10-01T00:00:00Z",
-                        "head_commit_sha": CI_HEAD,
-                        "pull_request_number": 12,
-                        "repository_id": CI_REPOSITORY,
-                        "run_number": 1,
-                    }],
-                    "next_cursor": null,
-                    "truncated": false,
-                    "filters": { "repositories": [], "environments": [], "authors": [] },
-                }))
-            }),
-        )
-        .route(
-            &format!("/api/v1/organizations/{ORG}/reviews/{CI_REVIEW}"),
-            get(move || {
-                let findings = findings.clone();
-                async move {
-                    Json(json!({
-                        "id": CI_REVIEW,
-                        "kind": "PULL_REQUEST",
-                        "status": "COMPLETED",
-                        "head_commit_sha": CI_HEAD,
-                        "pull_request_number": 12,
-                        "run_number": 1,
-                        "assessment_count": 1,
-                        "open_items": {
-                            "open_findings": 2,
-                            "serious_findings": 1,
-                            "accepted_risks": 0,
-                            "not_assessed": [],
-                        },
-                        "assessments": [{
-                            "id": "0190f3a0-0000-7000-8000-0000000000f2",
-                            "environment_display_name": "production",
-                            "status": "COMPLETED",
-                            "findings": findings,
-                            "checks": { "receipt_recorded": true, "status": "READY", "families": [] },
-                        }],
-                    }))
-                }
-            }),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let origin = annotations_console(
+        findings,
+        json!({
+            "open_findings": 2,
+            "serious_findings": 1,
+            "accepted_risks": 0,
+            "not_assessed": [],
+        }),
+    )
+    .await;
 
     let mut args = vec!["ci", "review", "--repo", "acme/app", "--commit", CI_HEAD];
     args.extend(["--timeout", "0", "--json"]);
@@ -2578,6 +2590,67 @@ async fn ci_review_annotations_put_open_findings_on_the_diff_as_escaped_workflow
     // Annotations go to stderr, so the result on stdout keeps its shape.
     let result: Value = serde_json::from_slice(&annotated.stdout).unwrap();
     assert_eq!(result["outcome"], "COMPLETED");
+}
+
+#[tokio::test]
+async fn ci_review_annotations_name_the_review_when_findings_exceed_the_runner_limit() {
+    let findings: Vec<Value> = (1..=11u128)
+        .map(|number| {
+            json!({
+                "id": format!("0190f3a0-0000-7000-8000-{number:012x}"),
+                "severity": "SERIOUS",
+                "risk_domain": "data_integrity",
+                "claim": format!("finding {number}"),
+                "impact": "orders are lost",
+                "lifecycle_state": "NEW",
+                "evidence_refs": [],
+            })
+        })
+        .collect();
+    let origin = annotations_console(
+        Value::Array(findings),
+        json!({
+            "open_findings": 11,
+            "serious_findings": 11,
+            "accepted_risks": 0,
+            "not_assessed": [],
+        }),
+    )
+    .await;
+
+    let mut args = vec!["ci", "review", "--repo", "acme/app", "--commit", CI_HEAD];
+    args.extend(["--timeout", "0", "--json", "--annotations"]);
+    let output = cli(&origin, &args).await;
+    assert_eq!(output.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let commands: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("::"))
+        .collect();
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|line| line.starts_with("::error "))
+            .count(),
+        10
+    );
+    // The notice comes first, so nothing else in the step can push it out.
+    assert_eq!(
+        commands.first().unwrap(),
+        &format!(
+            "::notice title=Proofline%3A more findings than annotations::GitHub shows at most 10 annotations of each level per step, so 1 error annotation was left out. The review lists every finding: {origin}/orgs/by-id/{ORG}/reviews/{CI_REVIEW}"
+        )
+    );
+    // The printed result still holds every finding.
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["outcome"], "COMPLETED");
+    assert_eq!(
+        result["review"]["assessments"][0]["findings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        11
+    );
 }
 
 #[tokio::test]
