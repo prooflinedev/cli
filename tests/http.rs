@@ -2581,6 +2581,491 @@ async fn ci_review_annotations_put_open_findings_on_the_diff_as_escaped_workflow
 }
 
 #[tokio::test]
+async fn ci_review_summary_writes_escaped_markdown_appends_to_step_summary_and_fails_fast() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&requests);
+    let app = Router::new()
+        .route(
+            &format!("/api/v1/organizations/{ORG}/repository-names"),
+            get({
+                let seen = Arc::clone(&seen);
+                move || {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.fetch_add(1, Ordering::Relaxed);
+                        Json(json!({
+                            "repositories": [{
+                                "id": CI_REPOSITORY,
+                                "full_name": "acme/app",
+                            }]
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews"),
+            get({
+                let seen = Arc::clone(&seen);
+                move || {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.fetch_add(1, Ordering::Relaxed);
+                        Json(json!({
+                            "items": [{
+                                "id": CI_REVIEW,
+                                "kind": "PULL_REQUEST",
+                                "status": "COMPLETED",
+                                "created_at": "2026-10-01T00:00:00Z",
+                                "head_commit_sha": CI_HEAD,
+                                "pull_request_number": 12,
+                                "repository_id": CI_REPOSITORY,
+                                "run_number": 1,
+                            }],
+                            "next_cursor": null,
+                            "truncated": false,
+                            "filters": { "repositories": [], "environments": [], "authors": [] },
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews/{CI_REVIEW}"),
+            get({
+                let seen = Arc::clone(&seen);
+                move || {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.fetch_add(1, Ordering::Relaxed);
+                        Json(json!({
+                            "id": CI_REVIEW,
+                            "kind": "PULL_REQUEST",
+                            "status": "COMPLETED",
+                            "head_commit_sha": CI_HEAD,
+                            "repository_id": CI_REPOSITORY,
+                            "repository_full_name": "acme/app",
+                            "pull_request_number": 12,
+                            "run_number": 1,
+                            "assessment_count": 1,
+                            "open_items": {
+                                "open_findings": 1,
+                                "serious_findings": 1,
+                                "accepted_risks": 0,
+                                "not_assessed": [],
+                            },
+                            "assessments": [{
+                                "id": "0190f3a0-0000-7000-8000-0000000000f2",
+                                "environment_display_name": "production",
+                                "status": "COMPLETED",
+                                "findings": [
+                                    {
+                                        "id": "0190f3a0-0000-7000-8000-0000000000a1",
+                                        "severity": "SERIOUS",
+                                        "risk_domain": "data_integrity",
+                                        "claim": "Drops <script>x</script> | ![p](https://evil.test)",
+                                        "impact": "orders are lost",
+                                        "lifecycle_state": "NEW",
+                                        "evidence_refs": [{
+                                            "kind": "repository_file",
+                                            "label": "src/app.rs",
+                                            "provenance_status": "VERIFIED_REPOSITORY_READ",
+                                            "repository_path": "src/app.rs",
+                                            "commit_sha": CI_HEAD,
+                                            "start_line": 3,
+                                            "end_line": 5,
+                                        }],
+                                    },
+                                    {
+                                        "id": "0190f3a0-0000-7000-8000-0000000000a2",
+                                        "severity": "SERIOUS",
+                                        "risk_domain": "data_integrity",
+                                        "claim": "Already fixed finding",
+                                        "impact": "none",
+                                        "lifecycle_state": "RESOLVED",
+                                        "evidence_refs": [],
+                                    },
+                                ],
+                                "checks": { "receipt_recorded": true, "status": "READY", "families": [] },
+                            }],
+                        }))
+                    }
+                }
+            }),
+        )
+        .fallback({
+            let seen = Arc::clone(&seen);
+            move || {
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    StatusCode::NOT_FOUND
+                }
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let directory = tempfile::tempdir().unwrap();
+
+    // 1. --summary without a file path and without GITHUB_STEP_SUMMARY fails fast
+    //    before auth, OIDC exchange, org resolution, or polling.
+    let mut missing_env = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    missing_env
+        .args([
+            "--base-url",
+            &origin,
+            "ci",
+            "review",
+            "--repo",
+            "acme/app",
+            "--commit",
+            CI_HEAD,
+            "--timeout",
+            "0",
+            "--summary",
+        ])
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env_remove("PROOFLINE_ORGANIZATION_ID")
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/proofline-test-unavailable-bus",
+        )
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .env_remove("GITHUB_STEP_SUMMARY")
+        .current_dir(directory.path());
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        missing_env.kill_on_drop(true).output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("GITHUB_STEP_SUMMARY"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        requests.load(Ordering::Relaxed),
+        0,
+        "must fail fast before auth or polling"
+    );
+
+    // 2. --summary "" (clap usage error) and --summary "   " (blank path) both
+    //    reject empty explicit paths even when GITHUB_STEP_SUMMARY is set,
+    //    making zero HTTP requests and leaving the step summary untouched.
+    let step_summary = directory.path().join("step-summary.md");
+    let prior_summary = "## Earlier step\n\nAll unit tests passed.";
+    std::fs::write(&step_summary, prior_summary).unwrap();
+    for (blank_arg, expected_err) in [("", "a value is required"), ("   ", "must not be empty")] {
+        let mut blank_path = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+        blank_path
+            .args([
+                "--base-url",
+                &origin,
+                "--org",
+                ORG,
+                "ci",
+                "review",
+                "--repo",
+                "acme/app",
+                "--commit",
+                CI_HEAD,
+                "--timeout",
+                "0",
+                "--summary",
+                blank_arg,
+            ])
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/proofline-test-unavailable-bus",
+            )
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .env("GITHUB_STEP_SUMMARY", &step_summary)
+            .current_dir(directory.path());
+        let blank_output = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            blank_path.kill_on_drop(true).output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(blank_output.status.code(), Some(1), "{blank_arg:?}");
+        assert!(
+            String::from_utf8_lossy(&blank_output.stderr).contains(expected_err),
+            "{blank_arg:?}: {}",
+            String::from_utf8_lossy(&blank_output.stderr)
+        );
+    }
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        std::fs::read_to_string(&step_summary).unwrap(),
+        prior_summary
+    );
+
+    // 3. --summary appends cleanly (with a blank-line separator even without a trailing newline),
+    //    neutralizes untrusted HTML/Markdown/autolinks, and preserves exit 3 on --fail-on.
+    let mut append_cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    append_cmd
+        .args([
+            "--base-url",
+            &origin,
+            "--org",
+            ORG,
+            "ci",
+            "review",
+            "--repo",
+            "acme/app",
+            "--commit",
+            CI_HEAD,
+            "--timeout",
+            "0",
+            "--fail-on",
+            "serious",
+            "--summary",
+            "--json",
+        ])
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/proofline-test-unavailable-bus",
+        )
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .env("GITHUB_STEP_SUMMARY", &step_summary)
+        .current_dir(directory.path());
+    let appended = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        append_cmd.kill_on_drop(true).output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        appended.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&appended.stderr)
+    );
+    let content = std::fs::read_to_string(&step_summary).unwrap();
+    assert!(
+        content.starts_with(
+            "## Earlier step\n\nAll unit tests passed.\n\n## Proofline review: acme/app #12"
+        ),
+        "{content}"
+    );
+    assert!(content.contains("1 open (1 serious) — failed `--fail-on serious`"));
+    assert!(
+        content.contains("&lt;script&gt;x&lt;/script&gt; &#124; !\\[p\\](https&#58;//evil.test)"),
+        "{content}"
+    );
+    assert!(!content.contains("https://evil.test"));
+    assert!(
+        content.contains("<code>src/app.rs&#58;3-5</code>"),
+        "{content}"
+    );
+    assert!(!content.contains("Already fixed finding"));
+    let result: Value = serde_json::from_slice(&appended.stdout).unwrap();
+    assert_eq!(result["outcome"], "COMPLETED");
+
+    // 4. --summary <FILE> writes to an explicit path without needing or touching GITHUB_STEP_SUMMARY.
+    let sentinel_step = directory.path().join("sentinel-step.md");
+    std::fs::write(&sentinel_step, "untouched").unwrap();
+    let explicit_file = directory.path().join("custom-summary.md");
+    let explicit_arg = explicit_file.to_str().unwrap();
+    let mut explicit_cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    explicit_cmd
+        .args([
+            "--base-url",
+            &origin,
+            "--org",
+            ORG,
+            "ci",
+            "review",
+            "--repo",
+            "acme/app",
+            "--commit",
+            CI_HEAD,
+            "--timeout",
+            "0",
+            "--summary",
+            explicit_arg,
+        ])
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/proofline-test-unavailable-bus",
+        )
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .env("GITHUB_STEP_SUMMARY", &sentinel_step)
+        .current_dir(directory.path());
+    let explicit = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        explicit_cmd.kill_on_drop(true).output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        explicit.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&explicit.stderr)
+    );
+    let written = std::fs::read_to_string(&explicit_file).unwrap();
+    assert!(written.starts_with("## Proofline review: acme/app #12"));
+    assert!(written.contains("| production | COMPLETED | 1 | — |"));
+    assert_eq!(
+        std::fs::read_to_string(&sentinel_step).unwrap(),
+        "untouched"
+    );
+}
+
+#[tokio::test]
+async fn ci_review_summary_reports_incomplete_gaps_and_unmeasured_fail_on() {
+    let detail_body = Arc::new(Mutex::new(json!({})));
+    let served = Arc::clone(&detail_body);
+    let app = Router::new()
+        .route(
+            &format!("/api/v1/organizations/{ORG}/repository-names"),
+            get(|| async {
+                Json(json!({
+                    "repositories": [{
+                        "id": CI_REPOSITORY,
+                        "full_name": "acme/app",
+                    }]
+                }))
+            }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews"),
+            get(|| async {
+                Json(json!({
+                    "items": [{
+                        "id": CI_REVIEW,
+                        "kind": "PULL_REQUEST",
+                        "status": "COMPLETED",
+                        "created_at": "2026-10-01T00:00:00Z",
+                        "head_commit_sha": CI_HEAD,
+                        "pull_request_number": 12,
+                        "repository_id": CI_REPOSITORY,
+                        "run_number": 1,
+                    }],
+                    "next_cursor": null,
+                    "truncated": false,
+                    "filters": { "repositories": [], "environments": [], "authors": [] },
+                }))
+            }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews/{CI_REVIEW}"),
+            get(move || {
+                let served = Arc::clone(&served);
+                async move { Json(served.lock().unwrap().clone()) }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let directory = tempfile::tempdir().unwrap();
+
+    // 1. Incomplete assessment writes gaps honestly and preserves exit 2.
+    *detail_body.lock().unwrap() = json!({
+        "id": CI_REVIEW,
+        "kind": "PULL_REQUEST",
+        "status": "COMPLETED",
+        "head_commit_sha": CI_HEAD,
+        "repository_id": CI_REPOSITORY,
+        "repository_full_name": "acme/app",
+        "pull_request_number": 12,
+        "run_number": 1,
+        "assessment_count": 1,
+        "open_items": { "open_findings": 0, "serious_findings": 0, "accepted_risks": 0, "not_assessed": [] },
+        "assessments": [{
+            "id": "0190f3a0-0000-7000-8000-0000000000f2",
+            "environment_display_name": "production",
+            "status": "INCOMPLETE",
+            "incompleteness_kind": "WORLD_UNAVAILABLE",
+            "findings": [],
+            "checks": { "receipt_recorded": true, "status": "READY", "families": [] },
+        }],
+    });
+    let incomplete_file = directory.path().join("incomplete.md");
+    let incomplete = cli(
+        &origin,
+        &[
+            "ci",
+            "review",
+            "--repo",
+            "acme/app",
+            "--commit",
+            CI_HEAD,
+            "--timeout",
+            "0",
+            "--summary",
+            incomplete_file.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(incomplete.status.code(), Some(2));
+    let md = std::fs::read_to_string(&incomplete_file).unwrap();
+    assert!(
+        md.contains("**INCOMPLETE** — result is not complete"),
+        "{md}"
+    );
+    assert!(md.contains("<code>WORLD\\_UNAVAILABLE</code>"), "{md}");
+    assert!(!md.contains("no open findings"), "{md}");
+
+    // 2. Completed review without `open_items` + `--fail-on` reports unmeasured and exits 4.
+    *detail_body.lock().unwrap() = json!({
+        "id": CI_REVIEW,
+        "kind": "PULL_REQUEST",
+        "status": "COMPLETED",
+        "head_commit_sha": CI_HEAD,
+        "repository_id": CI_REPOSITORY,
+        "repository_full_name": "acme/app",
+        "pull_request_number": 12,
+        "run_number": 1,
+        "assessment_count": 1,
+        "assessments": [{
+            "id": "0190f3a0-0000-7000-8000-0000000000f2",
+            "environment_display_name": "production",
+            "status": "COMPLETED",
+            "findings": [],
+            "checks": { "receipt_recorded": true, "status": "READY", "families": [] },
+        }],
+    });
+    let unmeasured_file = directory.path().join("unmeasured.md");
+    let unmeasured = cli(
+        &origin,
+        &[
+            "ci",
+            "review",
+            "--repo",
+            "acme/app",
+            "--commit",
+            CI_HEAD,
+            "--timeout",
+            "0",
+            "--fail-on",
+            "serious",
+            "--summary",
+            unmeasured_file.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(unmeasured.status.code(), Some(4));
+    let md = std::fs::read_to_string(&unmeasured_file).unwrap();
+    assert!(
+        md.contains("`--fail-on serious` could not be measured (`open_items` absent)"),
+        "{md}"
+    );
+}
+
+#[tokio::test]
 async fn native_tools_keep_tenant_paths_and_reruns_make_one_attempt() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&requests);
