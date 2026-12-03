@@ -211,7 +211,7 @@ fn install(
     {
         return Err(InstallError::CustomCodexHome);
     }
-    let layout = store::Layout::new(home, args.client)?;
+    let layout = store::Layout::new(home, args.client.relative_path())?;
     let before = layout.read()?;
     let config::Update::Change(bytes) = config::prepare(args.client, before.bytes(), origin)?
     else {
@@ -245,7 +245,8 @@ fn install(
             return Ok(Outcome::Cancelled);
         }
     }
-    match layout.save(&before, &bytes, origin)? {
+    let prepare = |current: Option<&[u8]>| config::prepare(args.client, current, origin);
+    match layout.save(&before, &bytes, &prepare)? {
         store::Saved::Existing => {
             existing(&layout, diagnostics)?;
             Ok(Outcome::Existing)
