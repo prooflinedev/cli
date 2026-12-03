@@ -52,17 +52,21 @@ struct OAuthError {
 }
 
 impl OAuthError {
-    /// The refusal in the server's own words: its description, else its code.
+    /// The refusal in the server's own words: its description, else its code,
+    /// else the status text when both are blank.
     fn refusal(self, http: &Http, reply: &Reply) -> ApiError {
-        let detail = self
-            .error_description
-            .as_deref()
-            .filter(|description| !description.trim().is_empty())
-            .unwrap_or(&self.error);
+        let Some(detail) = [self.error_description.as_deref(), Some(&self.error)]
+            .into_iter()
+            .flatten()
+            .find(|text| !text.trim().is_empty())
+            .map(terminal_safe)
+        else {
+            return http.problem(reply);
+        };
         ApiError::Problem {
             origin: http.origin().to_string(),
             status: reply.status.as_u16(),
-            detail: terminal_safe(detail),
+            detail,
             code: Some(self.error),
         }
     }
