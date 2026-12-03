@@ -721,6 +721,17 @@ async fn a_refused_sign_in_shows_the_servers_oauth_error() {
         assert_eq!(code.as_deref(), Some("invalid_request"));
         assert!(text.ends_with("HTTP 400: invalid_request"), "{text}");
     }
+    // With nothing to show, the status text stays, as before.
+    for error in [
+        json!({ "error": " " }),
+        json!({ "error": "", "error_description": " " }),
+    ] {
+        let http = refusing_sign_in(error).await;
+        let challenge = device::start(&http, &[], None).await.unwrap();
+        let (_, code, text) = refusal(device::finish(&http, &challenge, None).await.unwrap_err());
+        assert_eq!(code, None);
+        assert!(text.ends_with("HTTP 400: Bad Request"), "{text}");
+    }
 }
 
 #[tokio::test]
