@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::model::{Assessment, CodeAssessment, EvidenceRef, Finding, ReviewDetail};
 use crate::outcome::{self, Outcome};
+use crate::source_evidence::{self, PrimarySourceExclusion};
 
 const SCHEMA: &str =
     "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json";
@@ -612,30 +613,16 @@ fn code_location<'a>(
     reference: &'a EvidenceRef,
     head: &str,
 ) -> Result<(&'a str, u32, u32), LocationStatus> {
-    if reference.kind == "companion_repository_file" || reference.companion_repository.is_some() {
-        return Err(LocationStatus::CompanionRepository);
-    }
-    if reference.kind != "repository_file" {
-        return Err(LocationStatus::NonCodeReference);
-    }
-    if reference.provenance_status.as_deref() != Some("VERIFIED_REPOSITORY_READ") {
-        return Err(LocationStatus::UnverifiedProvenance);
-    }
-    let commit = reference
-        .commit_sha
-        .as_deref()
-        .ok_or(LocationStatus::CommitUnavailable)?;
-    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(LocationStatus::InvalidCommit);
-    }
-    if !commit.eq_ignore_ascii_case(head) {
-        return Err(LocationStatus::DifferentCommit);
-    }
-    let path = reference
-        .repository_path
-        .as_deref()
-        .filter(|path| valid_path(path))
-        .ok_or(LocationStatus::InvalidPath)?;
+    let path =
+        source_evidence::primary_source_path(reference, head).map_err(|reason| match reason {
+            PrimarySourceExclusion::CompanionRepository => LocationStatus::CompanionRepository,
+            PrimarySourceExclusion::NonCodeReference => LocationStatus::NonCodeReference,
+            PrimarySourceExclusion::UnverifiedProvenance => LocationStatus::UnverifiedProvenance,
+            PrimarySourceExclusion::CommitUnavailable => LocationStatus::CommitUnavailable,
+            PrimarySourceExclusion::InvalidCommit => LocationStatus::InvalidCommit,
+            PrimarySourceExclusion::DifferentCommit => LocationStatus::DifferentCommit,
+            PrimarySourceExclusion::InvalidPath => LocationStatus::InvalidPath,
+        })?;
     let start = reference
         .start_line
         .filter(|&line| line > 0)
@@ -645,14 +632,6 @@ fn code_location<'a>(
         return Err(LocationStatus::InvalidRegion);
     }
     Ok((path, start, end))
-}
-
-fn valid_path(path: &str) -> bool {
-    !path.split('/').any(|part| matches!(part, "" | "." | ".."))
-        && !path.chars().any(|ch| {
-            ch.is_control()
-                || matches!(ch, '\\' | ':' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
 }
 
 fn path_uri(path: &str) -> String {

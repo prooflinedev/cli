@@ -10,6 +10,7 @@ mod coverage;
 pub mod credentials;
 mod deploy;
 pub mod device;
+mod evidence;
 pub mod git;
 mod github_actions;
 mod hooks;
@@ -24,6 +25,7 @@ mod sarif;
 mod scan;
 mod setup;
 mod severity;
+mod source_evidence;
 pub mod text;
 mod tls;
 pub mod update;
@@ -172,6 +174,9 @@ enum Command {
     Stop(StopArgs),
     /// Show the findings of the latest review of a commit or pull request.
     Findings(FindingsArgs),
+    /// Inspect commit-pinned source evidence against the local Git checkout.
+    #[command(subcommand)]
+    Evidence(evidence::EvidenceCommand),
     /// Forward a coding agent's stdio messages to this console's MCP server.
     Mcp,
     /// Commands for a CI job.
@@ -291,14 +296,14 @@ struct RepositoryArgs {
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
-enum SourceProvider {
+pub(crate) enum SourceProvider {
     Github,
     Gitlab,
     Git,
 }
 
 impl SourceProvider {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Github => "github",
             Self::Gitlab => "gitlab",
@@ -638,6 +643,10 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             }
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             findings(&api, &args).await
+        }
+        Command::Evidence(evidence::EvidenceCommand::Inspect(args)) => {
+            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            evidence::run(&api, &args).await
         }
         Command::Mcp => {
             let http = Http::new(origin)?;
