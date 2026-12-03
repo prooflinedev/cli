@@ -124,9 +124,9 @@ enum InstallError {
     )]
     CustomGeminiHome,
     #[error(
-        "the agent's settings already run a Proofline review hook with other settings; remove it with `proofline agent uninstall <agent> --review-hook` and the options it was installed with, then install again. The configuration stays unchanged"
+        "the agent's settings already run a Proofline review hook with other settings; remove it with `proofline agent uninstall {0} --review-hook` and the options it was installed with, then install again. The configuration stays unchanged"
     )]
-    ReviewHookDiffers,
+    ReviewHookDiffers(String),
     #[error(
         "could not use {}: {problem}. The file stays unchanged; use --print and add the review hook by hand",
         path.display()
@@ -234,9 +234,6 @@ pub(crate) async fn run(args: AgentArgs, origin: Origin) -> anyhow::Result<()> {
                         .is_some_and(|selected| Path::new(selected) != home.join(".codex"))
                 {
                     return Err(InstallError::CustomCodexHome);
-                }
-                if cfg!(windows) && config::takes_a_shell_string(args.client) {
-                    return Err(InstallError::ShellHookWindows(args.client));
                 }
                 return uninstall(&home, &args, &origin, &mut stdin.lock(), &mut stderr.lock());
             }

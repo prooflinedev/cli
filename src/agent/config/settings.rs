@@ -127,13 +127,20 @@ fn review_hook(
     })
 }
 
+/// `client`'s name on the command line, such as `claude-code`.
+fn cli_name(client: Client) -> String {
+    client
+        .to_possible_value()
+        .map_or_else(|| client.to_string(), |value| value.get_name().to_owned())
+}
+
 /// Whether a hook entry runs `hook agent-stop`, whoever wrote it.
 fn is_review_hook(hook: &Value) -> bool {
     hook["args"].as_array().map_or_else(
         || {
-            hook["command"]
-                .as_str()
-                .is_some_and(|command| command.contains("agent-stop"))
+            hook["command"].as_str().is_some_and(|command| {
+                command.contains("'hook' 'agent-stop'") || command.contains(" hook agent-stop")
+            })
         },
         |args| args.iter().any(|arg| arg == "agent-stop"),
     )
@@ -155,6 +162,7 @@ pub(in crate::agent) fn review_hook_snippet(
 
 /// The settings document and its stop-hook items, each kept raw.
 struct StopItems {
+    client: Client,
     layout: Layout,
     document: RawObject,
     hooks: RawObject,
@@ -188,6 +196,7 @@ impl StopItems {
             None => Vec::new(),
         };
         Ok(Self {
+            client,
             layout,
             document,
             hooks,
@@ -212,7 +221,7 @@ impl StopItems {
         if self.items.is_empty() {
             self.hooks.0.retain(|(key, _)| key != event);
         } else {
-            set(&mut self.hooks, event, raw(&self.items)?);
+            set(&mut self.hooks, event, raw(self.client, &self.items)?);
         }
         if self.hooks.0.is_empty() {
             self.document.0.retain(|(key, _)| key != "hooks");
@@ -223,13 +232,15 @@ impl StopItems {
                 self.document.0.clear();
             }
         } else {
-            set(&mut self.document, "hooks", raw(&self.hooks)?);
+            set(&mut self.document, "hooks", raw(self.client, &self.hooks)?);
             if self.layout.versioned && !self.document.0.iter().any(|(key, _)| key == "version") {
-                self.document.0.insert(0, ("version".to_owned(), raw(&1)?));
+                self.document
+                    .0
+                    .insert(0, ("version".to_owned(), raw(self.client, &1)?));
             }
         }
         let mut bytes = serde_json::to_vec_pretty(&self.document)
-            .map_err(|_| InstallError::InvalidConfig(Client::ClaudeCode))?;
+            .map_err(|_| InstallError::InvalidConfig(self.client))?;
         bytes.push(b'\n');
         Ok(Update::Change(bytes))
     }
@@ -243,8 +254,8 @@ fn set(object: &mut RawObject, key: &str, value: Box<RawValue>) {
     }
 }
 
-fn raw(value: &impl Serialize) -> Result<Box<RawValue>, InstallError> {
-    to_raw_value(value).map_err(|_| InstallError::InvalidConfig(Client::ClaudeCode))
+fn raw(client: Client, value: &impl Serialize) -> Result<Box<RawValue>, InstallError> {
+    to_raw_value(value).map_err(|_| InstallError::InvalidConfig(client))
 }
 
 /// The settings with the review hook added, or `Existing` when that exact
@@ -269,14 +280,14 @@ pub(in crate::agent) fn add_review_hook(
     }
     // A second entry would run a second review at every stop.
     if !installed.is_empty() {
-        return Err(InstallError::ReviewHookDiffers);
+        return Err(InstallError::ReviewHookDiffers(cli_name(client)));
     }
     let item = if stop.layout.grouped {
         serde_json::json!({ "hooks": [hook] })
     } else {
         hook
     };
-    stop.items.push(raw(&item)?);
+    stop.items.push(raw(client, &item)?);
     stop.bytes()
 }
 
@@ -321,7 +332,7 @@ pub(in crate::agent) fn remove_review_hook(
             if let Some(hooks) = group["hooks"].as_array_mut() {
                 hooks.retain(|entry| *entry != hook);
                 if !hooks.is_empty() {
-                    items.push(raw(&group)?);
+                    items.push(raw(client, &group)?);
                 }
             }
         }
@@ -352,6 +363,21 @@ mod tests {
         );
         assert_eq!(quote("it's"), r"'it'\''s'");
         assert_eq!(quote("$HOME"), "'$HOME'");
+    }
+
+    #[test]
+    fn only_the_hook_agent_stop_words_mark_a_review_hook() {
+        let command = |line: &str| serde_json::json!({ "command": line });
+        assert!(is_review_hook(&command(
+            "'/p' '--base-url' 'u' 'hook' 'agent-stop'"
+        )));
+        assert!(is_review_hook(&command(
+            "proofline hook agent-stop --agent cursor"
+        )));
+        assert!(!is_review_hook(&command("~/bin/notify-agent-stop.sh")));
+        assert!(is_review_hook(
+            &serde_json::json!({ "command": "/p", "args": ["hook", "agent-stop"] })
+        ));
     }
 
     #[test]
