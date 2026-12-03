@@ -433,6 +433,11 @@ struct FindingsArgs {
     /// Export this retained pull-request review as SARIF 2.1.0.
     #[arg(long, requires = "review", conflicts_with_all = ["json", "pr", "head"])]
     sarif: bool,
+    /// Exit 3 when the completed review has an open finding at or above this
+    /// severity, measured as `review --fail-on` measures it. It only reads the
+    /// existing review, so it needs no `reviews:request` and starts nothing.
+    #[arg(long, value_enum, value_name = "SEVERITY")]
+    fail_on: Option<Severity>,
     #[command(flatten)]
     repository: RepositoryArgs,
     #[command(flatten)]
@@ -1354,7 +1359,15 @@ async fn findings(api: &Api, args: &FindingsArgs) -> anyhow::Result<Verdict> {
     } else {
         OutputFormat::from_json(args.output.json)
     };
-    show(api, review_id, args.wait, &args.output, format, None).await
+    show(
+        api,
+        review_id,
+        args.wait,
+        &args.output,
+        format,
+        args.fail_on,
+    )
+    .await
 }
 
 #[derive(Debug, thiserror::Error)]
