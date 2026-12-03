@@ -19,6 +19,7 @@ pub mod origin;
 pub mod outcome;
 mod preflight;
 pub mod render;
+mod required_environment;
 mod result;
 mod sarif;
 mod scan;
@@ -258,6 +259,11 @@ struct CiReviewArgs {
     /// review exits 2 whatever it found.
     #[arg(long, value_enum, value_name = "SEVERITY")]
     fail_on: Option<Severity>,
+    /// Require the final pull-request review to report this environment as
+    /// CHECKED. Use its exact external key, not its display name. Missing,
+    /// ambiguous or unchecked evidence exits 2 before --fail-on is measured.
+    #[arg(long, value_name = "KEY", value_parser = required_environment::key)]
+    require_environment: Option<String>,
     #[command(flatten)]
     repository: RepositoryArgs,
 }
@@ -1650,6 +1656,15 @@ async fn ci_review(
     if args.annotations {
         annotations::write(&detail, &mut std::io::stderr().lock())?;
     }
+    let environment_gap = if state == Some(Outcome::Completed) {
+        args.require_environment.as_deref().and_then(|key| {
+            required_environment::check(&raw, key)
+                .err()
+                .map(|gap| gap.message(key))
+        })
+    } else {
+        None
+    };
     print_review(
         api,
         review_id,
@@ -1658,6 +1673,10 @@ async fn ci_review(
         state,
         OutputFormat::from_json(args.json),
     )?;
+    if let Some(message) = environment_gap {
+        say(&message);
+        return Ok(Verdict::NotComplete);
+    }
     let verdict = ci_verdict(state, detail.open_items.as_ref(), args.fail_on);
     say_ci_ending(api, review_id, &detail, state, verdict, args.timeout);
     Ok(verdict)
@@ -2183,6 +2202,7 @@ mod tests {
                 json: false,
                 timeout: 3,
                 fail_on: None,
+                require_environment: None,
                 repository: RepositoryArgs {
                     repo: Some("acme/app".to_owned()),
                     source_provider: None,
@@ -2255,6 +2275,7 @@ mod tests {
             json: false,
             timeout: 3,
             fail_on: None,
+            require_environment: None,
             repository: RepositoryArgs {
                 repo: Some("acme/app".to_owned()),
                 source_provider: None,
