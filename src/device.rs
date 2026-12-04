@@ -8,8 +8,9 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::api::{ApiError, Http};
+use crate::api::{ApiError, Http, Reply};
 use crate::credentials::{Credential, Source};
+use crate::text::terminal_safe;
 
 const GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const SLOW_DOWN_SECONDS: u64 = 5;
@@ -47,6 +48,35 @@ struct TokenBody {
 #[derive(Deserialize)]
 struct OAuthError {
     error: String,
+    error_description: Option<String>,
+}
+
+impl OAuthError {
+    /// The refusal in the server's own words: its description, else its code,
+    /// else the status text when both are blank.
+    fn refusal(self, http: &Http, reply: &Reply) -> ApiError {
+        let Some(detail) = [self.error_description.as_deref(), Some(&self.error)]
+            .into_iter()
+            .flatten()
+            .find(|text| !text.trim().is_empty())
+            .map(terminal_safe)
+        else {
+            return http.problem(reply);
+        };
+        ApiError::Problem {
+            origin: http.origin().to_string(),
+            status: reply.status.as_u16(),
+            detail,
+            code: Some(self.error),
+        }
+    }
+}
+
+/// Sign-in refusals use OAuth's error body (RFC 6749 section 5.2), not the
+/// API's problem details.
+fn refused(http: &Http, reply: &Reply) -> ApiError {
+    serde_json::from_slice::<OAuthError>(&reply.body)
+        .map_or_else(|_| http.problem(reply), |error| error.refusal(http, reply))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -79,7 +109,7 @@ pub async fn start(
     }
     let (reply, _) = http.send(http.post(url).json(&body)).await?;
     if !reply.status.is_success() {
-        return Err(http.problem(&reply).into());
+        return Err(refused(http, &reply).into());
     }
     let body: ChallengeBody =
         serde_json::from_slice(&reply.body).map_err(|error| http.protocol(error.to_string()))?;
@@ -128,10 +158,10 @@ pub async fn finish(
                 source: Source::Keychain,
             });
         }
-        let Ok(OAuthError { error }) = serde_json::from_slice::<OAuthError>(&reply.body) else {
+        let Ok(error) = serde_json::from_slice::<OAuthError>(&reply.body) else {
             return Err(http.problem(&reply).into());
         };
-        match error.as_str() {
+        match error.error.as_str() {
             "authorization_pending" => {}
             "slow_down" => interval += SLOW_DOWN_SECONDS,
             "expired_token" => return Err(DeviceError::Expired),
@@ -140,7 +170,7 @@ pub async fn finish(
                     "the approving user no longer has access to that organization".to_owned(),
                 ));
             }
-            _ => return Err(http.problem(&reply).into()),
+            _ => return Err(error.refusal(http, &reply).into()),
         }
     }
 }
