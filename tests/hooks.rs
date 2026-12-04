@@ -846,6 +846,59 @@ async fn a_push_reviews_the_branches_it_updates_and_skips_tags_and_deletions() {
 }
 
 #[tokio::test]
+async fn force_push_of_rebased_or_missing_remote_tip_falls_back_to_default_branch_base() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "SERIOUS", false).await;
+
+    // Previously pushed feature commit A1 on top of the initial base.
+    let old_remote_tip = checkout
+        .commit("orders.rs", "fn main() { old_feature() }\n")
+        .await;
+
+    // Target branch `main` advances with an unrelated commit M1.
+    checkout.git(&["checkout", "-q", &checkout.base]).await;
+    let main_tip = checkout.commit("other.rs", "fn unrelated() {}\n").await;
+    checkout
+        .git(&["update-ref", "refs/remotes/origin/main", &main_tip])
+        .await;
+
+    // Feature branch is rebased onto M1 as A1', so `old_remote_tip` is no
+    // longer an ancestor of `rebased_head`.
+    let rebased_head = checkout
+        .commit("orders.rs", "fn main() { rebased() }\n")
+        .await;
+
+    let missing_remote_tip = "f".repeat(40);
+    let input = format!(
+        "refs/heads/feature {rebased_head} refs/heads/feature {old_remote_tip}\n\
+         refs/heads/other {rebased_head} refs/heads/other {missing_remote_tip}\n"
+    );
+    let output = checkout
+        .proofline(
+            &origin,
+            &[
+                "hook",
+                "run",
+                "pre-push",
+                "origin",
+                "https://github.com/acme/web.git",
+            ],
+            &input,
+        )
+        .await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let uploads = uploads.lock().unwrap();
+    assert_eq!(uploads.len(), 2);
+    for upload in uploads.iter() {
+        assert_eq!(upload["base_commit_sha"], main_tip);
+        let patch = upload["patch"].as_str().unwrap();
+        assert!(patch.contains("+fn main() { rebased() }"), "{patch}");
+        assert!(!patch.contains("unrelated()"), "{patch}");
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires official pre-commit >=3.2.0 on PATH; run this suite with --include-ignored"]
 async fn the_pre_commit_framework_preserves_selection_policy_and_existing_configuration() {
     let checkout = Checkout::new().await;
