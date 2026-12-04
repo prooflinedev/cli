@@ -4,6 +4,7 @@
 //! a claim that the deploy is safe, and anything Proofline did not establish
 //! ends as not established.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::time::Duration;
 
@@ -475,8 +476,9 @@ async fn wait_with_output(
             if args.json {
                 writeln!(stdout, "{}", serde_json::to_string_pretty(raw)?)?;
             } else {
-                for deploy in &selected {
-                    write_lines(stdout, deploy, args.until)?;
+                for (deploy, label) in selected.iter().zip(deploy_labels(selected.iter().copied()))
+                {
+                    write_lines(stdout, deploy, args.until, &label)?;
                 }
             }
             let judged: Vec<(&CommitDeploy, Reading)> = selected
@@ -600,6 +602,45 @@ fn label(deploy: &CommitDeploy) -> String {
     label.join(" ")
 }
 
+/// Keep the usual label unless another selected deploy would print it too.
+/// A copy in another Proofline environment keeps its own environment ID.
+/// Standalone GitHub deployments in the same environment use their deployment IDs.
+fn deploy_labels<'a>(deploys: impl Iterator<Item = &'a CommitDeploy> + Clone) -> Vec<String> {
+    let bases: Vec<String> = deploys.clone().map(label).collect();
+    let mut groups = HashMap::<&str, HashMap<Uuid, usize>>::new();
+    for (deploy, base) in deploys.clone().zip(&bases) {
+        *groups
+            .entry(base.as_str())
+            .or_default()
+            .entry(deploy.environment_id)
+            .or_default() += 1;
+    }
+    deploys
+        .zip(&bases)
+        .map(|(deploy, base)| {
+            let environments = &groups[base.as_str()];
+            let label = if environments.len() > 1 {
+                format!("{base} [Proofline environment {}]", deploy.environment_id)
+            } else {
+                base.clone()
+            };
+            if environments[&deploy.environment_id] > 1
+                && deploy.workflow_run_id.is_none()
+                && !deploy.github_deployment_ids.is_empty()
+            {
+                let ids: Vec<String> = deploy
+                    .github_deployment_ids
+                    .iter()
+                    .map(i64::to_string)
+                    .collect();
+                format!("{label} [GitHub deployment {}]", ids.join(","))
+            } else {
+                label
+            }
+        })
+        .collect()
+}
+
 /// The later checkpoints than `until` that recorded `REGRESSED`. Any of them
 /// already decides the wait, so the lines and the ending name them.
 fn later_regressions(deploy: &CommitDeploy, until: Until) -> impl Iterator<Item = Until> + '_ {
@@ -617,8 +658,12 @@ fn later_regressions(deploy: &CommitDeploy, until: Until) -> impl Iterator<Item 
 /// later rollback deploy first gets a `rolled back by` line naming that
 /// rollback deploy by its page, or by its landing time when no page is
 /// returned. None changes a result.
-fn write_lines(out: &mut impl Write, deploy: &CommitDeploy, until: Until) -> std::io::Result<()> {
-    let label = label(deploy);
+fn write_lines(
+    out: &mut impl Write,
+    deploy: &CommitDeploy,
+    until: Until,
+    label: &str,
+) -> std::io::Result<()> {
     let page = deploy
         .deploy_url
         .as_deref()
@@ -771,10 +816,12 @@ fn no_deploy_from_run(
 /// checkpoint that recorded `REGRESSED`, the later ones than `--until` too,
 /// so a reader finds the cause without opening each deploy's page.
 fn causes(judged: &[(&CommitDeploy, Reading)]) -> String {
+    let labels = deploy_labels(judged.iter().map(|(deploy, _)| *deploy));
     judged
         .iter()
-        .filter(|(_, reading)| *reading == Reading::Regressed)
-        .map(|(deploy, _)| {
+        .zip(labels)
+        .filter(|((_, reading), _)| *reading == Reading::Regressed)
+        .map(|((deploy, _), label)| {
             let regressed: Vec<&str> = Until::ALL
                 .into_iter()
                 .filter(|checkpoint| result_and_gaps(deploy, *checkpoint).0 == Some("REGRESSED"))
@@ -788,7 +835,7 @@ fn causes(judged: &[(&CommitDeploy, Reading)]) -> String {
                 (false, false) => format!("recorded REGRESSED at {}", regressed.join(", ")),
                 (false, true) => "recorded REGRESSED".to_owned(),
             };
-            format!("{} {cause}", label(deploy))
+            format!("{label} {cause}")
         })
         .collect::<Vec<_>>()
         .join("; ")
@@ -797,10 +844,12 @@ fn causes(judged: &[(&CommitDeploy, Reading)]) -> String {
 /// Each deploy that reads a state the CLI does not know, by its label and
 /// that state.
 fn unknown_states(judged: &[(&CommitDeploy, Reading)]) -> String {
+    let labels = deploy_labels(judged.iter().map(|(deploy, _)| *deploy));
     judged
         .iter()
-        .filter(|(_, reading)| *reading == Reading::UnknownState)
-        .map(|(deploy, _)| format!("{} reads {}", label(deploy), text::one_line(&deploy.state)))
+        .zip(labels)
+        .filter(|((_, reading), _)| *reading == Reading::UnknownState)
+        .map(|((deploy, _), label)| format!("{label} reads {}", text::one_line(&deploy.state)))
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -860,6 +909,14 @@ mod tests {
     const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
     const REPOSITORY: &str = "0190f3a0-0000-7000-8000-0000000000f0";
     const COMMIT: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+    fn write_single_deploy(
+        out: &mut Vec<u8>,
+        deploy: &CommitDeploy,
+        until: Until,
+    ) -> std::io::Result<()> {
+        write_lines(out, deploy, until, &label(deploy))
+    }
 
     fn args(flags: &[&str]) -> CiDeployArgs {
         let mut line = vec!["proofline", "ci", "deploy", "--repo", "acme/app"];
@@ -1198,7 +1255,7 @@ mod tests {
         assert_eq!(known, documented);
         let unknown: CommitDeploy = serde_json::from_value(unknown).unwrap();
         let mut output = Vec::new();
-        write_lines(&mut output, &unknown, Until::Landing).unwrap();
+        write_single_deploy(&mut output, &unknown, Until::Landing).unwrap();
         let ended = ending(
             Verdict::NotComplete,
             &[(&unknown, judge(&unknown, Until::Landing))],
@@ -1212,7 +1269,7 @@ mod tests {
             assert!(shown.contains("ROLLING_OUT"), "{shown}");
         }
         let mut output = Vec::new();
-        write_lines(
+        write_single_deploy(
             &mut output,
             &serde_json::from_value(later_gap).unwrap(),
             Until::Minutes20,
@@ -1223,7 +1280,7 @@ mod tests {
         // check and the deploy.
         let mut printed = Vec::new();
         let finished: CommitDeploy = serde_json::from_value(finished).unwrap();
-        write_lines(&mut printed, &finished, Until::Hour1).unwrap();
+        write_single_deploy(&mut printed, &finished, Until::Hour1).unwrap();
         let printed = String::from_utf8(printed).unwrap();
         assert!(printed.contains("HOUR_1 NOT_RECORDED"), "{printed}");
         let last = ending(
@@ -1285,7 +1342,7 @@ mod tests {
         let (verdict, ..) = run(None, &[], vec![recorded(std::slice::from_ref(&rollback))]).await;
         assert_eq!(verdict.unwrap(), Verdict::Done);
         let mut printed = Vec::new();
-        write_lines(
+        write_single_deploy(
             &mut printed,
             &serde_json::from_value(rollback.clone()).unwrap(),
             Until::Landing,
@@ -1313,7 +1370,7 @@ mod tests {
         assert_eq!(verdict.unwrap(), Verdict::Regressed);
         let lines = |deploy: &Value| {
             let mut printed = Vec::new();
-            write_lines(
+            write_single_deploy(
                 &mut printed,
                 &serde_json::from_value(deploy.clone()).unwrap(),
                 Until::Landing,
@@ -1835,7 +1892,7 @@ mod tests {
         }
         let api: CommitDeploy = serde_json::from_value(api).unwrap();
         let mut printed = Vec::new();
-        write_lines(&mut printed, &api, Until::Landing).unwrap();
+        write_single_deploy(&mut printed, &api, Until::Landing).unwrap();
         let printed = String::from_utf8(printed).unwrap();
         let regressed: Vec<&str> = printed
             .lines()
@@ -2049,6 +2106,104 @@ mod tests {
             json!({ "workflow_run": { "head_sha": "", "id": 7 } }),
         ] {
             assert!(ProducingRun::parse(unreadable.to_string().as_bytes()).is_err());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn colliding_deploy_labels_identify_the_regressed_deploy() {
+        let a = "0190f3a0-0000-7000-8000-0000000000a1";
+        let b = "0190f3a0-0000-7000-8000-0000000000b2";
+        let healthy = || deploy("deploy:api", &[1], &["HEALTHY"], &[]);
+        let regressed = || deploy("deploy:api", &[1], &["REGRESSED"], &[]);
+        let in_environment = |mut deploy: Value, environment: &str| {
+            deploy["environment_id"] = json!(environment);
+            deploy["github_deployment_ids"] = json!([101]);
+            deploy
+        };
+        let standalone = |mut deploy: Value, id: i64| {
+            deploy["workflow_run_id"] = Value::Null;
+            deploy["workflow_run_attempt"] = Value::Null;
+            deploy["workflow_run_attempts"] = json!([]);
+            deploy["github_deployment_ids"] = json!([id]);
+            deploy
+        };
+        let aws = |mut deploy: Value, environment: &str| {
+            deploy["environment_id"] = json!(environment);
+            deploy["aws_provider"] = json!("AWS_CODEPIPELINE");
+            deploy["aws_run_id"] = json!("execution-1");
+            deploy
+        };
+        for (pair, base, suffixes) in [
+            (
+                [in_environment(healthy(), a), in_environment(regressed(), b)],
+                "production deploy:api run 7 attempt 1",
+                [
+                    format!(" [Proofline environment {a}]"),
+                    format!(" [Proofline environment {b}]"),
+                ],
+            ),
+            (
+                [standalone(healthy(), 101), standalone(regressed(), 102)],
+                "production deploy:api",
+                [
+                    " [GitHub deployment 101]".to_owned(),
+                    " [GitHub deployment 102]".to_owned(),
+                ],
+            ),
+            (
+                [aws(healthy(), a), aws(regressed(), b)],
+                "CodePipeline run execution-1",
+                [
+                    format!(" [Proofline environment {a}]"),
+                    format!(" [Proofline environment {b}]"),
+                ],
+            ),
+        ] {
+            let [healthy, regressed] = suffixes.map(|suffix| format!("{base}{suffix}"));
+            let (verdict, _, _, out) =
+                run_args_with_delay(None, &args(&[]), vec![recorded(&pair)], Duration::ZERO).await;
+            assert_eq!(verdict.unwrap(), Verdict::Regressed);
+            let out = String::from_utf8(out).unwrap();
+            let mut lines = out.lines();
+            assert!(
+                lines
+                    .next()
+                    .unwrap()
+                    .starts_with(&format!("{healthy}: LANDING HEALTHY")),
+                "{out}"
+            );
+            assert!(
+                lines
+                    .next()
+                    .unwrap()
+                    .starts_with(&format!("{regressed}: LANDING REGRESSED")),
+                "{out}"
+            );
+            assert!(lines.next().is_none(), "{out}");
+
+            let pair = pair.map(|deploy| serde_json::from_value::<CommitDeploy>(deploy).unwrap());
+            let judged = pair
+                .each_ref()
+                .map(|deploy| (deploy, judge(deploy, Until::Landing)));
+            let last = ending(
+                Verdict::Regressed,
+                &judged,
+                2,
+                "acme/app",
+                COMMIT,
+                "LANDING",
+                30,
+            );
+            assert_eq!(
+                last,
+                format!(
+                    "A deploy of acme/app at {COMMIT} failed or recorded REGRESSED: {regressed} recorded REGRESSED at LANDING."
+                )
+            );
+            assert_eq!(
+                causes(&judged[1..]),
+                format!("{base} recorded REGRESSED at LANDING")
+            );
         }
     }
 
