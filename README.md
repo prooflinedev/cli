@@ -45,7 +45,7 @@ proofline agent install codex --print
 
 Copy the printed `[mcp_servers.proofline]` section into `config.toml` in the directory selected by `CODEX_HOME`.
 
-Native knowledge, plan, fix and configuration commands send the selected organization as `organization_id` in each MCP tool call. These commands need a person's token: a service account key reads only reviews, findings and review guidance over MCP, and the server refuses it the rest. With a `PROOFLINE_TOKEN` that works in more than one organization, select an authorized UUID using `--org ORGANIZATION_ID` or `PROOFLINE_ORGANIZATION_ID`; the flag takes precedence. A token that works in exactly one, such as a personal token, needs neither. A stored device sign-in uses its approved organization and refuses a different selection. For example, `proofline --org ORGANIZATION_ID wiki list --repo owner/name` and `proofline --org ORGANIZATION_ID config get` target that organization with a shared MCP OAuth credential. Selection grants no authority: the server checks each call, and a foreign target returns its refusal with a nonzero exit. MCP OAuth credentials remain limited to MCP and cannot use REST commands. The raw `proofline mcp` bridge preserves the caller's messages and per-call target unchanged. It needs no organization selection and sends the MCP server nothing before the caller's first message, so it works with a service account key or a token that works in several organizations.
+Native knowledge, fix and configuration commands send the selected organization as `organization_id` in each MCP tool call. These commands need a person's token: a service account key reads only reviews, findings and review guidance over MCP, and the server refuses it the rest. With a `PROOFLINE_TOKEN` that works in more than one organization, select an authorized UUID using `--org ORGANIZATION_ID` or `PROOFLINE_ORGANIZATION_ID`; the flag takes precedence. A token that works in exactly one, such as a personal token, needs neither. A stored device sign-in uses its approved organization and refuses a different selection. For example, `proofline --org ORGANIZATION_ID config get` targets that organization with a shared MCP OAuth credential. Selection grants no authority: the server checks each call, and a foreign target returns its refusal with a nonzero exit. MCP OAuth credentials remain limited to MCP and cannot use REST commands. The raw `proofline mcp` bridge preserves the caller's messages and per-call target unchanged. It needs no organization selection and sends the MCP server nothing before the caller's first message, so it works with a service account key or a token that works in several organizations.
 
 ## Reviews, history, and reruns
 
@@ -96,19 +96,14 @@ These `fix` commands return MCP tool results as JSON, and `isError: true` exits 
 
 `proofline session prompt FINDING_ID` returns the protected prompt and eligible connections. After reviewing it, run `proofline session start FINDING_ID --connection-id UUID --prompt-digest DIGEST`. This command starts once and can incur vendor charges. `proofline session get SESSION_ID` reads status, and `proofline session list FINDING_ID` lists the finding's recorded sessions, such as after a start whose answer was lost. These commands require a personal token with `agent_sessions:start`; device sign-in cannot grant this authority.
 
-## Knowledge and plans
+## Knowledge
 
 ```sh
-proofline wiki list --repo owner/name
-proofline wiki get index --repo owner/name --commit FULL_COMMIT_SHA
 proofline ask --repo owner/name 'Where is authentication enforced?'
 proofline architecture ENVIRONMENT_ID
-proofline plan get PLAN_ID
-proofline plan implement PLAN_ID
-proofline plan implementation IMPLEMENTATION_ID
 ```
 
-Knowledge commands return the MCP tool result as JSON, including untrusted-text wrappers, citations, and `isError`. A refused tool exits nonzero. They use the same origin and credential as the MCP bridge and never retry a tool call. Knowledge reads require `reviews:read` and `knowledge:read`. Implementation also requires `plans:implement`, a personal token, and approval of the exact published plan version.
+Knowledge commands return the MCP tool result as JSON, including untrusted-text wrappers, citations, and `isError`. A refused tool exits nonzero. They use the same origin and credential as the MCP bridge and never retry a tool call. Knowledge reads require `reviews:read` and `knowledge:read`.
 
 ## Configuration
 

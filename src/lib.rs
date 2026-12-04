@@ -108,14 +108,14 @@ enum Command {
     #[command(subcommand)]
     Session(tools::SessionCommand),
     /// Read published wiki pages.
-    #[command(subcommand)]
+    #[command(subcommand, hide = true)]
     Wiki(knowledge::WikiCommand),
     /// Ask a codebase question at an optional indexed commit.
     Ask(knowledge::AskArgs),
     /// Read an environment's published architecture document.
     Architecture { environment_id: Uuid },
     /// Read a plan or start and inspect its approved implementation.
-    #[command(subcommand)]
+    #[command(subcommand, hide = true)]
     Plan(knowledge::PlanCommand),
     /// Open browser onboarding, or read setup and its instructions from a shell.
     ///
@@ -2725,6 +2725,43 @@ mod tests {
         ] {
             assert!(exit_four.contains(expected), "{exit_four}");
         }
+    }
+
+    #[test]
+    fn parked_knowledge_commands_stay_out_of_help_and_completions() {
+        let help = Cli::try_parse_from(["proofline", "--help"]).unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = help.to_string();
+        let mut shell = Vec::new();
+        completions(clap_complete::Shell::Bash, &mut shell).unwrap();
+        let shell = String::from_utf8(shell).unwrap();
+        let help_has = |name| {
+            help.lines()
+                .any(|line| line.split_whitespace().next() == Some(name))
+        };
+        let completion_has = |name| {
+            shell
+                .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+                .any(|word| word == name)
+        };
+        for name in ["wiki", "plan"] {
+            assert!(!help_has(name), "{name} appeared in help");
+            assert!(!completion_has(name), "{name} appeared in completions");
+        }
+        for name in ["ask", "config", "fix"] {
+            assert!(help_has(name), "{name} was missing from help");
+            assert!(completion_has(name), "{name} was missing from completions");
+        }
+        assert!(Cli::try_parse_from(["proofline", "wiki", "list", "--repo", "owner/name"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "proofline",
+                "plan",
+                "get",
+                "018f5605-5308-79fd-8c99-d6601e941b31",
+            ])
+            .is_ok()
+        );
     }
 
     /// Every visible long flag says what it takes in `--help`, so a new flag
