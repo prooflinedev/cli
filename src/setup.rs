@@ -3,9 +3,7 @@
 use clap::Subcommand;
 use serde_json::{Value, json};
 
-/// The setup loop that both agent plugins share, below the commands that stand
-/// for its hosted tools. `tools/ci/check_onboarding_skill.py` keeps the loop
-/// equal to the plugins', so the text matches this release.
+/// The versioned brief both coding-agent plugins read from this CLI release.
 pub(crate) const GUIDE: &str = include_str!("setup_guide.md");
 
 #[derive(Debug, Subcommand)]
@@ -18,7 +16,7 @@ pub(crate) enum Command {
         #[arg(long)]
         query: Option<String>,
     },
-    /// Print the setup instructions for a coding agent. Needs no sign-in.
+    /// Print this release's setup brief for a coding agent. Needs no sign-in.
     Guide,
 }
 
@@ -35,6 +33,45 @@ impl Command {
                 Some(("list_setup_candidates", arguments))
             }
             Self::Guide => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::GUIDE;
+    use crate::Cli;
+
+    #[test]
+    fn setup_brief_commands_are_available_in_this_release() {
+        let (_, reference) = GUIDE
+            .split_once("## Commands available today\n")
+            .expect("the brief distinguishes shipped commands from the gap-list contract");
+        assert!(GUIDE.lines().any(|line| {
+            line.strip_prefix("Brief version ")
+                .and_then(|version| version.parse::<u32>().ok())
+                .is_some_and(|version| version > 0)
+        }));
+        let mut rows = reference
+            .lines()
+            .filter_map(|line| line.strip_prefix("| `"))
+            .peekable();
+        assert!(rows.peek().is_some(), "the command reference is empty");
+        for row in rows {
+            let (tool, example) = row.split_once("` | `").unwrap();
+            let example = example.strip_suffix("` |").unwrap();
+            assert!(example.starts_with("proofline "), "{example}");
+            let cli = Cli::try_parse_from(example.split_ascii_whitespace())
+                .unwrap_or_else(|error| panic!("{example}: {error}"));
+            if let crate::Command::Setup {
+                command: Some(setup),
+                ..
+            } = cli.command
+            {
+                assert_eq!(setup.request().map(|(name, _)| name), Some(tool));
+            }
         }
     }
 }
