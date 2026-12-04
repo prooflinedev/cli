@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::model::{Assessment, CodeAssessment, EvidenceRef, Finding, ReviewDetail};
 use crate::outcome::{self, Outcome};
+use crate::text;
 
 const SCHEMA: &str =
     "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json";
@@ -329,7 +330,7 @@ pub(super) fn validate_subject(detail: &ReviewDetail, requested: Uuid) -> Result
     if detail.kind != "PULL_REQUEST" {
         return Err(SarifError::UnsupportedSubject {
             review: detail.id,
-            kind: crate::text::one_line(&detail.kind),
+            kind: text::one_line(&detail.kind),
         });
     }
     if !detail.head_commit_sha.as_deref().is_some_and(|head| {
@@ -498,7 +499,7 @@ fn finding_result<'a>(
         _ => {
             return Err(SarifError::UnsupportedSeverity {
                 finding: finding.id,
-                severity: crate::text::one_line(&finding.severity),
+                severity: text::one_line(&finding.severity),
             });
         }
     };
@@ -523,7 +524,7 @@ fn finding_result<'a>(
         .position(|&domain| domain == finding.risk_domain)
         .ok_or_else(|| SarifError::UnsupportedDomain {
             finding: finding.id,
-            domain: crate::text::one_line(&finding.risk_domain),
+            domain: text::one_line(&finding.risk_domain),
         })?;
     let mut locations = Vec::new();
     let mut seen = BTreeSet::new();
@@ -653,6 +654,7 @@ fn valid_path(path: &str) -> bool {
             ch.is_control()
                 || matches!(ch, '\\' | ':' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
+        && text::stealth(path).is_none()
 }
 
 fn path_uri(path: &str) -> String {
@@ -668,4 +670,18 @@ fn path_uri(path: &str) -> String {
         }
     }
     uri
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_path;
+
+    #[test]
+    fn paths_reject_hidden_unicode_but_keep_visible_unicode() {
+        assert!(valid_path("src/résumé.rs"));
+        assert!(valid_path("src/warning\u{fe0f}.rs"));
+        assert!(!valid_path("src/\u{e0041}auth.rs"));
+        assert!(!valid_path("src/auth\u{200b}.rs"));
+        assert!(!valid_path("src/code\u{e0100}\u{e0101}.rs"));
+    }
 }

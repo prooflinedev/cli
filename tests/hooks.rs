@@ -656,6 +656,40 @@ async fn the_timeout_keeps_the_latest_read() {
 }
 
 #[tokio::test]
+async fn hooks_refuse_hidden_unicode_before_a_patch_upload() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "SERIOUS", false).await;
+    let hidden = "\u{e0049}";
+    tokio::fs::write(
+        checkout.root().join("orders.rs"),
+        format!("fn main() {{ /* rule{hidden} */ }}\n"),
+    )
+    .await
+    .unwrap();
+    checkout.git(&["add", "orders.rs"]).await;
+
+    let run = ["hook", "run", "pre-commit"];
+    let warning = checkout.proofline(&origin, &run, "").await;
+    let warning_text = stderr(&warning);
+    assert_eq!(warning.status.code(), Some(0), "{warning_text}");
+    assert!(
+        warning_text.contains("Unicode tag U+E0049"),
+        "{warning_text}"
+    );
+    assert!(!warning_text.contains(hidden), "{warning_text}");
+    assert!(uploads.lock().unwrap().is_empty());
+
+    checkout
+        .git(&["config", "proofline.hook.pre-commit.onIncomplete", "block"])
+        .await;
+    let blocked = checkout.proofline(&origin, &run, "").await;
+    assert_eq!(blocked.status.code(), Some(1), "{}", stderr(&blocked));
+    assert!(stderr(&blocked).contains("no complete review"));
+    assert!(uploads.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn only_a_complete_review_prints_no_findings() {
     let checkout = Checkout::new().await;
     tokio::fs::write(checkout.root().join("orders.rs"), "fn main() { retry() }\n")
