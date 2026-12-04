@@ -76,6 +76,21 @@ impl Hook {
         format!("proofline hook run {} \"$@\"", self.name())
     }
 
+    /// `line()` guarded as `script()` guards it, to paste among another tool's
+    /// commands: without `exec` or `exit 0`, so the commands after it still run.
+    fn snippet(self) -> String {
+        let (name, action) = (self.name(), self.action());
+        format!(
+            "if command -v proofline >/dev/null 2>&1; then\n\
+             \x20 {} || exit $?\n\
+             else\n\
+             \x20 echo 'proofline is not on PATH, so Proofline did not review this {action}.' >&2\n\
+             \x20 if [ \"$(git config --get proofline.hook.{name}.onIncomplete)\" = block ]; then exit 1; fi\n\
+             fi",
+            self.line()
+        )
+    }
+
     fn script(self) -> String {
         let (name, action) = (self.name(), self.action());
         format!(
@@ -158,10 +173,10 @@ pub(crate) async fn manage(args: HooksArgs) -> anyhow::Result<()> {
             if let Some(path) = git::config(here, "core.hooksPath").await? {
                 for hook in selection.hooks() {
                     say(&format!(
-                        "core.hooksPath is {}, so nothing was written. Add this line to its {} hook: {}",
+                        "core.hooksPath is {}, so nothing was written. Add this to its {} hook:\n{}",
                         one_line(&path),
                         hook.name(),
-                        hook.line()
+                        hook.snippet()
                     ));
                 }
                 return Ok(());
@@ -191,9 +206,9 @@ async fn install(dir: &Path, hook: Hook) -> anyhow::Result<()> {
             path.display()
         )),
         Ok(_) => say(&format!(
-            "{} already exists, so it was left unchanged. Add this line to it: {}",
+            "{} already exists, so it was left unchanged. Add this to it:\n{}",
             path.display(),
-            hook.line()
+            hook.snippet()
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             write_executable(&path, &script).await?;
