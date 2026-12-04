@@ -6,35 +6,98 @@ use std::cmp::Reverse;
 use url::Url;
 
 use crate::model::{
-    Assessment, CodeAssessment, Finding, LocalReverification, ReviewDetail, StoredCheck,
+    Assessment, CodeAssessment, EvidenceRef, Finding, LocalReverification, ReviewDetail,
+    StoredCheck,
 };
 use crate::outcome::{self, Outcome};
+use crate::sarif::{self, LocationStatus};
 use crate::severity::Severity;
 use crate::text::{one_line, terminal_safe};
 
-pub(crate) fn location(finding: &Finding) -> Vec<String> {
+/// The base and head a finding was reviewed at: a code assessment's own, or
+/// else the review's, which a patch review leaves without a head.
+#[derive(Clone, Copy)]
+pub(crate) struct CommitPair<'a> {
+    base: Option<&'a str>,
+    head: Option<&'a str>,
+}
+
+impl<'a> CommitPair<'a> {
+    pub(crate) fn review(review: &'a ReviewDetail) -> Self {
+        Self {
+            base: review.base_commit_sha.as_deref(),
+            head: review.head_commit_sha.as_deref(),
+        }
+    }
+
+    pub(crate) fn code(code: &'a CodeAssessment) -> Self {
+        Self {
+            base: Some(&code.base_commit_sha),
+            head: Some(&code.head_commit_sha),
+        }
+    }
+}
+
+/// Each cited file as `path:lines`. A citation SARIF would not place at the
+/// reviewed head also says where it was read, so it never reads as head code.
+pub(crate) fn location(finding: &Finding, commits: CommitPair<'_>) -> Vec<String> {
     finding
         .evidence_refs
         .iter()
         .filter_map(|evidence| {
             let path = one_line(evidence.repository_path.as_deref()?);
-            Some(match (evidence.start_line, evidence.end_line) {
+            let place = match (evidence.start_line, evidence.end_line) {
                 (Some(start), Some(end)) if end > start => format!("{path}:{start}-{end}"),
                 (Some(start), _) => format!("{path}:{start}"),
                 (None, _) => path,
+            };
+            Some(match read_elsewhere(evidence, commits) {
+                Some(source) => format!("{place} ({source})"),
+                None => place,
             })
         })
         .collect()
 }
 
-fn finding(out: &mut Vec<String>, finding: &Finding) {
+/// Where `evidence` was read, when SARIF's rules say it was not a verified
+/// read of the reviewed head. A blank companion name counts as none.
+fn read_elsewhere(evidence: &EvidenceRef, commits: CommitPair<'_>) -> Option<String> {
+    let head = commits.head.unwrap_or_default();
+    match sarif::code_location(evidence, head).err()? {
+        LocationStatus::CompanionRepository => Some(
+            evidence
+                .companion_repository
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .map_or_else(
+                    || "in a companion repository".to_owned(),
+                    |name| format!("in {}", one_line(name)),
+                ),
+        ),
+        LocationStatus::DifferentCommit => {
+            let commit = evidence.commit_sha.as_deref()?;
+            let side = match commits.base {
+                Some(base) if base.eq_ignore_ascii_case(commit) => "base",
+                _ => "commit",
+            };
+            Some(format!(
+                "{side} {}",
+                one_line(commit.get(..12).unwrap_or(commit))
+            ))
+        }
+        LocationStatus::UnverifiedProvenance => Some("unverified".to_owned()),
+        _ => None,
+    }
+}
+
+fn finding(out: &mut Vec<String>, finding: &Finding, commits: CommitPair<'_>) {
     out.push(format!(
         "  {:<8} {}  {}",
         one_line(&finding.severity),
         one_line(&finding.risk_domain),
         one_line(&finding.claim)
     ));
-    for place in location(finding) {
+    for place in location(finding, commits) {
         out.push(format!("           at {place}"));
     }
     out.push(format!("           impact: {}", one_line(&finding.impact)));
@@ -45,7 +108,7 @@ fn finding(out: &mut Vec<String>, finding: &Finding) {
     out.push(format!("           id: {}", finding.id));
 }
 
-fn assessment(out: &mut Vec<String>, assessment: &Assessment) {
+fn assessment(out: &mut Vec<String>, assessment: &Assessment, review: &ReviewDetail) {
     let name = one_line(&assessment.environment_display_name);
     let mut findings: Vec<&Finding> = assessment.findings.iter().collect();
     // Most severe first; a severity this CLI does not know prints last.
@@ -69,7 +132,7 @@ fn assessment(out: &mut Vec<String>, assessment: &Assessment) {
         }
     }
     for item in findings {
-        finding(out, item);
+        finding(out, item, CommitPair::review(review));
     }
 }
 
@@ -91,7 +154,7 @@ fn code_assessment(out: &mut Vec<String>, code: &CodeAssessment) {
         None => out.push(format!("Code-only: COMPLETED, {} findings", findings.len())),
     }
     for item in findings {
-        finding(out, item);
+        finding(out, item, CommitPair::code(code));
     }
 }
 
@@ -228,7 +291,7 @@ pub fn review(review: &ReviewDetail, state: Option<Outcome>, url: &Url) -> Strin
     }
     for item in &review.assessments {
         out.push(String::new());
-        assessment(&mut out, item);
+        assessment(&mut out, item, review);
     }
     reverifications(&mut out, &review.local_reverifications);
     out.push(String::new());
@@ -238,7 +301,7 @@ pub fn review(review: &ReviewDetail, state: Option<Outcome>, url: &Url) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Checks, EvidenceRef};
+    use crate::model::Checks;
 
     fn sample(status: &str, findings: Vec<Finding>) -> ReviewDetail {
         ReviewDetail {
@@ -352,6 +415,98 @@ mod tests {
         let text = review(&detail, None, &url());
         assert!(
             text.contains("           id: 01234567-89ab-cdef-0123-456789abcdef\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_citation_off_the_reviewed_head_says_where_it_was_read() {
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let base = "a".repeat(40);
+        let cited = |commit: Option<&str>, companion: Option<&str>, provenance: &str| {
+            let mut reference = finding("SERIOUS", "x").evidence_refs.remove(0);
+            reference.kind = "repository_file".to_owned();
+            reference.provenance_status = Some(provenance.to_owned());
+            reference.commit_sha = commit.map(str::to_owned);
+            reference.companion_repository = companion.map(str::to_owned);
+            reference
+        };
+        let verified = "VERIFIED_REPOSITORY_READ";
+        let mut unnamed = cited(Some(head), None, verified);
+        unnamed.kind = "companion_repository_file".to_owned();
+        let mut item = finding("SERIOUS", "lost order");
+        item.evidence_refs = vec![
+            cited(Some(head), None, verified),
+            cited(Some(&head.to_ascii_uppercase()), None, verified),
+            cited(None, None, verified),
+            cited(Some(&base), None, verified),
+            cited(Some(&"f".repeat(40)), None, verified),
+            cited(Some(head), Some("acme/\u{1b}[2Jcontracts"), verified),
+            unnamed,
+            cited(Some(head), Some(""), verified),
+            cited(Some(head), Some(" \t"), verified),
+            cited(Some(head), None, "LEGACY_UNSTRUCTURED"),
+        ];
+        let mut detail = sample("COMPLETED", vec![item]);
+        detail.base_commit_sha = Some(base);
+        let text = review(&detail, None, &url());
+        let places: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("at "))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                "src/orders.rs:10-14",
+                "src/orders.rs:10-14",
+                "src/orders.rs:10-14",
+                "src/orders.rs:10-14 (base aaaaaaaaaaaa)",
+                "src/orders.rs:10-14 (commit ffffffffffff)",
+                "src/orders.rs:10-14 (in acme/\u{FFFD}[2Jcontracts)",
+                "src/orders.rs:10-14 (in a companion repository)",
+                "src/orders.rs:10-14 (in a companion repository)",
+                "src/orders.rs:10-14 (in a companion repository)",
+                "src/orders.rs:10-14 (unverified)",
+            ],
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_code_finding_is_read_against_its_assessments_commits() {
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let base = "a".repeat(40);
+        let cited = |commit: &str| {
+            let mut item = finding("SERIOUS", "lost order");
+            let reference = &mut item.evidence_refs[0];
+            reference.kind = "repository_file".to_owned();
+            reference.provenance_status = Some("VERIFIED_REPOSITORY_READ".to_owned());
+            reference.commit_sha = Some(commit.to_owned());
+            item
+        };
+        // A patch review records no head of its own; its code assessment does.
+        let mut detail = sample("COMPLETED", Vec::new());
+        detail.head_commit_sha = None;
+        detail.code_assessment = Some(crate::model::CodeAssessmentRead::Recorded(CodeAssessment {
+            id: uuid::Uuid::nil(),
+            status: crate::model::CodeAssessmentStatus::Completed,
+            base_commit_sha: base.clone(),
+            head_commit_sha: head.to_owned(),
+            findings: vec![cited(head), cited(&base)],
+            incompleteness_kind: None,
+            reason_codes: None,
+        }));
+        let text = review(&detail, None, &url());
+        let places: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("at "))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                "src/orders.rs:10-14",
+                "src/orders.rs:10-14 (base aaaaaaaaaaaa)"
+            ],
             "{text}"
         );
     }
