@@ -1207,7 +1207,13 @@ async fn review_local(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
         selection,
         args.path.as_deref(),
     )
-    .await?;
+    .await
+    .map_err(
+        |error| match preflight::check_refused(&error, &args.allow_path) {
+            Err(credential) => anyhow::Error::from(credential),
+            Ok(()) => error.into(),
+        },
+    )?;
     let files = changes.files();
     if files == 0 && !args.verify.is_empty() {
         bail!(

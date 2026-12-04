@@ -761,6 +761,74 @@ async fn each_pushed_branch_is_reviewed_against_the_commit_the_remote_has() {
     );
 }
 
+/// A pushed branch Proofline refuses as a whole, for text that is not UTF-8
+/// or for its size, still has its credentials named, with exact lines.
+#[tokio::test]
+async fn a_refused_push_still_names_the_credential_it_carries() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "SERIOUS", false).await;
+    let github = format!("ghp_{}", "T".repeat(36));
+    let latin1 = b"caf\xe9\n".to_vec();
+    let large = "public text\n".repeat(600_000).into_bytes();
+    for (branch, file, mut text, credential, refusal) in [
+        (
+            "latin1-token",
+            "settings.py",
+            latin1.clone(),
+            true,
+            "not UTF-8",
+        ),
+        ("latin1", "settings.py", latin1, false, "not UTF-8"),
+        ("large-token", "generated.txt", large, true, "MiB patch"),
+    ] {
+        if credential {
+            text.extend_from_slice(format!("TOKEN = \"{github}\"\n").as_bytes());
+        }
+        checkout
+            .git(&["switch", "-q", "-c", branch, &checkout.base])
+            .await;
+        tokio::fs::write(checkout.root().join(file), text)
+            .await
+            .unwrap();
+        checkout.git(&["add", file]).await;
+        checkout.git(&["commit", "-qm", branch]).await;
+        let head = checkout.git(&["rev-parse", "HEAD"]).await;
+        let input = format!(
+            "refs/heads/{branch} {head} refs/heads/{branch} {}\n",
+            checkout.base
+        );
+        let output = checkout
+            .proofline(
+                &origin,
+                &[
+                    "hook",
+                    "run",
+                    "pre-push",
+                    "origin",
+                    "https://github.com/acme/web.git",
+                ],
+                &input,
+            )
+            .await;
+        let stderr = stderr(&output);
+        assert_eq!(output.status.code(), Some(0), "{branch}: {stderr}");
+        assert!(stderr.contains("The push proceeds"), "{branch}: {stderr}");
+        assert!(!stderr.contains(&github), "{branch}: {stderr}");
+        if credential {
+            let line = if file == "settings.py" { 2 } else { 600_001 };
+            assert!(
+                stderr.contains(&format!("a GitHub token at \"{file}\":{line} (new line)")),
+                "{branch}: {stderr}"
+            );
+            assert!(!stderr.contains(refusal), "{branch}: {stderr}");
+        } else {
+            assert!(stderr.contains(refusal), "{branch}: {stderr}");
+        }
+    }
+    assert!(uploads.lock().unwrap().is_empty());
+}
+
 /// Real pushes through the installed hook: the destination ref, not the
 /// source, says whether a line is a branch to review or a tag to skip.
 #[tokio::test]

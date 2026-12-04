@@ -481,7 +481,10 @@ pub(crate) async fn run(
 /// The changes, once they are known to need a review and pass the local
 /// refusals that run before any upload.
 fn ready(changes: Result<LocalChanges, git::GitError>) -> Result<LocalChanges, Report> {
-    let changes = changes.map_err(|error| Report::Unreviewed(error.to_string()))?;
+    let changes = changes.map_err(|error| match preflight::check_refused(&error, &[]) {
+        Err(credential) => Report::Unreviewed(credential.to_string()),
+        Ok(()) => Report::Unreviewed(error.to_string()),
+    })?;
     if changes.files() == 0 {
         return Err(Report::Nothing);
     }
