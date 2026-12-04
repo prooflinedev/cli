@@ -1,8 +1,9 @@
 //! Git hooks that review a commit or a push as it leaves the checkout.
 //! `hooks install` writes one small script per hook. Git runs it, and it calls
-//! `hook run`, which reviews exactly what the commit or push adds and applies
-//! the developer's exit policy. A review that did not complete is printed as
-//! not reviewed, never as clean.
+//! `hook run`, which reviews what the push adds, or for a commit the staged
+//! changes with every unpushed commit before them (a review starts at a commit
+//! the server has), and applies the developer's exit policy. A review that did
+//! not complete is printed as not reviewed, never as clean.
 
 use std::path::Path;
 use std::time::Duration;
@@ -273,6 +274,8 @@ struct Settings {
     fail_on: Severity,
     on_incomplete: Mode,
     timeout: Duration,
+    /// Exact paths the local preflight lets through, like `--allow-path`.
+    allow_paths: Vec<String>,
 }
 
 async fn settings(dir: &Path, hook: Hook) -> anyhow::Result<Settings> {
@@ -309,11 +312,32 @@ async fn settings(dir: &Path, hook: Hook) -> anyhow::Result<Settings> {
                 )
             })?,
     };
+    // A pre-commit patch holds every unpushed commit, so a file refused once
+    // is refused at each later commit until it is allowed here or pushed.
+    let key_allow = format!("proofline.hook.{}.allowPath", hook.name());
+    // A value that is not UTF-8 is refused rather than read lossily: a
+    // refused patch's paths may be read lossily too, and two different paths
+    // could then match one value.
+    let mut allow_paths = Vec::new();
+    for value in git::config_all(dir, &key_allow).await? {
+        match value {
+            Ok(path) if preflight::exact_path(&path) => allow_paths.push(path),
+            Ok(path) => bail!(
+                "{key_allow} is {:?}; set it to an exact repository-relative path from the refusal",
+                one_line(&path)
+            ),
+            Err(lossy) => bail!(
+                "{key_allow} is {:?}, which is not UTF-8; set it to an exact repository-relative path from the refusal",
+                one_line(&lossy)
+            ),
+        }
+    }
     Ok(Settings {
         mode: mode(value("mode").await?)?,
         fail_on,
         on_incomplete: mode(value("onIncomplete").await?)?,
         timeout: Duration::from_secs(seconds),
+        allow_paths,
     })
 }
 
@@ -452,7 +476,7 @@ pub(crate) async fn run(
     let mut reports = Vec::new();
     let mut api: Option<Result<Api, String>> = None;
     for subject in subjects {
-        let report = match ready(subject.changes) {
+        let report = match ready(subject.changes, hook, &settings.allow_paths) {
             Err(report) => report,
             Ok(changes) => {
                 // Connect once, and only when something needs a review.
@@ -480,12 +504,20 @@ pub(crate) async fn run(
 
 /// The changes, once they are known to need a review and pass the local
 /// refusals that run before any upload.
-fn ready(changes: Result<LocalChanges, git::GitError>) -> Result<LocalChanges, Report> {
+fn ready(
+    changes: Result<LocalChanges, git::GitError>,
+    hook: Hook,
+    allow_paths: &[String],
+) -> Result<LocalChanges, Report> {
     let changes = changes.map_err(|error| Report::Unreviewed(error.to_string()))?;
     if changes.files() == 0 {
         return Err(Report::Nothing);
     }
-    preflight::check(&changes, &[]).map_err(|error| Report::Unreviewed(error.to_string()))?;
+    let allowed = preflight::Allowed {
+        paths: allow_paths,
+        by: preflight::Allowance::Hook(hook.name()),
+    };
+    preflight::check(&changes, allowed).map_err(|error| Report::Unreviewed(error.to_string()))?;
     Ok(changes)
 }
 
@@ -748,6 +780,7 @@ mod tests {
             fail_on,
             on_incomplete,
             timeout: Duration::from_secs(60),
+            allow_paths: Vec::new(),
         }
     }
 
