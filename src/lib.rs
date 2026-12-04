@@ -146,12 +146,14 @@ enum Command {
     ///
     /// For example, add `source <(proofline completions zsh)` to `~/.zshrc`,
     /// `proofline completions bash > ~/.local/share/bash-completion/completions/proofline`,
-    /// `proofline completions fish > ~/.config/fish/completions/proofline.fish`, or
+    /// `proofline completions fish > ~/.config/fish/completions/proofline.fish`,
     /// `proofline completions powershell | Out-String | Invoke-Expression` to a
-    /// PowerShell profile.
+    /// PowerShell profile, or `proofline completions nushell | save -f
+    /// ~/.cache/proofline/completions.nu` and `source` that file from Nushell's
+    /// `config.nu`.
     Completions {
         /// The shell to complete for.
-        shell: clap_complete::Shell,
+        shell: CliShell,
     },
     /// Install the newest official release over this installer-managed binary.
     Update,
@@ -184,6 +186,35 @@ enum Command {
     Hooks(hooks::HooksArgs),
     /// Run an installed Git hook. Git calls this from the hook script.
     Hook(hooks::HookArgs),
+}
+
+/// A shell that `completions` can print a script for: one of
+/// [`clap_complete::Shell`]'s built-in generators, or Nushell, which `clap`
+/// does not ship a generator for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliShell {
+    Builtin(clap_complete::Shell),
+    Nushell,
+}
+
+impl clap::ValueEnum for CliShell {
+    fn value_variants<'a>() -> &'a [Self] {
+        &[
+            Self::Builtin(clap_complete::Shell::Bash),
+            Self::Builtin(clap_complete::Shell::Elvish),
+            Self::Builtin(clap_complete::Shell::Fish),
+            Self::Builtin(clap_complete::Shell::PowerShell),
+            Self::Builtin(clap_complete::Shell::Zsh),
+            Self::Nushell,
+        ]
+    }
+
+    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
+        match self {
+            Self::Builtin(shell) => shell.to_possible_value(),
+            Self::Nushell => Some(clap::builder::PossibleValue::new("nushell")),
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -713,7 +744,7 @@ async fn connect(
 
 /// Writes the completion script for `shell`. It needs no origin, token or
 /// network, so it works before `proofline login`.
-fn completions(shell: clap_complete::Shell, out: &mut dyn std::io::Write) -> anyhow::Result<()> {
+fn completions(shell: CliShell, out: &mut dyn std::io::Write) -> anyhow::Result<()> {
     const NAME: &str = "proofline";
     let full = <Cli as clap::CommandFactory>::command();
     // The static generators offer hidden subcommands too, so leave them out.
@@ -726,7 +757,12 @@ fn completions(shell: clap_complete::Shell, out: &mut dyn std::io::Write) -> any
         .filter(|subcommand| !subcommand.is_hide_set())
         .cloned()
         .fold(command, clap::Command::subcommand);
-    clap_complete::generate(shell, &mut command, NAME, out);
+    match shell {
+        CliShell::Builtin(shell) => clap_complete::generate(shell, &mut command, NAME, out),
+        CliShell::Nushell => {
+            clap_complete::generate(clap_complete_nushell::Nushell, &mut command, NAME, out);
+        }
+    }
     out.flush()?;
     Ok(())
 }
