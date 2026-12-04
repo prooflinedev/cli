@@ -54,6 +54,12 @@ pub enum ApiError {
         /// The problem's `code` extension member, the cause the server
         /// names for a refusal a caller acts on.
         code: Option<String>,
+        /// The RFC 9457 `type`, such as `urn:proofline:api:v2:key_locked`.
+        problem_type: Option<String>,
+        /// The recovery members of a recognized API v2 configuration
+        /// problem. `None` when the type is another one or its members are
+        /// missing or malformed.
+        configuration: Option<Box<ConfigurationProblem>>,
     },
     #[error("could not reach {origin}: {reason}")]
     Transport { origin: String, reason: String },
@@ -162,13 +168,131 @@ impl ApiError {
             Self::Transport { .. } | Self::Protocol { .. } | Self::Renewal { .. } => None,
         }
     }
+
+    /// The problem's RFC 9457 `type`. Branch on this, not on the detail.
+    pub fn problem_type(&self) -> Option<&str> {
+        match self {
+            Self::Problem { problem_type, .. } => problem_type.as_deref(),
+            Self::Transport { .. } | Self::Protocol { .. } | Self::Renewal { .. } => None,
+        }
+    }
+
+    /// The recovery members of an API v2 configuration refusal.
+    pub fn configuration(&self) -> Option<&ConfigurationProblem> {
+        match self {
+            Self::Problem { configuration, .. } => configuration.as_deref(),
+            Self::Transport { .. } | Self::Protocol { .. } | Self::Renewal { .. } => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
 struct Problem {
+    #[serde(rename = "type")]
+    problem_type: Option<String>,
     title: Option<String>,
     detail: Option<String>,
     code: Option<String>,
+}
+
+const PROBLEM_TYPE_PREFIX: &str = "urn:proofline:api:v2:";
+
+/// The typed recovery members of an API v2 configuration refusal, as the
+/// public contract's problem types define them. Every string is
+/// terminal-safe. The command decides what to do.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type")]
+pub enum ConfigurationProblem {
+    /// A repository file owns `key`; change the file instead.
+    #[serde(rename = "urn:proofline:api:v2:key_owned_by_file")]
+    KeyOwnedByFile { key: String, owner: FileOwner },
+    /// A layer locks `key`; change the lock at that layer.
+    #[serde(rename = "urn:proofline:api:v2:key_locked")]
+    KeyLocked { key: String, owner: LockOwner },
+    /// The write waits for a human decision; do not retry it.
+    #[serde(rename = "urn:proofline:api:v2:approval_required")]
+    ApprovalRequired {
+        approval_id: String,
+        approval_url: String,
+        approval_categories: Vec<String>,
+    },
+    /// Registry validation refused these keys.
+    #[serde(rename = "urn:proofline:api:v2:invalid_configuration")]
+    InvalidConfiguration { errors: Vec<ConfigurationViolation> },
+}
+
+/// The repository file, pinned commit and line that own a key.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct FileOwner {
+    pub path: String,
+    pub commit_sha: String,
+    pub line: u64,
+}
+
+/// The layer and resource that lock a key.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct LockOwner {
+    pub layer: String,
+    pub resource_id: String,
+}
+
+/// One refused key and why.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ConfigurationViolation {
+    pub key: String,
+    pub reason: String,
+}
+
+impl ConfigurationProblem {
+    /// Read the typed members of a configuration problem. Another type, or a
+    /// recognized one whose members do not match, yields `None`.
+    fn parse(problem_type: &str, body: &[u8]) -> Option<Self> {
+        if !problem_type.starts_with(PROBLEM_TYPE_PREFIX) {
+            return None;
+        }
+        serde_json::from_slice::<Self>(body)
+            .ok()
+            .map(Self::terminal_safe)
+    }
+
+    fn terminal_safe(self) -> Self {
+        let safe = |text: String| terminal_safe(&text);
+        match self {
+            Self::KeyOwnedByFile { key, owner } => Self::KeyOwnedByFile {
+                key: safe(key),
+                owner: FileOwner {
+                    path: safe(owner.path),
+                    commit_sha: safe(owner.commit_sha),
+                    line: owner.line,
+                },
+            },
+            Self::KeyLocked { key, owner } => Self::KeyLocked {
+                key: safe(key),
+                owner: LockOwner {
+                    layer: safe(owner.layer),
+                    resource_id: safe(owner.resource_id),
+                },
+            },
+            Self::ApprovalRequired {
+                approval_id,
+                approval_url,
+                approval_categories,
+            } => Self::ApprovalRequired {
+                approval_id: safe(approval_id),
+                approval_url: safe(approval_url),
+                approval_categories: approval_categories.into_iter().map(safe).collect(),
+            },
+            Self::InvalidConfiguration { errors } => Self::InvalidConfiguration {
+                errors: errors
+                    .into_iter()
+                    .map(|error| ConfigurationViolation {
+                        key: safe(error.key),
+                        reason: safe(error.reason),
+                    })
+                    .collect(),
+            },
+        }
+    }
 }
 
 /// A response that arrived with an HTTP status, and its bounded body.
@@ -356,6 +480,15 @@ impl Http {
     pub fn problem(&self, reply: &Reply) -> ApiError {
         let parsed = serde_json::from_slice::<Problem>(&reply.body).ok();
         let code = parsed.as_ref().and_then(|problem| problem.code.clone());
+        let problem_type = parsed
+            .as_ref()
+            .and_then(|problem| problem.problem_type.as_deref())
+            .map(terminal_safe);
+        let configuration = parsed
+            .as_ref()
+            .and_then(|problem| problem.problem_type.as_deref())
+            .and_then(|kind| ConfigurationProblem::parse(kind, &reply.body))
+            .map(Box::new);
         let detail = parsed
             .and_then(|problem| problem.detail.or(problem.title))
             .map_or_else(
@@ -373,6 +506,8 @@ impl Http {
             status: reply.status.as_u16(),
             detail,
             code,
+            problem_type,
+            configuration,
         }
     }
 

@@ -416,6 +416,8 @@ mod tests {
             status,
             detail: "detail".to_owned(),
             code: None,
+            problem_type: None,
+            configuration: None,
         }
     }
 

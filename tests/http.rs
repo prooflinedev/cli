@@ -11,7 +11,9 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use proofline_cli::api::{Api, ApiError, Http};
+use proofline_cli::api::{
+    Api, ApiError, ConfigurationProblem, ConfigurationViolation, FileOwner, Http, LockOwner,
+};
 use proofline_cli::device::{self, DeviceError};
 use proofline_cli::origin::Origin;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -725,6 +727,165 @@ async fn a_refused_review_request_names_the_reason_without_terminal_control() {
     };
     assert_eq!(*status, 400);
     assert_eq!(detail, "No environment links acme/web.\u{FFFD}[2J");
+}
+
+/// The error a review read returns when every route answers with `body`.
+async fn refused_with(status: StatusCode, body: Value) -> ApiError {
+    let app = Router::new().fallback(move || {
+        let body = body.clone();
+        async move {
+            (
+                status,
+                [(header::CONTENT_TYPE, "application/problem+json")],
+                body.to_string(),
+            )
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let origin = Origin::parse(&format!("http://{address}")).unwrap();
+    let api = Api::new(Http::new(origin).unwrap(), SecretString::from(TOKEN), org());
+    api.review(Uuid::nil()).await.unwrap_err()
+}
+
+fn v2(kind: &str, members: Value) -> Value {
+    let mut body = json!({
+        "type": format!("urn:proofline:api:v2:{kind}"),
+        "title": "Configuration not written",
+        "status": 409,
+        "detail": "The write was refused.",
+    });
+    body.as_object_mut()
+        .unwrap()
+        .extend(members.as_object().unwrap().clone());
+    body
+}
+
+#[tokio::test]
+async fn v2_configuration_problems_keep_their_type_and_recovery_members() {
+    let cases = [
+        (
+            v2(
+                "key_owned_by_file",
+                json!({ "key": "review.depth", "owner": {
+                    "path": ".proofline.yaml\u{1b}[2J", "commit_sha": "0a1b", "line": 7 } }),
+            ),
+            ConfigurationProblem::KeyOwnedByFile {
+                key: "review.depth".to_owned(),
+                owner: FileOwner {
+                    path: ".proofline.yaml\u{FFFD}[2J".to_owned(),
+                    commit_sha: "0a1b".to_owned(),
+                    line: 7,
+                },
+            },
+        ),
+        (
+            v2(
+                "key_locked",
+                json!({ "key": "review.depth", "owner": {
+                    "layer": "enterprise", "resource_id": "ent_1" } }),
+            ),
+            ConfigurationProblem::KeyLocked {
+                key: "review.depth".to_owned(),
+                owner: LockOwner {
+                    layer: "enterprise".to_owned(),
+                    resource_id: "ent_1".to_owned(),
+                },
+            },
+        ),
+        (
+            v2(
+                "approval_required",
+                json!({ "approval_id": "apr_1",
+                    "approval_url": "https://proofline.example/approvals/apr_1",
+                    "approval_categories": ["data_retention", "model_routing"] }),
+            ),
+            ConfigurationProblem::ApprovalRequired {
+                approval_id: "apr_1".to_owned(),
+                approval_url: "https://proofline.example/approvals/apr_1".to_owned(),
+                approval_categories: vec!["data_retention".to_owned(), "model_routing".to_owned()],
+            },
+        ),
+        (
+            v2(
+                "invalid_configuration",
+                json!({ "errors": [{ "key": "retention.days", "reason": "must be at most 365" }] }),
+            ),
+            ConfigurationProblem::InvalidConfiguration {
+                errors: vec![ConfigurationViolation {
+                    key: "retention.days".to_owned(),
+                    reason: "must be at most 365".to_owned(),
+                }],
+            },
+        ),
+    ];
+    for (body, expected) in cases {
+        let kind = body["type"].as_str().unwrap().to_owned();
+        let error = refused_with(StatusCode::CONFLICT, body).await;
+        assert_eq!(error.status(), Some(409));
+        assert_eq!(error.problem_type(), Some(kind.as_str()));
+        assert_eq!(error.configuration(), Some(&expected), "{kind}");
+        let ApiError::Problem { detail, .. } = &error else {
+            panic!("expected a problem, got {error:?}");
+        };
+        assert_eq!(detail, "The write was refused.");
+    }
+}
+
+#[tokio::test]
+async fn legacy_unknown_and_malformed_problems_stay_plain_http_errors() {
+    let legacy = refused_with(
+        StatusCode::FORBIDDEN,
+        json!({ "title": "Forbidden", "detail": "No access.\u{1b}[2J",
+            "code": "repository_write_access_required" }),
+    )
+    .await;
+    assert_eq!(legacy.status(), Some(403));
+    assert_eq!(legacy.code(), Some("repository_write_access_required"));
+    assert_eq!(legacy.problem_type(), None);
+    assert_eq!(legacy.configuration(), None);
+    assert!(
+        legacy
+            .to_string()
+            .ends_with("HTTP 403: No access.\u{FFFD}[2J")
+    );
+
+    let unknown = refused_with(
+        StatusCode::CONFLICT,
+        v2("request_id_conflict", json!({ "key": "review.depth" })),
+    )
+    .await;
+    assert_eq!(unknown.status(), Some(409));
+    assert_eq!(
+        unknown.problem_type(),
+        Some("urn:proofline:api:v2:request_id_conflict")
+    );
+    assert_eq!(unknown.configuration(), None);
+
+    for malformed in [
+        v2("approval_required", json!({ "approval_id": "apr_1" })),
+        v2(
+            "key_locked",
+            json!({ "key": "review.depth", "owner": "enterprise" }),
+        ),
+        v2("invalid_configuration", json!({ "errors": "many" })),
+    ] {
+        let error = refused_with(StatusCode::CONFLICT, malformed).await;
+        assert_eq!(error.status(), Some(409));
+        assert!(error.problem_type().is_some());
+        assert_eq!(error.configuration(), None);
+        assert!(
+            error
+                .to_string()
+                .ends_with("HTTP 409: The write was refused.")
+        );
+    }
+
+    let unreadable = refused_with(StatusCode::CONFLICT, json!("not a problem")).await;
+    assert_eq!(unreadable.status(), Some(409));
+    assert_eq!(unreadable.problem_type(), None);
+    assert!(unreadable.to_string().ends_with("HTTP 409: Conflict"));
 }
 
 #[tokio::test]
