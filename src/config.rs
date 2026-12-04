@@ -180,17 +180,19 @@ pub(crate) async fn run(
     command: Command,
 ) -> anyhow::Result<Verdict> {
     let (name, arguments) = command.request().await?;
-    call(origin, token, org, name, arguments).await
+    let (result, verdict) = call(origin, token, org, name, arguments).await?;
+    tools::json(&result)?;
+    Ok(verdict)
 }
 
-/// Calls one hosted configuration or setup tool and prints its result as JSON.
+/// Call a hosted configuration or setup tool and keep its complete MCP result.
 pub(crate) async fn call(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
     name: &'static str,
     arguments: Value,
-) -> anyhow::Result<Verdict> {
+) -> anyhow::Result<(Value, Verdict)> {
     let credential = credentials::load(&origin, token, org)
         .await
         .with_context(|| format!("sign in for configuration with `{LOGIN}`"))?;
@@ -202,7 +204,6 @@ pub(crate) async fn call(
         }
         result => result?,
     };
-    tools::json(&value)?;
     let refused = value.get("isError").and_then(Value::as_bool) == Some(true);
     if value
         .pointer("/structuredContent/error/code")
@@ -216,11 +217,12 @@ pub(crate) async fn call(
             .pointer("/structuredContent/data/applied")
             .and_then(Value::as_bool)
             == Some(false);
-    Ok(if refused || held {
+    let verdict = if refused || held {
         Verdict::Blocked
     } else {
         Verdict::Done
-    })
+    };
+    Ok((value, verdict))
 }
 
 #[cfg(test)]

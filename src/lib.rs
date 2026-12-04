@@ -10,6 +10,7 @@ mod coverage;
 pub mod credentials;
 mod deploy;
 pub mod device;
+mod doctor;
 pub mod git;
 mod github_actions;
 mod hooks;
@@ -139,6 +140,8 @@ enum Command {
     History(tools::HistoryArgs),
     /// Read the repository review guidance as JSON.
     Guidance(RepositoryArgs),
+    /// Name each invalid key in the checkout's `.proofline.yaml` before it is pushed.
+    Doctor(doctor::DoctorArgs),
     /// Read a bounded, untrusted finding fix prompt as JSON.
     FixPrompt { finding_id: Uuid },
     /// Export one page of analytics as CSV or NDJSON.
@@ -543,7 +546,9 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             ..
         } => {
             if let Some((name, arguments)) = command.request() {
-                config::call(origin, token, cli.org, name, arguments).await
+                let (result, verdict) =
+                    config::call(origin, token, cli.org, name, arguments).await?;
+                command.print_result(&result, verdict)
             } else {
                 write!(std::io::stdout().lock(), "{}", setup::GUIDE)?;
                 Ok(Verdict::Done)
@@ -653,6 +658,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                     .raw,
             )
         }
+        Command::Doctor(args) => doctor::run(Http::new(origin)?, token, cli.org, &args).await,
         Command::Guidance(args) => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             let (_, repository) = connected_repository(&api, &args).await?;
@@ -864,7 +870,7 @@ async fn login(
         say(&line);
     }
     let credential = device::finish(http, &challenge, org).await?;
-    credentials::store(http.origin(), &credential).await?;
+    let kept = credentials::store(http.origin(), &credential).await?;
     say(&format!(
         "Signed in to {} for organization {}{}.",
         http.origin(),
@@ -875,6 +881,11 @@ async fn login(
             .map(|scope| format!(" with {}", text::one_line(scope)))
             .unwrap_or_default()
     ));
+    if kept == Source::File {
+        say(
+            "The operating system keychain is unavailable, so the token is kept in an owner-only credential file under your configuration directory.",
+        );
+    }
     Ok(credential)
 }
 
@@ -915,6 +926,7 @@ async fn status(http: Http, token: Option<SecretString>, org: Option<Uuid>) -> a
             match source {
                 Source::Environment => "PROOFLINE_TOKEN",
                 Source::Keychain => "OS keychain",
+                Source::File => "credential file",
             }
         ),
     ];

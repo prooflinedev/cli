@@ -719,6 +719,12 @@ impl Api {
     }
 
     /// The token's browser-delegated grants and whether they still work. The
+    /// The repository's configuration validation route, in the first-party
+    /// CLI contract. Its `:validate` segment is outside the generated builders.
+    pub(crate) fn url_validate_repository_configuration(&self, repo_id: &str) -> Url {
+        self.url(&["repositories", repo_id, "configuration:validate"])
+    }
+
     /// route belongs to the first-party CLI contract, not the public one.
     pub(crate) async fn agent_delegation(&self) -> Result<AgentDelegation, ApiError> {
         let raw = self.get(self.url(&["agent-delegation"])).await?;

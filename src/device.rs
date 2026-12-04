@@ -8,8 +8,10 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::api::{ApiError, Http};
+use crate::api::{ApiError, Http, Reply};
 use crate::credentials::{Credential, Source};
+
+pub mod clerk;
 
 const GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const SLOW_DOWN_SECONDS: u64 = 5;
@@ -59,6 +61,44 @@ pub enum DeviceError {
     Refused(String),
     #[error("{0} does not say which organization it approved; pass --org with the organization ID")]
     OrganizationUnknown(String),
+    #[error("{0} does not offer device sign-in, so this sign-in needs a browser on this machine")]
+    DeviceGrantUnsupported(String),
+}
+
+/// What one request to a token endpoint settled.
+enum Attempt<T> {
+    Done(T),
+    Pending,
+    SlowDown,
+}
+
+/// Runs `attempt` every `interval` seconds, five seconds further apart after
+/// each `SlowDown` (RFC 8628, section 3.5), until it settles or fails.
+/// Returns `None` once `expires_in` seconds have passed without an answer.
+async fn poll<T, E>(
+    expires_in: u64,
+    mut interval: u64,
+    mut attempt: impl AsyncFnMut() -> Result<Attempt<T>, E>,
+) -> Result<Option<T>, E> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(expires_in);
+    loop {
+        tokio::time::sleep(Duration::from_secs(interval)).await;
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        match attempt().await? {
+            Attempt::Done(value) => return Ok(Some(value)),
+            Attempt::Pending => {}
+            Attempt::SlowDown => interval += SLOW_DOWN_SECONDS,
+        }
+    }
+}
+
+/// The OAuth error code of a refused token request, when the body names one.
+fn oauth_error(reply: &Reply) -> Option<String> {
+    serde_json::from_slice::<OAuthError>(&reply.body)
+        .ok()
+        .map(|body| body.error)
 }
 
 /// Asks the server for a sign-in code with `scopes`, or its defaults when
@@ -101,17 +141,11 @@ pub async fn finish(
     organization: Option<Uuid>,
 ) -> Result<Credential, DeviceError> {
     let url = http.origin().join(["auth", "device", "token"]);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(challenge.expires_in);
-    let mut interval = challenge.interval;
-    loop {
-        tokio::time::sleep(Duration::from_secs(interval)).await;
-        if tokio::time::Instant::now() >= deadline {
-            return Err(DeviceError::Expired);
-        }
-        let body = serde_json::json!({
-            "grant_type": GRANT,
-            "device_code": challenge.device_code.expose_secret(),
-        });
+    let body = serde_json::json!({
+        "grant_type": GRANT,
+        "device_code": challenge.device_code.expose_secret(),
+    });
+    poll(challenge.expires_in, challenge.interval, async || {
         let (reply, _) = http.send(http.post(url.clone()).json(&body)).await?;
         if reply.status.is_success() {
             let token: TokenBody = serde_json::from_slice(&reply.body)
@@ -120,29 +154,26 @@ pub async fn finish(
                 .organization_id
                 .or(organization)
                 .ok_or_else(|| DeviceError::OrganizationUnknown(http.origin().to_string()))?;
-            return Ok(Credential {
+            return Ok(Attempt::Done(Credential {
                 token: SecretString::from(token.access_token),
                 organization_id,
                 scope: token.scope,
                 expires_at: token.expires_in.map(|seconds| now() + seconds),
                 source: Source::Keychain,
-            });
+            }));
         }
-        let Ok(OAuthError { error }) = serde_json::from_slice::<OAuthError>(&reply.body) else {
-            return Err(http.problem(&reply).into());
-        };
-        match error.as_str() {
-            "authorization_pending" => {}
-            "slow_down" => interval += SLOW_DOWN_SECONDS,
-            "expired_token" => return Err(DeviceError::Expired),
-            "access_denied" => {
-                return Err(DeviceError::Refused(
-                    "the approving user no longer has access to that organization".to_owned(),
-                ));
-            }
-            _ => return Err(http.problem(&reply).into()),
+        match oauth_error(&reply).as_deref() {
+            Some("authorization_pending") => Ok(Attempt::Pending),
+            Some("slow_down") => Ok(Attempt::SlowDown),
+            Some("expired_token") => Err(DeviceError::Expired),
+            Some("access_denied") => Err(DeviceError::Refused(
+                "the approving user no longer has access to that organization".to_owned(),
+            )),
+            _ => Err(http.problem(&reply).into()),
         }
-    }
+    })
+    .await?
+    .ok_or(DeviceError::Expired)
 }
 
 pub fn now() -> u64 {

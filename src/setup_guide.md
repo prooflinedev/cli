@@ -1,6 +1,6 @@
 # Proofline setup brief
 
-Brief version 1
+Brief version 2
 
 Help the person connect the intended GitHub repositories and reach a first
 pull request review. Use Proofline's defaults unless the person asks for a
@@ -14,8 +14,8 @@ organization and repositories the person authorized. Use `--org` with that
 organization's ID if you must pick a target. A setup gap has four parts:
 
 - **Code** identifies the missing condition.
-- **Scope** tells you which organization, repository or environment it affects.
-- **Message** describes the missing condition in one sentence.
+- **Scope** tells you whether it affects the organization or a named repository.
+- **Sentence** describes the missing condition in one sentence.
 - **Command** tells you what closes the gap.
 
 The list is unordered. Pick the gap that blocks what the person asked to do.
@@ -25,11 +25,11 @@ approval or external action is required, tell the person who needs to act and
 give them the official link. Read status again after the action. An empty gap
 list does not establish that an environment was checked.
 
-Until the CLI returns the gap list, use `proofline setup status` for recorded
-readiness, blockers, links and first-review candidates, and
-`proofline config get` for configuration problems. Use those as facts about the
-current state. Do not treat the hosted `next_step` as a required order or start
-a hosted setup conversation.
+Run `proofline setup status` to see each gap and its command. Use
+`proofline setup status --json` for the full recorded status, including gap
+codes, readiness, blockers, links and first-review candidates. Use
+`proofline config get` for configuration problems. The hosted `next_step`
+does not prescribe a setup order. Keep setup in the person's coding agent.
 
 ## Discover the configuration schema
 
@@ -101,7 +101,7 @@ the response may contain a refusal or approval link.
 
 | Hosted tool | Command |
 | --- | --- |
-| `get_setup_status` | `proofline setup status` |
+| `get_setup_status` | `proofline setup status --json` |
 | `list_setup_candidates` | `proofline setup candidates` |
 | `get_configuration` | `proofline config get` |
 | `list_operations` | `proofline config operations` |

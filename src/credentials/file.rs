@@ -1,0 +1,313 @@
+//! The credential file for hosts whose keychain cannot be reached, such as a
+//! container or CI runner without a Secret Service bus. It is
+//! `$XDG_CONFIG_HOME/proofline/credentials.json`, or
+//! `~/.config/proofline/credentials.json`, and maps each console origin to its
+//! sign-in. The directory is kept at mode `0700` and the file is written at
+//! `0600`. A file that another user owns, or that group or others can reach, is
+//! refused unread, so a token planted or exposed by someone else is never used.
+
+use std::collections::BTreeMap;
+use std::fs::{DirBuilder, File, Metadata, Permissions};
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+
+use super::{CredentialError, Stored};
+
+const NAME: &str = "credentials.json";
+/// A sign-in is a few hundred bytes; this bounds a file that is not ours.
+const LIMIT: u64 = 1 << 20;
+
+type Entries = BTreeMap<String, Stored>;
+
+#[derive(Debug)]
+pub(super) struct CredentialFile {
+    directory: PathBuf,
+}
+
+impl CredentialFile {
+    /// The file under the user's configuration directory.
+    pub(super) fn for_user() -> Result<Self, CredentialError> {
+        let root = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|root| root.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|home| home.is_absolute())
+                    .map(|home| home.join(".config"))
+            })
+            .ok_or_else(|| {
+                CredentialError::File(
+                    "no configuration directory: set HOME or XDG_CONFIG_HOME".to_owned(),
+                )
+            })?;
+        Ok(Self::in_directory(root.join("proofline")))
+    }
+
+    pub(super) const fn in_directory(directory: PathBuf) -> Self {
+        Self { directory }
+    }
+
+    pub(super) fn path(&self) -> PathBuf {
+        self.directory.join(NAME)
+    }
+
+    pub(super) fn read(&self, key: &str) -> Result<Option<Stored>, CredentialError> {
+        Ok(self.entries()?.and_then(|mut entries| entries.remove(key)))
+    }
+
+    /// Creates the directory and checks any existing file, so `login` can stop
+    /// before a person approves a token this file could not keep.
+    pub(super) fn prepare(&self) -> Result<(), CredentialError> {
+        self.private_directory()?;
+        self.entries().map(drop)
+    }
+
+    pub(super) fn write(&self, key: &str, stored: Stored) -> Result<(), CredentialError> {
+        self.private_directory()?;
+        // An unparsable file holds no usable sign-in, so a new one replaces it.
+        let mut entries = match self.entries() {
+            Ok(entries) => entries.unwrap_or_default(),
+            Err(CredentialError::Corrupt) => Entries::new(),
+            Err(error) => return Err(error),
+        };
+        entries.insert(key.to_owned(), stored);
+        self.replace(&entries)
+    }
+
+    /// Removes the entry for `key`, and the file once it holds no entry.
+    /// Returns whether the entry existed.
+    pub(super) fn remove(&self, key: &str) -> Result<bool, CredentialError> {
+        let Some(mut entries) = self.entries()? else {
+            return Ok(false);
+        };
+        if entries.remove(key).is_none() {
+            return Ok(false);
+        }
+        if entries.is_empty() {
+            match std::fs::remove_file(self.path()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(self.io_error(&error)),
+            }
+        } else {
+            self.replace(&entries)?;
+        }
+        Ok(true)
+    }
+
+    /// The parsed file, or `None` when there is none. Ownership and mode are
+    /// read from the open handle, so the checked file is the one read.
+    fn entries(&self) -> Result<Option<Entries>, CredentialError> {
+        let path = self.path();
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            // Another user's `0600` file cannot be opened; name its owner.
+            Err(error) => {
+                if let Ok(metadata) = std::fs::metadata(&path) {
+                    owner_only(&path, &metadata)?;
+                }
+                return Err(self.io_error(&error));
+            }
+        };
+        let metadata = file.metadata().map_err(|error| self.io_error(&error))?;
+        owner_only(&path, &metadata)?;
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| self.io_error(&error))?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(CredentialError::Corrupt);
+        }
+        // A parse error can quote the file's text, so it is never shown.
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| CredentialError::Corrupt)
+    }
+
+    /// Creates the directory at `0700`, or narrows ours to it.
+    fn private_directory(&self) -> Result<(), CredentialError> {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.directory)
+            .map_err(|error| self.io_error(&error))?;
+        let metadata = std::fs::metadata(&self.directory).map_err(|error| self.io_error(&error))?;
+        if metadata.uid() != rustix::process::geteuid().as_raw() {
+            return Err(CredentialError::FileUnsafe(format!(
+                "{} belongs to another user; set XDG_CONFIG_HOME to a directory of your own",
+                self.directory.display()
+            )));
+        }
+        if metadata.mode() & 0o077 != 0 {
+            std::fs::set_permissions(&self.directory, Permissions::from_mode(0o700))
+                .map_err(|error| self.io_error(&error))?;
+        }
+        Ok(())
+    }
+
+    /// Writes a new `0600` file beside the old one and renames it over it, so a
+    /// reader sees either the old entries or the new ones.
+    fn replace(&self, entries: &Entries) -> Result<(), CredentialError> {
+        let raw = serde_json::to_vec(entries).map_err(|_| CredentialError::Corrupt)?;
+        let mut file = tempfile::Builder::new()
+            .prefix(".credentials")
+            .permissions(Permissions::from_mode(0o600))
+            .tempfile_in(&self.directory)
+            .map_err(|error| self.io_error(&error))?;
+        file.write_all(&raw)
+            .and_then(|()| file.as_file().sync_all())
+            .map_err(|error| self.io_error(&error))?;
+        file.persist(self.path())
+            .map_err(|error| self.io_error(&error.error))?;
+        Ok(())
+    }
+
+    fn io_error(&self, error: &std::io::Error) -> CredentialError {
+        CredentialError::File(format!("{}: {error}", self.directory.display()))
+    }
+}
+
+/// Refuses a file another user owns or that group or others can reach.
+fn owner_only(path: &Path, metadata: &Metadata) -> Result<(), CredentialError> {
+    if metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(CredentialError::FileUnsafe(format!(
+            "{} belongs to another user; remove it and run `proofline login` again",
+            path.display()
+        )));
+    }
+    if metadata.mode() & 0o077 != 0 {
+        return Err(CredentialError::FileUnsafe(format!(
+            "{} can be read by group or others; run `chmod 600 {}`, or remove it and run `proofline login` again",
+            path.display(),
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+
+    use super::*;
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().mode() & 0o777
+    }
+
+    fn stored(organization: u128) -> Stored {
+        Stored {
+            token: format!("token-{organization}"),
+            organization_id: Uuid::from_u128(organization),
+            scope: Some("reviews:read".to_owned()),
+            expires_at: Some(1),
+        }
+    }
+
+    fn file() -> (tempfile::TempDir, CredentialFile) {
+        let root = tempfile::tempdir().unwrap();
+        let file = CredentialFile::in_directory(root.path().join("proofline"));
+        (root, file)
+    }
+
+    #[test]
+    fn writes_an_owner_only_file_in_an_owner_only_directory() {
+        let (_root, file) = file();
+        file.write("https://a.example", stored(1)).unwrap();
+
+        let directory = std::fs::metadata(&file.directory).unwrap();
+        assert_eq!(directory.mode() & 0o777, 0o700);
+        let written = std::fs::metadata(file.path()).unwrap();
+        assert_eq!(written.mode() & 0o777, 0o600);
+        let read = file.read("https://a.example").unwrap().unwrap();
+        assert_eq!(read.organization_id, Uuid::from_u128(1));
+        assert_eq!(read.token, "token-1");
+        assert!(file.read("https://b.example").unwrap().is_none());
+    }
+
+    #[test]
+    fn narrows_an_existing_directory_to_its_owner() {
+        let (_root, file) = file();
+        DirBuilder::new()
+            .mode(0o755)
+            .create(&file.directory)
+            .unwrap();
+        std::fs::set_permissions(&file.directory, Permissions::from_mode(0o755)).unwrap();
+
+        file.write("https://a.example", stored(1)).unwrap();
+        assert_eq!(mode(&file.directory), 0o700);
+    }
+
+    #[test]
+    fn refuses_a_file_group_or_others_can_read_without_showing_the_token() {
+        let (_root, file) = file();
+        file.write("https://a.example", stored(1)).unwrap();
+        std::fs::set_permissions(file.path(), Permissions::from_mode(0o644)).unwrap();
+
+        let error = file.read("https://a.example").err().unwrap();
+        let message = error.to_string();
+        assert!(matches!(error, CredentialError::FileUnsafe(_)));
+        assert!(message.contains("chmod 600"), "{message}");
+        assert!(!message.contains("token-1"), "{message}");
+        assert!(matches!(
+            file.prepare(),
+            Err(CredentialError::FileUnsafe(_))
+        ));
+        assert!(matches!(
+            file.write("https://b.example", stored(2)),
+            Err(CredentialError::FileUnsafe(_))
+        ));
+    }
+
+    /// Only root can give a file away; elsewhere the test has nothing to check.
+    #[test]
+    fn refuses_a_file_another_user_owns() {
+        if rustix::process::geteuid().as_raw() != 0 {
+            return;
+        }
+        let (_root, file) = file();
+        file.write("https://a.example", stored(1)).unwrap();
+        std::os::unix::fs::chown(file.path(), Some(65_534), None).unwrap();
+
+        let error = file.read("https://a.example").err().unwrap();
+        assert!(
+            error.to_string().contains("belongs to another user"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn remove_drops_only_that_origin_and_then_the_file() {
+        let (_root, file) = file();
+        file.write("https://a.example", stored(1)).unwrap();
+        file.write("https://b.example", stored(2)).unwrap();
+
+        assert!(file.remove("https://a.example").unwrap());
+        assert!(!file.remove("https://a.example").unwrap());
+        assert!(file.read("https://a.example").unwrap().is_none());
+        assert!(file.read("https://b.example").unwrap().is_some());
+        assert_eq!(mode(&file.path()), 0o600);
+
+        assert!(file.remove("https://b.example").unwrap());
+        assert!(!file.path().exists());
+        assert!(!file.remove("https://b.example").unwrap());
+    }
+
+    #[test]
+    fn an_unparsable_file_is_corrupt_and_a_new_sign_in_replaces_it() {
+        let (_root, file) = file();
+        file.prepare().unwrap();
+        std::fs::write(file.path(), b"{\"token\": \"secret\"").unwrap();
+        std::fs::set_permissions(file.path(), Permissions::from_mode(0o600)).unwrap();
+
+        assert!(matches!(
+            file.read("https://a.example"),
+            Err(CredentialError::Corrupt)
+        ));
+        file.write("https://a.example", stored(1)).unwrap();
+        assert!(file.read("https://a.example").unwrap().is_some());
+    }
+}

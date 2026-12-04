@@ -3220,6 +3220,46 @@ fn configuration_result(data: Value) -> Value {
 }
 
 #[tokio::test]
+async fn setup_status_prints_each_scoped_gap_or_the_empty_set_and_preserves_json() {
+    let gaps = json!([
+        {"code":"GITHUB_APP_NOT_INSTALLED", "scope":{"kind":"organization"},
+         "sentence":"Install the GitHub App.", "command":"proofline setup --print"},
+        {"code":"CODE_REVIEWS_OFF",
+         "scope":{"kind":"repository","repository_id":REPOSITORY,"full_name":"acme/web"},
+         "sentence":"Enable code reviews.", "command":"proofline config set --repo OWNER/REPO code_lane_enabled=true"}
+    ]);
+    for (gaps, expected) in [
+        (
+            gaps,
+            "Organization  Install the GitHub App.  proofline setup --print\nacme/web  Enable code reviews.  proofline config set --repo OWNER/REPO code_lane_enabled=true\n",
+        ),
+        (json!([]), "Setup has no gaps.\n"),
+    ] {
+        let result = configuration_result(json!({"gaps":gaps, "blockers":[], "revision":7}));
+        let server = ConfigServer::start(result.clone()).await;
+        let output = cli(&server.origin, &["setup", "status"]).await;
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+        let output = cli(&server.origin, &["setup", "status", "--json"]).await;
+        assert!(output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            result
+        );
+    }
+
+    // Older servers omit gaps entirely. Keep their status available during rollout.
+    let old = configuration_result(json!({"revision":6, "blockers":[]}));
+    let server = ConfigServer::start(old.clone()).await;
+    let output = cli(&server.origin, &["setup", "status"]).await;
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        old
+    );
+}
+
+#[tokio::test]
 async fn config_reads_forward_selectors_filters_and_route_parameters_and_print_the_result() {
     let cases = [
         (
@@ -3710,6 +3750,7 @@ async fn foreign_native_targets_preserve_server_refusals_without_fallback_or_ret
             "--commit",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ],
+        vec!["setup", "status"],
         vec!["config", "get"],
         vec!["config", "apply", SELECTED_REVIEW],
     ] {
@@ -3724,13 +3765,13 @@ async fn foreign_native_targets_preserve_server_refusals_without_fallback_or_ret
         assert!(!String::from_utf8_lossy(&output.stderr).contains(TOKEN));
     }
     let requests = server.requests();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 5);
     assert!(
         requests
             .iter()
             .all(|request| request["arguments"]["organization_id"] == OTHER_ORG)
     );
-    assert_eq!(server.frames.load(Ordering::SeqCst), 12);
+    assert_eq!(server.frames.load(Ordering::SeqCst), 15);
 }
 
 #[tokio::test]

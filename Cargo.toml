@@ -1,6 +1,6 @@
 [package]
 name = "proofline-cli"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Proofline command-line client for the review API"
@@ -40,6 +40,11 @@ webbrowser = "1"
 # Each platform keeps sign-ins in its own credential store.
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+# Without a reachable keychain, Unix hosts keep sign-ins in an owner-only file,
+# whose owner is checked against the effective user.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = { version = "1", default-features = false }
