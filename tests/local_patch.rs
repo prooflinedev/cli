@@ -1223,3 +1223,28 @@ async fn local_path_never_expands_a_file_replaced_by_a_directory() {
     assert_eq!(checkout.index().await, index);
     server.close().await;
 }
+
+#[tokio::test]
+async fn oversized_local_patches_are_refused_before_http() {
+    let checkout = Checkout::new(&[("big.txt", "base\n")]).await;
+    let server = Server::start(true).await;
+
+    let huge = format!("{}\n", "a".repeat(6 << 20));
+    checkout.write("big.txt", &huge).await;
+    let index = checkout.index().await;
+    let tracked = checkout.review(&server, &[], &[]).await;
+    assert_eq!(tracked.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&tracked.stderr).contains("larger than 5 MiB"));
+    server.assert_no_requests();
+    assert_eq!(checkout.index().await, index);
+
+    checkout.git(&["add", "big.txt"]).await;
+    let staged_index = checkout.index().await;
+    let staged = checkout.review(&server, &[], &["--staged"]).await;
+    assert_eq!(staged.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&staged.stderr).contains("larger than 5 MiB"));
+    server.assert_no_requests();
+    assert_eq!(checkout.index().await, staged_index);
+
+    server.close().await;
+}
