@@ -1,6 +1,8 @@
 //! What the current checkout names: its source repository, its commit and its
 //! local changes.
 
+pub(crate) mod inspection;
+
 use std::path::{Path, PathBuf};
 
 use tokio::process::Command;
@@ -51,6 +53,18 @@ pub enum GitError {
     InvalidLocalPath(String),
     #[error("{0:?} is not a regular tracked file at commit {1}; no review was requested")]
     NotTrackedFile(String, String),
+    #[error(
+        "partial or promisor Git clones are not supported for evidence inspection because local-only object access without fetching cannot be guaranteed"
+    )]
+    PartialClone,
+    #[error("git {command} timed out")]
+    TimedOut { command: String },
+    #[error("git {command} exceeded the {limit}-byte output limit")]
+    OutputTooLarge { command: String, limit: usize },
+    #[error("Git blob exceeded the {limit}-byte inspection limit")]
+    BlobTooLarge { limit: u64 },
+    #[error("could not parse Git tree metadata")]
+    InvalidTreeEntry,
 }
 
 /// Two exact commits of a pushed change: the head, and the base it is
