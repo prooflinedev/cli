@@ -557,19 +557,17 @@ async fn linked_checkout(http: &Http, credential: &Credential, status: &Value) -
     {
         return None;
     }
-    let provider = crate::SourceProvider::for_host(
-        setup::gitlab_connection(status).map(|_| crate::SourceProvider::Gitlab),
-        &remote.host,
-    );
+    let chosen = setup::gitlab_connection(status).map(|_| crate::SourceProvider::Gitlab);
+    let provider = crate::SourceProvider::for_host(chosen, &remote.host);
     let api = Api::new(
         http.clone(),
         credential.token.clone(),
         credential.organization_id,
     );
-    let (name, _, _) =
-        crate::remote_source(&api, provider, &remote, crate::RepositoryRead::Connected)
-            .await
-            .ok()?;
+    let read = crate::RepositoryRead::Connected;
+    let (name, _, _) = crate::remote_source(&api, chosen, provider, &remote, read)
+        .await
+        .ok()?;
     Some(name)
 }
 

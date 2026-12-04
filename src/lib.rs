@@ -2720,27 +2720,69 @@ async fn repository_selector(args: &RepositoryArgs) -> anyhow::Result<Repository
     Ok(RepositorySelector::Remote(provider, remote))
 }
 
-/// Resolves `remote` under the provider the selector settled. Without one,
-/// asks the server under each provider in turn, since the organization
-/// registers the remote's host under exactly one.
+/// Looks `remote` up on its own host first. Git reaches an SSH host through
+/// SSH, which may resolve it as an alias, so a host without the repository is
+/// tried again as SSH resolves it, under the `chosen` provider if there is
+/// one, and the error names both hosts.
 async fn remote_source(
     api: &Api,
+    chosen: Option<SourceProvider>,
     settled: Option<SourceProvider>,
     remote: &git::RemoteRepository,
     read: RepositoryRead,
 ) -> anyhow::Result<(String, Uuid, SourceProvider)> {
+    let missing = match source_on_host(api, settled, remote, read).await? {
+        Ok(found) => return Ok(found),
+        Err(missing) => missing,
+    };
+    let looked_up = |hosts: &str| format!("looked up {} on host {hosts}", remote.full_name);
+    let ssh_host = if remote.ssh {
+        git::ssh_host(&remote.host).await
+    } else {
+        None
+    };
+    let Some(host) = ssh_host else {
+        // Without a settled provider, the error already names the host.
+        return Err(match settled {
+            Some(_) => missing.context(looked_up(&remote.host)),
+            None => missing,
+        });
+    };
+    let hosts = format!("{} and on host {host}, its SSH host", remote.host);
+    let settled = SourceProvider::for_host(chosen, &host);
+    let resolved = git::RemoteRepository {
+        host,
+        ..remote.clone()
+    };
+    source_on_host(api, settled, &resolved, read)
+        .await?
+        .map_err(|missing| missing.context(looked_up(&hosts)))
+}
+
+/// Resolves `remote` on its host under the settled provider. Without one,
+/// asks the server under each provider in turn, since the organization
+/// registers the host under exactly one. The inner error says none has it.
+async fn source_on_host(
+    api: &Api,
+    settled: Option<SourceProvider>,
+    remote: &git::RemoteRepository,
+    read: RepositoryRead,
+) -> Result<Result<(String, Uuid, SourceProvider), anyhow::Error>, ApiError> {
     if let Some(provider) = settled {
-        let (name, id) = api.resolve_source(provider.as_str(), remote, read).await?;
-        return Ok((name, id, provider));
+        return match api.resolve_source(provider.as_str(), remote, read).await {
+            Ok((name, id)) => Ok(Ok((name, id, provider))),
+            Err(error) if error.status() == Some(404) => Ok(Err(error.into())),
+            Err(error) => Err(error),
+        };
     }
     for provider in SourceProvider::ASK_ORDER {
         match api.resolve_source(provider.as_str(), remote, read).await {
-            Ok((name, id)) => return Ok((name, id, provider)),
+            Ok((name, id)) => return Ok(Ok((name, id, provider))),
             Err(error) if error.status() == Some(404) => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         }
     }
-    Err(unregistered(api, remote))
+    Ok(Err(unregistered(api, remote)))
 }
 
 /// Why a remote whose host settles no provider could not be used: no
@@ -2803,7 +2845,7 @@ async fn locate_repository(
 ) -> anyhow::Result<(String, Uuid, SourceProvider)> {
     let name = match repository_selector(args).await? {
         RepositorySelector::Remote(provider, remote) => {
-            return remote_source(api, provider, &remote, read).await;
+            return remote_source(api, args.source_provider, provider, &remote, read).await;
         }
         RepositorySelector::Name(name) => name,
     };
@@ -2867,7 +2909,14 @@ async fn pull_request_runs(
 ) -> anyhow::Result<PullRequestRuns> {
     let (full_name, repository_id, provider) = match repository_selector(args).await? {
         RepositorySelector::Remote(provider, remote) => {
-            remote_source(api, provider, &remote, RepositoryRead::History).await?
+            remote_source(
+                api,
+                args.source_provider,
+                provider,
+                &remote,
+                RepositoryRead::History,
+            )
+            .await?
         }
         RepositorySelector::Name(name) => {
             let provider = SourceProvider::Github;
