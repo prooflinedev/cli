@@ -3439,12 +3439,12 @@ async fn config_input_and_credential_failures_make_no_tool_call() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("NAME=VALUE"));
     assert_eq!(server.frames.load(Ordering::SeqCst), 0);
 
-    let oversized =
-        json!({"operation":"repository.wiki_settings.update", "input":{"text":"x".repeat(8192)}});
+    let oversized = json!({"operation":"repository.wiki_settings.update",
+        "input":{"text":"x".repeat(1024 * 1024)}});
     std::fs::write(&file, serde_json::to_vec(&oversized).unwrap()).unwrap();
     let output = cli(&server.origin, &["config", "propose", path]).await;
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("MCP input exceeds 8192 bytes"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("MCP input exceeds 1048576 bytes"));
     assert!(server.requests().is_empty());
     // The existing transport negotiates before checking the tool-call frame.
     assert_eq!(server.frames.load(Ordering::SeqCst), 2);
