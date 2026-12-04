@@ -764,6 +764,43 @@
         ],
         "type": "string"
       },
+      "CommentGuidanceKind": {
+        "description": "The kinds of stored comment a review may be shown as guidance.",
+        "enum": [
+          "REVIEW",
+          "REVIEW_COMMENT",
+          "ISSUE_COMMENT"
+        ],
+        "type": "string"
+      },
+      "CommentGuidanceSource": {
+        "description": "An available comment's place on GitHub.",
+        "properties": {
+          "kind": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CommentGuidanceKind"
+              }
+            ],
+            "description": "What the comment is on its pull request."
+          },
+          "pull_request_number": {
+            "description": "The merged pull request of the same repository the comment is on.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "url": {
+            "description": "The comment on the repository's own GitHub host.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "pull_request_number",
+          "url"
+        ],
+        "type": "object"
+      },
       "CommentReaction": {
         "enum": [
           "THUMBS_UP",
@@ -1078,9 +1115,12 @@
           },
           {
             "$ref": "#/components/schemas/InstallationRefusalCause"
+          },
+          {
+            "$ref": "#/components/schemas/UnreadCause"
           }
         ],
-        "description": "What a review is counted under: the cause its assessments recorded,\n `SPEND_LIMIT_REACHED` where an assessment recorded a spend limit's code,\n `OUT_OF_CREDITS` where an assessment recorded the credit refusal, or\n `GITHUB_REFUSED` where a code assessment ended on GitHub's refusal of a\n source read. An assessment's detail names the credit refusal by the rule\n `public_reason_codes` applies; no other detail is read into the summary."
+        "description": "What a review is counted under: the cause its assessments recorded,\n `SPEND_LIMIT_REACHED` where an assessment recorded a spend limit's code,\n `OUT_OF_CREDITS` where an assessment recorded the credit refusal,\n `GITHUB_REFUSED` where a code assessment ended on GitHub's refusal of a\n source read, or `CHANGED_LINES_UNREAD` where a code assessment ended with\n changed lines it did not read. An assessment's detail names the credit refusal by the rule\n `public_reason_codes` applies; no other detail is read into the summary."
       },
       "CoverageRefused": {
         "description": "An upload refused for its content: a symbolic or unknown commit, or a\n report that cannot be read. Nothing is stored.",
@@ -1110,7 +1150,7 @@
       },
       "CoverageUploadRequest": {
         "additionalProperties": false,
-        "description": "The coverage reports a CI run produced for one commit.",
+        "description": "Coverage reports from a CI run for one commit in a GitHub repository.",
         "properties": {
           "reports": {
             "description": "One to 50 reports, each LCOV, Cobertura XML, `JaCoCo` XML or a Go\n cover profile, in a JSON body of at most 30 MiB.",
@@ -2015,6 +2055,13 @@
             ],
             "description": "The code assessment this review recorded, apart from its environment\n assessments. Null when the review recorded none. It never completes an\n environment assessment, and no environment count includes its findings."
           },
+          "comment_guidance": {
+            "description": "The same-repository review comments the code assessment's orientation\n recorded as candidate guidance, in recorded order, each with a link to\n the comment on GitHub while its source is still available. It lists\n recorded inputs and does not say that a comment informed a finding.\n Absent when the code assessment recorded none.",
+            "items": {
+              "$ref": "#/components/schemas/RecordedCommentGuidance"
+            },
+            "type": "array"
+          },
           "compare_url": {
             "description": "The GitHub comparison of the base and head commits. Null unless both\n are pinned and the repository is known, and for a patch review, whose\n head GitHub does not have.",
             "type": [
@@ -2050,7 +2097,7 @@
             ]
           },
           "counted_incomplete_causes": {
-            "description": "`incomplete_causes` as the Inbox and the reviews `cause:` search\n count them: `OUT_OF_CREDITS` or `SPEND_LIMIT_REACHED` in place of the\n `NOT_CONFIGURED` an assessment records when credits or a monthly spend\n limit refused it, and `GITHUB_REFUSED` in place of the\n `EVIDENCE_UNAVAILABLE` a code assessment records when GitHub refused\n its source read. Present exactly when\n `incomplete_causes` is.",
+            "description": "`incomplete_causes` as the Inbox and the reviews `cause:` search\n count them: `OUT_OF_CREDITS` or `SPEND_LIMIT_REACHED` in place of the\n `NOT_CONFIGURED` an assessment records when credits or a monthly spend\n limit refused it, and `GITHUB_REFUSED` or `CHANGED_LINES_UNREAD` in\n place of the `EVIDENCE_UNAVAILABLE` a code assessment records when\n GitHub refused its source read or it left changed lines unread.\n Present exactly when\n `incomplete_causes` is.",
             "items": {
               "$ref": "#/components/schemas/CountedCause"
             },
@@ -2154,7 +2201,7 @@
             "type": "array"
           },
           "is_deep_review": {
-            "description": "Present and true when this run is a Deep Review.",
+            "description": "Present and true when this run is a Deep Review: it ran at the\n `DEEP` posture, or a person's `deep` command, the review policy or a\n change class such as a migration held it at Deep.",
             "type": "boolean"
           },
           "kind": {
@@ -2408,6 +2455,17 @@
               "integer",
               "null"
             ]
+          },
+          "review_posture": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReviewPosture"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The depth the run's code assessment recorded on its allocation:\n `QUICK`, `STANDARD` (the Normal depth) or `DEEP`, the deepest where\n the run allocated more than once. An Ultra Deep run reports `DEEP`.\n Absent when the run recorded no allocation, such as a run that has\n not allocated yet or one without a code assessment."
           },
           "review_retracted_at": {
             "description": "When a submitted pull request review was marked retracted, a marker\n only older versions set. Null otherwise.",
@@ -3624,6 +3682,32 @@
         ],
         "type": "object"
       },
+      "FindingOutcomesFixedEvidence": {
+        "description": "A `FIXED` count split by the strongest evidence that the code changed.\n Each series is in exactly one field, so the fields sum to the\n count. Derived on each read from the latest re-verification, the latest\n merge evaluation and the pull request's state; nothing is rewritten.",
+        "properties": {
+          "code_changed": {
+            "description": "Not re-verified as resolved, but the merge evaluation recorded that the pull request's\n own commits changed the finding's anchored line.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "reply_only": {
+            "description": "Only a person's word: the pull request closed without merge, the latest conclusive\n re-verification found the finding still present, or no record shows the code changed.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "verified": {
+            "description": "The latest conclusive re-verification found the finding resolved.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "verified",
+          "code_changed",
+          "reply_only"
+        ],
+        "type": "object"
+      },
       "FindingOutcomesGroupBy": {
         "enum": [
           "repository",
@@ -3659,6 +3743,17 @@
               }
             ],
             "description": "The query that lists the series behind `count`."
+          },
+          "evidence": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FindingOutcomesFixedEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What a `FIXED` count rests on; null for every other outcome."
           },
           "outcome": {
             "allOf": [
@@ -5149,6 +5244,23 @@
         ],
         "type": "string"
       },
+      "RecordedCommentGuidance": {
+        "description": "One comment the code assessment's orientation recorded as candidate\n guidance. It records an input the review was shown, not that the comment\n informed a finding.",
+        "properties": {
+          "source": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CommentGuidanceSource"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the comment is on GitHub. Null when the source is no longer\n available: its stored text expired or was purged, GitHub reported it\n deleted, or the repository's history no longer holds the recorded\n comment."
+          }
+        },
+        "type": "object"
+      },
       "RefreshView": {
         "description": "A recorded refresh decision, as the console shows it.",
         "properties": {
@@ -5831,6 +5943,15 @@
         ],
         "type": "object"
       },
+      "ReviewPosture": {
+        "description": "The depth of a run's code assessment. An Ultra Deep run reports `DEEP`.",
+        "enum": [
+          "QUICK",
+          "STANDARD",
+          "DEEP"
+        ],
+        "type": "string"
+      },
       "ReviewRequirementTarget": {
         "description": "The delivery target whose confirmed entry a finding reports, as its Gate\n requirements page addresses it.",
         "properties": {
@@ -5961,7 +6082,7 @@
             ]
           },
           "counted_incomplete_causes": {
-            "description": "`incomplete_causes` as the Inbox and the reviews `cause:` search\n count them: `OUT_OF_CREDITS` or `SPEND_LIMIT_REACHED` in place of the\n `NOT_CONFIGURED` an assessment records when credits or a monthly spend\n limit refused it, and `GITHUB_REFUSED` in place of the\n `EVIDENCE_UNAVAILABLE` a code assessment records when GitHub refused\n its source read. Present exactly when\n `incomplete_causes` is.",
+            "description": "`incomplete_causes` as the Inbox and the reviews `cause:` search\n count them: `OUT_OF_CREDITS` or `SPEND_LIMIT_REACHED` in place of the\n `NOT_CONFIGURED` an assessment records when credits or a monthly spend\n limit refused it, and `GITHUB_REFUSED` or `CHANGED_LINES_UNREAD` in\n place of the `EVIDENCE_UNAVAILABLE` a code assessment records when\n GitHub refused its source read or it left changed lines unread.\n Present exactly when\n `incomplete_causes` is.",
             "items": {
               "$ref": "#/components/schemas/CountedCause"
             },
@@ -7282,6 +7403,16 @@
         ],
         "type": "string"
       },
+      "UnreadCause": {
+        "description": "Changed lines a code assessment did not read, named apart from the\n `EVIDENCE_UNAVAILABLE` it records.",
+        "oneOf": [
+          {
+            "const": "CHANGED_LINES_UNREAD",
+            "description": "The code assessment ended with changed lines it had not read, so its\n findings cover only part of the change.",
+            "type": "string"
+          }
+        ]
+      },
       "UnresolvedReason": {
         "description": "The evaluator's reason an executed check did not settle. A gate weighs the three\n alike, and each asks the reader for a different response.",
         "oneOf": [
@@ -7458,7 +7589,7 @@
   },
   "info": {
     "title": "Proofline Review API",
-    "version": "10.9.0"
+    "version": "11.0.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -8237,7 +8368,7 @@
               }
             }
           },
-          "description": "The coverage reports a CI run produced for one commit.",
+          "description": "Coverage reports from a CI run for one commit in a GitHub repository.",
           "required": true
         },
         "responses": {

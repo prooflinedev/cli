@@ -15,7 +15,7 @@
 set -eu
 
 PROOFLINE_CLI=https://proofline.sh/cli
-PROOFLINE_INSTALLER_VERSION=0.11.16
+PROOFLINE_INSTALLER_VERSION=0.12.0
 PROOFLINE_SETUP_MIN_VERSION=0.1.8
 
 say() {
@@ -168,7 +168,7 @@ main() {
     # A shell with no browser, such as a coding agent's on a remote host, still
     # reaches sign-in: the address is printed for the person to open.
     "$directory/proofline" setup ||
-      say "no browser opened here; open https://proofline.sh/orgs in a browser to install the GitHub App"
+      say "no browser opened here; open the address printed above in a browser to install the GitHub App"
     # On a host with no OS keychain, login names the personal token page
     # instead; rerunning the installer there would fail the same way.
     "$directory/proofline" login --scope reviews:read --scope findings:read --scope guidance:read --scope reviews:request --scope setup:write --scope org:configure ||

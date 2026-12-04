@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use anyhow::Context as _;
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -31,6 +31,22 @@ pub(crate) enum Command {
         /// Read the configuration of this repository.
         #[arg(long, value_name = "OWNER/NAME")]
         repo: Option<String>,
+        /// Generate this GKE connection's installer with the organization read.
+        #[arg(
+            long,
+            value_name = "CONNECTION_ID",
+            requires = "namespaces",
+            conflicts_with_all = ["environment", "repo"]
+        )]
+        gcp_installer: Option<Uuid>,
+        /// Grant the GKE installer this approved namespace; repeat for several.
+        #[arg(
+            long = "namespace",
+            value_name = "NS",
+            requires = "gcp_installer",
+            conflicts_with_all = ["environment", "repo"]
+        )]
+        namespaces: Vec<String>,
     },
     /// List configuration operations and their sensitivity as JSON.
     Operations {
@@ -40,6 +56,11 @@ pub(crate) enum Command {
         /// Only operations on this subject, such as `repository`.
         #[arg(long)]
         subject: Option<String>,
+        /// Only operations an agent reaches this way: `apply` for those it
+        /// applies, `approval` for those an administrator approves, or
+        /// `console_only` for those a person makes in the console.
+        #[arg(long, value_enum)]
+        agent_access: Option<AgentAccess>,
     },
     /// Read an operation's schema, current value and revision as JSON.
     Describe {
@@ -55,6 +76,15 @@ pub(crate) enum Command {
     Apply { change_id: Uuid },
 }
 
+/// How an agent reaches a catalog operation, named as the server names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub(crate) enum AgentAccess {
+    Apply,
+    Approval,
+    ConsoleOnly,
+}
+
 fn parameter(value: &str) -> Result<(String, String), String> {
     let (name, value) = value
         .split_once('=')
@@ -66,7 +96,12 @@ fn parameter(value: &str) -> Result<(String, String), String> {
 impl Command {
     async fn request(self) -> anyhow::Result<(&'static str, Value)> {
         match self {
-            Self::Get { environment, repo } => {
+            Self::Get {
+                environment,
+                repo,
+                gcp_installer,
+                namespaces,
+            } => {
                 let mut arguments = json!({});
                 if let Some(id) = environment {
                     arguments["environment_id"] = json!(id);
@@ -74,15 +109,26 @@ impl Command {
                 if let Some(repository) = repo {
                     arguments["repository"] = json!(repository);
                 }
+                if let Some(connection_id) = gcp_installer {
+                    arguments["gcp_installer"] =
+                        json!({"connection_id": connection_id, "namespaces": namespaces});
+                }
                 Ok(("get_configuration", arguments))
             }
-            Self::Operations { area, subject } => {
+            Self::Operations {
+                area,
+                subject,
+                agent_access,
+            } => {
                 let mut arguments = json!({});
                 if let Some(area) = area {
                     arguments["area"] = json!(area);
                 }
                 if let Some(subject) = subject {
                     arguments["subject"] = json!(subject);
+                }
+                if let Some(access) = agent_access.and_then(|access| access.to_possible_value()) {
+                    arguments["agent_access"] = json!(access.get_name());
                 }
                 Ok(("list_operations", arguments))
             }
@@ -165,4 +211,60 @@ pub(crate) async fn call(
     } else {
         Verdict::Done
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::Command;
+
+    #[derive(Debug, Parser)]
+    struct Config {
+        #[command(subcommand)]
+        command: Command,
+    }
+
+    const CONNECTION: &str = "0190f3a0-0000-7000-8000-000000000044";
+
+    #[test]
+    fn gke_installer_flags_need_each_other_and_an_organization_read() {
+        let parse = |args: &[&str]| Config::try_parse_from([&["config", "get"], args].concat());
+        assert!(parse(&["--gcp-installer", CONNECTION, "--namespace", "payments"]).is_ok());
+        for refused in [
+            &["--namespace", "payments"][..],
+            &["--gcp-installer", CONNECTION],
+            &[
+                "--gcp-installer",
+                CONNECTION,
+                "--namespace",
+                "payments",
+                "--environment",
+                CONNECTION,
+            ],
+            &[
+                "--gcp-installer",
+                CONNECTION,
+                "--namespace",
+                "payments",
+                "--repo",
+                "owner/name",
+            ],
+            &["--namespace", "payments", "--repo", "owner/name"],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn agent_access_takes_the_server_names_only() {
+        let parse =
+            |value: &str| Config::try_parse_from(["config", "operations", "--agent-access", value]);
+        for accepted in ["apply", "approval", "console_only"] {
+            assert!(parse(accepted).is_ok(), "{accepted}");
+        }
+        for refused in ["console-only", "CONSOLE_ONLY", "admin"] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
+    }
 }

@@ -45,8 +45,8 @@ mod knowledge;
 mod tools;
 
 use crate::model::{
-    CommitReviewRequest, FileReviewRequest, OpenItems, PatchReviewRequest, RepositoryNames,
-    ReviewDetail, ReviewFilters, ReviewSummary,
+    CommitReviewRequest, FileReviewRequest, ModelWarning, OpenItems, PatchReviewRequest,
+    RepositoryNames, ReviewDetail, ReviewFilters, ReviewSummary,
 };
 use crate::origin::{DEFAULT_ORIGIN, Origin};
 use crate::outcome::Outcome;
@@ -208,10 +208,21 @@ enum CiCommand {
     /// codes and the deploy's page. A rollback deploy first gets a line
     /// naming the deploys it restores and rolls back, and a deploy whose
     /// newest check found an earlier deploy serving again first gets a
-    /// `rolled back` line. Older servers supply the deploy-wide gaps for every
-    /// check. A last line on stderr names the reason for the exit.
+    /// `rolled back` line. A `rolled back by the deploy of` line names a later
+    /// rollback by its page or landing time. When selected deploys share a
+    /// label, a `[Proofline environment UUID]`, `[GitHub deployment ID]` or
+    /// `[deploy PAGE]` suffix can distinguish them. Older servers supply the
+    /// deploy-wide gaps for every check. A last line on stderr names the
+    /// reason for the exit.
     /// Authentication is as for `ci review`, so a GitHub Actions job granted
     /// `id-token: write` needs no stored secret.
+    ///
+    /// Outside a `workflow_run` event, name the deploy with `--environment`,
+    /// `--environment-id`, `--aws-run`, `--deployment` or `--run`. A read
+    /// without one exits 1 if it finds deploys in more than one Proofline
+    /// environment, unless a failure or regression already gives exit 3.
+    /// On `workflow_run`, the run and attempt default to the completed run's
+    /// when `--run`, `--deployment` and `--aws-run` are omitted.
     ///
     /// Exit codes:
     ///   0  each check through `--until` recorded HEALTHY with no gap
@@ -227,7 +238,9 @@ enum CiCommand {
     ///   1  a usage, authentication or authorization error, including a
     ///      reader waiting for its own GitHub Actions run, or a read Proofline
     ///      still refused with 429 after the retries
-    ///   4  Proofline could not be reached or failed transiently
+    ///   4  Proofline or, during credential renewal, GitHub's OIDC issuer
+    ///      could not be reached or failed transiently on the first read
+    ///      or on five reads in a row
     #[command(verbatim_doc_comment)]
     Deploy(deploy::CiDeployArgs),
 }
@@ -654,9 +667,10 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             ci_ending(result)
         }
         Command::Ci(CiCommand::Deploy(mut args)) => {
-            if let Some(produced) = github_actions::producing_run()? {
-                let cloud_build =
-                    std::env::var("COMMIT_SHA").is_ok_and(|sha| !sha.trim().is_empty());
+            let cloud_build = std::env::var("COMMIT_SHA").is_ok_and(|sha| !sha.trim().is_empty());
+            if args.needs_producing_run(cloud_build)
+                && let Some(produced) = github_actions::producing_run()?
+            {
                 args.follow(&produced, cloud_build);
             }
             let reader_run = github_actions::current_run_id();
@@ -725,6 +739,68 @@ fn say(line: &str) {
     }
 }
 
+/// What `proofline login` prints while it waits for approval. The address
+/// stands alone on its line, so a terminal or a coding agent relaying it takes
+/// no surrounding words or full stop as part of the link.
+#[must_use]
+pub fn sign_in_lines(
+    code: &str,
+    address: &str,
+    opened: bool,
+    organization: Option<&str>,
+) -> Vec<String> {
+    vec![
+        format!("Your sign-in code is {code}."),
+        if opened {
+            "Approve it in the browser window that opened. If none did, open this address and enter the code:".to_owned()
+        } else {
+            "Open this address in a browser and enter the code:".to_owned()
+        },
+        address.to_owned(),
+        organization.map_or_else(
+            || "Choose the organization, scopes and repositories there. Waiting for approval...".to_owned(),
+            |organization| {
+                format!("Approve it for {organization} there, and choose the scopes and repositories. Waiting for approval...")
+            },
+        ),
+    ]
+}
+
+/// What `proofline login` says when this host cannot keep a sign-in, such as
+/// a coding agent's shell over SSH or in a container. A personal token can
+/// carry review scopes, so it names where to make one. It cannot carry
+/// `setup:write` or `org:configure`, which only a browser-approved CLI sign-in
+/// holds, so a request for either sends the person to guided setup in the
+/// browser and to a host with working credential storage instead. Each
+/// address stands alone on its line.
+#[must_use]
+pub fn storage_refusal(origin: &Origin, scopes: &[String], detail: &str) -> String {
+    let delegated: Vec<&str> = scopes
+        .iter()
+        .map(String::as_str)
+        .filter(|scope| matches!(*scope, "setup:write" | "org:configure"))
+        .collect();
+    if delegated.is_empty() {
+        return format!(
+            "no sign-in can be kept here: the operating system keychain is unavailable ({detail}). Create a personal token with the scopes {} at\n{}\nand set it as PROOFLINE_TOKEN in the environment this CLI runs in.",
+            scopes.join(", "),
+            origin.join(["account", "tokens"]),
+        );
+    }
+    let (named, verb) = match delegated.as_slice() {
+        [scope] => ((*scope).to_owned(), "requires"),
+        scopes => (scopes.join(" and "), "require"),
+    };
+    format!(
+        "no sign-in can be kept here: the operating system keychain is unavailable ({detail}). \
+         {named} {verb} a CLI sign-in approved in the browser and kept in usable credential storage, \
+         and a personal token cannot carry {}. Continue setup in the browser at\n{}\n\
+         To set up from the CLI, run this proofline login again on a host whose operating system keychain works, such as a signed-in desktop session.",
+        if delegated.len() == 1 { "it" } else { "them" },
+        origin.join(["setup"]),
+    )
+}
+
 async fn login(
     http: &Http,
     args: &LoginArgs,
@@ -735,18 +811,15 @@ async fn login(
         bail!("PROOFLINE_TOKEN is set, and it takes precedence over a sign-in; unset it first");
     }
     // Refuse before the person approves anything if the token cannot be kept.
-    // A host without one, such as a coding agent's shell over SSH or in a
-    // container, signs in with a personal token instead; name where to make it.
     if let Err(error) = credentials::probe(http.origin()).await {
-        bail!(
-            "no sign-in can be kept here: {error}. Create one with the scopes {} at\n{}",
-            args.scopes.join(", "),
-            http.origin().join(["account", "tokens"]),
-        );
+        let detail = match error {
+            credentials::CredentialError::Keychain(detail) => detail,
+            other => other.to_string(),
+        };
+        bail!("{}", storage_refusal(http.origin(), &args.scopes, &detail));
     }
     let challenge = device::start(http, &args.scopes, args.organization.as_deref()).await?;
     let code = challenge.user_code.expose_secret();
-    say(&format!("Your sign-in code is {code}."));
     let opened = !args.no_browser
         && challenge
             .verification_uri_complete
@@ -756,23 +829,14 @@ async fn login(
             })
             .parse::<url::Url>()
             .is_ok_and(|address| webbrowser::open(address.as_str()).is_ok());
-    if opened {
-        say(&format!(
-            "Approve it in the browser window that opened. If none did, open {} and enter the code.",
-            challenge.verification_uri
-        ));
-    } else {
-        say(&format!(
-            "Open {} in a browser and enter the code.",
-            challenge.verification_uri
-        ));
+    for line in sign_in_lines(
+        code,
+        &challenge.verification_uri,
+        opened,
+        args.organization.as_deref(),
+    ) {
+        say(&line);
     }
-    say(&args.organization.as_ref().map_or_else(
-        || "Choose the organization, scopes and repositories there. Waiting for approval...".to_owned(),
-        |organization| {
-            format!("Approve it for {organization} there, and choose the scopes and repositories. Waiting for approval...")
-        },
-    ));
     let credential = device::finish(http, &challenge, org).await?;
     credentials::store(http.origin(), &credential).await?;
     say(&format!(
@@ -1188,7 +1252,19 @@ async fn review(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
             ""
         }
     ));
-    finish(api, requested.review_id, args).await
+    if let Some(warning) = &requested.model_warning {
+        say(&format!(
+            "This review checks fixed rules only: {}",
+            text::terminal_safe(&warning.cause)
+        ));
+    }
+    finish(
+        api,
+        requested.review_id,
+        requested.model_warning.as_ref(),
+        args,
+    )
+    .await
 }
 
 /// Reviews the checkout's local changes against the commit they build on.
@@ -1247,7 +1323,7 @@ async fn review_local(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
             verifying.finding_id, verifying.iteration
         ));
     }
-    finish(api, requested.review_id, args).await
+    finish(api, requested.review_id, None, args).await
 }
 
 async fn review_files(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
@@ -1270,7 +1346,7 @@ async fn review_files(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
         request.paths.len(),
         request.commit_sha
     ));
-    finish(api, requested.review_id, args).await
+    finish(api, requested.review_id, None, args).await
 }
 
 /// Reviews pushed commits: one commit against its parent, or a range. The
@@ -1299,19 +1375,29 @@ async fn review_pushed(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> 
         request.base_commit_sha,
         request.head_commit_sha
     ));
-    finish(api, requested.review_id, args).await
+    finish(api, requested.review_id, None, args).await
 }
 
 /// Prints the requested review's link, or waits for it and prints its result.
-async fn finish(api: &Api, review_id: Uuid, args: &ReviewArgs) -> anyhow::Result<Verdict> {
+/// A rules-only warning joins the JSON acknowledgment; the caller already
+/// stated it to a person.
+async fn finish(
+    api: &Api,
+    review_id: Uuid,
+    model_warning: Option<&ModelWarning>,
+    args: &ReviewArgs,
+) -> anyhow::Result<Verdict> {
     if args.no_wait {
         let mut stdout = std::io::stdout().lock();
         let url = api.review_url(review_id);
         if args.output.json {
-            let acknowledgment = serde_json::json!({
+            let mut acknowledgment = serde_json::json!({
                 "review_id": review_id,
                 "review_url": url.as_str(),
             });
+            if let Some(warning) = model_warning {
+                acknowledgment["model_warning"] = serde_json::to_value(warning)?;
+            }
             writeln!(stdout, "{}", serde_json::to_string_pretty(&acknowledgment)?)?;
         } else {
             writeln!(stdout, "{url}")?;
@@ -1393,29 +1479,52 @@ async fn read_review(
         Some(deadline) if tokio::time::Instant::now() < deadline => deadline,
         _ => return read_review_once(api, review_id, sarif).await.map(Some),
     };
+    poll_until(
+        deadline,
+        || read_review_once(api, review_id, sarif),
+        |read: &ReviewRead| read.2.is_some(),
+        |read: &ReviewRead, delay| {
+            say(&format!(
+                "Review is {}; checking again in {delay} seconds.",
+                text::one_line(&read.1.status)
+            ));
+        },
+    )
+    .await
+}
+
+/// Reads until `done` holds or `deadline` passes, waiting 5 seconds after the
+/// first read and twice as long after each later one, up to a minute. No read
+/// starts at or after the deadline. A read still pending then is dropped and
+/// the last answer before it stands; `None` means no read answered. `waiting`
+/// hears each unfinished read and the pause that follows it.
+async fn poll_until<T, F>(
+    deadline: tokio::time::Instant,
+    mut read: impl FnMut() -> F,
+    done: impl Fn(&T) -> bool,
+    waiting: impl Fn(&T, u64),
+) -> anyhow::Result<Option<T>>
+where
+    F: Future<Output = anyhow::Result<T>>,
+{
     let mut delay = FIRST_POLL_SECONDS;
     // A request the deadline cuts off leaves the last read standing.
     let mut last = None;
     loop {
-        let Ok(read) =
-            tokio::time::timeout_at(deadline, read_review_once(api, review_id, sarif)).await
-        else {
+        let Ok(answer) = tokio::time::timeout_at(deadline, read()).await else {
             return Ok(last);
         };
-        let read = read?;
+        let answer = answer?;
         let now = tokio::time::Instant::now();
-        if read.2.is_some() || now >= deadline {
-            return Ok(Some(read));
+        if done(&answer) || now >= deadline {
+            return Ok(Some(answer));
         }
-        say(&format!(
-            "Review is {}; checking again in {delay} seconds.",
-            text::one_line(&read.1.status)
-        ));
+        waiting(&answer, delay);
         tokio::time::sleep_until(deadline.min(now + Duration::from_secs(delay))).await;
         if tokio::time::Instant::now() >= deadline {
-            return Ok(Some(read));
+            return Ok(Some(answer));
         }
-        last = Some(read);
+        last = Some(answer);
         delay = (delay * 2).min(LONGEST_POLL_SECONDS);
     }
 }
@@ -2554,6 +2663,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ci_deploy_help_names_exit_four_causes() {
+        let help = Cli::try_parse_from(["proofline", "ci", "deploy", "--help"]).unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = help.to_string();
+        let (_, exit_four) = help.split_once("\n  4  ").unwrap();
+        let exit_four = exit_four.split_once("\n\n").unwrap().0;
+        let exit_four = exit_four.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "Proofline",
+            "during credential renewal, GitHub's OIDC issuer",
+            "could not be reached or failed transiently",
+            "on the first read or on five reads in a row",
+        ] {
+            assert!(exit_four.contains(expected), "{exit_four}");
+        }
+    }
+
     /// Every visible long flag says what it takes in `--help`, so a new flag
     /// cannot ship without a description. Clap's own `--help` and
     /// `--version` describe themselves.
@@ -2585,5 +2712,68 @@ mod tests {
             "flags without help:\n{}",
             missing.join("\n")
         );
+    }
+
+    /// Polls `script` against a deadline `seconds` away on a paused clock.
+    /// Each read takes its seconds, then answers; "finished" ends the review.
+    /// Returns the second each read started at and the answer kept.
+    async fn poll_script(
+        seconds: u64,
+        script: &[(u64, &'static str)],
+    ) -> (Vec<u64>, Option<&'static str>) {
+        let start = tokio::time::Instant::now();
+        let started = Mutex::new(Vec::new());
+        let reads = std::cell::Cell::new(0);
+        let kept = poll_until(
+            start + Duration::from_secs(seconds),
+            || {
+                let (takes, answer) = script[reads.get().min(script.len() - 1)];
+                reads.set(reads.get() + 1);
+                started.lock().unwrap().push(start.elapsed().as_secs());
+                async move {
+                    tokio::time::sleep(Duration::from_secs(takes)).await;
+                    anyhow::Ok(answer)
+                }
+            },
+            |answer: &&str| *answer == "finished",
+            |_: &&str, _| {},
+        )
+        .await
+        .unwrap();
+        (started.into_inner().unwrap(), kept)
+    }
+
+    // A read the deadline cuts off leaves the earlier one standing, so a
+    // finding that read recorded still decides.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_the_deadline_cuts_off_keeps_the_earlier_answer() {
+        let (started, kept) = poll_script(8, &[(0, "finding"), (10, "later")]).await;
+        // The deadline cut off the second read, not the pause before it.
+        assert_eq!(started, [0, 5]);
+        assert_eq!(kept, Some("finding"));
+    }
+
+    // A read that answers before the deadline replaces the earlier one, so a
+    // finding first recorded there decides.
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_keeps_the_latest_answer() {
+        let (started, kept) = poll_script(8, &[(0, "running"), (1, "finding")]).await;
+        assert_eq!(started, [0, 5]);
+        assert_eq!(kept, Some("finding"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn polling_waits_longer_after_each_read_and_stops_when_finished() {
+        let (started, kept) = poll_script(100, &[(0, "running")]).await;
+        assert_eq!(started, [0, 5, 15, 35, 75]);
+        assert_eq!(kept, Some("running"));
+        let (started, kept) =
+            poll_script(100, &[(0, "running"), (0, "running"), (2, "finished")]).await;
+        assert_eq!(started, [0, 5, 15]);
+        assert_eq!(kept, Some("finished"));
+        // No read answered before the deadline.
+        let (started, kept) = poll_script(8, &[(9, "late")]).await;
+        assert_eq!(started, [0]);
+        assert_eq!(kept, None);
     }
 }

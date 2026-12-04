@@ -62,19 +62,20 @@ pub enum ApiError {
     /// A CI job's credential could not be renewed before a request: the
     /// runner issued no identity, or the exchange named another organization.
     #[error("could not renew this job's credential: {reason}")]
-    Renewal { reason: String },
+    Renewal { reason: String, transient: bool },
 }
 
 impl ApiError {
     /// Whether another read could succeed: the request did not reach
-    /// Proofline or timed out, or Proofline answered with a 5xx status. A
-    /// refusal, an unreadable answer and a credential that could not be
-    /// renewed are not.
+    /// Proofline or timed out, Proofline answered with a 5xx status, or an
+    /// issuer transport or server failure interrupted credential renewal.
+    /// A refusal or an unreadable answer is not transient.
     pub(crate) const fn transient(&self) -> bool {
         match self {
             Self::Transport { .. } => true,
             Self::Problem { status, .. } => *status >= 500,
-            Self::Protocol { .. } | Self::Renewal { .. } => false,
+            Self::Protocol { .. } => false,
+            Self::Renewal { transient, .. } => *transient,
         }
     }
 }
@@ -194,6 +195,10 @@ impl std::fmt::Debug for Reply {
 /// Certificates verify against the operating system's roots. On Linux the
 /// client also trusts Mozilla's roots, so a container without a CA bundle
 /// still reaches Proofline.
+#[expect(
+    deprecated,
+    reason = "ring is the only rustls provider this workspace builds"
+)]
 pub(crate) fn client_builder() -> reqwest::ClientBuilder {
     if rustls::crypto::ring::default_provider()
         .install_default()

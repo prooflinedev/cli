@@ -591,18 +591,19 @@ async fn the_exit_policy_blocks_only_on_request_and_never_reads_a_gap_as_clean()
     assert!(staged.contains("+fn main() { retry() }"));
 }
 
-/// Runs the pre-commit hook against a running review whose reads return
-/// `script` in turn, with `mode=block`, `onIncomplete=warn` and an
-/// eight-second timeout. Returns the reads that started and the output.
-async fn time_out(script: Vec<Value>) -> (usize, Output) {
+// The hook's deadline ends the wait for a running review, and the finding its
+// last read recorded still blocks. Which read the deadline keeps is tested on
+// a paused clock beside `poll_until` in `src/lib.rs`.
+#[tokio::test]
+async fn a_finding_read_before_the_timeout_still_blocks() {
     let checkout = Checkout::new().await;
     tokio::fs::write(checkout.root().join("orders.rs"), "fn main() { retry() }\n")
         .await
         .unwrap();
     checkout.git(&["add", "orders.rs"]).await;
-    // Reads start at 0 and 5 seconds; the next would start at 15.
+    // The first read starts at once; the next would start at 5 seconds.
     for (key, value) in [
-        ("timeout", "8"),
+        ("timeout", "1"),
         ("mode", "block"),
         ("onIncomplete", "warn"),
     ] {
@@ -616,43 +617,21 @@ async fn time_out(script: Vec<Value>) -> (usize, Output) {
         0,
         json!([]),
         Some("RUNNING"),
-        Some((reads.clone(), script)),
+        Some((reads.clone(), vec![findings("SERIOUS", true, "ACTIVE")])),
     )
     .await;
     let output = checkout
         .proofline(&origin, &["hook", "run", "pre-commit"], "")
         .await;
-    (reads.load(Ordering::SeqCst), output)
-}
-
-// A read the timeout cuts off leaves the earlier one standing, so the
-// finding that read recorded still blocks.
-#[tokio::test]
-async fn a_finding_read_before_the_timeout_still_blocks() {
-    let (reads, output) = time_out(vec![findings("SERIOUS", true, "ACTIVE")]).await;
     let text = stderr(&output);
-    // The timeout cut off a second read, not the pause before it.
-    assert_eq!(reads, 2, "{text}");
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "{text}");
     assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("checking again in 5 seconds"), "{text}");
     assert!(
         text.contains("blocked this commit: a finding at or above SERIOUS."),
         "{text}"
     );
     assert!(text.contains("was still running when last read"), "{text}");
-}
-
-// The timeout keeps the latest read, so a finding first recorded on a later
-// read blocks.
-#[tokio::test]
-async fn the_timeout_keeps_the_latest_read() {
-    let (reads, output) = time_out(vec![json!([]), findings("SERIOUS", true, "ACTIVE")]).await;
-    let text = stderr(&output);
-    assert_eq!(reads, 2, "{text}");
-    assert_eq!(output.status.code(), Some(1), "{text}");
-    assert!(
-        text.contains("blocked this commit: a finding at or above SERIOUS."),
-        "{text}"
-    );
 }
 
 #[tokio::test]

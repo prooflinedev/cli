@@ -31,6 +31,20 @@ set as `PROOFLINE_TOKEN`. A token that works in one organization needs no
 
 To register MCP without a prompt, run `proofline agent install CLIENT --yes`. Supported clients include `claude-code` (or `claude`), `cursor`, `codex`, `gemini`, and `kiro`. Without `--yes`, the command previews the entry and asks for confirmation, while `--print` previews without writing. Existing Proofline entries remain unchanged. New entries use this executable's absolute path and store no credentials. Claude Code uses the top-level `mcpServers` in `~/.claude.json`; a custom `CLAUDE_CONFIG_DIR` requires manual configuration with `--print`.
 
+For Codex's default configuration, add the entry to `~/.codex/config.toml` with this command.
+
+```sh
+proofline agent install codex --yes
+```
+
+If `CODEX_HOME` points to a different directory, preview the server entry without editing your configuration.
+
+```sh
+proofline agent install codex --print
+```
+
+Copy the printed `[mcp_servers.proofline]` section into `config.toml` in the directory selected by `CODEX_HOME`.
+
 Native knowledge, plan, fix and configuration commands send the selected organization as `organization_id` in each MCP tool call. These commands need a person's token: a service account key reads only reviews, findings and review guidance over MCP, and the server refuses it the rest. With a `PROOFLINE_TOKEN` that works in more than one organization, select an authorized UUID using `--org ORGANIZATION_ID` or `PROOFLINE_ORGANIZATION_ID`; the flag takes precedence. A token that works in exactly one, such as a personal token, needs neither. A stored device sign-in uses its approved organization and refuses a different selection. For example, `proofline --org ORGANIZATION_ID wiki list --repo owner/name` and `proofline --org ORGANIZATION_ID config get` target that organization with a shared MCP OAuth credential. Selection grants no authority: the server checks each call, and a foreign target returns its refusal with a nonzero exit. MCP OAuth credentials remain limited to MCP and cannot use REST commands. The raw `proofline mcp` bridge preserves the caller's messages and per-call target unchanged. It needs no organization selection and sends the MCP server nothing before the caller's first message, so it works with a service account key or a token that works in several organizations.
 
 ## Reviews, history, and reruns
@@ -103,13 +117,15 @@ proofline login --scope reviews:read --scope findings:read --scope guidance:read
 proofline config get
 proofline config get --environment ENVIRONMENT_ID
 proofline config get --repo owner/name
+proofline config get --gcp-installer CONNECTION_ID --namespace NAMESPACE --namespace NAMESPACE
 proofline config operations --area REPOSITORY_REVIEW_SETTINGS --subject repository
+proofline config operations --agent-access console_only
 proofline config describe OPERATION --param repo_id=REPOSITORY_ID
 proofline config propose change.json
 proofline config apply CHANGE_ID
 ```
 
-All five commands print the hosted MCP tool result as JSON. `get` needs `setup:write`; `describe` and `apply` need `org:configure`; `operations` and `propose` accept either scope, although an ordinary proposal needs `org:configure`. Sign in as an organization administrator and approve these scopes in the browser. A missing scope prints the server's refusal and the sign-in command above. These scopes act for the browser sign-in that approved them and end when it ends, while review access continues. `proofline status` says whether they are active or ended and prints the sign-in command that renews them.
+All five commands print the hosted MCP tool result as JSON. `get --gcp-installer` reads the organization and generates that GKE connection's installer script for the namespaces you approved; give each with `--namespace`. It cannot be combined with `--environment` or `--repo`. `operations --agent-access` lists only the operations an agent applies (`apply`), an administrator approves in the browser (`approval`), or a person makes in the console (`console_only`); it combines with `--area` and `--subject`. `get` needs `setup:write`; `describe` and `apply` need `org:configure`; `operations` and `propose` accept either scope, although an ordinary proposal needs `org:configure`. Sign in as an organization administrator and approve these scopes in the browser. A missing scope prints the server's refusal and the sign-in command above. These scopes act for the browser sign-in that approved them and end when it ends, while review access continues. `proofline status` says whether they are active or ended and prints the sign-in command that renews them.
 
 The change file is a JSON object with `operation`, `parameters` and `input`, plus optional `expected_revision` from `describe` and `cited_files`. Each citation names a `repository_id`, full `commit_sha` and repository-relative `path`. Omit `input` for an operation without a body. `propose` adds a fresh `request_id` on each invocation and prints the diff and change ID; a sensitive proposal also includes its browser approval link. An optional top-level `organization_id` must be a UUID matching the selected organization; a conflicting or invalid value is refused before any request. The file stays unchanged. Proposing applies nothing and exits successfully when the server records it. After an uncertain response, run `proofline config get` and read `configuration.pending_changes` before proposing again. It lists up to 20 of the newest sensitive changes still waiting for approval that you may see, with their approval links, and up to 20 ordinary proposals that `apply` can still apply, by change ID. A change missing from it may still have been recorded and since decided, expired or fallen outside the list, so check the console's approval list before proposing it again.
 

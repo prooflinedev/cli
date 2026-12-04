@@ -415,13 +415,23 @@ async fn asynchronous_pull_request_acknowledgment_respects_json_without_polling(
             String::from_utf8_lossy(&output.stderr)
         );
         let acknowledgment: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mut expected = json!({
+            "review_id": SELECTED_REVIEW,
+            "review_url": format!("{}/orgs/by-id/{ORG}/reviews/{SELECTED_REVIEW}", origin.trim_end_matches('/')),
+        });
+        if !existing {
+            expected["model_warning"] = rules_only_warning();
+        }
+        assert_eq!(acknowledgment, expected, "existing={existing}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(
-            acknowledgment,
-            json!({
-                "review_id": SELECTED_REVIEW,
-                "review_url": format!("{}/orgs/by-id/{ORG}/reviews/{SELECTED_REVIEW}", origin.trim_end_matches('/')),
-            })
+            stderr
+                .matches("This review checks fixed rules only: No model is set up.")
+                .count(),
+            usize::from(!existing),
+            "{stderr}"
         );
+        assert!(!stderr.contains('\u{1b}'), "{stderr}");
         assert_eq!(fixture.requests.lock().unwrap().len(), 1);
         assert!(fixture.detail_reads.lock().unwrap().is_empty());
     }
@@ -897,13 +907,24 @@ async fn requested_review(
         )
             .into_response();
     }
-    Json(json!({
+    let mut started = json!({
         "review_id": SELECTED_REVIEW,
         "run_number": 7,
         "existing": fixture.existing,
         "automatic_reviews_paused": false,
-    }))
-    .into_response()
+    });
+    // The server warns only on a review this request started.
+    if !fixture.existing {
+        started["model_warning"] = rules_only_warning();
+    }
+    Json(started).into_response()
+}
+
+fn rules_only_warning() -> Value {
+    json!({
+        "reason_code": "MODEL_NOT_CONFIGURED",
+        "cause": "No model is set up.\u{1b}[2J Choose one in Settings.",
+    })
 }
 
 async fn selected_review(
@@ -2924,6 +2945,56 @@ async fn native_session_and_collection_keep_scope_cursor_and_single_start() {
 }
 
 #[tokio::test]
+async fn session_start_sends_the_previewed_credential_generation() {
+    const GENERATION: &str = "0190f3a0-0000-7000-8000-000000000044";
+    let app = Router::new().route(
+        &format!("/api/v1/organizations/{ORG}/findings/{SELECTED_REVIEW}/agent-sessions"),
+        post(|Json(body): Json<Value>| async move {
+            assert_eq!(
+                body,
+                json!({
+                    "connection_id": REPOSITORY,
+                    "prompt_digest": "confirmed-digest",
+                    "credential_generation": GENERATION,
+                })
+            );
+            (
+                StatusCode::CREATED,
+                Json(json!({"id": REPOSITORY, "status": "REQUESTED"})),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let started = cli(
+        &origin,
+        &[
+            "session",
+            "start",
+            SELECTED_REVIEW,
+            "--connection-id",
+            REPOSITORY,
+            "--prompt-digest",
+            "confirmed-digest",
+            "--credential-generation",
+            GENERATION,
+        ],
+    )
+    .await;
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&started.stdout).unwrap()["status"],
+        "REQUESTED"
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn native_knowledge_negotiates_and_reports_a_tool_refusal() {
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&calls);
@@ -3170,6 +3241,20 @@ async fn config_reads_forward_selectors_filters_and_route_parameters_and_print_t
             json!({"target":{"kind":"REPOSITORY","id":REPOSITORY}}),
         ),
         (
+            vec![
+                "get",
+                "--gcp-installer",
+                REPOSITORY,
+                "--namespace",
+                "payments",
+                "--namespace",
+                "checkout",
+            ],
+            "get_configuration",
+            json!({"gcp_installer":{"connection_id":REPOSITORY,"namespaces":["payments","checkout"]}}),
+            json!({"target":{"kind":"ORGANIZATION","id":ORG},"problems":[],"operations":[]}),
+        ),
+        (
             vec!["operations"],
             "list_operations",
             json!({}),
@@ -3185,6 +3270,18 @@ async fn config_reads_forward_selectors_filters_and_route_parameters_and_print_t
             ],
             "list_operations",
             json!({"area":"REPOSITORY_REVIEW_SETTINGS","subject":"repository"}),
+            json!({"operations":[]}),
+        ),
+        (
+            vec![
+                "operations",
+                "--subject",
+                "organization",
+                "--agent-access",
+                "console_only",
+            ],
+            "list_operations",
+            json!({"subject":"organization","agent_access":"console_only"}),
             json!({"operations":[]}),
         ),
         (
@@ -3678,4 +3775,70 @@ async fn config_proposal_targets_must_match_the_selected_organization() {
     );
     assert_eq!(server.requests()[0]["arguments"]["organization_id"], ORG);
     assert_eq!(server.frames.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn ci_deploy_with_a_commit_and_selector_needs_no_workflow_run_event_file() {
+    // Nothing listens here, so a read that starts fails in transport with exit 4.
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("event.json");
+    let cases: [(&[&str], i32); 6] = [
+        (&["--commit", CI_HEAD, "--run", "8", "--attempt", "2"], 4),
+        (&["--commit", CI_HEAD, "--run", "8"], 4),
+        (&["--commit", CI_HEAD, "--deployment", "9"], 4),
+        (&["--commit", CI_HEAD, "--aws-run", "7"], 4),
+        // The event still supplies the run or the commit, so its absence is refused before any read.
+        (&["--commit", CI_HEAD], 1),
+        (&["--run", "8", "--attempt", "2"], 1),
+    ];
+    for (flags, code) in cases {
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+                .args(["--base-url", &origin, "--org", ORG, "ci", "deploy"])
+                .args(["--repo", "acme/app", "--timeout", "0"])
+                .args(flags)
+                .env("PROOFLINE_TOKEN", TOKEN)
+                .env_remove("COMMIT_SHA")
+                .env_remove("GITHUB_RUN_ID")
+                .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
+                .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+                .env("GITHUB_EVENT_NAME", "workflow_run")
+                .env("GITHUB_EVENT_PATH", &missing)
+                .env("PATH", "")
+                .current_dir(directory.path())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{flags:?}: {stderr}");
+        if code == 1 {
+            assert!(
+                stderr.contains(
+                    "the workflow_run event payload names no completed run. Set the commit with \
+                     --commit or COMMIT_SHA and select the deploy with --deployment for a GitHub \
+                     deployment, --aws-run for a CodePipeline or Amplify run, or --run for a \
+                     GitHub Actions run"
+                ),
+                "{flags:?}: {stderr}"
+            );
+            assert!(
+                stderr
+                    .trim_end()
+                    .ends_with(". See https://proofline.sh/help/ci-deploy-refused-read/"),
+                "{flags:?}: {stderr}"
+            );
+        } else {
+            assert!(
+                !stderr.contains("the workflow_run event payload names no completed run"),
+                "{flags:?}: {stderr}"
+            );
+        }
+    }
 }

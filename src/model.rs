@@ -282,6 +282,19 @@ pub struct RunNowResponse {
     pub run_number: i64,
     pub existing: bool,
     pub automatic_reviews_paused: bool,
+    /// Present when the new review runs without its model and checks fixed
+    /// rules only. A review that already owned the head carries none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_warning: Option<ModelWarning>,
+}
+
+/// Why a review runs without its model, as the run-now response states it.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ModelWarning {
+    /// `MODEL_<cause>`, the code a finished review's read carries too.
+    pub reason_code: String,
+    /// Proofline's sentence naming the cause and its fix.
+    pub cause: String,
 }
 
 /// A whole-repository scan of one ref or exact commit. Sending the same
