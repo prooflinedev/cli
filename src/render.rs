@@ -98,8 +98,12 @@ fn code_assessment(out: &mut Vec<String>, code: &CodeAssessment) {
 /// `{subject}{run}{commits}: {status}`.
 fn headline(review: &ReviewDetail, state: Option<Outcome>) -> String {
     let subject = match (&review.repository_full_name, review.pull_request_number) {
+        (Some(repository), _) if review.kind == "MERGE_GROUP" => {
+            format!("{} {}", one_line(repository), merge_group(review))
+        }
         (Some(repository), Some(number)) => format!("{} #{number}", one_line(repository)),
         (Some(repository), None) => one_line(repository),
+        _ if review.kind == "MERGE_GROUP" => merge_group(review),
         _ => one_line(&review.kind),
     };
     let run = review
@@ -111,6 +115,22 @@ fn headline(review: &ReviewDetail, state: Option<Outcome>) -> String {
         |state| state.as_str().to_owned(),
     );
     format!("{subject}{run}{}: {status}", commits(review))
+}
+
+/// A merge-group review is of the commit GitHub's merge queue built, so it
+/// names the queued pull requests once Proofline has read them.
+fn merge_group(review: &ReviewDetail) -> String {
+    match review.merge_group_pull_request_numbers.as_deref() {
+        Some(numbers) if !numbers.is_empty() => format!(
+            "merge group of {}",
+            numbers
+                .iter()
+                .map(|number| format!("#{number}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        _ => "merge group".to_owned(),
+    }
 }
 
 /// The reviewed commits. A patch review's head is a revision ID, not a
@@ -267,6 +287,7 @@ mod tests {
             head_commit_sha: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
             open_items: None,
             pull_request_number: Some(42),
+            merge_group_pull_request_numbers: None,
             repository_id: None,
             repository_full_name: Some("acme/web".to_owned()),
             run_number: Some(2),
@@ -300,6 +321,44 @@ mod tests {
 
     fn url() -> Url {
         Url::parse("https://proofline.sh/orgs/by-id/o/reviews/r").unwrap()
+    }
+
+    #[test]
+    fn a_merge_group_review_names_the_queued_pull_requests() {
+        let mut detail = sample("COMPLETED", Vec::new());
+        detail.kind = "MERGE_GROUP".to_owned();
+        for (pull_request, numbers, repository, expected) in [
+            (
+                Some(42),
+                Some(vec![12, 13]),
+                Some("acme/web"),
+                "acme/web merge group of #12, #13 run 2 at 0123456789ab: COMPLETED",
+            ),
+            (
+                None,
+                Some(Vec::new()),
+                Some("acme/web"),
+                "acme/web merge group run 2 at 0123456789ab: COMPLETED",
+            ),
+            (
+                Some(42),
+                None,
+                Some("acme/web"),
+                "acme/web merge group run 2 at 0123456789ab: COMPLETED",
+            ),
+            (
+                Some(42),
+                Some(vec![7]),
+                None,
+                "merge group of #7 run 2 at 0123456789ab: COMPLETED",
+            ),
+        ] {
+            detail.pull_request_number = pull_request;
+            detail.merge_group_pull_request_numbers = numbers;
+            detail.repository_full_name = repository.map(str::to_owned);
+            let text = review(&detail, outcome::terminal(&detail), &url());
+            assert_eq!(text.lines().next(), Some(expected));
+        }
     }
 
     #[test]

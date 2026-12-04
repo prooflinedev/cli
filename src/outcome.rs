@@ -336,6 +336,7 @@ mod tests {
             head_commit_sha: None,
             open_items: None,
             pull_request_number: Some(7),
+            merge_group_pull_request_numbers: None,
             repository_id: None,
             repository_full_name: Some("acme/web".to_owned()),
             run_number: Some(1),
