@@ -340,7 +340,17 @@ impl SourceProvider {
 
 enum RepositorySelector {
     Name(String),
-    Remote(SourceProvider, git::RemoteRepository),
+    /// A remote, with the provider `--source-provider` named, if any.
+    Remote(Option<SourceProvider>, git::RemoteRepository),
+}
+
+/// The provider named, else GitLab on gitlab.com and GitHub on other hosts.
+fn provider_for(named: Option<SourceProvider>, host: &str) -> SourceProvider {
+    match (named, host) {
+        (Some(provider), _) => provider,
+        (None, "gitlab.com") => SourceProvider::Gitlab,
+        (None, _) => SourceProvider::Github,
+    }
 }
 
 #[derive(Debug, Args)]
@@ -1001,12 +1011,7 @@ async fn repository_selector(args: &RepositoryArgs) -> anyhow::Result<Repository
         }
         None => git::remote_repository(&args.remote).await?,
     };
-    let provider = match (args.source_provider, remote.host.as_str()) {
-        (Some(provider), _) => provider,
-        (None, "gitlab.com") => SourceProvider::Gitlab,
-        (None, _) => SourceProvider::Github,
-    };
-    Ok(RepositorySelector::Remote(provider, remote))
+    Ok(RepositorySelector::Remote(args.source_provider, remote))
 }
 
 /// The one candidate whose name is `name`, ignoring case, with the name as
@@ -1041,15 +1046,67 @@ async fn connected_repository(api: &Api, args: &RepositoryArgs) -> anyhow::Resul
     resolve_repository(api, args, RepositoryRead::Connected).await
 }
 
+/// Looks up the repository a remote names on its own host. Git reaches an
+/// SSH host through SSH, which may resolve it as an alias, so a host the
+/// console doesn't know is tried again as SSH resolves it; a 404 names both.
+async fn source(
+    api: &Api,
+    provider: Option<SourceProvider>,
+    remote: &git::RemoteRepository,
+    read: RepositoryRead,
+) -> anyhow::Result<(String, Uuid)> {
+    let missing = |error: ApiError, hosts: String| {
+        let not_found = error.status() == Some(404);
+        let error = anyhow::Error::new(error);
+        if not_found {
+            error.context(format!("looked up {} on host {hosts}", remote.full_name))
+        } else {
+            error
+        }
+    };
+    let error = match api
+        .resolve_source(provider_for(provider, &remote.host).as_str(), remote, read)
+        .await
+    {
+        Err(error) if error.status() == Some(404) => error,
+        result => return Ok(result?),
+    };
+    let ssh_host = if remote.ssh {
+        git::ssh_host(&remote.host).await
+    } else {
+        None
+    };
+    let Some(ssh_host) = ssh_host else {
+        return Err(missing(error, remote.host.clone()));
+    };
+    let resolved = git::RemoteRepository {
+        host: ssh_host,
+        ..remote.clone()
+    };
+    api.resolve_source(
+        provider_for(provider, &resolved.host).as_str(),
+        &resolved,
+        read,
+    )
+    .await
+    .map_err(|error| {
+        missing(
+            error,
+            format!(
+                "{} and on host {}, its SSH host",
+                remote.host, resolved.host
+            ),
+        )
+    })
+}
+
 async fn resolve_repository(
     api: &Api,
     args: &RepositoryArgs,
     read: RepositoryRead,
 ) -> anyhow::Result<(String, Uuid)> {
     match repository_selector(args).await? {
-        RepositorySelector::Remote(provider, remote) => {
-            Ok(api.resolve_source(provider.as_str(), &remote, read).await?)
-        }
+        RepositorySelector::Remote(provider, remote) => source(api, provider, &remote, read).await,
         RepositorySelector::Name(name) => match read {
             RepositoryRead::Connected => connected(api, name, api.repository_names().await?),
             RepositoryRead::Scan => connected(api, name, api.scan_repository_names().await?),
@@ -1107,8 +1164,7 @@ async fn pull_request_runs(
 ) -> anyhow::Result<PullRequestRuns> {
     let (full_name, repository_id) = match repository_selector(args).await? {
         RepositorySelector::Remote(provider, remote) => {
-            api.resolve_source(provider.as_str(), &remote, RepositoryRead::History)
-                .await?
+            source(api, provider, &remote, RepositoryRead::History).await?
         }
         RepositorySelector::Name(name) => {
             let (raw, filters) = api.pull_request_reviews(route_name(&name), number).await?;
