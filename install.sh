@@ -15,8 +15,7 @@
 set -eu
 
 PROOFLINE_CLI=https://proofline.sh/cli
-PROOFLINE_INSTALLER_VERSION=0.12.1
-PROOFLINE_SETUP_MIN_VERSION=0.1.8
+PROOFLINE_INSTALLER_VERSION=0.13.0
 
 say() {
   printf 'proofline install: %s\n' "$*" >&2
@@ -78,7 +77,7 @@ main() {
     1:--setup) setup=true ;;
     1:--help)
       say "usage: curl -fsSL https://proofline.sh/cli | sh -s -- [--setup]"
-      say "--setup registers MCP in Claude Code, Cursor and Codex, then opens GitHub setup and CLI sign-in; it needs git"
+      say "--setup registers MCP in Claude Code, Cursor and Codex, then runs proofline init to sign in, wait for the GitHub App and print the setup brief; it needs git"
       return
       ;;
     *) refuse "unknown arguments; use --setup for coding-agent installation or --help for usage" ;;
@@ -128,8 +127,9 @@ main() {
     refuse "$archive does not contain proofline"
   chmod 755 "$work/proofline"
   if [ "$setup" = true ]; then
-    "$work/proofline" agent install claude-code --print >/dev/null ||
-      refuse "release $version does not support one-command setup; install release $PROOFLINE_SETUP_MIN_VERSION or later"
+    { "$work/proofline" agent install claude-code --print >/dev/null &&
+      "$work/proofline" init --help >/dev/null; } ||
+      refuse "release $version does not support one-command setup, which needs proofline init; install the latest release"
   fi
 
   mkdir -p "$directory" || refuse "could not create $directory"
@@ -164,18 +164,20 @@ main() {
       "$directory/proofline" agent install "$client" --yes ||
         refuse "could not configure $client; earlier steps remain installed; fix the reported problem and rerun this command"
     done
-    say "opening Proofline setup; sign in with GitHub and install the GitHub App for your team"
-    # A shell with no browser, such as a coding agent's on a remote host, still
-    # reaches sign-in: the address is printed for the person to open.
-    "$directory/proofline" setup ||
-      say "no browser opened here; open the address printed above in a browser to install the GitHub App"
-    # On a host with no OS keychain, login names the personal token page
-    # instead; rerunning the installer there would fail the same way.
-    "$directory/proofline" login --scope reviews:read --scope findings:read --scope guidance:read --scope reviews:request --scope setup:write --scope org:configure ||
-      refuse "CLI sign-in did not finish; the CLI and MCP entries remain installed; sign in as proofline's message above says, then run '$directory/proofline setup guide' to continue setup"
-    say "signed in; to continue setup in this session, run this and follow what it prints:"
-    say "  $directory/proofline setup guide"
-    say "a coding agent can follow it from its shell now; restart the agent or reload MCP only to use Proofline's MCP tools"
+    # init signs in, prints the GitHub App install address and waits for the
+    # installation, then prints the setup brief. On a host with no OS keychain
+    # it names the browser setup page instead; rerunning the installer there
+    # would fail the same way.
+    say "signing in to Proofline; approve the sign-in and install the GitHub App for your team"
+    status=0
+    "$directory/proofline" init || status=$?
+    case "$status" in
+      0) say "setup brief printed above; a coding agent can follow it from its shell now; restart the agent or reload MCP only to use Proofline's MCP tools" ;;
+      2) refuse "the GitHub App installation was not recorded in time; the CLI and MCP entries remain installed; install the App at the address printed above, then run '$directory/proofline init' to continue setup" ;;
+      3) refuse "CLI sign-in did not finish; the CLI and MCP entries remain installed; sign in as proofline's message above says, then run '$directory/proofline init' to continue setup" ;;
+      4) refuse "Proofline could not be reached; the CLI and MCP entries remain installed; run '$directory/proofline init' to continue setup" ;;
+      *) refuse "proofline init failed; the CLI and MCP entries remain installed; fix the reported problem and run '$directory/proofline init'" ;;
+    esac
   else
     say "run '$binary login' to sign in"
   fi

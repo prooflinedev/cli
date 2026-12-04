@@ -13,6 +13,7 @@ pub mod device;
 pub mod git;
 mod github_actions;
 mod hooks;
+mod init;
 mod mcp;
 pub mod model;
 pub mod origin;
@@ -159,6 +160,23 @@ enum Command {
     UpdateCheck,
     /// Configure a coding agent to use the existing local MCP bridge.
     Agent(agent::AgentArgs),
+    /// Sign in, wait for the GitHub App installation, and print the setup brief.
+    ///
+    /// Uses `PROOFLINE_TOKEN` when set, then a stored sign-in that holds
+    /// `setup:write`, and otherwise signs in through the browser with the
+    /// setup scopes. When the organization has no GitHub App installation, it
+    /// prints the install address and waits for setup status to record one.
+    /// The brief goes to standard output; progress goes to standard error.
+    ///
+    /// Exit codes:
+    ///   0  signed in, the GitHub App is installed, and the brief is printed
+    ///   2  the GitHub App installation was not recorded within `--timeout`
+    ///   3  sign-in was refused, expired, cannot be kept on this host, or the
+    ///      token was refused for setup
+    ///   4  Proofline could not be reached or failed
+    ///   1  any other error, such as a malformed command line
+    #[command(verbatim_doc_comment)]
+    Init(init::InitArgs),
     /// Sign in through the browser and keep the token in the OS keychain.
     Login(LoginArgs),
     /// Remove the stored token from the OS keychain.
@@ -480,6 +498,8 @@ pub enum Verdict {
     Blocked,
     /// A deploy failed or one of its checks recorded a regression.
     Regressed,
+    /// `init`: the sign-in was refused or the token was refused for setup.
+    Refused,
 }
 
 /// Runs one command. `token` is `PROOFLINE_TOKEN`, read by the caller.
@@ -588,11 +608,12 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             tools::session(&api, command).await
         }
         Command::Agent(args) => agent::run(args, origin).await.map(|()| Verdict::Done),
+        Command::Init(args) => init::run(Http::new(origin)?, token, cli.org, &args).await,
         Command::Login(args) => {
             let http = Http::new(origin)?;
             login(&http, &args, cli.org, token.is_some())
                 .await
-                .map(|()| Verdict::Done)
+                .map(|_| Verdict::Done)
         }
         Command::Logout => logout(&origin, token.is_some())
             .await
@@ -801,12 +822,17 @@ pub fn storage_refusal(origin: &Origin, scopes: &[String], detail: &str) -> Stri
     )
 }
 
+/// `login` refused before asking for a code: this host cannot keep a sign-in.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct StorageRefused(String);
+
 async fn login(
     http: &Http,
     args: &LoginArgs,
     org: Option<Uuid>,
     environment: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Credential> {
     if environment {
         bail!("PROOFLINE_TOKEN is set, and it takes precedence over a sign-in; unset it first");
     }
@@ -816,7 +842,7 @@ async fn login(
             credentials::CredentialError::Keychain(detail) => detail,
             other => other.to_string(),
         };
-        bail!("{}", storage_refusal(http.origin(), &args.scopes, &detail));
+        return Err(StorageRefused(storage_refusal(http.origin(), &args.scopes, &detail)).into());
     }
     let challenge = device::start(http, &args.scopes, args.organization.as_deref()).await?;
     let code = challenge.user_code.expose_secret();
@@ -849,7 +875,7 @@ async fn login(
             .map(|scope| format!(" with {}", text::one_line(scope)))
             .unwrap_or_default()
     ));
-    Ok(())
+    Ok(credential)
 }
 
 async fn logout(origin: &Origin, environment: bool) -> anyhow::Result<()> {
@@ -1582,7 +1608,11 @@ async fn show(
                 Verdict::Unavailable => say(
                     "Proofline returned the completed review without `open_items`, so --fail-on could not be measured. It is not a pass.",
                 ),
-                Verdict::Done | Verdict::NotComplete | Verdict::Blocked | Verdict::Regressed => {}
+                Verdict::Done
+                | Verdict::NotComplete
+                | Verdict::Blocked
+                | Verdict::Regressed
+                | Verdict::Refused => {}
             }
             return Ok(verdict);
         }
@@ -1892,7 +1922,11 @@ fn say_ci_ending(
             Verdict::Unavailable => say(
                 "Proofline returned the completed review without `open_items`, so --fail-on could not be measured. It is not a pass.",
             ),
-            Verdict::Done | Verdict::NotComplete | Verdict::Blocked | Verdict::Regressed => {}
+            Verdict::Done
+            | Verdict::NotComplete
+            | Verdict::Blocked
+            | Verdict::Regressed
+            | Verdict::Refused => {}
         },
         Some(ended) => say_not_complete(ended),
     }

@@ -21,6 +21,16 @@ use crate::{
 /// scopes alone are refused before any tool runs.
 pub(crate) const LOGIN: &str = "proofline login --scope reviews:read --scope findings:read --scope guidance:read --scope reviews:request --scope setup:write --scope org:configure";
 
+/// The scopes [`LOGIN`] asks for, which `proofline init` requests too.
+pub(crate) const SETUP_SCOPES: [&str; 6] = [
+    "reviews:read",
+    "findings:read",
+    "guidance:read",
+    "reviews:request",
+    "setup:write",
+    "org:configure",
+];
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Read effective configuration and setup problems as JSON.
@@ -217,7 +227,13 @@ pub(crate) async fn call(
 mod tests {
     use clap::Parser;
 
-    use super::Command;
+    use super::{Command, LOGIN, SETUP_SCOPES};
+
+    #[test]
+    fn the_named_sign_in_asks_for_the_setup_scopes() {
+        let named: Vec<&str> = LOGIN.split(" --scope ").skip(1).collect();
+        assert_eq!(named, SETUP_SCOPES);
+    }
 
     #[derive(Debug, Parser)]
     struct Config {
