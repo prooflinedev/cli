@@ -589,6 +589,14 @@ impl Api {
         self.http.origin.join(segments)
     }
 
+    /// A route of the `/v2` generation, which names the organization `orgs`.
+    fn v2_url(&self, tail: &[&str]) -> Url {
+        let organization = self.organization_id.to_string();
+        let mut segments = vec!["v2", "orgs", organization.as_str()];
+        segments.extend_from_slice(tail);
+        self.http.origin.join(segments)
+    }
+
     async fn request(&self, method: Method, url: Url) -> Result<reqwest::RequestBuilder, ApiError> {
         let token = match &self.credential {
             Credential::Fixed(token) => token.clone(),
@@ -754,6 +762,15 @@ impl Api {
 
     /// Stores a secret value. The request body is the only place the value
     /// goes: the server answers with the name alone, and a refusal names no value.
+    /// The status receipt of one configuration approval, as the server sent it.
+    pub(crate) async fn configuration_approval(
+        &self,
+        approval: Uuid,
+    ) -> Result<serde_json::Value, ApiError> {
+        self.get(self.url_get_configuration_approval(&approval.to_string()))
+            .await
+    }
+
     pub(crate) async fn put_secret(
         &self,
         name: &str,

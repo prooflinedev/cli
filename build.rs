@@ -17,6 +17,7 @@ const OPERATIONS: &[(&str, &str, &[&str])] = &[
         "get_commit_deploy_verifications",
         &["repo_id", "commit_sha"],
     ),
+    ("get", "get_configuration_approval", &["approval_id"]),
     ("get", "get_finding_fix_prompt", &["finding_id"]),
     (
         "get",
@@ -86,13 +87,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         if method != verb {
             return Err(format!("HTTP method changed for {name}").into());
         }
-        let (version, tail) = ["v1", "v2"]
-            .into_iter()
-            .find_map(|version| {
-                path.strip_prefix(&format!("/api/{version}/organizations/{{org_id}}/"))
-                    .map(|tail| (version, tail))
-            })
-            .ok_or_else(|| format!("{name} must use an organization-scoped route"))?;
+        // The `/api/v1` and `/api/v2` generations name the organization
+        // `organizations`; the `/v2` generation of the API v2 conventions
+        // names it `orgs`.
+        let (base, tail) = [
+            ("versioned_url(\"v1\", ", "/api/v1/organizations/{org_id}/"),
+            ("versioned_url(\"v2\", ", "/api/v2/organizations/{org_id}/"),
+            ("v2_url(", "/v2/orgs/{org_id}/"),
+        ]
+        .into_iter()
+        .find_map(|(base, prefix)| path.strip_prefix(prefix).map(|tail| (base, tail)))
+        .ok_or_else(|| format!("{name} must use an organization-scoped route"))?;
         let mut arguments = BTreeSet::new();
         let mut segments = Vec::new();
         for segment in tail.split('/') {
@@ -121,7 +126,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .collect::<String>();
         writeln!(
             code,
-            "pub(crate) fn url_{name}(&self{signature}) -> Url {{ self.versioned_url({version:?}, &[{}]) }}",
+            "pub(crate) fn url_{name}(&self{signature}) -> Url {{ self.{base}&[{}]) }}",
             segments.join(", ")
         )?;
     }

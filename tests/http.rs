@@ -4044,3 +4044,103 @@ async fn ci_deploy_with_a_commit_and_selector_needs_no_workflow_run_event_file()
         }
     }
 }
+
+const APPROVAL: &str = "0190f3a0-0000-7000-8000-0000000000a1";
+
+/// Serves one approval read and records every request, so a test sees an MCP
+/// call or a second read.
+async fn approval_server(status: StatusCode, reply: Value) -> (Origin, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let app = Router::new().fallback(move |request: axum::extract::Request| {
+        let recorded = Arc::clone(&recorded);
+        let reply = reply.clone();
+        async move {
+            assert_eq!(
+                request.headers()[header::AUTHORIZATION],
+                format!("Bearer {TOKEN}")
+            );
+            recorded
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", request.method(), request.uri().path()));
+            let kind = if status.is_success() {
+                "application/json"
+            } else {
+                "application/problem+json"
+            };
+            (status, [(header::CONTENT_TYPE, kind)], reply.to_string()).into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = Origin::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (origin, seen)
+}
+
+fn approval_receipt(status: &str) -> Value {
+    json!({
+        "id": APPROVAL,
+        "status": status,
+        "base_revision": "rev-7",
+        "approval_categories": ["SPEND"],
+        "changes": {"code_review_ceiling_microdollars": {"before": 20_000_000, "after": "[masked]"}},
+        "expires_at": "2026-12-06T10:00:00Z",
+    })
+}
+
+#[tokio::test]
+async fn config_approval_prints_the_receipt_from_one_v2_read() {
+    // `approved` stands for a terminal status this CLI does not know yet.
+    for status in ["pending", "expired", "approved"] {
+        let receipt = approval_receipt(status);
+        let (origin, seen) = approval_server(StatusCode::OK, receipt.clone()).await;
+        let output = cli(&origin.to_string(), &["config", "approval", APPROVAL]).await;
+        assert!(output.status.success(), "{output:?}");
+        let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(printed, receipt);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [format!("GET /v2/orgs/{ORG}/approvals/{APPROVAL}")]
+        );
+    }
+}
+
+#[tokio::test]
+async fn config_approval_reports_a_typed_refusal_without_retrying() {
+    let (origin, seen) = approval_server(
+        StatusCode::NOT_FOUND,
+        json!({
+            "type": "urn:proofline:api:v2:not_found",
+            "title": "Not Found",
+            "status": 404,
+            "detail": "No approval with this ID is visible to this caller.",
+        }),
+    )
+    .await;
+    let output = cli(&origin.to_string(), &["config", "approval", APPROVAL]).await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("urn:proofline:api:v2:not_found"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("No approval with this ID"), "{stderr}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [format!("GET /v2/orgs/{ORG}/approvals/{APPROVAL}")]
+    );
+
+    let (origin, _) = approval_server(
+        StatusCode::FORBIDDEN,
+        json!({"type": "urn:proofline:api:v2:not_authorized", "title": "Forbidden", "status": 403}),
+    )
+    .await;
+    let output = cli(&origin.to_string(), &["config", "approval", APPROVAL]).await;
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("proofline login --scope org:read"),
+        "{output:?}"
+    );
+}

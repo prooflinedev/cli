@@ -1,4 +1,5 @@
-//! Configuration commands over the hosted MCP authorization boundary.
+//! Configuration commands over the hosted MCP authorization boundary, and
+//! the API v2 status read of one configuration approval.
 
 use std::path::PathBuf;
 
@@ -10,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     Verdict,
-    api::{Http, McpHttpError},
+    api::{Api, ApiError, Http, McpHttpError},
     credentials, mcp,
     origin::Origin,
     tools,
@@ -20,6 +21,14 @@ use crate::{
 /// `/mcp` admits only a token holding `reviews:read`, so the configuration
 /// scopes alone are refused before any tool runs.
 pub(crate) const LOGIN: &str = "proofline login --scope reviews:read --scope findings:read --scope guidance:read --scope reviews:request --scope setup:write --scope org:configure";
+
+/// The tool `config get --explain` calls. It needs `org:read`, which
+/// [`LOGIN`] does not ask for.
+const EXPLAINED_READ: &str = "get_config";
+
+/// The sign-in the approval status read needs: `get_configuration_approval`
+/// takes `org:read`, which [`LOGIN`] does not ask for.
+const APPROVAL_LOGIN: &str = "proofline login --scope org:read";
 
 /// The scopes [`LOGIN`] asks for, which `proofline init` requests too.
 pub(crate) const SETUP_SCOPES: [&str; 6] = [
@@ -33,6 +42,16 @@ pub(crate) const SETUP_SCOPES: [&str; 6] = [
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
+    #[command(flatten)]
+    Tool(Tool),
+    /// Read whether a configuration approval is still pending, with its
+    /// expiry and redacted change, as JSON. Reads only.
+    Approval { approval_id: Uuid },
+}
+
+/// The commands that call a hosted MCP tool.
+#[derive(Debug, Subcommand)]
+pub(crate) enum Tool {
     /// Read effective configuration and setup problems as JSON.
     Get {
         /// Read the configuration of this Proofline environment.
@@ -57,6 +76,10 @@ pub(crate) enum Command {
             conflicts_with_all = ["environment", "repo"]
         )]
         namespaces: Vec<String>,
+        /// Read the effective settings document with the source of each
+        /// value: a layer, its revision and author, or a file, commit and line.
+        #[arg(long, conflicts_with_all = ["environment", "gcp_installer", "namespaces"])]
+        explain: bool,
     },
     /// List configuration operations and their sensitivity as JSON.
     Operations {
@@ -103,7 +126,7 @@ fn parameter(value: &str) -> Result<(String, String), String> {
     Ok((name.to_owned(), value.to_owned()))
 }
 
-impl Command {
+impl Tool {
     async fn request(self) -> anyhow::Result<(&'static str, Value)> {
         match self {
             Self::Get {
@@ -111,7 +134,15 @@ impl Command {
                 repo,
                 gcp_installer,
                 namespaces,
+                explain,
             } => {
+                if explain {
+                    let mut arguments = json!({"explain": true});
+                    if let Some(repository) = repo {
+                        arguments["repository"] = json!(repository);
+                    }
+                    return Ok((EXPLAINED_READ, arguments));
+                }
                 let mut arguments = json!({});
                 if let Some(id) = environment {
                     arguments["environment_id"] = json!(id);
@@ -179,10 +210,57 @@ pub(crate) async fn run(
     org: Option<Uuid>,
     command: Command,
 ) -> anyhow::Result<Verdict> {
+    let command = match command {
+        Command::Tool(command) => command,
+        Command::Approval { approval_id } => {
+            return approval(origin, token, org, approval_id).await;
+        }
+    };
     let (name, arguments) = command.request().await?;
     let (result, verdict) = call(origin, token, org, name, arguments).await?;
     tools::json(&result)?;
     Ok(verdict)
+}
+
+/// Print one approval's status receipt as the server sent it, so a status
+/// this CLI does not know yet still reaches the caller.
+async fn approval(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    approval_id: Uuid,
+) -> anyhow::Result<Verdict> {
+    let credential = credentials::load(&origin, token, org)
+        .await
+        .with_context(|| format!("sign in for the approval read with `{APPROVAL_LOGIN}`"))?;
+    let api = Api::new(
+        Http::new(origin)?,
+        credential.token,
+        credential.organization_id,
+    );
+    let receipt = match api.configuration_approval(approval_id).await {
+        Err(
+            error @ ApiError::Problem {
+                status: 401 | 403, ..
+            },
+        ) => {
+            return Err(anyhow::Error::new(error).context(format!(
+                "the approval read needs the org:read scope: run `{APPROVAL_LOGIN}`"
+            )));
+        }
+        Err(error) => {
+            let refusal = error
+                .problem_type()
+                .map(|kind| format!("the approval read was refused ({kind})"));
+            return Err(match refusal {
+                Some(refusal) => anyhow::Error::new(error).context(refusal),
+                None => error.into(),
+            });
+        }
+        Ok(receipt) => receipt,
+    };
+    tools::json(&receipt)?;
+    Ok(Verdict::Done)
 }
 
 /// Call a hosted configuration or setup tool and keep its complete MCP result.
@@ -210,7 +288,13 @@ pub(crate) async fn call(
         .and_then(Value::as_str)
         == Some("NOT_AUTHORIZED")
     {
-        eprintln!("If a required scope is missing, run `{LOGIN}`.");
+        if name == EXPLAINED_READ {
+            eprintln!(
+                "`config get --explain` needs the org:read scope: run `proofline login --scope reviews:read --scope org:read`. The organization read also needs a token for every repository."
+            );
+        } else {
+            eprintln!("If a required scope is missing, run `{LOGIN}`.");
+        }
     }
     let held = name == "apply_change"
         && value
@@ -228,8 +312,9 @@ pub(crate) async fn call(
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use serde_json::json;
 
-    use super::{Command, LOGIN, SETUP_SCOPES};
+    use super::{Command as Commands, LOGIN, SETUP_SCOPES, Tool as Command};
 
     #[test]
     fn the_named_sign_in_asks_for_the_setup_scopes() {
@@ -270,6 +355,64 @@ mod tests {
             ],
             &["--namespace", "payments", "--repo", "owner/name"],
         ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn explain_reads_the_settings_document_with_its_sources() {
+        let request = |args: &[&str]| {
+            let parsed = Config::try_parse_from([&["config", "get"], args].concat());
+            async move { parsed.unwrap().command.request().await.unwrap() }
+        };
+        assert_eq!(
+            request(&["--explain"]).await,
+            ("get_config", json!({"explain": true}))
+        );
+        assert_eq!(
+            request(&["--repo", "owner/name", "--explain"]).await,
+            (
+                "get_config",
+                json!({"repository": "owner/name", "explain": true})
+            )
+        );
+        // Without the flag the read is the setup one, unchanged.
+        assert_eq!(
+            request(&["--repo", "owner/name"]).await,
+            ("get_configuration", json!({"repository": "owner/name"}))
+        );
+        let parse = |args: &[&str]| Config::try_parse_from([&["config", "get"], args].concat());
+        for refused in [
+            &["--explain", "--environment", CONNECTION][..],
+            &[
+                "--explain",
+                "--gcp-installer",
+                CONNECTION,
+                "--namespace",
+                "payments",
+            ],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn approval_takes_one_approval_id() {
+        #[derive(Debug, Parser)]
+        struct Config {
+            #[command(subcommand)]
+            command: Commands,
+        }
+        let parse = |args: &[&str]| Config::try_parse_from([&["config"], args].concat());
+        assert!(matches!(
+            parse(&["approval", CONNECTION]).unwrap().command,
+            Commands::Approval { .. }
+        ));
+        assert!(matches!(
+            parse(&["get"]).unwrap().command,
+            Commands::Tool(Command::Get { .. })
+        ));
+        for refused in [&["approval"][..], &["approval", "pending"]] {
             assert!(parse(refused).is_err(), "{refused:?}");
         }
     }

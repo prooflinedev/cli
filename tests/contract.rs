@@ -269,6 +269,10 @@ fn operations_the_cli_calls_exist() {
             "the public contract lacks {method} {path}"
         );
     }
+    // `config approval` sends the caller's sign-in; the read needs `org:read`.
+    let approval = &document["paths"]["/v2/orgs/{org_id}/approvals/{approval_id}"]["get"];
+    assert_eq!(approval["operationId"], "get_configuration_approval");
+    assert_eq!(approval["x-proofline-token-scope"], "org:read");
     let detail = &document["paths"]["/api/v1/organizations/{org_id}/reviews/{review_id}"]["get"]["responses"]
         ["200"]["content"]["application/json"]["schema"];
     assert_eq!(
