@@ -1,7 +1,8 @@
 //! Device sign-in against Clerk as the authorization server, for a machine
 //! where no browser can open. The CLI is a public client: it sends its client
 //! ID and no secret. Every request goes to the issuer's own origin, at the
-//! endpoints the issuer's metadata advertises.
+//! endpoints the issuer's metadata advertises. The same metadata names the
+//! endpoints of the browser flow in [`crate::clerk_pkce`].
 //!
 //! The tokens return as Clerk issued them. A Clerk organization claim is not
 //! a Proofline organization, so nothing here reads one.
@@ -30,6 +31,7 @@ pub struct Metadata {
 #[derive(Deserialize)]
 struct MetadataBody {
     issuer: String,
+    authorization_endpoint: Option<String>,
     device_authorization_endpoint: Option<String>,
     token_endpoint: Option<String>,
     #[serde(default)]
@@ -71,11 +73,7 @@ impl Metadata {
     /// name `issuer` as its issuer and advertise the device grant, and both
     /// endpoints must be on the issuer's origin.
     pub fn read(issuer: &Origin, document: &[u8]) -> Result<Self, MetadataError> {
-        let body: MetadataBody =
-            serde_json::from_slice(document).map_err(|_| MetadataError::Malformed)?;
-        if Origin::parse(&body.issuer).ok().map(|named| named.as_key()) != Some(issuer.as_key()) {
-            return Err(MetadataError::OtherIssuer);
-        }
+        let body = body(issuer, document)?;
         let Some(device_authorization_endpoint) = body.device_authorization_endpoint.filter(|_| {
             body.grant_types_supported
                 .iter()
@@ -83,20 +81,40 @@ impl Metadata {
         }) else {
             return Err(MetadataError::DeviceGrantUnsupported);
         };
-        let endpoint = |raw: Option<String>| {
-            let url = raw
-                .and_then(|raw| Url::parse(&raw).ok())
-                .ok_or(MetadataError::Malformed)?;
-            if url.origin().ascii_serialization() != issuer.as_key() {
-                return Err(MetadataError::OtherOrigin);
-            }
-            Ok(url)
-        };
         Ok(Self {
-            device_authorization_endpoint: endpoint(Some(device_authorization_endpoint))?,
-            token_endpoint: endpoint(body.token_endpoint)?,
+            device_authorization_endpoint: endpoint(issuer, Some(device_authorization_endpoint))?,
+            token_endpoint: endpoint(issuer, body.token_endpoint)?,
         })
     }
+}
+
+/// The authorization and token endpoints the document `issuer` served names
+/// for the browser flow, under the checks of [`Metadata::read`].
+pub fn browser_endpoints(issuer: &Origin, document: &[u8]) -> Result<(Url, Url), MetadataError> {
+    let body = body(issuer, document)?;
+    Ok((
+        endpoint(issuer, body.authorization_endpoint)?,
+        endpoint(issuer, body.token_endpoint)?,
+    ))
+}
+
+fn body(issuer: &Origin, document: &[u8]) -> Result<MetadataBody, MetadataError> {
+    let body: MetadataBody =
+        serde_json::from_slice(document).map_err(|_| MetadataError::Malformed)?;
+    if Origin::parse(&body.issuer).ok().map(|named| named.as_key()) != Some(issuer.as_key()) {
+        return Err(MetadataError::OtherIssuer);
+    }
+    Ok(body)
+}
+
+fn endpoint(issuer: &Origin, raw: Option<String>) -> Result<Url, MetadataError> {
+    let url = raw
+        .and_then(|raw| Url::parse(&raw).ok())
+        .ok_or(MetadataError::Malformed)?;
+    if url.origin().ascii_serialization() != issuer.as_key() {
+        return Err(MetadataError::OtherOrigin);
+    }
+    Ok(url)
 }
 
 /// Why an issuer's metadata cannot start a device sign-in.
@@ -115,6 +133,13 @@ pub enum MetadataError {
 /// Fetches the authorization server metadata (RFC 8414) of the issuer `http`
 /// reaches. The caller chooses that issuer; nothing a server sends changes it.
 pub async fn discover(http: &Http) -> Result<Metadata, DeviceError> {
+    let document = document(http).await?;
+    device_metadata(http, &document)
+}
+
+/// Fetches the metadata document without reading it, for a caller that may
+/// need the browser endpoints, the device endpoints or both.
+pub async fn document(http: &Http) -> Result<Vec<u8>, DeviceError> {
     let url = http
         .origin()
         .join([".well-known", "oauth-authorization-server"]);
@@ -124,24 +149,41 @@ pub async fn discover(http: &Http) -> Result<Metadata, DeviceError> {
     if !reply.status.is_success() {
         return Err(http.problem(&reply).into());
     }
-    Metadata::read(http.origin(), &reply.body).map_err(|error| match error {
+    Ok(reply.body)
+}
+
+/// Reads the device endpoints from a document [`document`] fetched.
+pub fn device_metadata(http: &Http, document: &[u8]) -> Result<Metadata, DeviceError> {
+    Metadata::read(http.origin(), document).map_err(|error| metadata_error(http, error))
+}
+
+/// Reads the browser endpoints from a document [`document`] fetched.
+pub fn browser_metadata(http: &Http, document: &[u8]) -> Result<(Url, Url), DeviceError> {
+    browser_endpoints(http.origin(), document).map_err(|error| metadata_error(http, error))
+}
+
+fn metadata_error(http: &Http, error: MetadataError) -> DeviceError {
+    match error {
         MetadataError::DeviceGrantUnsupported => {
             DeviceError::DeviceGrantUnsupported(http.origin().to_string())
         }
         other => http.protocol(other.to_string()).into(),
-    })
+    }
 }
 
 /// Asks Clerk for a sign-in code for the public client `client_id` with
-/// `scopes`, or the client's defaults when empty.
+/// `scopes`, or the client's defaults when empty. `resource` names the
+/// audience asked for; Clerk's device grant ignores it today.
 pub async fn start(
     http: &Http,
     metadata: &Metadata,
     client_id: &str,
     scopes: &[String],
+    resource: &Url,
 ) -> Result<Challenge, DeviceError> {
     let mut form = url::form_urlencoded::Serializer::new(String::new());
     form.append_pair("client_id", client_id);
+    form.append_pair("resource", resource.as_str());
     if !scopes.is_empty() {
         form.append_pair("scope", &scopes.join(" "));
     }
@@ -168,12 +210,14 @@ pub async fn finish(
     metadata: &Metadata,
     client_id: &str,
     challenge: &Challenge,
+    resource: &Url,
 ) -> Result<Tokens, DeviceError> {
     let form = SecretString::from(
         url::form_urlencoded::Serializer::new(String::new())
             .append_pair("grant_type", GRANT)
             .append_pair("device_code", challenge.device_code.expose_secret())
             .append_pair("client_id", client_id)
+            .append_pair("resource", resource.as_str())
             .finish(),
     );
     poll(challenge.expires_in, challenge.interval, async || {

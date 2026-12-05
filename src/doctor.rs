@@ -29,9 +29,6 @@ const TOO_LARGE: &str = "configuration exceeds the 64 KiB file limit";
 /// The sign-in that adds `guidance:read` to the CLI's default scopes.
 const LOGIN: &str = "proofline login --scope reviews:read --scope findings:read --scope reviews:request --scope guidance:read";
 
-/// The sign-in that adds `org:read` to the CLI's default scopes.
-const STATUS_LOGIN: &str = "proofline login --scope reviews:read --scope findings:read --scope reviews:request --scope org:read";
-
 #[derive(Debug, clap::Args)]
 pub(crate) struct DoctorArgs {
     #[command(flatten)]
@@ -290,6 +287,7 @@ pub(crate) async fn run(
 /// Print the setup gaps `GET /v2/orgs/{org_id}/status` returns, or with
 /// `json` the response as the server sent it.
 async fn status(api: &crate::api::Api, json: bool) -> anyhow::Result<Verdict> {
+    let org = api.organization_id();
     let status = match api.get(api.url_read_organization_status()).await {
         Ok(status) => status,
         Err(ApiError::Problem {
@@ -297,7 +295,7 @@ async fn status(api: &crate::api::Api, json: bool) -> anyhow::Result<Verdict> {
             detail,
             ..
         }) => anyhow::bail!(
-            "Proofline refused the setup status (HTTP {status}): {detail}. `proofline doctor --status` needs the org:read scope on a sign-in that reaches every repository; to add the scope, run `{STATUS_LOGIN}`"
+            "Proofline refused the setup status (HTTP {status}): {detail}. `proofline doctor --status` needs the org:read scope on a sign-in that reaches every repository. With your setup sign-in, run `proofline setup status --org {org}`."
         ),
         Err(error) => return Err(error.into()),
     };
@@ -308,8 +306,15 @@ async fn status(api: &crate::api::Api, json: bool) -> anyhow::Result<Verdict> {
         .get("gaps")
         .context("Proofline sent a setup status without a gap list")?;
     let mut stdout = std::io::stdout().lock();
-    for line in crate::setup::gap_list_lines(gaps)? {
-        writeln!(stdout, "{line}")?;
+    if gaps.as_array().is_some_and(Vec::is_empty) {
+        writeln!(
+            stdout,
+            "No setup gaps were reported. This view does not show waits such as the GitHub repository import. Run `proofline setup status --org {org}` for details."
+        )?;
+    } else {
+        for line in crate::setup::gap_list_lines(gaps)? {
+            writeln!(stdout, "{line}")?;
+        }
     }
     Ok(Verdict::Done)
 }

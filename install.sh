@@ -15,7 +15,7 @@
 set -eu
 
 PROOFLINE_CLI=https://proofline.sh/cli
-PROOFLINE_INSTALLER_VERSION=0.20.2
+PROOFLINE_INSTALLER_VERSION=0.20.3
 
 say() {
   printf 'proofline install: %s\n' "$*" >&2
@@ -68,6 +68,17 @@ sha256() {
   else
     refuse "this installer needs sha256sum or shasum to check the download"
   fi
+}
+
+# Quote a path for the person or agent that copies the printed command.
+shell_word() {
+  word=$1
+  printf "'"
+  while [ "${word#*\'}" != "$word" ]; do
+    printf "%s'\\\\''" "${word%%\'*}"
+    word=${word#*\'}
+  done
+  printf "%s'" "$word"
 }
 
 main() {
@@ -159,25 +170,31 @@ main() {
 
   say "installed $("$directory/proofline" --version) at $directory/proofline"
   binary=proofline
-  case ":${PATH:-}:" in
-    *":$directory:"*) ;;
-    *)
-      binary=$directory/proofline
-      say "$directory is not on PATH; add it to run proofline by name"
-      # The file the login shell reads when a terminal opens. Terminal on macOS
-      # starts Bash as a login shell, which skips ~/.bashrc.
-      # The tilde is shown to the reader, not expanded.
-      # shellcheck disable=SC2088
-      case "${SHELL:-}:$(uname -s)" in
-        */zsh:*) profile='~/.zshrc' ;;
-        */bash:Darwin) profile='~/.bash_profile' ;;
-        */bash:*) profile='~/.bashrc' ;;
-        *) profile="your shell's startup file" ;;
-      esac
-      say "add this line to $profile, and run it here to use proofline in this terminal:"
-      say "  export PATH=\"$directory:\$PATH\""
-      ;;
-  esac
+  resolved=$(command -v proofline || :)
+  if [ "$resolved" != "$directory/proofline" ]; then
+    binary=$(shell_word "$directory/proofline")
+    case ":${PATH:-}:" in
+      *":$directory:"*)
+        path_issue="an earlier proofline shadows the installed CLI in this shell"
+        say "$resolved comes before the installed CLI on PATH; put the install directory first on PATH to use the downloaded proofline by name"
+        ;;
+      *)
+        path_issue="proofline is not on PATH in this shell"
+        say "$directory is not on PATH; add it to run proofline by name"
+        ;;
+    esac
+    # Terminal on macOS starts Bash as a login shell, which skips ~/.bashrc.
+    # The tilde is shown to the reader, not expanded.
+    # shellcheck disable=SC2088
+    case "${SHELL:-}:$(uname -s)" in
+      */zsh:*) profile='~/.zshrc' ;;
+      */bash:Darwin) profile='~/.bash_profile' ;;
+      */bash:*) profile='~/.bashrc' ;;
+      *) profile="your shell's startup file" ;;
+    esac
+    say "add this line to $profile, and run it here to use proofline in this terminal:"
+    say "  export PATH=$(shell_word "$directory"):\"\$PATH\""
+  fi
   if [ "$setup" = true ]; then
     for client in claude-code cursor codex; do
       "$directory/proofline" agent install "$client" --yes ||
@@ -196,7 +213,9 @@ main() {
         if [ "$binary" = proofline ]; then
           say "setup brief printed above; a coding agent can follow it from its shell now; restart the agent or reload MCP only to use Proofline's MCP tools"
         else
-          say "setup brief printed above; proofline is not on PATH in this shell, so a coding agent must run the brief's proofline commands as $binary, or run the export PATH line printed above first; restart the agent or reload MCP only to use Proofline's MCP tools"
+          say "setup brief printed above; $path_issue, so a coding agent must use $binary for the brief's commands or run the export PATH line printed above first; restart the agent or reload MCP only to use Proofline's MCP tools"
+          say "read setup status with this command."
+          say "  $binary setup status"
         fi
         ;;
       2) say "the GitHub App installation was not recorded in time; the CLI and MCP entries remain installed; follow the install or approval instructions printed by init above, then run '$retry' to continue setup" ;;
@@ -205,8 +224,12 @@ main() {
       *) say "proofline init failed; the CLI and MCP entries remain installed; fix the reported problem and run '$retry'" ;;
     esac
     return "$status"
-  else
+  elif [ "$binary" = proofline ]; then
     say "run '$binary init' to sign in and start setup; '$binary login' only signs in"
+  else
+    say "use this command to sign in and start setup."
+    say "  $binary init"
+    say "$binary login only signs in"
   fi
 }
 

@@ -356,13 +356,17 @@ async fn doctor_status_prints_the_v2_setup_gaps_without_a_checkout() {
          "scope": {"kind": "repository", "repository_id": REPOSITORY, "full_name": "acme/web\u{1b}[2J"},
          "sentence": "Enable code reviews.", "command": "proofline config get --repo OWNER/REPO"},
     ]});
+    let no_gaps = format!(
+        "No setup gaps were reported. This view does not show waits such as the GitHub repository import. Run `proofline setup status --org {ORG}` for details.\n"
+    );
     for (body, expected) in [
         (
             status.clone(),
             "Organization  Install the GitHub App.  proofline init\n\
              acme/web\u{FFFD}[2J  Enable code reviews.  proofline config get --repo OWNER/REPO\n",
         ),
-        (json!({"gaps": []}), "Setup has no gaps.\n"),
+        // The v2 gap list is empty while the repository import runs.
+        (json!({"gaps": []}), no_gaps.as_str()),
     ] {
         let (origin, reads) = serve_status(answer(body.clone())).await;
         let output = doctor_status(&origin, &[]).await;
@@ -405,5 +409,9 @@ async fn doctor_status_names_the_scope_a_refused_credential_lacks() {
     assert!(output.stdout.is_empty());
     let stderr = text(&output.stderr);
     assert!(stderr.contains("needs the org:read scope"), "{stderr}");
-    assert!(stderr.contains("--scope org:read"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("proofline setup status --org {ORG}")),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("proofline login"), "{stderr}");
 }

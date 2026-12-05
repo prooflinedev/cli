@@ -1,0 +1,245 @@
+//! Clerk sign-in for `proofline login` and `proofline init`. It is on only
+//! when the run sets both [`ISSUER_VARIABLE`] and [`CLIENT_ID_VARIABLE`];
+//! without them both commands keep Proofline's own device sign-in.
+//!
+//! The person signs in at Clerk in a browser on this machine (the PKCE flow),
+//! or on Proofline's device page when no browser can open here. Both ask for a
+//! token for Proofline's API resource and no scopes: a Clerk token carries the
+//! person's full access, and a narrower sign-in exchanges it for a scoped
+//! Proofline token with [`exchange`].
+
+use std::time::Duration;
+
+use anyhow::Context as _;
+use secrecy::{ExposeSecret as _, SecretString};
+use url::Url;
+use uuid::Uuid;
+
+use crate::api::Http;
+use crate::clerk_pkce::{BrowserUnavailable, PublicClient};
+use crate::credentials::Credential;
+use crate::device::{self, DeviceError, clerk};
+use crate::origin::Origin;
+
+pub const ISSUER_VARIABLE: &str = "PROOFLINE_CLERK_ISSUER";
+pub const CLIENT_ID_VARIABLE: &str = "PROOFLINE_CLERK_CLIENT_ID";
+
+/// How long the browser flow waits for the person to finish at Clerk.
+const BROWSER_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The Clerk instance and public application this run signs in with.
+#[derive(Debug)]
+pub struct Config {
+    issuer: Origin,
+    client_id: String,
+}
+
+impl Config {
+    /// Reads the opt-in from the environment. `None` leaves Clerk off.
+    pub fn from_environment() -> anyhow::Result<Option<Self>> {
+        let variable = |name| {
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        Self::read(variable(ISSUER_VARIABLE), variable(CLIENT_ID_VARIABLE))
+    }
+
+    /// One variable without the other is refused: half an opt-in must not
+    /// fall back to the other sign-in unnoticed.
+    pub fn read(issuer: Option<String>, client_id: Option<String>) -> anyhow::Result<Option<Self>> {
+        let (issuer, client_id) = match (issuer, client_id) {
+            (None, None) => return Ok(None),
+            (Some(issuer), Some(client_id)) => (issuer, client_id),
+            (set, _) => {
+                let (set, missing) = if set.is_some() {
+                    (ISSUER_VARIABLE, CLIENT_ID_VARIABLE)
+                } else {
+                    (CLIENT_ID_VARIABLE, ISSUER_VARIABLE)
+                };
+                anyhow::bail!(
+                    "{set} is set but {missing} is not; set both to sign in through Clerk, or neither"
+                );
+            }
+        };
+        let issuer = Origin::parse(&issuer)
+            .with_context(|| format!("{ISSUER_VARIABLE} does not name a Clerk issuer"))?;
+        Ok(Some(Self { issuer, client_id }))
+    }
+}
+
+/// The access token Clerk issued. Its refresh token is never kept.
+#[derive(Debug)]
+pub struct SignIn {
+    pub access_token: SecretString,
+    /// Seconds since the Unix epoch, when Clerk gave a lifetime.
+    pub expires_at: Option<u64>,
+}
+
+/// The Proofline API resource a CLI token names as its audience.
+fn api_resource(proofline: &Origin) -> Url {
+    proofline.join(["api"])
+}
+
+/// Proofline's own device page with the code filled in, shown in place of
+/// Clerk's `verification_uri`.
+fn device_page(proofline: &Origin, user_code: &str) -> Url {
+    let mut url = proofline.join(["auth", "clerk", "device"]);
+    url.query_pairs_mut().append_pair("user_code", user_code);
+    url
+}
+
+/// What the device flow prints while it waits. The address stands alone on
+/// its line, as in [`crate::sign_in_lines`].
+fn device_lines(code: &str, address: &Url) -> [String; 4] {
+    [
+        format!("Your sign-in code is {code}."),
+        "Open this address in a browser to approve it:".to_owned(),
+        address.to_string(),
+        "Choose the organizations this sign-in may reach there. Waiting for approval...".to_owned(),
+    ]
+}
+
+/// Signs the person in at Clerk for the API of `proofline`: in a browser
+/// here when `browser` allows it and one opens, with the device flow
+/// otherwise. `say` prints progress.
+pub async fn sign_in(
+    proofline: &Origin,
+    config: &Config,
+    browser: bool,
+    say: impl Fn(&str),
+) -> anyhow::Result<SignIn> {
+    let issuer = Http::new(config.issuer.clone())?;
+    let document = clerk::document(&issuer).await?;
+    let resource = api_resource(proofline);
+    if browser {
+        let (authorization_endpoint, token_endpoint) = clerk::browser_metadata(&issuer, &document)?;
+        let client = PublicClient {
+            client_id: config.client_id.clone(),
+            authorization_endpoint,
+            token_endpoint,
+            resource: resource.clone(),
+        };
+        say("Finish signing in to Proofline in the browser window that opens. Waiting...");
+        match client.authorize(&[], BROWSER_TIMEOUT).await {
+            Ok(access_token) => {
+                return Ok(SignIn {
+                    access_token,
+                    expires_at: None,
+                });
+            }
+            Err(error) if error.is::<BrowserUnavailable>() => {
+                say("No browser could open here.");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let metadata = clerk::device_metadata(&issuer, &document)?;
+    let challenge = clerk::start(&issuer, &metadata, &config.client_id, &[], &resource).await?;
+    let address = device_page(proofline, challenge.user_code.expose_secret());
+    for line in device_lines(challenge.user_code.expose_secret(), &address) {
+        say(&line);
+    }
+    let tokens =
+        clerk::finish(&issuer, &metadata, &config.client_id, &challenge, &resource).await?;
+    Ok(SignIn {
+        access_token: tokens.access_token,
+        expires_at: tokens.expires_at,
+    })
+}
+
+/// Exchanges a Clerk access token for a Proofline CLI token limited to
+/// `scopes`, in `organization` when one is selected. The answer is the one
+/// `/auth/device/token` gives, checked against `requested` the same way. A
+/// refusal carries the server's message.
+pub async fn exchange(
+    http: &Http,
+    access_token: &SecretString,
+    organization: Option<&str>,
+    scopes: &[String],
+    requested: Option<Uuid>,
+) -> Result<Credential, DeviceError> {
+    let url = http.origin().join(["auth", "clerk", "cli-token"]);
+    let mut body = serde_json::Map::new();
+    if let Some(organization) = organization {
+        body.insert("organization".to_owned(), serde_json::json!(organization));
+    }
+    body.insert("scopes".to_owned(), serde_json::json!(scopes));
+    let request = http
+        .post(url)
+        .bearer_auth(access_token.expose_secret())
+        .json(&body);
+    let (reply, _) = http.send(request).await?;
+    if !reply.status.is_success() {
+        return Err(http.problem(&reply).into());
+    }
+    device::issued(http, &reply, requested)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(issuer: Option<&str>, client_id: Option<&str>) -> anyhow::Result<Option<Config>> {
+        Config::read(issuer.map(str::to_owned), client_id.map(str::to_owned))
+    }
+
+    #[test]
+    fn clerk_is_on_only_with_both_variables() {
+        assert!(read(None, None).unwrap().is_none());
+        let config = read(Some("https://clerk.example.com"), Some("cli"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.issuer.to_string(), "https://clerk.example.com");
+        assert_eq!(config.client_id, "cli");
+    }
+
+    #[test]
+    fn half_an_opt_in_names_the_missing_variable() {
+        let error = read(Some("https://clerk.example.com"), None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("PROOFLINE_CLERK_ISSUER is set but PROOFLINE_CLERK_CLIENT_ID is not"),
+            "{error}"
+        );
+        let error = read(None, Some("cli")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("PROOFLINE_CLERK_CLIENT_ID is set but PROOFLINE_CLERK_ISSUER is not"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_issuer_that_is_no_origin_is_refused() {
+        for issuer in [
+            "clerk.example.com",
+            "http://clerk.example.com",
+            "https://clerk.example.com/oauth",
+        ] {
+            let error = read(Some(issuer), Some("cli")).unwrap_err();
+            assert!(
+                error.to_string().contains("PROOFLINE_CLERK_ISSUER"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_device_address_is_proofline_s_page_with_the_code() {
+        let proofline = Origin::parse("https://proofline.example").unwrap();
+        let address = device_page(&proofline, "BCDF-GHJK");
+        assert_eq!(
+            address.as_str(),
+            "https://proofline.example/auth/clerk/device?user_code=BCDF-GHJK"
+        );
+        assert_eq!(device_lines("BCDF-GHJK", &address)[2], address.as_str());
+        assert_eq!(
+            api_resource(&proofline).as_str(),
+            "https://proofline.example/api"
+        );
+    }
+}

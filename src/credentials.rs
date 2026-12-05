@@ -460,8 +460,18 @@ pub async fn remove(origin: &Origin) -> Result<bool, CredentialError> {
     remove_in(&Stores::platform(), origin).await
 }
 
+/// Removes only the Clerk credential for exactly `resource` at `origin`, which
+/// a sign-in that exchanged its Clerk token for a scoped one must not keep.
+pub async fn remove_clerk(origin: &Origin, resource: Resource) -> Result<bool, CredentialError> {
+    let keys = vec![Slot::Clerk(resource).key(origin)];
+    remove_keys(&Stores::platform(), keys).await
+}
+
 async fn remove_in(stores: &Stores, origin: &Origin) -> Result<bool, CredentialError> {
-    let keys = Slot::keys(origin);
+    remove_keys(stores, Slot::keys(origin)).await
+}
+
+async fn remove_keys(stores: &Stores, keys: Vec<String>) -> Result<bool, CredentialError> {
     let open = Arc::clone(&stores.keychain);
     let lookup = keys.clone();
     let keychain = blocking(move || {

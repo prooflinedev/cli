@@ -151,26 +151,7 @@ pub async fn finish(
     poll(challenge.expires_in, challenge.interval, async || {
         let (reply, _) = http.send(http.post(url.clone()).json(&body)).await?;
         if reply.status.is_success() {
-            let token: TokenBody = serde_json::from_slice(&reply.body)
-                .map_err(|_| http.protocol("the token response is malformed"))?;
-            let organization_id = token
-                .organization_id
-                .or(organization)
-                .ok_or_else(|| DeviceError::OrganizationUnknown(http.origin().to_string()))?;
-            if let Some(requested) = organization
-                && organization_id != requested
-            {
-                return Err(DeviceError::Refused(format!(
-                    "the approved organization {organization_id} differs from the requested organization {requested}"
-                )));
-            }
-            return Ok(Attempt::Done(Credential {
-                token: SecretString::from(token.access_token),
-                organization_id,
-                scope: token.scope,
-                expires_at: token.expires_in.map(|seconds| now() + seconds),
-                source: Source::Keychain,
-            }));
+            return issued(http, &reply, organization).map(Attempt::Done);
         }
         match oauth_error(&reply).as_deref() {
             Some("authorization_pending") => Ok(Attempt::Pending),
@@ -184,6 +165,35 @@ pub async fn finish(
     })
     .await?
     .ok_or(DeviceError::Expired)
+}
+
+/// Reads the token a successful `/auth/device/token` answer issued, which
+/// the Clerk token exchange answers with too.
+pub(crate) fn issued(
+    http: &Http,
+    reply: &Reply,
+    organization: Option<Uuid>,
+) -> Result<Credential, DeviceError> {
+    let token: TokenBody = serde_json::from_slice(&reply.body)
+        .map_err(|_| http.protocol("the token response is malformed"))?;
+    let organization_id = token
+        .organization_id
+        .or(organization)
+        .ok_or_else(|| DeviceError::OrganizationUnknown(http.origin().to_string()))?;
+    if let Some(requested) = organization
+        && organization_id != requested
+    {
+        return Err(DeviceError::Refused(format!(
+            "the approved organization {organization_id} differs from the requested organization {requested}"
+        )));
+    }
+    Ok(Credential {
+        token: SecretString::from(token.access_token),
+        organization_id,
+        scope: token.scope,
+        expires_at: token.expires_in.map(|seconds| now() + seconds),
+        source: Source::Keychain,
+    })
 }
 
 pub fn now() -> u64 {

@@ -2,7 +2,6 @@
 
 use std::process::ExitCode;
 
-use clap::Parser as _;
 use proofline_cli::{Cli, Verdict, run};
 use secrecy::SecretString;
 
@@ -12,7 +11,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     proofline_cli::update::on_invocation();
-    let cli = match Cli::try_parse() {
+    let cli = match Cli::try_parse_command_line() {
         Ok(cli) => cli,
         Err(error) => {
             if error.print().is_err() {

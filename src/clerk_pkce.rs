@@ -31,6 +31,11 @@ pub struct PublicClient {
     pub resource: Url,
 }
 
+/// No browser opened for the sign-in, so the caller can offer the device flow.
+#[derive(Debug, thiserror::Error)]
+#[error("could not open the browser for Clerk sign-in")]
+pub struct BrowserUnavailable;
+
 #[derive(Deserialize)]
 struct Token {
     access_token: SecretString,
@@ -120,7 +125,7 @@ impl PublicClient {
             tokio::select! {
                 code = &mut callback => code,
                 opened = open(url) => {
-                    opened.map_err(|_| anyhow!("could not open the browser for Clerk sign-in"))?;
+                    opened.map_err(|_| BrowserUnavailable)?;
                     callback.await
                 }
             }

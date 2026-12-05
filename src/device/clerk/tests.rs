@@ -21,6 +21,7 @@ const CLIENT: &str = "public-cli-client";
 const DEVICE_CODE: &str = "5FZ4RVGZ8QW3HJ7KM2NP9TXC6BD1YS0AE5RGH4KJVQW";
 const ACCESS: &str = "access-token-issued-by-the-fixture";
 const REFRESH: &str = "refresh-token-issued-by-the-fixture";
+const RESOURCE: &str = "https://proofline.example/api";
 
 /// One issuer: the answers its token endpoint gives in order, and what it
 /// received.
@@ -91,7 +92,8 @@ impl Issuer {
                 assert_eq!(form["grant_type"], GRANT);
                 assert_eq!(form["device_code"], DEVICE_CODE);
                 assert_eq!(form["client_id"], CLIENT);
-                assert_eq!(form.len(), 3, "a public client sends no secret: {form:?}");
+                assert_eq!(form["resource"], RESOURCE);
+                assert_eq!(form.len(), 4, "a public client sends no secret: {form:?}");
                 issuer.polls.lock().unwrap().push(Instant::now());
                 let (status, body) = issuer.answers.lock().unwrap().pop_front().unwrap();
                 (status, Json(body)).into_response()
@@ -111,6 +113,10 @@ impl Issuer {
     fn polls(&self) -> Vec<Instant> {
         self.polls.lock().unwrap().clone()
     }
+}
+
+fn resource() -> url::Url {
+    url::Url::parse(RESOURCE).unwrap()
 }
 
 fn assert_form(headers: &HeaderMap) {
@@ -142,8 +148,10 @@ fn issued() -> (StatusCode, Value) {
 async fn sign_in(issuer: &Issuer) -> (Http, Result<super::Tokens, DeviceError>) {
     let http = issuer.serve().await;
     let metadata = discover(&http).await.unwrap();
-    let challenge = start(&http, &metadata, CLIENT, &[]).await.unwrap();
-    let tokens = finish(&http, &metadata, CLIENT, &challenge).await;
+    let challenge = start(&http, &metadata, CLIENT, &[], &resource())
+        .await
+        .unwrap();
+    let tokens = finish(&http, &metadata, CLIENT, &challenge, &resource()).await;
     (http, tokens)
 }
 
@@ -153,11 +161,14 @@ async fn a_sign_in_presents_the_code_and_completes_after_a_pending_poll() {
     let http = issuer.serve().await;
     let metadata = discover(&http).await.unwrap();
     let scopes = ["openid".to_owned(), "profile".to_owned()];
-    let challenge = start(&http, &metadata, CLIENT, &scopes).await.unwrap();
+    let challenge = start(&http, &metadata, CLIENT, &scopes, &resource())
+        .await
+        .unwrap();
     assert_eq!(
         *issuer.authorizations.lock().unwrap(),
         [HashMap::from([
             ("client_id".to_owned(), CLIENT.to_owned()),
+            ("resource".to_owned(), RESOURCE.to_owned()),
             ("scope".to_owned(), "openid profile".to_owned()),
         ])]
     );
@@ -181,7 +192,9 @@ async fn a_sign_in_presents_the_code_and_completes_after_a_pending_poll() {
     );
 
     let before = crate::device::now();
-    let tokens = finish(&http, &metadata, CLIENT, &challenge).await.unwrap();
+    let tokens = finish(&http, &metadata, CLIENT, &challenge, &resource())
+        .await
+        .unwrap();
     assert_eq!(issuer.polls().len(), 2);
     assert_eq!(tokens.access_token.expose_secret(), ACCESS);
     assert_eq!(tokens.refresh_token.unwrap().expose_secret(), REFRESH);
@@ -299,6 +312,28 @@ fn metadata_reads_only_endpoints_on_the_issuer_origin() {
     assert_eq!(
         metadata.token_endpoint.as_str(),
         "https://clerk.example.com/oauth/token"
+    );
+    let browser = json!({
+        "issuer": "https://clerk.example.com",
+        "authorization_endpoint": "https://clerk.example.com/oauth/authorize",
+        "token_endpoint": "https://clerk.example.com/oauth/token",
+    })
+    .to_string();
+    let (authorization, token) = super::browser_endpoints(&issuer, browser.as_bytes()).unwrap();
+    assert_eq!(
+        authorization.as_str(),
+        "https://clerk.example.com/oauth/authorize"
+    );
+    assert_eq!(token.as_str(), "https://clerk.example.com/oauth/token");
+    assert_eq!(
+        super::browser_endpoints(
+            &issuer,
+            browser
+                .replace("com/oauth/authorize", "net/oauth/authorize")
+                .as_bytes()
+        )
+        .unwrap_err(),
+        MetadataError::OtherOrigin
     );
     for other in [
         "http://clerk.example.com/oauth/token",

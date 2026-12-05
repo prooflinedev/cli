@@ -4915,14 +4915,27 @@
         ]
       },
       "LearningEvidence": {
-        "description": "One cited identity.",
         "properties": {
           "kind": {
             "$ref": "#/components/schemas/LearningEvidenceKind"
           },
+          "label": {
+            "description": "Display text for the source link. Present together with url.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "source_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "url": {
+            "description": "Canonical URL of the cited feedback, when the caller can open its source.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

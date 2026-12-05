@@ -6,6 +6,7 @@ mod agent;
 mod annotations;
 pub mod api;
 pub mod clerk_pkce;
+pub mod clerk_sign_in;
 mod config;
 mod coverage;
 pub mod credentials;
@@ -43,7 +44,7 @@ use serde::Deserialize as _;
 use uuid::Uuid;
 
 use crate::api::{Api, ApiError, DelegationState, Http};
-use crate::credentials::{Credential, Source};
+use crate::credentials::{Credential, Resource, Source};
 mod fixes;
 mod knowledge;
 mod tools;
@@ -310,6 +311,11 @@ struct LoginArgs {
     /// narrow them.
     #[arg(long = "scope", value_name = "SCOPE", default_values_t = DEFAULT_SCOPES.map(str::to_owned))]
     scopes: Vec<String>,
+    /// Whether `--scope` was given rather than defaulted, which
+    /// [`Cli::try_parse_command_line`] records. A Clerk sign-in then exchanges
+    /// its token for one limited to those scopes.
+    #[arg(skip)]
+    scoped: bool,
     /// Print the approval address instead of opening a browser.
     #[arg(long)]
     no_browser: bool,
@@ -511,6 +517,23 @@ pub enum Verdict {
     Regressed,
     /// `init`: the sign-in was refused or the token was refused for setup.
     Refused,
+}
+
+impl Cli {
+    /// Parses the process's command line as `try_parse` does, and records
+    /// whether `login` was given `--scope` or took its default scopes.
+    pub fn try_parse_command_line() -> Result<Self, clap::Error> {
+        let mut command = <Self as clap::CommandFactory>::command();
+        let matches = command.try_get_matches_from_mut(std::env::args_os())?;
+        let mut cli = <Self as clap::FromArgMatches>::from_arg_matches(&matches)
+            .map_err(|error| error.format(&mut command))?;
+        if let Command::Login(args) = &mut cli.command {
+            args.scoped = matches.subcommand_matches("login").is_some_and(|login| {
+                login.value_source("scopes") == Some(clap::parser::ValueSource::CommandLine)
+            });
+        }
+        Ok(cli)
+    }
 }
 
 /// Runs one command. `token` is `PROOFLINE_TOKEN`, read by the caller.
@@ -853,6 +876,7 @@ async fn login(
     org: Option<Uuid>,
     environment: bool,
 ) -> anyhow::Result<Credential> {
+    let clerk = clerk_sign_in::Config::from_environment()?;
     if environment {
         bail!("PROOFLINE_TOKEN is set, and it takes precedence over a sign-in; unset it first");
     }
@@ -863,6 +887,9 @@ async fn login(
             other => other.to_string(),
         };
         return Err(StorageRefused(storage_refusal(http.origin(), &args.scopes, &detail)).into());
+    }
+    if let Some(clerk) = &clerk {
+        return clerk_login(http, clerk, args, org).await;
     }
     let challenge = device::start(http, &args.scopes, args.organization.as_deref()).await?;
     let code = challenge.user_code.expose_secret();
@@ -895,6 +922,77 @@ async fn login(
             .map(|scope| format!(" with {}", text::one_line(scope)))
             .unwrap_or_default()
     ));
+    if kept == Source::File {
+        say(
+            "The operating system keychain is unavailable, so the token is kept in an owner-only credential file under your configuration directory.",
+        );
+    }
+    Ok(credential)
+}
+
+/// Signs in through Clerk. With `--scope` (and for `init`), the Clerk token is
+/// exchanged for a Proofline token limited to those scopes and then dropped;
+/// without it, the Clerk token is kept for the API with the person's full
+/// access.
+async fn clerk_login(
+    http: &Http,
+    clerk: &clerk_sign_in::Config,
+    args: &LoginArgs,
+    org: Option<Uuid>,
+) -> anyhow::Result<Credential> {
+    // A Clerk token names no organization, and the stored credential records
+    // the one its commands act in.
+    let kept_for = match (args.scoped, org) {
+        (true, _) => None,
+        (false, Some(org)) => Some(org),
+        (false, None) => bail!(
+            "a Clerk sign-in without --scope does not say which organization it acts in; pass --org with the organization ID"
+        ),
+    };
+    let signed = clerk_sign_in::sign_in(http.origin(), clerk, !args.no_browser, say).await?;
+    let (credential, kept) = if let Some(organization_id) = kept_for {
+        let credential = Credential {
+            token: signed.access_token,
+            organization_id,
+            scope: None,
+            expires_at: signed.expires_at,
+            source: Source::Keychain,
+        };
+        let kept = credentials::store_clerk(http.origin(), Resource::Api, &credential).await?;
+        say(&format!(
+            "Signed in to {} through Clerk for organization {organization_id} with your full access.",
+            http.origin()
+        ));
+        (credential, kept)
+    } else {
+        let organization = args
+            .organization
+            .clone()
+            .or_else(|| org.map(|org| org.to_string()));
+        let credential = clerk_sign_in::exchange(
+            http,
+            &signed.access_token,
+            organization.as_deref(),
+            &args.scopes,
+            org,
+        )
+        .await?;
+        drop(signed);
+        let kept = credentials::store(http.origin(), &credential).await?;
+        // An earlier unscoped sign-in must not leave its full-access token.
+        credentials::remove_clerk(http.origin(), Resource::Api).await?;
+        say(&format!(
+            "Signed in to {} for organization {}{}.",
+            http.origin(),
+            credential.organization_id,
+            credential
+                .scope
+                .as_deref()
+                .map(|scope| format!(" with {}", text::one_line(scope)))
+                .unwrap_or_default()
+        ));
+        (credential, kept)
+    };
     if kept == Source::File {
         say(
             "The operating system keychain is unavailable, so the token is kept in an owner-only credential file under your configuration directory.",
