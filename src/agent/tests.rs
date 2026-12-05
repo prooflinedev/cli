@@ -523,6 +523,7 @@ fn a_separate_writer_lock_refuses_without_replacement_and_retry_converges() {
     let entered = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
     let worker = {
+        #[cfg(unix)]
         let lock_path = lock_path.clone();
         let entered = Arc::clone(&entered);
         let release = Arc::clone(&release);
@@ -728,7 +729,8 @@ fn invalid_duplicate_oversized_and_readonly_documents_stay_private_and_intact() 
         ));
         assert_eq!(entries(home.path()), before);
         fs::write(&path, configuration(client)).unwrap();
-        let mut readonly = fs::metadata(&path).unwrap().permissions();
+        let original_permissions = fs::metadata(&path).unwrap().permissions();
+        let mut readonly = original_permissions.clone();
         readonly.set_readonly(true);
         fs::set_permissions(&path, readonly).unwrap();
         let before = entries(home.path());
@@ -737,14 +739,7 @@ fn invalid_duplicate_oversized_and_readonly_documents_stay_private_and_intact() 
             Err(InstallError::ReadOnly(_))
         ));
         assert_eq!(entries(home.path()), before);
-        #[cfg(unix)]
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        #[cfg(not(unix))]
-        {
-            let mut permissions = fs::metadata(&path).unwrap().permissions();
-            permissions.set_readonly(false);
-            fs::set_permissions(&path, permissions).unwrap();
-        }
+        fs::set_permissions(&path, original_permissions).unwrap();
         fs::remove_file(&path).unwrap();
         fs::create_dir_all(&path).unwrap();
         assert!(matches!(

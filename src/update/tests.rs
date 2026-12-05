@@ -109,13 +109,75 @@ fn installer_directory_and_bounded_cache() {
     )
     .unwrap();
     // A fresh cached result schedules no child, and survives the next invocation.
-    prepare_check(&cache, &["--json".into()], true, || {
+    prepare_check(&cache, &["--json".into()], true, true, || {
         anyhow::bail!("a fresh cache must not launch discovery")
     })
     .unwrap();
     assert_eq!(read_cache(&cache).unwrap().latest.as_deref(), Some("9.1.0"));
     fs::write(&cache, vec![b' '; 1025]).unwrap();
     assert!(read_cache(&cache).is_err());
+}
+
+#[test]
+fn background_discovery_requires_console_output_only_on_windows() {
+    for stdout in [false, true] {
+        for stderr in [false, true] {
+            assert!(detachable(false, stdout, stderr));
+            assert_eq!(detachable(true, stdout, stderr), stdout && stderr);
+        }
+    }
+}
+
+#[test]
+fn deferred_discovery_preserves_cache_and_the_next_console_attempt() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("update.json");
+    let args = ["status".into()];
+    assert!(
+        prepare_check(&path, &args, true, false, || {
+            panic!("deferred discovery must not launch a child")
+        })
+        .unwrap()
+        .is_none()
+    );
+    assert!(!path.exists());
+    write_cache(
+        &path,
+        &Cache {
+            checked: 1,
+            latest: Some("9.0.0".to_owned()),
+        },
+    )
+    .unwrap();
+    let original = fs::read(&path).unwrap();
+    let latest = prepare_check(&path, &args, true, false, || {
+        panic!("a stale cache must not bypass deferred discovery")
+    })
+    .unwrap();
+    assert_eq!(latest.as_deref(), Some("9.0.0"));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert!(
+        prepare_check(&path, &["--json".into()], true, false, || {
+            panic!("a quiet command must not bypass deferred discovery")
+        })
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let mut launched = false;
+    prepare_check(&path, &args, true, true, || {
+        launched = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(launched);
+    let cache = read_cache(&path).unwrap();
+    assert!(cache.checked > 1);
+    assert_eq!(cache.latest.as_deref(), Some("9.0.0"));
+    prepare_check(&path, &args, true, true, || {
+        panic!("the successful attempt must still be throttled")
+    })
+    .unwrap();
 }
 
 #[tokio::test]
@@ -260,7 +322,9 @@ async fn detached_discovery_is_serialized_and_notices_arrive_on_the_next_invocat
                 .env(CACHE, &path)
                 .env(ADDRESS, address);
             let latest = tokio::task::spawn_blocking(move || {
-                prepare_check(&path, &["status".into()], true, || spawn_check(worker))
+                prepare_check(&path, &["status".into()], true, may_detach(), || {
+                    spawn_check(worker)
+                })
             })
             .await
             .unwrap()
@@ -314,8 +378,9 @@ async fn detached_discovery_is_serialized_and_notices_arrive_on_the_next_invocat
         let mut command = invoke();
         invocations.push(tokio::spawn(async move { command.output().await.unwrap() }));
     }
-    // Every originating invocation must exit while its real discovery child is
-    // still waiting for a response. Inherited output pipes would fail this too.
+    // Every invocation must finish with the server gated: Unix children keep
+    // checking in the background; captured Windows invocations defer discovery.
+    // Inherited output pipes would fail this deadline too.
     for invocation in invocations {
         let output = tokio::time::timeout(Duration::from_secs(5), invocation)
             .await
@@ -328,26 +393,40 @@ async fn detached_discovery_is_serialized_and_notices_arrive_on_the_next_invocat
                 .contains("run 'proofline update'")
         );
     }
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while received.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(received.load(Ordering::SeqCst), 1);
-    assert!(read_cache(&cache).unwrap().latest.is_none());
-    release.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if read_cache(&cache).is_ok_and(|value| value.latest.as_deref() == Some("9.0.0")) {
-                break;
+    if cfg!(windows) {
+        assert_eq!(received.load(Ordering::SeqCst), 0);
+        assert!(!cache.exists());
+        // A previous console check's result still survives a deferred check.
+        write_cache(
+            &cache,
+            &Cache {
+                checked: 1,
+                latest: Some("9.0.0".to_owned()),
+            },
+        )
+        .unwrap();
+    } else {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while received.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(received.load(Ordering::SeqCst), 1);
+        assert!(read_cache(&cache).unwrap().latest.is_none());
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if read_cache(&cache).is_ok_and(|value| value.latest.as_deref() == Some("9.0.0")) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
     let output = invoke().output().await.unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(
@@ -355,7 +434,7 @@ async fn detached_discovery_is_serialized_and_notices_arrive_on_the_next_invocat
             .unwrap()
             .contains("run 'proofline update'")
     );
-    assert_eq!(received.load(Ordering::SeqCst), 1);
+    assert_eq!(received.load(Ordering::SeqCst), usize::from(!cfg!(windows)));
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
 }

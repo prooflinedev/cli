@@ -752,13 +752,7 @@ async fn a_push_reviews_the_branches_it_updates_and_skips_tags_and_deletions() {
         .git(&["init", "-q", "--bare", remote.to_str().unwrap()])
         .await;
     checkout
-        .git(&[
-            "remote",
-            "set-url",
-            "--push",
-            "origin",
-            remote.to_str().unwrap(),
-        ])
+        .git(&["remote", "set-url", "--push", "origin", "../remote.git"])
         .await;
     checkout
         .git(&["push", "-q", "--no-verify", "origin", "main"])

@@ -25,7 +25,14 @@ fn every_shell_gets_a_script_naming_the_visible_commands() {
         assert!(output.stderr.is_empty(), "{shell}: {output:?}");
         let script = String::from_utf8(output.stdout).unwrap();
         assert!(script.contains(marker), "{shell} script lacks {marker:?}");
-        for visible in ["review", "findings", "login", "completions", "base-url"] {
+        for visible in [
+            "review",
+            "findings",
+            "compare",
+            "login",
+            "completions",
+            "base-url",
+        ] {
             assert!(script.contains(visible), "{shell} script lacks {visible:?}");
         }
         assert!(
@@ -70,5 +77,8 @@ printf '%s\n' "${COMPREPLY[@]}""#,
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), "completions\n");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut candidates: Vec<_> = stdout.lines().collect();
+    candidates.sort_unstable();
+    assert_eq!(candidates, ["compare", "completions"]);
 }

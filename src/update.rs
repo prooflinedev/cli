@@ -82,7 +82,8 @@ fn write_cache(path: &Path, cache: &Cache) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reads only local state; discovery continues in a child with closed streams.
+/// Reads only local state; discovery continues in a child when its output can
+/// be detached. Redirected Windows invocations defer discovery to a console run.
 /// Call before starting the runtime, including for help and version invocations.
 pub fn on_invocation() {
     if std::env::var_os("PROOFLINE_NO_UPDATE_CHECK").is_some_and(|value| value == "1") {
@@ -100,7 +101,7 @@ pub fn on_invocation() {
         return;
     };
     let interactive = std::io::stderr().is_terminal() && std::io::stdout().is_terminal();
-    if let Ok(Some(latest)) = prepare_check(&path, &args, interactive, start_check) {
+    if let Ok(Some(latest)) = prepare_check(&path, &args, interactive, may_detach(), start_check) {
         crate::say(&notice(&latest, updater()));
     } else {
         // Missing or failed advisory discovery never changes the command result.
@@ -188,6 +189,7 @@ fn prepare_check(
     path: &Path,
     args: &[std::ffi::OsString],
     interactive: bool,
+    detach: bool,
     launch: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<Option<String>> {
     let directory = path.parent().context("update cache has no directory")?;
@@ -209,7 +211,9 @@ fn prepare_check(
         latest: None,
     });
     let announced = suggestion(&cache, args, interactive);
-    if cache.checked <= now() && now().saturating_sub(cache.checked) < DAY {
+    // A deferred check is not an attempt: the next console invocation must
+    // still be able to discover a release rather than waiting for a day.
+    if !detach || (cache.checked <= now() && now().saturating_sub(cache.checked) < DAY) {
         return Ok(announced);
     }
     // Record the attempt first, so an offline machine does not fork on every command.
@@ -224,6 +228,22 @@ fn prepare_check(
         // Keep any known notice if optional discovery cannot start.
     }
     Ok(announced)
+}
+
+/// Windows inherits redirected output handles even when the child's own
+/// streams are null. A descendant can therefore keep a captured command's
+/// pipes open. Stable, safe std APIs cannot restrict that inheritance, so
+/// advisory discovery waits until neither output stream is redirected.
+fn may_detach() -> bool {
+    detachable(
+        cfg!(windows),
+        std::io::stdout().is_terminal(),
+        std::io::stderr().is_terminal(),
+    )
+}
+
+const fn detachable(windows: bool, stdout_is_console: bool, stderr_is_console: bool) -> bool {
+    !windows || (stdout_is_console && stderr_is_console)
 }
 
 fn checker_command(executable: &Path) -> Command {

@@ -331,6 +331,10 @@ impl Bridge {
         if let Some(organization) = organization {
             command.env("PROOFLINE_ORGANIZATION_ID", organization);
         }
+        #[cfg(windows)]
+        if let Some(system_root) = std::env::var_os("SYSTEMROOT") {
+            command.env("SYSTEMROOT", system_root);
+        }
         let mut child = command
             .env("PATH", "")
             .current_dir(std::env::temp_dir())
