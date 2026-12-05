@@ -74,6 +74,20 @@ Repository commands use the checkout’s `origin` by default. Use `--remote NAME
 
 In GitHub Actions, `proofline ci review --annotations` prints unresolved findings as workflow annotations at verified cited lines. Findings without a verified head location appear on the job. The review link contains the full result.
 
+A pull-request job can require the review to have checked a particular environment:
+
+```sh
+proofline ci review --require-environment production --fail-on serious
+```
+
+Use the environment's exact external key (`environment_external_key` in the review's `environments` array), not its display name. The final review response must contain exactly one entry with that key and state `CHECKED`. A staging-only or code-only review cannot satisfy a requirement for production. The command exits 2 with an explanation on stderr if evidence is missing, unreadable, duplicated or unchecked. If any entry has a malformed field used by this check, the requirement fails. A `CHECKED` entry that also records a reason it was not checked does not satisfy it either.
+
+The existing review identity and completeness checks still run first. Only after the environment requirement is met does `--fail-on` apply, including its check for available finding counts. An unmet environment requirement therefore exits 2 even when findings would cause exit 3 or missing counts would cause exit 4. Without `--require-environment`, behaviour is unchanged. The option adds no API request and does not start a separate environment check.
+
+With `--json`, the review document and its completeness `outcome` are unchanged. The command can therefore exit 2 even when the review says `COMPLETED`, just as it can exit 3 under `--fail-on`. Always read the process exit code. This option applies to pull-request reviews; it does not verify a deployment or establish that a change is safe.
+
+See [who configures this check and what happens on a checkout pull request](docs/diagrams/required-environment.md).
+
 For a CodePipeline execution or Amplify job, run `proofline ci deploy --commit SHA --aws-run ID` in a later pipeline. Add `--environment-id UUID` to select its Proofline environment. The output names the AWS provider and run ID. Proofline records successful CodePipeline executions and failed, stopped or cancelled ones it ties to the ECS rollout that served the commit. A reader inside a still-running execution finds no matching deploy, waits until its timeout and exits 2. On a GitHub `workflow_run` event, an explicit `--aws-run` disables the default Actions run and attempt filters.
 
 Outside a `workflow_run` event, name the deploy with `--environment`, `--environment-id`, `--aws-run`, `--deployment` or `--run`. When Proofline records one GitHub deploy in several Proofline environments, add `--environment-id` to select the intended copy.
