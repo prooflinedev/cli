@@ -579,8 +579,12 @@ impl Api {
     }
 
     fn url(&self, tail: &[&str]) -> Url {
+        self.versioned_url("v1", tail)
+    }
+
+    fn versioned_url(&self, version: &str, tail: &[&str]) -> Url {
         let organization = self.organization_id.to_string();
-        let mut segments = vec!["api", "v1", "organizations", organization.as_str()];
+        let mut segments = vec!["api", version, "organizations", organization.as_str()];
         segments.extend_from_slice(tail);
         self.http.origin.join(segments)
     }
@@ -746,6 +750,27 @@ impl Api {
             return Err(self.http.problem(&reply));
         }
         self.decode(&reply.body)
+    }
+
+    /// Stores a secret value. The request body is the only place the value
+    /// goes: the server answers with the name alone, and a refusal names no value.
+    pub(crate) async fn put_secret(
+        &self,
+        name: &str,
+        value: &SecretString,
+    ) -> Result<(), ApiError> {
+        let (reply, _) = self
+            .http
+            .send(
+                self.request(Method::PUT, self.url_put_organization_secret(name))
+                    .await?
+                    .json(&serde_json::json!({ "value": value.expose_secret() })),
+            )
+            .await?;
+        if !reply.status.is_success() {
+            return Err(self.http.problem(&reply));
+        }
+        Ok(())
     }
 
     pub(crate) async fn export(

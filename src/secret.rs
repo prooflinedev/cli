@@ -1,0 +1,88 @@
+//! `proofline secret set`: store a value the server keeps write-only.
+//!
+//! The value comes from an environment variable or a file, never from an
+//! argument, so it stays out of shell history and the process list. Nothing
+//! here prints it.
+
+use std::io::Write;
+use std::path::PathBuf;
+
+use anyhow::Context;
+use clap::{Args, Subcommand};
+use secrecy::SecretString;
+
+use crate::Verdict;
+use crate::api::Api;
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum Command {
+    /// Store a value under a name, replacing any earlier value.
+    ///
+    /// Needs a sign-in with `org:configure`. The value is never printed and
+    /// cannot be read back.
+    Set(SetArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("source").required(true).multiple(false).args(["from_env", "from_file"])))]
+pub(crate) struct SetArgs {
+    /// The secret's name: a letter, then letters, digits, `_` or `-`, up to 64 characters.
+    name: String,
+    /// Read the value from this environment variable.
+    #[arg(long, value_name = "VAR")]
+    from_env: Option<String>,
+    /// Read the value from this file, without one trailing line ending.
+    #[arg(long, value_name = "PATH")]
+    from_file: Option<PathBuf>,
+}
+
+/// Reads the value before any sign-in or request, so a missing source costs
+/// no network call.
+pub(crate) fn value(args: &SetArgs) -> anyhow::Result<SecretString> {
+    let mut bytes = args.name.bytes();
+    let named = args.name.len() <= 64
+        && bytes
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+    anyhow::ensure!(
+        named,
+        "a secret name starts with a letter and continues with letters, digits, `_` or `-`, up to 64 characters"
+    );
+    let text = match (&args.from_env, &args.from_file) {
+        (Some(variable), _) => std::env::var(variable).map_err(|error| match error {
+            std::env::VarError::NotPresent => {
+                anyhow::anyhow!("the environment variable {variable} is not set")
+            }
+            std::env::VarError::NotUnicode(_) => {
+                anyhow::anyhow!("the environment variable {variable} is not UTF-8 text")
+            }
+        })?,
+        (None, Some(path)) => {
+            let raw = std::fs::read(path)
+                .with_context(|| format!("could not read {}", path.display()))?;
+            let mut text = String::from_utf8(raw)
+                .map_err(|_| anyhow::anyhow!("{} is not UTF-8 text", path.display()))?;
+            if text.ends_with('\n') {
+                text.pop();
+                if text.ends_with('\r') {
+                    text.pop();
+                }
+            }
+            text
+        }
+        (None, None) => anyhow::bail!("give --from-env VAR or --from-file PATH"),
+    };
+    anyhow::ensure!(!text.is_empty(), "the secret value is empty");
+    Ok(SecretString::from(text))
+}
+
+pub(crate) async fn set(
+    api: &Api,
+    args: &SetArgs,
+    value: &SecretString,
+) -> anyhow::Result<Verdict> {
+    api.put_secret(&args.name, value).await?;
+    writeln!(std::io::stdout().lock(), "Stored secret {}.", args.name)?;
+    Ok(Verdict::Done)
+}

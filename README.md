@@ -126,6 +126,15 @@ The change file is a JSON object with `operation`, `parameters` and `input`, plu
 
 `apply` sends the change ID and selected organization. An ordinary change prints its route result; a sensitive change prints `applied: false`, the reason and approval link, then exits nonzero. An administrator must open that link and approve the exact diff in a fresh browser session. Server refusals, including stale revisions and another organization's resources, also exit nonzero. Commands use the existing MCP transport and its 8,192-byte request limit, and never retry a tool call.
 
+## Secrets
+
+```sh
+proofline secret set NAME --from-env VAR
+proofline secret set NAME --from-file PATH
+```
+
+`secret set` stores a value under a name, replacing any earlier value of that name. Configuration refers to the secret by name, and no command reads the value back. The value comes from an environment variable or a file, never from an argument, so it stays out of shell history and the process list. A file must be UTF-8 text; one trailing line ending is dropped. A name starts with a letter and continues with letters, digits, `_` or `-`, up to 64 characters. The value is 1 to 32,768 bytes. The command prints `Stored secret NAME.` and never the value. It needs `org:configure`.
+
 ## Coverage uploads and analytics exports
 
 Upload reports your CI produced for an exact commit:

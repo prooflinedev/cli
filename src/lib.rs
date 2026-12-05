@@ -24,6 +24,7 @@ pub mod render;
 mod result;
 mod sarif;
 mod scan;
+mod secret;
 mod setup;
 mod severity;
 pub mod text;
@@ -98,6 +99,9 @@ enum Command {
     /// Read fix context and verify fixes at an explicitly pushed commit.
     #[command(subcommand)]
     Fix(fixes::FixCommand),
+    /// Store secrets that configuration refers to by name.
+    #[command(subcommand)]
+    Secret(secret::Command),
     /// List one page of reviews, retaining its continuation cursor.
     Reviews(tools::ListArgs),
     /// Read the routing decisions of a review as JSON.
@@ -570,6 +574,11 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             Ok(Verdict::Done)
         }
         Command::Config(command) => config::run(origin, token, cli.org, command).await,
+        Command::Secret(secret::Command::Set(args)) => {
+            let value = secret::value(&args)?;
+            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            secret::set(&api, &args, &value).await
+        }
         Command::Fix(command) => knowledge::run(origin, token, cli.org, command.request()?).await,
         Command::Wiki(command) => knowledge::run(origin, token, cli.org, command.request()?).await,
         Command::Ask(args) => knowledge::run(origin, token, cli.org, args.request()?).await,

@@ -3071,6 +3071,38 @@
         ],
         "type": "object"
       },
+      "EnterpriseConfiguration": {
+        "properties": {
+          "effective": {
+            "additionalProperties": true,
+            "description": "Enterprise settings after applying the saved overrides to Proofline defaults.",
+            "type": "object"
+          },
+          "explain": {
+            "additionalProperties": true,
+            "description": "Values and their sources, including lock owners where present. Returned with `explain=true`.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "overrides": {
+            "additionalProperties": true,
+            "description": "Settings saved in the enterprise document.",
+            "type": "object"
+          },
+          "revision": {
+            "description": "Opaque revision of the enterprise configuration. Quote it for use in `If-Match`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "overrides",
+          "effective"
+        ],
+        "type": "object"
+      },
       "EnterpriseOrganization": {
         "description": "One organization of an enterprise in API v2, with provider-neutral\n identity. An invitation names only the organization: the enterprise reads\n nothing of it before its owner accepts.",
         "properties": {
@@ -3079,6 +3111,14 @@
             "format": "date-time",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "accepted_settings_revision": {
+            "description": "The enterprise settings revision whose locks the owner accepted with\n the link; 0 when the enterprise had saved none. Absent for an\n invitation and for a link accepted before Proofline recorded lock\n consent.",
+            "format": "int64",
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -7149,6 +7189,20 @@
         ],
         "type": "object"
       },
+      "SecretValue": {
+        "additionalProperties": false,
+        "description": "The value to store under the secret's name.",
+        "properties": {
+          "value": {
+            "description": "The secret value, from 1 to 32,768 bytes. Proofline stores it\n write-only and never returns it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "type": "object"
+      },
       "SourceProvider": {
         "enum": [
           "github",
@@ -7363,6 +7417,19 @@
           "RERUN"
         ],
         "type": "string"
+      },
+      "StoredSecret": {
+        "description": "The stored secret, by name. The value is never returned.",
+        "properties": {
+          "name": {
+            "description": "The name configuration documents use to refer to the secret.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
       },
       "SubjectAuthorization": {
         "description": "One assessment's authorization of one subject, by identity.\n\n The display name is not the answer on its own: an environment's external key\n is unique within its organization and a display name is mutable metadata,\n so two environments of one review can carry the same one.\n Collapsing to it would leave a reader unable to tell which assessment\n authorized the subject and which one gapped, which is the confusion this\n field exists to remove.",
@@ -7802,7 +7869,7 @@
   },
   "info": {
     "title": "Proofline Review API",
-    "version": "11.3.0"
+    "version": "11.4.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -10005,6 +10072,146 @@
           }
         ],
         "summary": "List enterprise organizations",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/api/v2/organizations/{org_id}/secrets/{name}": {
+      "put": {
+        "description": "Stores a value under a name in the organization and replaces any earlier value of that name. The operation is write-only: no response returns the value, and configuration documents refer to the secret by name. A name starts with an ASCII letter and continues with letters, digits, `_` or `-`, up to 64 characters. Returns the name alone.",
+        "operationId": "put_organization_secret",
+        "parameters": [
+          {
+            "description": "The secret's name: an ASCII letter, then letters, digits, `_` or `-`,\n at most 64 characters.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "description": "The secret's name: an ASCII letter, then letters, digits, `_` or `-`,\n at most 64 characters.",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SecretValue"
+              }
+            }
+          },
+          "description": "The value to store under the secret's name.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoredSecret"
+                }
+              }
+            },
+            "description": "The stored secret, by name. The value is never returned."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Store a secret",
+        "x-proofline-token-scope": "org:configure"
+      }
+    },
+    "/v2/enterprises/{enterprise}/config": {
+      "get": {
+        "description": "Returns the enterprise's saved overrides and effective settings. With `explain=true`, also returns per-setting sources and lock owners. An enterprise administrator's session or an enterprise read grant for this enterprise can call it. An absent enterprise or one outside the caller's authority returns `urn:proofline:api:v2:not_found`.",
+        "operationId": "read_enterprise_config",
+        "parameters": [
+          {
+            "description": "Include the source of each effective setting and the owner of any lock.",
+            "in": "query",
+            "name": "explain",
+            "schema": {
+              "default": false,
+              "description": "Include the source of each effective setting and the owner of any lock.",
+              "type": "boolean"
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "enterprise",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnterpriseConfiguration"
+                }
+              }
+            },
+            "description": "The enterprise's current settings.",
+            "headers": {
+              "ETag": {
+                "description": "Quoted strong revision of the canonical response. Absent with `explain=true`.",
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "title": "string",
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read enterprise configuration",
         "x-proofline-token-scope": "org:read"
       }
     },

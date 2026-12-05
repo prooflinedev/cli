@@ -42,6 +42,7 @@ const OPERATIONS: &[(&str, &str, &[&str])] = &[
     ("post", "start_agent_session", &["finding_id"]),
     ("post", "stop_review", &["review_id"]),
     ("post", "upload_coverage_reports", &["repo_id"]),
+    ("put", "put_organization_secret", &["name"]),
 ];
 
 // A source checkout keeps the public contract beside the SDKs, and this
@@ -85,8 +86,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         if method != verb {
             return Err(format!("HTTP method changed for {name}").into());
         }
-        let tail = path
-            .strip_prefix("/api/v1/organizations/{org_id}/")
+        let (version, tail) = ["v1", "v2"]
+            .into_iter()
+            .find_map(|version| {
+                path.strip_prefix(&format!("/api/{version}/organizations/{{org_id}}/"))
+                    .map(|tail| (version, tail))
+            })
             .ok_or_else(|| format!("{name} must use an organization-scoped route"))?;
         let mut arguments = BTreeSet::new();
         let mut segments = Vec::new();
@@ -116,7 +121,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .collect::<String>();
         writeln!(
             code,
-            "pub(crate) fn url_{name}(&self{signature}) -> Url {{ self.url(&[{}]) }}",
+            "pub(crate) fn url_{name}(&self{signature}) -> Url {{ self.versioned_url({version:?}, &[{}]) }}",
             segments.join(", ")
         )?;
     }
