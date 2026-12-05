@@ -98,6 +98,41 @@ pub struct ReviewDetail {
     /// every other review.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_reverifications: Vec<LocalReverification>,
+    /// The credits this run was charged so far, in microcredits, whoever paid.
+    /// Null for a caller who is not a member of the organization, and absent
+    /// from an older server.
+    #[serde(default, deserialize_with = "display_only")]
+    pub cost_microcredits: Option<i64>,
+    /// The review work within `cost_microcredits`, excluding the separately
+    /// billed pull-request walkthrough.
+    #[serde(default, deserialize_with = "display_only")]
+    pub review_cost_microcredits: Option<i64>,
+    /// What paid for `cost_microcredits`. Present exactly when it is.
+    #[serde(default, deserialize_with = "display_only")]
+    pub cost_funding: Option<ReviewCostFunding>,
+}
+
+/// A value the CLI only displays reads as absent when it is not the shape the
+/// CLI knows, so it can never fail the review read that carries it. The JSON
+/// output keeps the API's value either way.
+fn display_only<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+}
+
+/// What paid for a run's credit cost. The three parts add up to the cost.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ReviewCostFunding {
+    /// Paid by the workspace allowance or the author's seat.
+    pub plan_microcredits: i64,
+    /// Paid by the organization's free review month.
+    pub free_review_microcredits: i64,
+    /// Taken from the organization's shared credit balance.
+    pub organization_microcredits: i64,
 }
 
 /// One finding a patch review re-verified against the local changes. The

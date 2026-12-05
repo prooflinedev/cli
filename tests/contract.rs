@@ -7,8 +7,8 @@ use proofline_cli::model::{
     CommitReviewRequest, CommitReviewResponse, CoverageUploadRequest, CoverageUploadResponse,
     DeployCheckpoint, EvidenceRef, FileReviewRequest, FileReviewResponse, FileScope, FilterChoice,
     Finding, OpenItems, PatchReviewRequest, PatchReviewResponse, RepositoryName, RepositoryNames,
-    ReviewDetail, ReviewFilters, ReviewPage, ReviewSubject, ReviewSummary, RunNowMode,
-    RunNowRequest, RunNowResponse, StopResponse, UploadedReport,
+    ReviewCostFunding, ReviewDetail, ReviewFilters, ReviewPage, ReviewSubject, ReviewSummary,
+    RunNowMode, RunNowRequest, RunNowResponse, StopResponse, UploadedReport,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -155,6 +155,7 @@ fn types_match_the_public_contract() {
     holds::<RepositoryName>("RepositoryName");
     holds::<ReviewSummary>("ReviewSummary");
     holds::<ReviewDetail>("CustomerReviewDetail");
+    holds::<ReviewCostFunding>("ReviewCostFunding");
     holds::<OpenItems>("OpenItemsView");
     holds::<Assessment>("CustomerAssessment");
     holds::<CodeAssessment>("CustomerCodeAssessment");

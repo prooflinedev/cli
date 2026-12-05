@@ -6,7 +6,8 @@ use std::cmp::Reverse;
 use url::Url;
 
 use crate::model::{
-    Assessment, CodeAssessment, Finding, LocalReverification, ReviewDetail, StoredCheck,
+    Assessment, CodeAssessment, Finding, LocalReverification, ReviewCostFunding, ReviewDetail,
+    StoredCheck,
 };
 use crate::outcome::{self, Outcome};
 use crate::severity::Severity;
@@ -133,6 +134,78 @@ fn commits(review: &ReviewDetail) -> String {
     }
 }
 
+/// One credit is a million microcredits, the API's exact charge unit.
+const MICROCREDITS_PER_CREDIT: u64 = 1_000_000;
+
+/// Microcredits as exact decimal credits, never rounded: `1250000` is `1.25`
+/// and `3` is `0.000003`.
+fn credits(microcredits: i64) -> String {
+    let sign = if microcredits < 0 { "-" } else { "" };
+    let magnitude = microcredits.unsigned_abs();
+    let whole = magnitude / MICROCREDITS_PER_CREDIT;
+    let fraction = magnitude % MICROCREDITS_PER_CREDIT;
+    if fraction == 0 {
+        return format!("{sign}{whole}");
+    }
+    let digits = format!("{fraction:06}");
+    format!("{sign}{whole}.{}", digits.trim_end_matches('0'))
+}
+
+/// The parts of a run's cost that something paid, in a fixed order. A part
+/// that paid nothing is left out.
+fn funding(funding: &ReviewCostFunding) -> Vec<String> {
+    [
+        ("plan", funding.plan_microcredits),
+        ("free review month", funding.free_review_microcredits),
+        ("organization credits", funding.organization_microcredits),
+    ]
+    .into_iter()
+    .filter(|(_, microcredits)| *microcredits != 0)
+    .map(|(source, microcredits)| format!("{source} {}", credits(microcredits)))
+    .collect()
+}
+
+/// What the run was charged, for a caller the server shows it to. The server
+/// reports the charge so far, so a review that is still running says so. The
+/// review work excludes the separately billed walkthrough, so the rest of the
+/// total is the walkthrough's.
+fn cost(review: &ReviewDetail, state: Option<Outcome>) -> Option<String> {
+    let total = review.cost_microcredits?;
+    let unit = if total.unsigned_abs() == MICROCREDITS_PER_CREDIT {
+        "credit"
+    } else {
+        "credits"
+    };
+    let so_far = if state.is_none() { " so far" } else { "" };
+    let split = review
+        .review_cost_microcredits
+        // A share outside the total names no real split.
+        .filter(|work| *work >= 0)
+        .and_then(|work| {
+            let walkthrough = total.checked_sub(work).filter(|rest| *rest > 0)?;
+            Some(format!(
+                " (review {}, walkthrough {})",
+                credits(work),
+                credits(walkthrough)
+            ))
+        })
+        .unwrap_or_default();
+    let paid = review
+        .cost_funding
+        .as_ref()
+        .map(funding)
+        .unwrap_or_default();
+    let paid = if paid.is_empty() {
+        String::new()
+    } else {
+        format!("; paid by: {}", paid.join(", "))
+    };
+    Some(format!(
+        "Cost: {} {unit}{so_far}{split}{paid}",
+        credits(total)
+    ))
+}
+
 /// The paths a FILES review selected at its primary revision.
 fn selected_files(review: &ReviewDetail) -> Option<String> {
     if review.kind != "FILES" {
@@ -213,6 +286,7 @@ pub fn audit(url: &Url) -> String {
 
 pub fn review(review: &ReviewDetail, state: Option<Outcome>, url: &Url) -> String {
     let mut out = vec![headline(review, state), url.to_string()];
+    out.extend(cost(review, state));
     if let Some(reason) = outcome::review_gap(review) {
         out.push(format!("Review incomplete: {reason}"));
     }
@@ -271,7 +345,86 @@ mod tests {
             repository_full_name: Some("acme/web".to_owned()),
             run_number: Some(2),
             local_reverifications: Vec::new(),
+            cost_microcredits: None,
+            review_cost_microcredits: None,
+            cost_funding: None,
         }
+    }
+
+    fn charged(total: i64, work: Option<i64>, paid: Option<(i64, i64, i64)>) -> ReviewDetail {
+        let mut detail = sample("COMPLETED", Vec::new());
+        detail.cost_microcredits = Some(total);
+        detail.review_cost_microcredits = work;
+        detail.cost_funding = paid.map(|(plan, free, organization)| ReviewCostFunding {
+            plan_microcredits: plan,
+            free_review_microcredits: free,
+            organization_microcredits: organization,
+        });
+        detail
+    }
+
+    #[test]
+    fn credits_are_exact_decimals_without_rounding() {
+        for (microcredits, text) in [
+            (0, "0"),
+            (3, "0.000003"),
+            (999_999, "0.999999"),
+            (1_000_000, "1"),
+            (1_250_000, "1.25"),
+            (12_345_678, "12.345678"),
+            (-1_500_000, "-1.5"),
+            (i64::MIN, "-9223372036854.775808"),
+        ] {
+            assert_eq!(credits(microcredits), text, "{microcredits}");
+        }
+    }
+
+    #[test]
+    fn the_cost_names_its_split_and_what_paid_for_it() {
+        let detail = charged(1_250_000, Some(1_100_000), Some((1_000_000, 0, 250_000)));
+        let text = review(&detail, outcome::terminal(&detail), &url());
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[2],
+            "Cost: 1.25 credits (review 1.1, walkthrough 0.15); paid by: plan 1, organization credits 0.25"
+        );
+    }
+
+    #[test]
+    fn a_running_review_reports_its_cost_so_far() {
+        let mut detail = charged(400_000, Some(400_000), Some((0, 400_000, 0)));
+        detail.status = "RUNNING".to_owned();
+        let text = review(&detail, outcome::terminal(&detail), &url());
+        assert!(
+            text.contains("\nCost: 0.4 credits so far; paid by: free review month 0.4\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn one_credit_is_singular_and_a_free_run_names_no_payer() {
+        let one = review(&charged(1_000_000, None, None), None, &url());
+        assert!(one.contains("\nCost: 1 credit so far\n"), "{one}");
+        let free = review(&charged(0, Some(0), Some((0, 0, 0))), None, &url());
+        assert!(free.contains("\nCost: 0 credits so far\n"), "{free}");
+    }
+
+    #[test]
+    fn an_inconsistent_review_share_prints_no_split() {
+        // Review work below zero, or equal to or above the total, names no
+        // real walkthrough share, so only the total prints.
+        for work in [-1, -500, i64::MIN, 1_000, 2_000] {
+            let detail = charged(1_000, Some(work), None);
+            let text = review(&detail, outcome::terminal(&detail), &url());
+            assert!(text.contains("\nCost: 0.001 credits\n"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_caller_the_server_hides_the_cost_from_sees_no_cost_line() {
+        let detail = sample("COMPLETED", Vec::new());
+        let text = review(&detail, outcome::terminal(&detail), &url());
+        assert!(!text.contains("Cost:"), "{text}");
     }
 
     fn finding(severity: &str, claim: &str) -> Finding {
