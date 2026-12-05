@@ -2,7 +2,7 @@
 //! container or CI runner without a Secret Service bus. It is
 //! `$XDG_CONFIG_HOME/proofline/credentials.json`, or
 //! `~/.config/proofline/credentials.json`, and maps each console origin to its
-//! sign-in. The directory is kept at mode `0700` and the file is written at
+//! sign-in, and each of the origin's Clerk credentials to its own key. The directory is kept at mode `0700` and the file is written at
 //! `0600`. A file that another user owns, or that group or others can reach, is
 //! refused unread, so a token planted or exposed by someone else is never used.
 
@@ -76,13 +76,15 @@ impl CredentialFile {
         self.replace(&entries)
     }
 
-    /// Removes the entry for `key`, and the file once it holds no entry.
-    /// Returns whether the entry existed.
-    pub(super) fn remove(&self, key: &str) -> Result<bool, CredentialError> {
+    /// Removes the entries for `keys`, and the file once it holds no entry.
+    /// Returns whether any of them existed.
+    pub(super) fn remove(&self, keys: &[String]) -> Result<bool, CredentialError> {
         let Some(mut entries) = self.entries()? else {
             return Ok(false);
         };
-        if entries.remove(key).is_none() {
+        let before = entries.len();
+        entries.retain(|key, _| !keys.contains(key));
+        if entries.len() == before {
             return Ok(false);
         }
         if entries.is_empty() {
@@ -285,15 +287,17 @@ mod tests {
         file.write("https://a.example", stored(1)).unwrap();
         file.write("https://b.example", stored(2)).unwrap();
 
-        assert!(file.remove("https://a.example").unwrap());
-        assert!(!file.remove("https://a.example").unwrap());
+        let a = ["https://a.example".to_owned()];
+        let b = ["https://b.example".to_owned()];
+        assert!(file.remove(&a).unwrap());
+        assert!(!file.remove(&a).unwrap());
         assert!(file.read("https://a.example").unwrap().is_none());
         assert!(file.read("https://b.example").unwrap().is_some());
         assert_eq!(mode(&file.path()), 0o600);
 
-        assert!(file.remove("https://b.example").unwrap());
+        assert!(file.remove(&b).unwrap());
         assert!(!file.path().exists());
-        assert!(!file.remove("https://b.example").unwrap());
+        assert!(!file.remove(&b).unwrap());
     }
 
     #[test]

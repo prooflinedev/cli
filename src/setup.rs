@@ -139,9 +139,15 @@ fn gap_lines(result: &Value) -> anyhow::Result<Option<Vec<String>>> {
     let Some(gaps) = result.pointer("/structuredContent/data/gaps") else {
         return Ok(None);
     };
+    gap_list_lines(gaps).map(Some)
+}
+
+/// One line per gap with its scope, sentence and closing command, or the
+/// empty-set line for a confirmed empty list.
+pub(crate) fn gap_list_lines(gaps: &Value) -> anyhow::Result<Vec<String>> {
     let gaps = Vec::<Gap>::deserialize(gaps).context("could not read setup gaps")?;
     if gaps.is_empty() {
-        return Ok(Some(vec!["Setup has no gaps.".to_owned()]));
+        return Ok(vec!["Setup has no gaps.".to_owned()]);
     }
     let lines = gaps
         .into_iter()
@@ -171,7 +177,7 @@ fn gap_lines(result: &Value) -> anyhow::Result<Option<Vec<String>>> {
             )
         })
         .collect();
-    Ok(Some(lines))
+    Ok(lines)
 }
 
 #[derive(Deserialize)]

@@ -97,6 +97,9 @@ enum Command {
     /// Read, propose and apply configuration through the hosted tools.
     #[command(subcommand)]
     Config(config::Command),
+    /// Read organization or enterprise rule documents with an org:read grant.
+    #[command(subcommand)]
+    Rules(config::RulesCommand),
     /// Read fix context and verify fixes at an explicitly pushed commit.
     #[command(subcommand)]
     Fix(fixes::FixCommand),
@@ -574,6 +577,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             }
             Ok(Verdict::Done)
         }
+        Command::Rules(command) => config::read_rules(origin, token, cli.org, command).await,
         Command::Config(command) => config::run(origin, token, cli.org, command).await,
         Command::Secret(secret::Command::Set(args)) => {
             let value = secret::value(&args)?;

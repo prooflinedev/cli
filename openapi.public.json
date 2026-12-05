@@ -4853,6 +4853,33 @@
           }
         ]
       },
+      "InheritedRulePage": {
+        "properties": {
+          "enterprise_name": {
+            "description": "Display name of the currently linked enterprise, including when it has no rules.\n Null when the organization has no accepted link.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/EnterpriseRule"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "InstallationRefusalCause": {
         "description": "A GitHub refusal the App installation repairs, named apart from the\n `EVIDENCE_UNAVAILABLE` it records.",
         "oneOf": [
@@ -5374,6 +5401,21 @@
         },
         "required": [
           "items"
+        ],
+        "type": "object"
+      },
+      "OrganizationSetupStatus": {
+        "properties": {
+          "gaps": {
+            "description": "The missing setup conditions, in a stable order. An empty list means\n nothing is missing that a person can close; Proofline's own waits,\n such as a running repository import, raise no gap.",
+            "items": {
+              "$ref": "#/components/schemas/SetupGap"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "gaps"
         ],
         "type": "object"
       },
@@ -7588,6 +7630,85 @@
           "value"
         ],
         "type": "object"
+      },
+      "SetupGap": {
+        "description": "One missing condition and the command that closes it.",
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/SetupGapCode"
+          },
+          "command": {
+            "type": "string"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/SetupGapScope"
+          },
+          "sentence": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "scope",
+          "sentence",
+          "command"
+        ],
+        "type": "object"
+      },
+      "SetupGapCode": {
+        "description": "Every condition a setup gap can name.",
+        "enum": [
+          "GITHUB_APP_NOT_INSTALLED",
+          "GITHUB_APP_SUSPENDED",
+          "GITHUB_PERMISSIONS_PENDING",
+          "NO_REPOSITORY_ACCESS",
+          "REPOSITORY_ACCESS_LOST",
+          "REPOSITORY_DISABLED",
+          "CODE_REVIEWS_OFF",
+          "DEVELOPER_SEAT_MISSING",
+          "REVIEW_MODEL_UNAVAILABLE",
+          "CLOUD_ACCESS_FAILING",
+          "ENVIRONMENT_NOT_CONNECTED"
+        ],
+        "type": "string"
+      },
+      "SetupGapScope": {
+        "description": "What a gap affects.",
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "organization",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "full_name": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "repository",
+                "type": "string"
+              },
+              "repository_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "repository_id",
+              "full_name"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "SourceProvider": {
         "enum": [
@@ -11041,6 +11162,84 @@
         "x-proofline-token-scope": "org:configure"
       }
     },
+    "/v2/orgs/{org_id}/enterprise-rules": {
+      "get": {
+        "description": "Returns a name-ordered page of the latest rule revisions and the name of the enterprise whose link the organization accepted. A pending, removed or absent link returns an empty page. Requires unrestricted organization read access.",
+        "operationId": "list_inherited_enterprise_rules",
+        "parameters": [
+          {
+            "description": "The previous page's `next_cursor`.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "The previous page's `next_cursor`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Rules per page, from 1 to 100. Defaults to 50.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Rules per page, from 1 to 100. Defaults to 50.",
+              "format": "uint16",
+              "maximum": 100,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InheritedRulePage"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List the enterprise rules an organization inherits",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
     "/v2/orgs/{org_id}/repos/{repo_id}/config": {
       "get": {
         "description": "Returns the repository's saved `overrides`, the `effective` value of each setting, including those its `.proofline.yaml` sets at the pinned default-branch commit, and the opaque `revision` of the read, which is also the strong `ETag`. With `explain=true` the response adds each value's source (a layer, revision and author, or the file, commit and line) and carries no `ETag`; send the quoted `revision` as `If-Match` instead. The token's creator needs GitHub read access to the repository. The read answers 503 until the default branch's file has been read.",
@@ -11325,6 +11524,55 @@
           }
         ],
         "summary": "Read an organization rule",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/status": {
+      "get": {
+        "description": "Returns the setup gaps that keep the organization from a reviewed pull request, each with its code, its organization or repository scope, a sentence and the command that closes it. An empty list means nothing is missing that a person can close; Proofline's own waits, such as a running repository import, raise no gap. A token restricted to some repositories is refused, because the gaps cover every repository. An organization outside the token is `not_found`. Reads only: it starts no work.",
+        "operationId": "read_organization_status",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationSetupStatus"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get the setup status",
         "x-proofline-token-scope": "org:read"
       }
     }

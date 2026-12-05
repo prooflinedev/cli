@@ -1,6 +1,6 @@
 [package]
 name = "proofline-cli"
-version = "0.18.0"
+version = "0.19.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Proofline command-line client for the review API"
@@ -48,9 +48,10 @@ apple-native-keyring-store = { version = "1", features = ["keychain"] }
 # Without a reachable keychain, Unix hosts keep sign-ins in an owner-only file,
 # whose owner is checked against the effective user.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", default-features = false, features = ["std", "process"] }
+rustix = { version = "1", default-features = false, features = ["std", "process", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 windows-native-keyring-store = { version = "1", default-features = false }
 
 # Linux trusts Mozilla's roots beside the system store, so a host without a CA

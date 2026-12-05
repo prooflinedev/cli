@@ -300,7 +300,16 @@ pub(crate) async fn run(
             ..
         }) => {
             let query = explain.then_some(("explain", "true"));
-            return enterprise_call(origin, token, org, enterprise, "get", query, None).await;
+            return enterprise_call(
+                origin,
+                token,
+                org,
+                "config get",
+                &[("enterprise", &enterprise.to_string())],
+                query.as_slice(),
+                None,
+            )
+            .await;
         }
         Command::Tool(Tool::Get {
             explain: true,
@@ -330,10 +339,19 @@ pub(crate) async fn run(
             file,
             method,
         } => {
-            no_organization(org, "plan")?;
+            no_organization(org, "config plan")?;
             let input = plan_input(&file).await?;
             let body = json!({"method": method.wire(), "input": input});
-            return enterprise_call(origin, token, org, enterprise, "plan", None, Some(body)).await;
+            return enterprise_call(
+                origin,
+                token,
+                org,
+                "config plan",
+                &[("enterprise_id", &enterprise.to_string())],
+                &[],
+                Some(body),
+            )
+            .await;
         }
     };
     let (name, arguments) = command.request().await?;
@@ -495,17 +513,89 @@ fn route(path: &str, parameters: &[(&str, &str)]) -> anyhow::Result<Vec<String>>
         .collect()
 }
 
-/// Call the enterprise operation that `config COMMAND --enterprise` binds,
-/// once, and print the API document as the server sent it. `query` is the
-/// one query parameter and `body` the JSON request body, if any. A refusal is
-/// the command's error: no retry, no fallback to an organization route.
+#[derive(Debug, Subcommand)]
+pub(crate) enum RulesCommand {
+    /// List one page of organization or enterprise rules with an org:read grant.
+    List {
+        /// Enterprise ID covered by the `org:read` grant in `PROOFLINE_TOKEN`.
+        #[arg(long, value_name = "ENTERPRISE_ID")]
+        enterprise: Option<Uuid>,
+        /// Rules to return, from 1 to 100. The service defaults to 50.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=100))]
+        limit: Option<u16>,
+        /// The preceding page's `next_cursor`.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Read the latest revision of an organization or enterprise rule with an org:read grant.
+    Get {
+        /// The stored rule name.
+        name: String,
+        /// Enterprise ID covered by the `org:read` grant in `PROOFLINE_TOKEN`.
+        #[arg(long, value_name = "ENTERPRISE_ID")]
+        enterprise: Option<Uuid>,
+    },
+}
+
+pub(crate) async fn read_rules(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: RulesCommand,
+) -> anyhow::Result<Verdict> {
+    let mut parameters = Vec::new();
+    let mut query = Vec::new();
+    let limit_value;
+    let (command, enterprise) = match &command {
+        RulesCommand::List {
+            enterprise,
+            limit,
+            cursor,
+        } => {
+            if let Some(limit) = limit {
+                limit_value = limit.to_string();
+                query.push(("limit", limit_value.as_str()));
+            }
+            if let Some(cursor) = cursor {
+                query.push(("cursor", cursor.as_str()));
+            }
+            ("rules list", enterprise)
+        }
+        RulesCommand::Get { enterprise, name } => {
+            anyhow::ensure!(
+                !matches!(name.as_str(), "" | "." | ".."),
+                "supply a rule name"
+            );
+            parameters.push(("name", name.as_str()));
+            ("rules get", enterprise)
+        }
+    };
+    if let Some(enterprise) = enterprise {
+        let enterprise = enterprise.to_string();
+        parameters.push(("enterprise", &enterprise));
+        enterprise_call(origin, token, org, command, &parameters, &query, None).await
+    } else {
+        organization_read(
+            origin,
+            token,
+            org,
+            command,
+            "organization",
+            &parameters,
+            &query,
+        )
+        .await
+    }
+}
+
+/// Execute one generated enterprise binding with the explicit grant and print its JSON response.
 async fn enterprise_call(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
-    enterprise: Uuid,
     command: &str,
-    query: Option<(&str, &str)>,
+    parameters: &[(&str, &str)],
+    query: &[(&str, &str)],
     body: Option<Value>,
 ) -> anyhow::Result<Verdict> {
     no_organization(org, command)?;
@@ -513,26 +603,20 @@ async fn enterprise_call(
     // organization token on an enterprise route as if the enterprise did not
     // exist.
     let token = token.with_context(|| {
-        format!(
-            "`config {command} --enterprise` needs an enterprise grant: set it as PROOFLINE_TOKEN"
-        )
+        format!("`{command} --enterprise` needs an enterprise grant: set it as PROOFLINE_TOKEN")
     })?;
-    let binding = binding(&format!("config {command}"), "enterprise")?;
+    let binding = binding(command, "enterprise")?;
     let expected = if body.is_some() { "POST" } else { "GET" };
     if binding.method != expected {
         bail!(
-            "`config {command} --enterprise` must be a {expected}, not {}",
+            "`{command} --enterprise` must be a {expected}, not {}",
             binding.method
         );
     }
-    let enterprise = enterprise.to_string();
-    let segments = route(
-        &binding.path,
-        &[("enterprise", &enterprise), ("enterprise_id", &enterprise)],
-    )?;
+    let segments = route(&binding.path, parameters)?;
     let document = send(origin, &token, &segments, query, body)
         .await
-        .map_err(|error| refused(error, &format!("`config {command} --enterprise`")))?;
+        .map_err(|error| refused(error, &format!("`{command} --enterprise`")))?;
     tools::json(&document)
 }
 
@@ -546,18 +630,40 @@ async fn organization_config(
     org: Option<Uuid>,
     repository: Option<Uuid>,
 ) -> anyhow::Result<Verdict> {
-    // Without an organization, an environment token would need another
-    // request to discover one.
+    let repository = repository.map(|id| id.to_string());
+    let (target, parameter) = repository.as_deref().map_or(("organization", None), |id| {
+        ("repository", Some(("repo_id", id)))
+    });
+    organization_read(
+        origin,
+        token,
+        org,
+        "config get",
+        target,
+        parameter.as_slice(),
+        &[("explain", "true")],
+    )
+    .await
+}
+
+/// Read one generated GET binding using the selected organization's credential.
+async fn organization_read(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    target: &str,
+    parameters: &[(&str, &str)],
+    query: &[(&str, &str)],
+) -> anyhow::Result<Verdict> {
+    // An environment token without an organization would require a discovery request.
     if token.is_some() && org.is_none() {
         bail!(
-            "`config get --explain` with PROOFLINE_TOKEN needs the organization: pass --org ORGANIZATION_ID or set PROOFLINE_ORGANIZATION_ID"
+            "`{command}` with PROOFLINE_TOKEN needs the organization: pass --org ORGANIZATION_ID or set PROOFLINE_ORGANIZATION_ID"
         );
     }
-    let (target, what) = match repository {
-        Some(_) => ("repository", "the repository configuration read"),
-        None => ("organization", "the organization configuration read"),
-    };
-    let binding = binding("config get", target)?;
+    let binding = binding(command, target)?;
+    let what = format!("`{command}` on the {target}");
     if binding.method != "GET" {
         bail!("{what} must be a GET, not {}", binding.method);
     }
@@ -565,37 +671,28 @@ async fn organization_config(
         .await
         .with_context(|| format!("sign in for {what} with `{APPROVAL_LOGIN}`"))?;
     let organization = credential.organization_id.to_string();
-    let repository = repository.map(|id| id.to_string());
-    let mut parameters = vec![("org_id", organization.as_str())];
-    if let Some(repository) = &repository {
-        parameters.push(("repo_id", repository));
-    }
+    let mut parameters = parameters.to_vec();
+    parameters.push(("org_id", &organization));
     let segments = route(&binding.path, &parameters)?;
-    let document = send(
-        origin,
-        &credential.token,
-        &segments,
-        Some(("explain", "true")),
-        None,
-    )
-    .await
-    .map_err(|error| {
-        let scope = matches!(
-            error,
-            ApiError::Problem {
-                status: 401 | 403,
-                ..
+    let document = send(origin, &credential.token, &segments, query, None)
+        .await
+        .map_err(|error| {
+            let scope = matches!(
+                error,
+                ApiError::Problem {
+                    status: 401 | 403,
+                    ..
+                }
+            );
+            let error = refused(error, &what);
+            if scope {
+                error.context(format!(
+                    "{what} needs the org:read scope: run `{APPROVAL_LOGIN}`"
+                ))
+            } else {
+                error
             }
-        );
-        let error = refused(error, what);
-        if scope {
-            error.context(format!(
-                "{what} needs the org:read scope: run `{APPROVAL_LOGIN}`"
-            ))
-        } else {
-            error
-        }
-    })?;
+        })?;
     tools::json(&document)
 }
 
@@ -605,12 +702,12 @@ async fn send(
     origin: Origin,
     token: &SecretString,
     segments: &[String],
-    query: Option<(&str, &str)>,
+    query: &[(&str, &str)],
     body: Option<Value>,
 ) -> Result<Value, ApiError> {
     let mut url = origin.join(segments.iter().map(String::as_str));
-    if let Some((name, value)) = query {
-        url.query_pairs_mut().append_pair(name, value);
+    if !query.is_empty() {
+        url.query_pairs_mut().extend_pairs(query.iter().copied());
     }
     let http = Http::new(origin)?;
     let request = match body {
@@ -645,7 +742,7 @@ fn refused(error: ApiError, what: &str) -> anyhow::Error {
 fn no_organization(org: Option<Uuid>, command: &str) -> anyhow::Result<()> {
     if org.is_some() {
         bail!(
-            "`config {command} --enterprise` takes no organization: drop --org and unset PROOFLINE_ORGANIZATION_ID"
+            "`{command} --enterprise` takes no organization: drop --org and unset PROOFLINE_ORGANIZATION_ID"
         );
     }
     Ok(())

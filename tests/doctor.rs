@@ -1,6 +1,9 @@
 //! `proofline doctor` against a loopback stand-in for the validate route:
-//! invalid keys, a valid file, no file and a refused credential.
+//! invalid keys, a valid file, no file and a refused credential; and its
+//! `--status` mode against a loopback API v2 status route.
 
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
@@ -19,6 +22,7 @@ type Reply = Arc<dyn Fn() -> Response + Send + Sync>;
 
 #[derive(Clone)]
 struct Fake {
+    requests: Arc<AtomicUsize>,
     bodies: Arc<Mutex<Vec<Value>>>,
     reply: Reply,
 }
@@ -38,7 +42,9 @@ fn answer(body: Value) -> Reply {
 }
 
 async fn serve(reply: Reply) -> (String, Fake) {
+    let requests = Arc::new(AtomicUsize::new(0));
     let fake = Fake {
+        requests: Arc::clone(&requests),
         bodies: Arc::default(),
         reply,
     };
@@ -55,6 +61,12 @@ async fn serve(reply: Reply) -> (String, Fake) {
             ),
             post(validate),
         )
+        .layer(axum::middleware::from_fn(
+            move |request, next: axum::middleware::Next| {
+                requests.fetch_add(1, Ordering::Relaxed);
+                async move { next.run(request).await }
+            },
+        ))
         .with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -65,11 +77,15 @@ async fn serve(reply: Reply) -> (String, Fake) {
 /// Runs `doctor` from a subdirectory of a checkout holding `yaml`, if any.
 async fn doctor(origin: &str, yaml: Option<&str>, args: &[&str]) -> std::process::Output {
     let checkout = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(checkout.path().join(".git")).unwrap();
     if let Some(yaml) = yaml {
         std::fs::write(checkout.path().join(".proofline.yaml"), yaml).unwrap();
     }
-    let nested = checkout.path().join("src");
+    doctor_in(origin, checkout.path(), args).await
+}
+
+async fn doctor_in(origin: &str, root: &Path, args: &[&str]) -> std::process::Output {
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let nested = root.join("src");
     std::fs::create_dir_all(&nested).unwrap();
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
     command
@@ -151,11 +167,14 @@ async fn doctor_json_lists_the_same_diagnostics() {
 
 #[tokio::test]
 async fn doctor_accepts_a_valid_file() {
-    let (origin, _) = serve(answer(
+    let (origin, fake) = serve(answer(
         json!({"status": "VALID", "effective": null, "errors": [], "notices": []}),
     ))
     .await;
-    let output = doctor(&origin, Some("version: 2\n"), &[]).await;
+    let mut yaml = "version: 3\n#".to_owned();
+    yaml.push_str(&"x".repeat(64 * 1024 - yaml.len()));
+    let output = doctor(&origin, Some(&yaml), &[]).await;
+    assert_eq!(*fake.bodies.lock().unwrap(), [json!({"yaml": yaml})]);
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert_eq!(
         text(&output.stdout),
@@ -175,6 +194,69 @@ async fn doctor_without_a_file_names_the_stored_settings_and_sends_nothing() {
     let printed: Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(printed["status"], "ABSENT");
     assert_eq!(printed["file"], Value::Null);
+}
+
+async fn assert_local_refusal(checkout: &Path, filename: &str, reason: &str) {
+    let (origin, fake) = serve(answer(invalid())).await;
+    let output = doctor_in(&origin, checkout, &["--json"]).await;
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 0);
+    assert_eq!(output.status.code(), Some(1));
+    let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+    assert_eq!(printed["status"], "INVALID");
+    assert_eq!(printed["file"], filename);
+    assert_eq!(printed["errors"][0]["file"], filename);
+    assert_eq!(printed["errors"][0]["message"], reason);
+}
+
+#[tokio::test]
+async fn doctor_rejects_an_oversized_file_before_connecting() {
+    let checkout = tempfile::tempdir().unwrap();
+    std::fs::write(
+        checkout.path().join(".proofline.yml"),
+        vec![b' '; 64 * 1024 + 1],
+    )
+    .unwrap();
+    assert_local_refusal(
+        checkout.path(),
+        ".proofline.yml",
+        "configuration exceeds the 64 KiB file limit",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn doctor_checks_both_names_before_reading_either_entry() {
+    let checkout = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(checkout.path().join(".proofline.yaml")).unwrap();
+    assert_local_refusal(
+        checkout.path(),
+        ".proofline.yaml",
+        "configuration entry must be a regular file",
+    )
+    .await;
+    std::fs::write(checkout.path().join(".proofline.yml"), "").unwrap();
+    assert_local_refusal(
+        checkout.path(),
+        ".proofline.yaml",
+        "both .proofline.yaml and .proofline.yml exist; keep one configuration file",
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_refuses_a_symbolic_link_before_connecting() {
+    let checkout = tempfile::tempdir().unwrap();
+    let target = checkout.path().join("empty");
+    std::fs::write(&target, "").unwrap();
+    std::os::unix::fs::symlink(target, checkout.path().join(".proofline.yaml")).unwrap();
+    assert_local_refusal(
+        checkout.path(),
+        ".proofline.yaml",
+        "configuration entry must be a regular file",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -200,4 +282,106 @@ async fn doctor_names_the_permission_a_refused_credential_lacks() {
         "{stderr}"
     );
     assert!(stderr.contains("--scope guidance:read"), "{stderr}");
+}
+
+/// A loopback v2 status route that counts its reads.
+async fn serve_status(reply: Reply) -> (String, Arc<Mutex<usize>>) {
+    let reads = Arc::new(Mutex::new(0));
+    let counted = Arc::clone(&reads);
+    let app = Router::new().route(
+        &format!("/v2/orgs/{ORG}/status"),
+        get(move |headers: HeaderMap| {
+            let (reply, counted) = (Arc::clone(&reply), Arc::clone(&counted));
+            async move {
+                assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {TOKEN}"));
+                *counted.lock().unwrap() += 1;
+                reply()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{address}"), reads)
+}
+
+/// Runs `doctor --status` outside any checkout.
+async fn doctor_status(origin: &str, args: &[&str]) -> std::process::Output {
+    let directory = tempfile::tempdir().unwrap();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .args(["--base-url", origin, "--org", ORG, "doctor", "--status"])
+        .args(args)
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .env("PATH", "")
+        .current_dir(directory.path());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        command.kill_on_drop(true).output(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn doctor_status_prints_the_v2_setup_gaps_without_a_checkout() {
+    let status = json!({"gaps": [
+        {"code": "GITHUB_APP_NOT_INSTALLED", "scope": {"kind": "organization"},
+         "sentence": "Install the GitHub App.", "command": "proofline init"},
+        {"code": "CODE_REVIEWS_OFF",
+         "scope": {"kind": "repository", "repository_id": REPOSITORY, "full_name": "acme/web\u{1b}[2J"},
+         "sentence": "Enable code reviews.", "command": "proofline config get --repo OWNER/REPO"},
+    ]});
+    for (body, expected) in [
+        (
+            status.clone(),
+            "Organization  Install the GitHub App.  proofline init\n\
+             acme/web\u{FFFD}[2J  Enable code reviews.  proofline config get --repo OWNER/REPO\n",
+        ),
+        (json!({"gaps": []}), "Setup has no gaps.\n"),
+    ] {
+        let (origin, reads) = serve_status(answer(body.clone())).await;
+        let output = doctor_status(&origin, &[]).await;
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert_eq!(text(&output.stdout), expected);
+        let output = doctor_status(&origin, &["--json"]).await;
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            body
+        );
+        assert_eq!(*reads.lock().unwrap(), 2);
+    }
+
+    // A status mode reads no checkout, so it takes no repository.
+    let (origin, reads) = serve_status(answer(status)).await;
+    let output = doctor(&origin, Some(YAML), &["--status"]).await;
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("cannot be used with"));
+    assert_eq!(*reads.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn doctor_status_names_the_scope_a_refused_credential_lacks() {
+    let (origin, _) = serve_status(Arc::new(|| {
+        (
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, "application/problem+json")],
+            Json(json!({
+                "title": "Forbidden",
+                "status": 403,
+                "detail": "this API token needs the org:read scope",
+            })),
+        )
+            .into_response()
+    }))
+    .await;
+    let output = doctor_status(&origin, &[]).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("needs the org:read scope"), "{stderr}");
+    assert!(stderr.contains("--scope org:read"), "{stderr}");
 }

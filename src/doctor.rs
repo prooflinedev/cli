@@ -1,5 +1,6 @@
 //! `proofline doctor`: checks the checkout's `.proofline.yaml` through the
-//! repository's configuration validation route before it is pushed.
+//! repository's configuration validation route before it is pushed, and with
+//! `--status` lists the organization's setup gaps from the API v2 status read.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use anyhow::Context as _;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::io::AsyncReadExt as _;
 use uuid::Uuid;
 
 use crate::{
@@ -19,8 +21,16 @@ use crate::{
 /// The file names the server reads, in its order.
 const FILES: [&str; 2] = [".proofline.yaml", ".proofline.yml"];
 
+/// Maximum bytes accepted for a repository configuration blob.
+const MAX_FILE_BYTES: usize = 64 * 1024;
+const NOT_REGULAR: &str = "configuration entry must be a regular file";
+const TOO_LARGE: &str = "configuration exceeds the 64 KiB file limit";
+
 /// The sign-in that adds `guidance:read` to the CLI's default scopes.
 const LOGIN: &str = "proofline login --scope reviews:read --scope findings:read --scope reviews:request --scope guidance:read";
+
+/// The sign-in that adds `org:read` to the CLI's default scopes.
+const STATUS_LOGIN: &str = "proofline login --scope reviews:read --scope findings:read --scope reviews:request --scope org:read";
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct DoctorArgs {
@@ -29,6 +39,9 @@ pub(crate) struct DoctorArgs {
     /// Print the diagnostics as one JSON object.
     #[arg(long)]
     pub json: bool,
+    /// List the organization's setup gaps instead of checking the checkout.
+    #[arg(long, conflicts_with = "repo")]
+    pub status: bool,
 }
 
 /// One error or notice as the validate route returns it.
@@ -70,8 +83,8 @@ struct Report {
 /// the server's own refusal, so it is reported rather than choosing one.
 enum Found {
     None,
-    One(String, String),
-    Both,
+    One(&'static str, String),
+    Invalid(&'static str, &'static str),
 }
 
 fn checkout_root(start: &Path) -> anyhow::Result<PathBuf> {
@@ -82,30 +95,77 @@ fn checkout_root(start: &Path) -> anyhow::Result<PathBuf> {
         .context("doctor runs in a Git checkout; no .git was found here or above")
 }
 
-async fn find(root: &Path) -> anyhow::Result<Found> {
-    let mut found = Vec::new();
-    for name in FILES {
-        let path = root.join(name);
-        match tokio::fs::read(&path).await {
-            Ok(bytes) => {
-                let text = String::from_utf8(bytes)
-                    .with_context(|| format!("{name} is not UTF-8 text"))?;
-                found.push((name.to_owned(), text));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("could not read {}", path.display()));
-            }
+fn regular(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
         }
     }
-    Ok(match found.len() {
-        0 => Found::None,
-        1 => {
-            let (name, text) = found.remove(0);
-            Found::One(name, text)
+    metadata.is_file()
+}
+
+async fn find(root: &Path) -> anyhow::Result<Found> {
+    let mut entry = None;
+    for name in FILES {
+        match tokio::fs::symlink_metadata(root.join(name)).await {
+            Ok(metadata) => {
+                if entry.is_some() {
+                    return Ok(Found::Invalid(
+                        FILES[0],
+                        "both .proofline.yaml and .proofline.yml exist; keep one configuration file",
+                    ));
+                }
+                entry = Some((name, metadata));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("could not inspect {name}")),
         }
-        _ => Found::Both,
-    })
+    }
+    let Some((name, metadata)) = entry else {
+        return Ok(Found::None);
+    };
+    if !regular(&metadata) {
+        return Ok(Found::Invalid(name, NOT_REGULAR));
+    }
+
+    // The entry can change between discovery and open. Check the opened file
+    // before reading and bound the read even if the file grows.
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    #[cfg(windows)]
+    options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = options
+        .open(root.join(name))
+        .await
+        .with_context(|| format!("could not open {name}"))?;
+    let metadata = file
+        .metadata()
+        .await
+        .with_context(|| format!("could not inspect {name}"))?;
+    if !regular(&metadata) {
+        return Ok(Found::Invalid(name, NOT_REGULAR));
+    }
+    if metadata.len() > MAX_FILE_BYTES as u64 {
+        return Ok(Found::Invalid(name, TOO_LARGE));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .with_context(|| format!("could not read {name}"))?;
+    if bytes.len() > MAX_FILE_BYTES {
+        return Ok(Found::Invalid(name, TOO_LARGE));
+    }
+    let yaml = String::from_utf8(bytes).with_context(|| format!("{name} is not UTF-8 text"))?;
+    Ok(Found::One(name, yaml))
 }
 
 fn diagnostics(file: &str, located: Vec<Located>) -> Vec<Diagnostic> {
@@ -177,6 +237,9 @@ pub(crate) async fn run(
     org: Option<Uuid>,
     args: &DoctorArgs,
 ) -> anyhow::Result<Verdict> {
+    if args.status {
+        return status(&crate::connect(http, token, org).await?, args.json).await;
+    }
     let root = checkout_root(&std::env::current_dir()?)?;
     let (file, yaml) = match find(&root).await? {
         Found::None => {
@@ -188,21 +251,19 @@ pub(crate) async fn run(
             };
             return print(&absent, args.json);
         }
-        Found::Both => {
-            let both = Report {
-                file: Some(FILES[0].to_owned()),
+        Found::Invalid(name, message) => {
+            let invalid = Report {
+                file: Some(name.to_owned()),
                 status: "INVALID".to_owned(),
                 errors: vec![Diagnostic {
-                    file: FILES[0].to_owned(),
+                    file: name.to_owned(),
                     line: None,
                     key: String::new(),
-                    message:
-                        "both .proofline.yaml and .proofline.yml exist; keep one configuration file"
-                            .to_owned(),
+                    message: message.to_owned(),
                 }],
                 notices: Vec::new(),
             };
-            return print(&both, args.json);
+            return print(&invalid, args.json);
         }
         Found::One(file, yaml) => (file, yaml),
     };
@@ -221,7 +282,34 @@ pub(crate) async fn run(
         ),
         Err(error) => return Err(error.into()),
     };
-    print(&report(&file, validation), args.json)
+    print(&report(file, validation), args.json)
+}
+
+/// Print the setup gaps `GET /v2/orgs/{org_id}/status` returns, or with
+/// `json` the response as the server sent it.
+async fn status(api: &crate::api::Api, json: bool) -> anyhow::Result<Verdict> {
+    let status = match api.get(api.url_read_organization_status()).await {
+        Ok(status) => status,
+        Err(ApiError::Problem {
+            status: status @ (401 | 403),
+            detail,
+            ..
+        }) => anyhow::bail!(
+            "Proofline refused the setup status (HTTP {status}): {detail}. `proofline doctor --status` needs the org:read scope on a sign-in that reaches every repository; to add the scope, run `{STATUS_LOGIN}`"
+        ),
+        Err(error) => return Err(error.into()),
+    };
+    if json {
+        return crate::tools::json(&status);
+    }
+    let gaps = status
+        .get("gaps")
+        .context("Proofline sent a setup status without a gap list")?;
+    let mut stdout = std::io::stdout().lock();
+    for line in crate::setup::gap_list_lines(gaps)? {
+        writeln!(stdout, "{line}")?;
+    }
+    Ok(Verdict::Done)
 }
 
 #[cfg(test)]
