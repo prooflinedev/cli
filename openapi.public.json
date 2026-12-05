@@ -1119,6 +1119,30 @@
         ],
         "type": "object"
       },
+      "Configuration": {
+        "description": "One configuration read.",
+        "properties": {
+          "effective": {
+            "description": "The effective value of each setting."
+          },
+          "explain": {
+            "description": "With `explain=true`: each setting's effective value and its source. A\n source names a layer, revision and author, or a file, commit and line."
+          },
+          "overrides": {
+            "description": "The target layer's saved overrides by setting key."
+          },
+          "revision": {
+            "description": "The opaque revision of this read. Send it quoted as `If-Match` on a\n write; a read without `explain` also returns it as the `ETag`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "overrides",
+          "effective"
+        ],
+        "type": "object"
+      },
       "ConfigurationApproval": {
         "properties": {
           "approval_categories": {
@@ -1162,6 +1186,68 @@
           "approval_categories",
           "changes",
           "expires_at"
+        ],
+        "type": "object"
+      },
+      "ConfigurationPlan": {
+        "properties": {
+          "approval_categories": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "diff": {
+            "description": "Changes in key order. Protected values are masked.",
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "description": "The opaque revision of the configuration before this change.",
+            "type": "string"
+          },
+          "validation": {
+            "description": "Per-key validation and ownership refusals.",
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "revision",
+          "diff",
+          "validation",
+          "approval_categories"
+        ],
+        "type": "object"
+      },
+      "ConfigurationPlanMethod": {
+        "enum": [
+          "PUT",
+          "PATCH"
+        ],
+        "type": "string"
+      },
+      "ConfigurationPlanRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "input": {
+            "additionalProperties": true,
+            "description": "A replacement override map for PUT, or a patch with `set` and `unset` for PATCH.",
+            "type": "object"
+          },
+          "method": {
+            "$ref": "#/components/schemas/ConfigurationPlanMethod"
+          }
+        },
+        "required": [
+          "method",
+          "input"
         ],
         "type": "object"
       },
@@ -2279,6 +2365,17 @@
             "description": "`PULL_REQUEST`, `DEPLOYMENT`, `PATCH`, a review of local changes\n sent as a patch, `COMMIT`, a review of pushed commits, `FILES`,\n complete selected files at one pushed commit, `MERGE_GROUP`, the\n commit GitHub's merge queue built for a group of pull requests, or\n `REVISION_SCAN`, a scan of one captured commit.",
             "type": "string"
           },
+          "line_counts": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReviewDiffStats"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Line totals from the listed review's complete pinned comparison."
+          },
           "linked_issues": {
             "anyOf": [
               {
@@ -3071,6 +3168,30 @@
         ],
         "type": "object"
       },
+      "EnterpriseApprovalState": {
+        "oneOf": [
+          {
+            "const": "pending",
+            "description": "No decision is recorded and the proposal can still be approved.",
+            "type": "string"
+          },
+          {
+            "const": "expired",
+            "description": "The proposal passed its expiry without a decision and applies nothing.",
+            "type": "string"
+          },
+          {
+            "const": "applied",
+            "description": "An administrator approved the proposal and its change was applied.",
+            "type": "string"
+          },
+          {
+            "const": "rejected",
+            "description": "An administrator rejected the proposal and it applies nothing.",
+            "type": "string"
+          }
+        ]
+      },
       "EnterpriseConfiguration": {
         "properties": {
           "effective": {
@@ -3100,6 +3221,47 @@
           "revision",
           "overrides",
           "effective"
+        ],
+        "type": "object"
+      },
+      "EnterpriseConfigurationApproval": {
+        "properties": {
+          "approval_categories": {
+            "description": "Why the change needs approval, as registry category names.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "changes": {
+            "description": "The change by setting key, with protected values masked. Each entry\n holds `before`, `after` or both; a missing side means the key was\n absent on that side."
+          },
+          "decided_at": {
+            "description": "When the proposal was applied or rejected. Absent without a decision.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/EnterpriseApprovalState"
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "approval_categories",
+          "changes",
+          "expires_at"
         ],
         "type": "object"
       },
@@ -3268,6 +3430,59 @@
             "type": "string"
           }
         ]
+      },
+      "EnterpriseRule": {
+        "properties": {
+          "blocks_merge": {
+            "type": "boolean"
+          },
+          "markdown": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path_globs": {
+            "description": "Path patterns where the rule applies. An empty list applies to all paths.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "revision",
+          "markdown",
+          "path_globs",
+          "blocks_merge"
+        ],
+        "type": "object"
+      },
+      "EnterpriseRulePage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/EnterpriseRule"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` for the next page. Null on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
       },
       "EnvironmentCheck": {
         "description": "One environment linked to the reviewed repository, and whether this\n review checked it.",
@@ -5070,6 +5285,98 @@
         ],
         "type": "object"
       },
+      "OrganizationRule": {
+        "properties": {
+          "blocks_merge": {
+            "type": "boolean"
+          },
+          "markdown": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path_globs": {
+            "description": "Path patterns where the rule applies. An empty list applies to all paths.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "revision",
+          "markdown",
+          "path_globs",
+          "blocks_merge"
+        ],
+        "type": "object"
+      },
+      "OrganizationRuleEntry": {
+        "description": "Latest organization rule revision with the active enterprise that shadows it.",
+        "properties": {
+          "blocks_merge": {
+            "type": "boolean"
+          },
+          "markdown": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path_globs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "shadowed_by": {
+            "description": "Display name of the linked enterprise whose rule takes precedence.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "revision",
+          "markdown",
+          "path_globs",
+          "blocks_merge"
+        ],
+        "type": "object"
+      },
+      "OrganizationRulePage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/OrganizationRuleEntry"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` for the next page. Null on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "OrganizationSource": {
         "description": "An organization's source provider and host. A row recorded before\n provider identity reads as GitHub on the deployment's configured host.",
         "properties": {
@@ -6462,6 +6769,17 @@
           "kind": {
             "description": "`PULL_REQUEST`, `DEPLOYMENT`, `PATCH`, a review of local changes\n sent as a patch, `COMMIT`, a review of pushed commits, `FILES`,\n complete selected files at one pushed commit, `MERGE_GROUP`, the\n commit GitHub's merge queue built for a group of pull requests, or\n `REVISION_SCAN`, a scan of one captured commit.",
             "type": "string"
+          },
+          "line_counts": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReviewDiffStats"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Line totals from the listed review's complete pinned comparison."
           },
           "merge_group_pull_request_numbers": {
             "description": "For a `MERGE_GROUP` review, the pull requests GitHub queued in the\n group, in number order. Absent for every other kind, and until\n Proofline has read the group's members.",
@@ -7937,7 +8255,7 @@
   },
   "info": {
     "title": "Proofline Review API",
-    "version": "11.5.0"
+    "version": "11.6.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -10271,6 +10589,65 @@
         "x-proofline-token-scope": "org:configure"
       }
     },
+    "/v2/enterprises/{enterprise}/approvals/{approval_id}": {
+      "get": {
+        "description": "Returns the status of one proposed enterprise settings change: `pending`, `expired`, `applied` or `rejected`, with the setting changes, protected values masked, its approval categories and its expiry. A recorded decision takes precedence over expiry and adds `decided_at`. The read changes nothing. An enterprise administrator's session or an enterprise read grant for this enterprise can call it. An unknown proposal, an organization's proposal and another enterprise's proposal return `urn:proofline:api:v2:not_found`.",
+        "operationId": "read_enterprise_approval",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "approval_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "enterprise",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnterpriseConfigurationApproval"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read an enterprise configuration approval",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
     "/v2/enterprises/{enterprise}/config": {
       "get": {
         "description": "Returns the enterprise's saved overrides and effective settings. With `explain=true`, also returns per-setting sources and lock owners. An enterprise administrator's session or an enterprise read grant for this enterprise can call it. An absent enterprise or one outside the caller's authority returns `urn:proofline:api:v2:not_found`.",
@@ -10342,6 +10719,150 @@
         "x-proofline-token-scope": "org:read"
       }
     },
+    "/v2/enterprises/{enterprise}/rules": {
+      "get": {
+        "description": "Returns the latest saved revision of each rule, ordered by unique rule name, with cursor pagination. An enterprise administrator's session or an enterprise read grant for this enterprise can call it.",
+        "operationId": "list_enterprise_rules",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "enterprise",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The previous page's `next_cursor`.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "The previous page's `next_cursor`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Rules per page, from 1 to 100. Defaults to 50.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Rules per page, from 1 to 100. Defaults to 50.",
+              "format": "uint16",
+              "maximum": 100,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnterpriseRulePage"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List enterprise rules",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/enterprises/{enterprise}/rules/{name}": {
+      "get": {
+        "description": "Returns the latest saved revision of a named rule and its strong ETag. An enterprise administrator's session or an enterprise read grant for this enterprise can call it. An absent rule or an enterprise outside the caller's authority returns `urn:proofline:api:v2:not_found`.",
+        "operationId": "read_enterprise_rule",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "enterprise",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnterpriseRule"
+                }
+              }
+            },
+            "description": "The rule's latest saved revision.",
+            "headers": {
+              "ETag": {
+                "description": "Strong validator for this rule revision.",
+                "required": true,
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "title": "string",
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read an enterprise rule",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
     "/v2/orgs/{org_id}/approvals/{approval_id}": {
       "get": {
         "description": "Returns whether a proposed configuration change is `pending` or `expired`, with its target, base revision, approval categories and the setting changes, with protected values masked. It never returns the submitted input or the submitting credential. An ID that is unknown, belongs to another organization or is bound to a repository outside the token's restriction is `not_found`. Reads only: it does not approve, apply or extend the proposal.",
@@ -10398,6 +10919,412 @@
           }
         ],
         "summary": "Get a configuration approval",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/config": {
+      "get": {
+        "description": "Returns the organization's saved `overrides`, the `effective` value of each setting and the opaque `revision` of the read, which is also the strong `ETag`. With `explain=true` the response adds each value's source (a layer, revision and author) and carries no `ETag`; send the quoted `revision` as `If-Match` instead. Protected values are masked. A token restricted to some repositories is refused.",
+        "operationId": "get_config",
+        "parameters": [
+          {
+            "description": "Also return the source of each effective value.",
+            "in": "query",
+            "name": "explain",
+            "schema": {
+              "default": false,
+              "description": "Also return the source of each effective value.",
+              "type": "boolean"
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Configuration"
+                }
+              }
+            },
+            "description": "One configuration read."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get the organization's configuration",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/config:plan": {
+      "post": {
+        "description": "Previews a replacement or patch and returns the base revision, changes by key, validation results and required approval categories. The preview hides protected values and saves no change or proposal.",
+        "operationId": "plan_organization_configuration",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigurationPlanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationPlan"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Preview a change to organization configuration",
+        "x-proofline-token-scope": "org:configure"
+      }
+    },
+    "/v2/orgs/{org_id}/repos/{repo_id}/config": {
+      "get": {
+        "description": "Returns the repository's saved `overrides`, the `effective` value of each setting, including those its `.proofline.yaml` sets at the pinned default-branch commit, and the opaque `revision` of the read, which is also the strong `ETag`. With `explain=true` the response adds each value's source (a layer, revision and author, or the file, commit and line) and carries no `ETag`; send the quoted `revision` as `If-Match` instead. The token's creator needs GitHub read access to the repository. The read answers 503 until the default branch's file has been read.",
+        "operationId": "get_repo_config",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "Also return the source of each effective value.",
+            "in": "query",
+            "name": "explain",
+            "schema": {
+              "default": false,
+              "description": "Also return the source of each effective value.",
+              "type": "boolean"
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Configuration"
+                }
+              }
+            },
+            "description": "One configuration read."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get a repository's configuration",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/repos/{repo_id}/config:plan": {
+      "post": {
+        "description": "Previews a replacement or patch and returns the base revision, changes by key, validation results and required approval categories. The preview hides protected values and saves no change or proposal.",
+        "operationId": "plan_repository_configuration",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigurationPlanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationPlan"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Preview a change to repository configuration",
+        "x-proofline-token-scope": "org:configure"
+      }
+    },
+    "/v2/orgs/{org_id}/rules": {
+      "get": {
+        "description": "Returns current organization rule documents in name order. A shadowed rule names the linked enterprise whose rule takes precedence. Use next_cursor to continue.",
+        "operationId": "list_organization_rules",
+        "parameters": [
+          {
+            "description": "The previous page's `next_cursor`.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "The previous page's `next_cursor`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Rules per page, from 1 to 100. Defaults to 50.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Rules per page, from 1 to 100. Defaults to 50.",
+              "format": "uint16",
+              "maximum": 100,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationRulePage"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List organization rules",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/rules/{name}": {
+      "get": {
+        "description": "Returns the latest saved organization revision and its strong ETag. An absent rule and a rule outside the admitted organization return the same not_found problem.",
+        "operationId": "read_organization_rule",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationRule"
+                }
+              }
+            },
+            "description": "The rule's latest saved revision.",
+            "headers": {
+              "ETag": {
+                "description": "Strong validator for this rule revision.",
+                "required": true,
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "title": "string",
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read an organization rule",
         "x-proofline-token-scope": "org:read"
       }
     }

@@ -86,11 +86,26 @@ citation.
 
 ## Request the first review
 
-Confirm the repository and a pull request the person wants reviewed. Explain
-that requesting a review uses normal review usage. Request it once and use the
-returned review ID to read its status and findings. Distinguish an in-progress
-review, completed code findings and any environment assessment. Say what the
-records do not establish.
+Confirm the repository and a pull request the person wants reviewed, and read
+the pull request's current head commit SHA from GitHub. Proofline may already
+be reviewing that head after a push. Before requesting, read the recorded runs
+with `proofline history --repo OWNER/REPO --pr 123`. A run counts only when its
+`kind` is `PULL_REQUEST`, its `pull_request_number` is the intended pull request
+and its `head_commit_sha` equals the full head SHA. A run on an older head does
+not count.
+
+If a counting run is `PENDING`, `RUNNING`, `COMPLETED` or `INCOMPLETE`, do not
+request another review. Follow that run by its `id` with
+`proofline findings --review ID --json`. A refused or unavailable read, a
+repository name that matches more than one repository, or a report that the
+repository has no reviews this sign-in can read does not establish that no
+review exists. Tell the person what the read returned, and request a review only
+if they still want one.
+
+When no run counts, explain that requesting a review uses normal review usage.
+Request it once with the person's agreement and use the returned review ID to
+read its status and findings. Distinguish an in-progress review, completed code
+findings and any environment assessment. Say what the records do not establish.
 
 ## Commands available today
 

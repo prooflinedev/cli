@@ -38,8 +38,165 @@
         ],
         "target": "enterprise",
         "token_scope": "org:read"
+      },
+      {
+        "method": "GET",
+        "operation_id": "get_config",
+        "parameters": [
+          {
+            "description": "Also return the source of each effective value.",
+            "in": "query",
+            "name": "explain",
+            "schema": {
+              "default": false,
+              "description": "Also return the source of each effective value.",
+              "type": "boolean"
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/config",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      },
+      {
+        "method": "GET",
+        "operation_id": "get_repo_config",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "Also return the source of each effective value.",
+            "in": "query",
+            "name": "explain",
+            "schema": {
+              "default": false,
+              "description": "Also return the source of each effective value.",
+              "type": "boolean"
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/repos/{repo_id}/config",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "repository",
+        "token_scope": "org:read"
+      }
+    ],
+    "config plan": [
+      {
+        "method": "POST",
+        "operation_id": "plan_enterprise_configuration",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "enterprise_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/api/v2/enterprises/{enterprise_id}/config:plan",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnterpriseConfigurationPlanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "enterprise",
+        "token_scope": "org:configure"
       }
     ]
   },
-  "components": {}
+  "components": {
+    "schemas": {
+      "EnterpriseConfigurationPlanRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "input": {
+            "additionalProperties": true,
+            "description": "PUT takes a settings map with an optional locks array. PATCH takes optional\n set, unset and locks members. A supplied locks array replaces the whole list.",
+            "type": "object"
+          },
+          "method": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PlanMethod"
+              }
+            ],
+            "description": "PUT replaces the settings and locks. PATCH changes only the supplied fields."
+          }
+        },
+        "required": [
+          "method",
+          "input"
+        ],
+        "type": "object"
+      },
+      "PlanMethod": {
+        "enum": [
+          "PUT",
+          "PATCH"
+        ],
+        "type": "string"
+      }
+    }
+  }
 }

@@ -64,8 +64,9 @@ impl Command {
     }
 }
 
-/// Read gaps for the already resolved sign-in. The hosted tool authorizes the
-/// read again, even if the earlier delegation check reported an active grant.
+/// Read gaps, after any GitHub repository import state, for the already
+/// resolved sign-in. The hosted tool authorizes the read again, even if the
+/// earlier delegation check reported an active grant.
 pub(crate) async fn read_gap_lines(
     http: &Http,
     credential: &Credential,
@@ -81,7 +82,7 @@ pub(crate) async fn read_gap_lines(
             == Some(true),
         "the server did not confirm setup status"
     );
-    gap_lines(&result)?.context("the server returned no setup gap list")
+    status_lines(&result)?.context("the server returned no setup gap list")
 }
 
 /// The gaps of a status read, after the GitHub repository import when one is
@@ -145,14 +146,28 @@ fn gap_lines(result: &Value) -> anyhow::Result<Option<Vec<String>>> {
     let lines = gaps
         .into_iter()
         .map(|gap| {
+            let mut command = gap.command;
             let scope = match gap.scope {
                 Scope::Organization => "Organization".to_owned(),
-                Scope::Repository { full_name } => one_line(&full_name),
+                Scope::Repository { full_name } => {
+                    // Only insert a name that will be one literal shell argument.
+                    if command.contains("OWNER/REPO")
+                        && full_name.contains('/')
+                        && !full_name.starts_with('-')
+                        && full_name.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric()
+                                || matches!(byte, b'/' | b'-' | b'_' | b'.')
+                        })
+                    {
+                        command = command.replace("OWNER/REPO", &full_name);
+                    }
+                    one_line(&full_name)
+                }
             };
             format!(
                 "{scope}  {}  {}",
                 one_line(&gap.sentence),
-                one_line(&gap.command)
+                one_line(&command)
             )
         })
         .collect();

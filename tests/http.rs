@@ -3418,12 +3418,23 @@ async fn setup_status_prints_each_scoped_gap_or_the_empty_set_and_preserves_json
          "sentence":"Install the GitHub App.", "command":"proofline setup --print"},
         {"code":"CODE_REVIEWS_OFF",
          "scope":{"kind":"repository","repository_id":REPOSITORY,"full_name":"acme/web"},
-         "sentence":"Enable code reviews.", "command":"proofline config set --repo OWNER/REPO code_lane_enabled=true"}
+         "sentence":"Enable code reviews.", "command":"proofline config get --repo OWNER/REPO"},
+        {"code":"REPOSITORY_ACCESS_LOST",
+         "scope":{"kind":"repository","repository_id":REPOSITORY,"full_name":"acme/web"},
+         "sentence":"Restore GitHub App access.", "command":"proofline setup status --json"},
+        {"code":"REPOSITORY_DISABLED",
+         "scope":{"kind":"repository","repository_id":REPOSITORY,"full_name":"acme/web;extra\u{1b}[2J"},
+         "sentence":"Check repository settings.", "command":"proofline config get --repo OWNER/REPO"}
     ]);
     for (gaps, expected) in [
         (
             gaps,
-            "Organization  Install the GitHub App.  proofline setup --print\nacme/web  Enable code reviews.  proofline config set --repo OWNER/REPO code_lane_enabled=true\n",
+            concat!(
+                "Organization  Install the GitHub App.  proofline setup --print\n",
+                "acme/web  Enable code reviews.  proofline config get --repo acme/web\n",
+                "acme/web  Restore GitHub App access.  proofline setup status --json\n",
+                "acme/web;extra\u{fffd}[2J  Check repository settings.  proofline config get --repo OWNER/REPO\n",
+            ),
         ),
         (json!([]), "Setup has no gaps.\n"),
     ] {
@@ -3469,7 +3480,7 @@ async fn setup_status_prints_each_scoped_gap_or_the_empty_set_and_preserves_json
 }
 
 #[tokio::test]
-async fn setup_status_reports_the_github_import_instead_of_an_empty_gap_list() {
+async fn setup_and_plain_status_report_the_github_import_instead_of_an_empty_gap_list() {
     let running = json!({
         "code":"GITHUB_IMPORT_RUNNING", "lane":"REPOSITORIES", "owner":"SYSTEM",
         "subject":{"kind":"ORGANIZATION","id":ORG},
@@ -3517,16 +3528,26 @@ async fn setup_status_reports_the_github_import_instead_of_an_empty_gap_list() {
         (json!([]), json!([gap]), gap_line.to_owned()),
     ] {
         let result = configuration_result(json!({"gaps":gaps, "blockers":blockers, "revision":7}));
-        let server = ConfigServer::start(result.clone()).await;
+        let server = ConfigServer::with_routes(result.clone(), status_routes()).await;
         let output = cli(&server.origin, &["setup", "status"]).await;
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert_eq!(stdout, expected);
         assert!(!stdout.contains("no gaps"), "{stdout}");
-        assert_eq!(
-            server.requests(),
-            [json!({"name":"get_setup_status", "arguments":{"organization_id":ORG}})]
+        let read = json!({"name":"get_setup_status", "arguments":{"organization_id":ORG}});
+        assert_eq!(server.requests(), std::slice::from_ref(&read));
+
+        // Plain status prints the same lines after its credential diagnostics.
+        let output = cli(&server.origin, &["status"]).await;
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("setup delegation: active for setup:write\n"),
+            "{stdout}"
         );
+        assert!(stdout.ends_with(&expected), "{stdout}");
+        assert!(!stdout.contains("no gaps"), "{stdout}");
+        assert_eq!(server.requests(), [read.clone(), read]);
 
         let output = cli(&server.origin, &["setup", "status", "--json"]).await;
         assert!(output.status.success());
@@ -4262,26 +4283,40 @@ const APPROVAL: &str = "0190f3a0-0000-7000-8000-0000000000a1";
 /// Serves one approval read and records every request, so a test sees an MCP
 /// call or a second read.
 async fn approval_server(status: StatusCode, reply: Value) -> (Origin, Arc<Mutex<Vec<String>>>) {
+    approval_sequence(vec![(status, reply)], None).await
+}
+
+/// Serves `replies` in order, the last one again for any later request, and
+/// records every request. The selected reply can be delayed past the deadline.
+async fn approval_sequence(
+    replies: Vec<(StatusCode, Value)>,
+    slow_reply: Option<usize>,
+) -> (Origin, Arc<Mutex<Vec<String>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&seen);
     let app = Router::new().fallback(move |request: axum::extract::Request| {
         let recorded = Arc::clone(&recorded);
-        let reply = reply.clone();
+        let replies = replies.clone();
         async move {
             assert_eq!(
                 request.headers()[header::AUTHORIZATION],
                 format!("Bearer {TOKEN}")
             );
-            recorded
-                .lock()
-                .unwrap()
-                .push(format!("{} {}", request.method(), request.uri().path()));
+            let served = {
+                let mut recorded = recorded.lock().unwrap();
+                recorded.push(format!("{} {}", request.method(), request.uri().path()));
+                recorded.len() - 1
+            };
+            if slow_reply == Some(served) {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+            let (status, reply) = &replies[served.min(replies.len() - 1)];
             let kind = if status.is_success() {
                 "application/json"
             } else {
                 "application/problem+json"
             };
-            (status, [(header::CONTENT_TYPE, kind)], reply.to_string()).into_response()
+            (*status, [(header::CONTENT_TYPE, kind)], reply.to_string()).into_response()
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4355,4 +4390,145 @@ async fn config_approval_reports_a_typed_refusal_without_retrying() {
         String::from_utf8_lossy(&output.stderr).contains("proofline login --scope org:read"),
         "{output:?}"
     );
+}
+
+/// `config approval --wait` against `replies`: the exit code, the printed
+/// receipt if any, the diagnostics and the requests it sent.
+async fn approval_wait(
+    replies: Vec<(StatusCode, Value)>,
+    slow_reply: Option<usize>,
+) -> (Option<i32>, Option<Value>, String, Vec<String>) {
+    let (origin, seen) = approval_sequence(replies, slow_reply).await;
+    let output = cli(
+        &origin.to_string(),
+        &[
+            "config",
+            "approval",
+            APPROVAL,
+            "--wait",
+            "2",
+            "--interval",
+            "1",
+        ],
+    )
+    .await;
+    let seen = seen.lock().unwrap().clone();
+    (
+        output.status.code(),
+        serde_json::from_slice(&output.stdout).ok(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        seen,
+    )
+}
+
+fn approval_reads(count: usize) -> Vec<String> {
+    vec![format!("GET /v2/orgs/{ORG}/approvals/{APPROVAL}"); count]
+}
+
+#[tokio::test]
+async fn config_approval_wait_stops_at_a_decision_or_expiry() {
+    let pending = || (StatusCode::OK, approval_receipt("pending"));
+    // `approved` stands for a status this CLI does not know yet.
+    for (last, exit, diagnostic) in [
+        ("applied", 0, None),
+        ("rejected", 3, Some("the approval is rejected")),
+        ("expired", 3, Some("the approval is expired")),
+        ("approved", 3, Some("not counted as applied")),
+    ] {
+        let receipt = approval_receipt(last);
+        let (code, printed, stderr, seen) =
+            approval_wait(vec![pending(), (StatusCode::OK, receipt.clone())], None).await;
+        assert_eq!(code, Some(exit), "{last}: {stderr}");
+        assert_eq!(printed, Some(receipt), "{last}");
+        assert_eq!(seen, approval_reads(2), "{last}");
+        match diagnostic {
+            Some(diagnostic) => assert!(stderr.contains(diagnostic), "{last}: {stderr}"),
+            None => assert!(stderr.is_empty(), "{stderr}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn config_approval_wait_ends_at_its_deadline_or_a_refusal() {
+    // Still pending at the deadline: reads at 0 s and 1 s, but not at 2 s.
+    let receipt = approval_receipt("pending");
+    let (code, printed, stderr, seen) =
+        approval_wait(vec![(StatusCode::OK, receipt.clone())], None).await;
+    assert_eq!(code, Some(2), "{stderr}");
+    assert_eq!(printed, Some(receipt.clone()));
+    assert!(stderr.contains("still pending after 2 seconds"), "{stderr}");
+    assert_eq!(seen, approval_reads(2));
+
+    // A refusal while waiting ends the wait and prints no receipt.
+    let (code, printed, stderr, seen) = approval_wait(
+        vec![
+            (StatusCode::OK, receipt),
+            (
+                StatusCode::NOT_FOUND,
+                json!({"type": "urn:proofline:api:v2:not_found", "title": "Not Found", "status": 404}),
+            ),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(printed, None);
+    assert!(
+        stderr.contains("urn:proofline:api:v2:not_found"),
+        "{stderr}"
+    );
+    assert_eq!(seen, approval_reads(2));
+}
+
+#[tokio::test]
+async fn config_approval_wait_preserves_only_receipts_before_its_deadline() {
+    let pending = approval_receipt("pending");
+    let applied = approval_receipt("applied");
+    let (first_slow, second_slow) = tokio::join!(
+        approval_wait(vec![(StatusCode::OK, applied.clone())], Some(0)),
+        approval_wait(
+            vec![(StatusCode::OK, pending.clone()), (StatusCode::OK, applied)],
+            Some(1),
+        ),
+    );
+    let (code, printed, stderr, seen) = second_slow;
+    assert_eq!(code, Some(2), "{stderr}");
+    assert_eq!(printed, Some(pending));
+    assert_eq!(seen, approval_reads(2));
+
+    let (code, printed, stderr, seen) = first_slow;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(printed, None);
+    assert!(
+        stderr.contains("no approval status was received"),
+        "{stderr}"
+    );
+    assert_eq!(seen, approval_reads(1));
+}
+
+#[tokio::test]
+async fn config_approval_refuses_an_environment_token_without_an_organization() {
+    let (origin, seen) = approval_server(StatusCode::OK, approval_receipt("pending")).await;
+    let directory = tempfile::tempdir().unwrap();
+    for wait in [&[][..], &["--wait", "2"]] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+            .args(["--base-url", &origin.to_string()])
+            .args(["config", "approval", APPROVAL])
+            .args(wait)
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .env("PATH", "")
+            .current_dir(directory.path())
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("--org or PROOFLINE_ORGANIZATION_ID"),
+            "{output:?}"
+        );
+    }
+    assert!(seen.lock().unwrap().is_empty());
 }

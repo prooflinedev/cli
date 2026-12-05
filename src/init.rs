@@ -16,9 +16,11 @@ use crate::device::{self, DeviceError};
 use crate::mcp::{self, McpError};
 use crate::{LoginArgs, StorageRefused, Verdict, config, login, say, setup};
 
-/// Blocker codes for an organization with no usable installation yet: none
-/// exists, or an owner has not approved the requested one.
-const WAITING: [&str; 2] = ["GITHUB_NOT_INSTALLED", "GITHUB_APPROVAL_PENDING"];
+/// The blocker for an organization with no GitHub App installation.
+const NOT_INSTALLED: &str = "GITHUB_NOT_INSTALLED";
+/// The blocker for an installation request a GitHub organization owner has
+/// not approved yet. The next step is the owner's, not another install.
+const APPROVAL_PENDING: &str = "GITHUB_APPROVAL_PENDING";
 const DEFAULT_POLL: Duration = Duration::from_secs(5);
 const MAX_POLL: Duration = Duration::from_secs(30);
 
@@ -46,12 +48,19 @@ enum Stop {
 }
 
 /// What one setup status read says about the GitHub App.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Installation {
     Recorded,
     /// No installation yet, with the address that installs the App.
     Missing {
         install_url: Option<String>,
+    },
+    /// A requested installation waits for a GitHub organization owner, with
+    /// the server's sentence and the address of its recorded action, which
+    /// shows the request to the owner.
+    Pending {
+        detail: Option<String>,
+        request_url: Option<String>,
     },
 }
 
@@ -87,15 +96,32 @@ pub(crate) async fn run(
         Err(stop) => Err(stop),
     };
     Ok(match outcome {
-        Ok(true) => {
+        Ok(Installation::Recorded) => {
             say("The GitHub App is installed. The setup brief follows.");
             write!(std::io::stdout().lock(), "{}", setup::GUIDE)?;
             Verdict::Done
         }
-        Ok(false) => {
+        Ok(Installation::Missing { install_url }) => {
             say(&format!(
-                "The GitHub App installation was not recorded within {} minutes. Install it at the address above, then run `proofline init` again.",
-                args.timeout
+                "The GitHub App installation was not recorded within {} minutes. {} then rerun the same init command.",
+                args.timeout,
+                if install_url.is_some() {
+                    "Install it at the address above,"
+                } else {
+                    "Run `proofline setup` to install it,"
+                }
+            ));
+            Verdict::NotComplete
+        }
+        Ok(Installation::Pending { request_url, .. }) => {
+            say(&format!(
+                "No GitHub organization owner approved the GitHub App request within {} minutes. {} then rerun the same init command.",
+                args.timeout,
+                if request_url.is_some() {
+                    "Ask an organization owner to approve it at the address above,"
+                } else {
+                    "Ask an organization owner to approve it on GitHub,"
+                }
             ));
             Verdict::NotComplete
         }
@@ -188,33 +214,63 @@ fn unavailable(error: &ApiError) -> bool {
 
 /// Reads setup status until it records an installation or `wait` passes.
 /// The wait starts after sign-in, so a slow approval does not shorten it.
-/// `Ok(false)` means the wait passed first.
+/// Returns `Installation::Recorded`, or the state the last read saw when the
+/// wait passed first.
 async fn wait_for_installation(
     http: &Http,
     credential: &Credential,
     args: &InitArgs,
     wait: Duration,
-) -> Result<bool, Stop> {
+) -> Result<Installation, Stop> {
     let deadline = tokio::time::Instant::now() + wait;
     let mut announced = None;
     loop {
         let status = setup_status(http, credential).await?;
-        let Installation::Missing { install_url } = installation(&status) else {
-            return Ok(true);
-        };
-        if announced.as_ref() != Some(&install_url) {
-            announce(install_url.as_deref(), args.no_browser);
-            announced = Some(install_url);
+        let current = installation(&status);
+        if current == Installation::Recorded {
+            return Ok(current);
+        }
+        // A changed state is announced again even when its address is the
+        // same, as when a member's request turns a missing App into a wait
+        // for an owner.
+        if announced.as_ref() != Some(&current) {
+            match &current {
+                Installation::Missing { install_url } => {
+                    announce_install(install_url.as_deref(), args.no_browser);
+                }
+                Installation::Pending {
+                    detail,
+                    request_url,
+                } => announce_pending(detail.as_deref(), request_url.as_deref()),
+                Installation::Recorded => {}
+            }
+            announced = Some(current.clone());
         }
         let pause = poll_interval(&status);
         if tokio::time::Instant::now() + pause > deadline {
-            return Ok(false);
+            return Ok(current);
         }
         tokio::time::sleep(pause).await;
     }
 }
 
-fn announce(install_url: Option<&str>, no_browser: bool) {
+/// Names the owner's approval as the next step. It opens no browser: the
+/// requester already asked, and a new install window invites a second request.
+fn announce_pending(detail: Option<&str>, request_url: Option<&str>) {
+    say(
+        "The GitHub App installation waits for a GitHub organization owner to approve the request. Installing it again does not replace that approval.",
+    );
+    if let Some(detail) = detail {
+        say(detail);
+    }
+    if let Some(address) = request_url {
+        say("An organization owner approves the request at this address:");
+        say(address);
+    }
+    say("Waiting for the approval...");
+}
+
+fn announce_install(install_url: Option<&str>, no_browser: bool) {
     let Some(address) = install_url else {
         say(
             "The organization has no GitHub App installation, and setup status names no install address. Run `proofline setup` to open installation. Waiting for the installation...",
@@ -272,28 +328,46 @@ async fn setup_status(http: &Http, credential: &Credential) -> Result<Value, Sto
 }
 
 /// Whether setup status records a GitHub App installation, read from its
-/// blockers.
+/// blockers. A pending approval wins over a missing App when both appear.
 fn installation(status: &Value) -> Installation {
     let blockers = status
         .get("blockers")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let Some(blocker) = blockers.iter().find(|blocker| {
-        blocker
-            .get("code")
-            .and_then(Value::as_str)
-            .is_some_and(|code| WAITING.contains(&code))
-    }) else {
+    let find = |code: &str| {
+        blockers
+            .iter()
+            .find(|blocker| blocker.get("code").and_then(Value::as_str) == Some(code))
+    };
+    if let Some(blocker) = find(APPROVAL_PENDING) {
+        return Installation::Pending {
+            detail: blocker
+                .get("detail")
+                .and_then(Value::as_str)
+                .map(crate::text::one_line)
+                .filter(|detail| !detail.is_empty()),
+            request_url: https(blocker.pointer("/action/external_url")),
+        };
+    }
+    let Some(blocker) = find(NOT_INSTALLED) else {
         return Installation::Recorded;
     };
-    let install_url = blocker
-        .pointer("/action/external_url")
-        .or_else(|| status.get("github_repository_access_url"))
+    Installation::Missing {
+        install_url: https(
+            blocker
+                .pointer("/action/external_url")
+                .or_else(|| status.get("github_repository_access_url")),
+        ),
+    }
+}
+
+/// An address safe to print and open: HTTPS only.
+fn https(value: Option<&Value>) -> Option<String> {
+    value
         .and_then(Value::as_str)
         .filter(|address| address.starts_with("https://"))
-        .map(str::to_owned);
-    Installation::Missing { install_url }
+        .map(str::to_owned)
 }
 
 /// The pause the server asks for between reads, within bounds.
@@ -324,20 +398,45 @@ mod tests {
     const INSTALL: &str = "https://github.com/apps/proofline/installations/new";
 
     #[test]
-    fn a_missing_or_pending_installation_waits_with_its_install_address() {
-        for code in ["GITHUB_NOT_INSTALLED", "GITHUB_APPROVAL_PENDING"] {
-            let status = json!({"blockers": [
-                {"code": "MODEL_MISSING"},
-                {"code": code, "action": {"label": "Install the GitHub App", "external_url": INSTALL}},
-            ]});
-            assert_eq!(
-                installation(&status),
-                Installation::Missing {
-                    install_url: Some(INSTALL.to_owned())
-                },
-                "{code}"
-            );
-        }
+    fn a_missing_installation_waits_with_its_install_address() {
+        let status = json!({"blockers": [
+            {"code": "MODEL_MISSING"},
+            {"code": "GITHUB_NOT_INSTALLED", "action": {"label": "Install the GitHub App", "external_url": INSTALL}},
+        ]});
+        assert_eq!(
+            installation(&status),
+            Installation::Missing {
+                install_url: Some(INSTALL.to_owned())
+            }
+        );
+    }
+
+    #[test]
+    fn a_pending_request_waits_for_the_owner_with_its_recorded_action() {
+        let status = json!({"blockers": [
+            {"code": "GITHUB_NOT_INSTALLED", "action": {"external_url": INSTALL}},
+            {"code": "GITHUB_APPROVAL_PENDING", "detail": "An approval request is out.\nAn owner approves it.",
+             "action": {"label": "Install the GitHub App", "external_url": INSTALL}},
+        ]});
+        assert_eq!(
+            installation(&status),
+            Installation::Pending {
+                detail: Some("An approval request is out. An owner approves it.".to_owned()),
+                request_url: Some(INSTALL.to_owned())
+            }
+        );
+        // Without a recorded action, no other address stands in for it.
+        let bare = json!({
+            "blockers": [{"code": "GITHUB_APPROVAL_PENDING", "action": {"external_url": "http://github.com"}}],
+            "github_repository_access_url": INSTALL,
+        });
+        assert_eq!(
+            installation(&bare),
+            Installation::Pending {
+                detail: None,
+                request_url: None
+            }
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "proofline-cli"
-version = "0.17.0"
+version = "0.18.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Proofline command-line client for the review API"
@@ -18,24 +18,28 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio"] }
+base64 = "0.23"
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 flate2 = "1"
+getrandom = "0.4"
 sha2 = "0.10"
 tar = "0.4"
 keyring-core = "1"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-secrecy = "0.10"
+secrecy = { version = "0.10", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 tempfile = "=3.27.0"
 thiserror = "2"
-tokio = { version = "1", features = ["rt", "macros", "time", "process", "io-std", "io-util", "fs", "sync"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "process", "io-std", "io-util", "fs", "sync", "net"] }
 toml_edit = "=0.25.15"
 url = "2"
 uuid = { version = "1", features = ["serde", "v7"] }
 webbrowser = "1"
+yaml-rust2 = "0.13"
 
 # Each platform keeps sign-ins in its own credential store.
 [target.'cfg(target_os = "macos")'.dependencies]

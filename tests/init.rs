@@ -1,6 +1,6 @@
 //! `proofline init` against a stubbed MCP endpoint: its exit codes and its
-//! installed and not-installed paths. An environment token keeps the keychain
-//! and the browser sign-in out of the run.
+//! installed and not-installed paths. The scoped sign-in case also exercises
+//! the device flow and credential file for a host without a keychain.
 
 use std::process::Output;
 use std::sync::{Arc, Mutex};
@@ -35,6 +35,18 @@ fn status(blockers: &Value) -> Answer {
 fn not_installed() -> Answer {
     status(&json!([{
         "code": "GITHUB_NOT_INSTALLED",
+        "action": {"label": "Install the GitHub App", "external_url": INSTALL},
+    }]))
+}
+
+const PENDING: &str =
+    "An approval request is out. Setup moves the moment a GitHub organization owner approves it.";
+
+fn approval_pending() -> Answer {
+    status(&json!([{
+        "code": "GITHUB_APPROVAL_PENDING",
+        "owner": "GITHUB_OWNER",
+        "detail": PENDING,
         "action": {"label": "Install the GitHub App", "external_url": INSTALL},
     }]))
 }
@@ -140,7 +152,7 @@ async fn an_installation_not_recorded_in_time_exits_two_without_the_brief() {
     assert_eq!(output.status.code(), Some(2), "{stderr}");
     assert!(output.stdout.is_empty());
     assert!(stderr.lines().any(|line| line == INSTALL), "{stderr}");
-    assert!(stderr.contains("run `proofline init` again"), "{stderr}");
+    assert!(stderr.contains("rerun the same init command"), "{stderr}");
 }
 
 #[tokio::test]
@@ -175,4 +187,147 @@ async fn an_api_failure_exits_four() {
     drop(listener);
     let output = init(&closed, &[]).await;
     assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+}
+
+/// A scoped signup must leave another team's valid sign-in untouched if the
+/// browser returns a credential for the wrong team.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn scoped_init_refuses_another_organization_before_status_or_storage() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const OTHER: &str = "0190f3a0-0000-7000-8000-000000000002";
+    let challenges = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&challenges);
+    let status_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&status_calls);
+    let app = Router::new()
+        .route(
+            "/auth/device/code",
+            post(move |body: axum::Json<Value>| {
+                seen.lock().unwrap().push(body.0);
+                async {
+                    axum::Json(json!({
+                        "device_code": "fixture", "user_code": "TEST-CODE",
+                        "verification_uri": "https://proofline.example/auth/device",
+                        "expires_in": 300, "interval": 1
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/auth/device/token",
+            post(|| async {
+                axum::Json(
+                    json!({"access_token": "fixture-returned", "organization_id": OTHER,
+                "scope": "setup:write", "expires_in": 300}),
+                )
+            }),
+        )
+        .route(
+            "/mcp",
+            post(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { StatusCode::FORBIDDEN }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let home = tempfile::tempdir().unwrap();
+    let directory = home.path().join("proofline");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = directory.join("credentials.json");
+    let stored = json!({(&origin): {
+        "token": "fixture-stored", "organization_id": OTHER, "scope": "setup:write",
+        "expires_at": proofline_cli::device::now() + 3600
+    }})
+    .to_string();
+    std::fs::write(&file, &stored).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .args([
+            "--base-url",
+            &origin,
+            "init",
+            "--org",
+            ORG,
+            "--organization",
+            "github/Northstar",
+            "--no-browser",
+        ])
+        .env_remove("PROOFLINE_TOKEN")
+        .env("XDG_CONFIG_HOME", home.path())
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/proofline-test-unavailable-bus",
+        )
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .current_dir(home.path());
+    let output = tokio::time::timeout(Duration::from_secs(15), command.kill_on_drop(true).output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let challenges = challenges.lock().unwrap();
+    assert_eq!(challenges.len(), 1);
+    assert_eq!(challenges[0]["organization"], "github/Northstar");
+    assert_eq!(status_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), stored);
+}
+
+#[tokio::test]
+async fn a_pending_request_names_the_owner_and_continues_once_approved() {
+    let (origin, calls) = serve(vec![approval_pending(), approval_pending(), installed()]).await;
+    let output = init(&origin, &[]).await;
+    let stderr = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), GUIDE);
+    assert!(stderr.contains("organization owner to approve"), "{stderr}");
+    assert!(
+        !stderr.contains("has no GitHub App installation"),
+        "{stderr}"
+    );
+    // The request's address and the server's sentence appear once.
+    assert_eq!(stderr.lines().filter(|line| *line == INSTALL).count(), 1);
+    assert_eq!(stderr.matches(PENDING).count(), 1, "{stderr}");
+    assert_eq!(calls.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_pending_request_not_approved_in_time_exits_two_naming_the_owner() {
+    let (origin, _) = serve(vec![approval_pending()]).await;
+    let output = init(&origin, &["--timeout", "0"]).await;
+    let stderr = stderr(&output);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert!(stderr.lines().any(|line| line == INSTALL), "{stderr}");
+    assert!(
+        stderr.contains("Ask an organization owner to approve it at the address above, then rerun the same init command."),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("Install it at the address above"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn a_request_made_during_the_wait_turns_the_instruction_to_the_owner() {
+    let (origin, _) = serve(vec![not_installed(), approval_pending(), installed()]).await;
+    let output = init(&origin, &[]).await;
+    let stderr = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let missing = stderr
+        .find("has no GitHub App installation")
+        .expect(&stderr);
+    let pending = stderr.find("organization owner to approve").expect(&stderr);
+    assert!(missing < pending, "{stderr}");
+    // The same address is printed again under the owner's instruction.
+    assert_eq!(stderr.lines().filter(|line| *line == INSTALL).count(), 2);
 }

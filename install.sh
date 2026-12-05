@@ -15,7 +15,7 @@
 set -eu
 
 PROOFLINE_CLI=https://proofline.sh/cli
-PROOFLINE_INSTALLER_VERSION=0.17.0
+PROOFLINE_INSTALLER_VERSION=0.18.0
 
 say() {
   printf 'proofline install: %s\n' "$*" >&2
@@ -72,15 +72,34 @@ sha256() {
 
 main() {
   setup=false
-  case "$#:$*" in
-    0:) ;;
-    1:--setup) setup=true ;;
-    1:--help)
-      say "usage: curl -fsSL https://proofline.sh/cli | sh -s -- [--setup]"
+  case "${1:-}" in
+    --setup)
+      setup=true
+      shift
+      # Keep the optional target in "$@" for init. The public --setup has
+      # no arguments left after the shift.
+      case $# in
+        0) ;;
+        2 | 4)
+          if [ "$1" != --org ] || [ -z "$2" ]; then
+            refuse "--setup expects --org ID"
+          fi
+          if [ "$#" -eq 4 ]; then
+            if [ "$3" != --organization ] || [ -z "$4" ]; then
+              refuse "--org ID expects --organization github/LOGIN"
+            fi
+          fi
+          ;;
+        *) refuse "--setup takes [--org ID [--organization github/LOGIN]]" ;;
+      esac
+      ;;
+    --help)
+      [ "$#" -eq 1 ] || refuse "--help takes no arguments"
+      say "usage: curl -fsSL https://proofline.sh/cli | sh -s -- [--setup [--org ID [--organization github/LOGIN]]]"
       say "--setup registers MCP in Claude Code, Cursor and Codex, then runs proofline init to sign in, wait for the GitHub App and print the setup brief; it needs git"
       return
       ;;
-    *) refuse "unknown arguments; use --setup for coding-agent installation or --help for usage" ;;
+    *) [ "$#" -eq 0 ] || refuse "unknown arguments; use --setup for coding-agent installation or --help for usage" ;;
   esac
 
   # Agent registration runs git to keep agent configuration out of Git working
@@ -170,14 +189,16 @@ main() {
     # would fail the same way.
     say "signing in to Proofline; approve the sign-in and install the GitHub App for your team"
     status=0
-    "$directory/proofline" init || status=$?
+    "$directory/proofline" init "$@" || status=$?
+    retry="$directory/proofline init${*:+ $*}"
     case "$status" in
       0) say "setup brief printed above; a coding agent can follow it from its shell now; restart the agent or reload MCP only to use Proofline's MCP tools" ;;
-      2) refuse "the GitHub App installation was not recorded in time; the CLI and MCP entries remain installed; install the App at the address printed above, then run '$directory/proofline init' to continue setup" ;;
-      3) refuse "CLI sign-in did not finish; the CLI and MCP entries remain installed; sign in as proofline's message above says, then run '$directory/proofline init' to continue setup" ;;
-      4) refuse "Proofline could not be reached; the CLI and MCP entries remain installed; run '$directory/proofline init' to continue setup" ;;
-      *) refuse "proofline init failed; the CLI and MCP entries remain installed; fix the reported problem and run '$directory/proofline init'" ;;
+      2) say "the GitHub App installation was not recorded in time; the CLI and MCP entries remain installed; install the App at the address printed above, then run '$retry' to continue setup" ;;
+      3) say "CLI sign-in did not finish; the CLI and MCP entries remain installed; sign in as proofline's message above says, then run '$retry' to continue setup" ;;
+      4) say "Proofline could not be reached; the CLI and MCP entries remain installed; run '$retry' to continue setup" ;;
+      *) say "proofline init failed; the CLI and MCP entries remain installed; fix the reported problem and run '$retry'" ;;
     esac
+    return "$status"
   else
     say "run '$binary login' to sign in"
   fi

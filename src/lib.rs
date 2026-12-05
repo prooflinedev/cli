@@ -5,6 +5,7 @@
 mod agent;
 mod annotations;
 pub mod api;
+pub mod clerk_pkce;
 mod config;
 mod coverage;
 pub mod credentials;
@@ -2763,10 +2764,13 @@ mod tests {
             help.lines()
                 .any(|line| line.split_whitespace().next() == Some(name))
         };
-        let completion_has = |name| {
+        // A top-level command completes as `proofline__subcmd__NAME`; a
+        // nested one such as `config plan` carries its parent's name too.
+        let completion_has = |name: &str| {
+            let command = format!("proofline__subcmd__{name}");
             shell
                 .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
-                .any(|word| word == name)
+                .any(|word| word == command)
         };
         for name in ["wiki", "plan"] {
             assert!(!help_has(name), "{name} appeared in help");

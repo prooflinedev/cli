@@ -1,8 +1,10 @@
 //! Configuration commands over the hosted MCP authorization boundary, the
-//! API v2 status read of one configuration approval, and the API v2 read of
-//! an enterprise's configuration.
+//! API v2 status read of one configuration approval, the API v2 read and
+//! plan of an enterprise's configuration, and the API v2 reads of an
+//! organization's or a repository's configuration.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use clap::{Subcommand, ValueEnum};
@@ -25,23 +27,18 @@ use crate::{
 /// scopes alone are refused before any tool runs.
 pub(crate) const LOGIN: &str = "proofline login --scope reviews:read --scope findings:read --scope guidance:read --scope reviews:request --scope setup:write --scope org:configure";
 
-/// The tool `config get --explain` calls. It needs `org:read`, which
-/// [`LOGIN`] does not ask for.
+/// The tool `config get --repo OWNER/NAME --explain` calls. It needs
+/// `org:read`, which [`LOGIN`] does not ask for.
 const EXPLAINED_READ: &str = "get_config";
 
-/// The sign-in the approval status read needs: `get_configuration_approval`
-/// takes `org:read`, which [`LOGIN`] does not ask for.
+/// The sign-in the API v2 reads need: the approval status read and the
+/// organization and repository configuration reads take `org:read`, which
+/// [`LOGIN`] does not ask for.
 const APPROVAL_LOGIN: &str = "proofline login --scope org:read";
 
 /// The CLI's API v2 bindings, generated from the public contract by
 /// `python3 -m tools.ci.generate_api_v2_bindings`.
 const BINDINGS: &str = include_str!("../api-v2-bindings.json");
-
-/// What an enterprise read needs instead of a sign-in: a stored sign-in
-/// belongs to one organization, and the server answers an organization token
-/// on an enterprise route as if the enterprise did not exist.
-const ENTERPRISE_GRANT: &str =
-    "`config get --enterprise` reads with an enterprise read grant: set it as PROOFLINE_TOKEN";
 
 /// The scopes [`LOGIN`] asks for, which `proofline init` requests too.
 pub(crate) const SETUP_SCOPES: [&str; 6] = [
@@ -59,7 +56,64 @@ pub(crate) enum Command {
     Tool(Tool),
     /// Read whether a configuration approval is still pending, with its
     /// expiry and redacted change, as JSON. Reads only.
-    Approval { approval_id: Uuid },
+    ///
+    /// With `--wait`, the last receipt is printed and the exit status is:
+    ///   0  the change was applied
+    ///   2  the last receipt was pending when `--wait` ended
+    ///   3  the approval ended any other way: rejected, expired, or with a
+    ///      status this CLI does not know
+    ///   1  the read failed or no receipt arrived before the deadline
+    #[command(verbatim_doc_comment)]
+    Approval {
+        approval_id: Uuid,
+        /// Read again while the approval is pending, for at most this many
+        /// seconds. Without it the command reads once.
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=86_400))]
+        wait: Option<u64>,
+        /// Seconds between reads while waiting.
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            requires = "wait",
+            default_value_t = 5,
+            value_parser = clap::value_parser!(u64).range(1..=300)
+        )]
+        interval: u64,
+    },
+    /// Preview a change to an enterprise's settings or locks as JSON: the
+    /// base revision, the redacted diff, each key's validation and approval
+    /// category. Writes nothing.
+    Plan {
+        /// Plan for this enterprise with the enterprise configure grant in
+        /// `PROOFLINE_TOKEN`. Takes no organization.
+        #[arg(long, value_name = "ENTERPRISE_ID")]
+        enterprise: Uuid,
+        /// The request input, as JSON or YAML: for `put`, a `settings` map
+        /// and an optional `locks` array; for `patch`, optional `set`,
+        /// `unset` and `locks` members.
+        #[arg(long, value_name = "PATH")]
+        file: PathBuf,
+        /// `put` replaces the settings and locks; `patch` changes only the
+        /// fields the file supplies.
+        #[arg(long, value_enum, default_value_t = PlanMethod::Patch)]
+        method: PlanMethod,
+    },
+}
+
+/// How a plan's input changes the enterprise document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum PlanMethod {
+    Put,
+    Patch,
+}
+
+impl PlanMethod {
+    const fn wire(self) -> &'static str {
+        match self {
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+        }
+    }
 }
 
 /// The commands that call a hosted MCP tool.
@@ -82,8 +136,9 @@ pub(crate) enum Tool {
         /// Read the configuration of this Proofline environment.
         #[arg(long, value_name = "ID")]
         environment: Option<Uuid>,
-        /// Read the configuration of this repository.
-        #[arg(long, value_name = "OWNER/NAME")]
+        /// Read the configuration of this repository. With `--explain`, a
+        /// repository ID reads it with the public API v2 operation.
+        #[arg(long, value_name = "OWNER/NAME|ID")]
         repo: Option<String>,
         /// Generate this GKE connection's installer with the organization read.
         #[arg(
@@ -162,6 +217,8 @@ impl Tool {
                 explain,
                 ..
             } => {
+                // `run` reads an organization or a repository ID directly, so
+                // only a repository name reaches the tool.
                 if explain {
                     let mut arguments = json!({"explain": true});
                     if let Some(repository) = repo {
@@ -241,10 +298,42 @@ pub(crate) async fn run(
             enterprise: Some(enterprise),
             explain,
             ..
-        }) => return enterprise_config(origin, token, org, enterprise, explain).await,
+        }) => {
+            let query = explain.then_some(("explain", "true"));
+            return enterprise_call(origin, token, org, enterprise, "get", query, None).await;
+        }
+        Command::Tool(Tool::Get {
+            explain: true,
+            repo,
+            ..
+        }) if repo
+            .as_deref()
+            .is_none_or(|repo| Uuid::parse_str(repo).is_ok()) =>
+        {
+            let repository = repo.as_deref().map(Uuid::parse_str).transpose()?;
+            return organization_config(origin, token, org, repository).await;
+        }
         Command::Tool(command) => command,
-        Command::Approval { approval_id } => {
-            return approval(origin, token, org, approval_id).await;
+        Command::Approval {
+            approval_id,
+            wait,
+            interval,
+        } => {
+            let wait = wait.map(|seconds| ApprovalWait {
+                seconds,
+                interval: Duration::from_secs(interval),
+            });
+            return approval(origin, token, org, approval_id, wait).await;
+        }
+        Command::Plan {
+            enterprise,
+            file,
+            method,
+        } => {
+            no_organization(org, "plan")?;
+            let input = plan_input(&file).await?;
+            let body = json!({"method": method.wire(), "input": input});
+            return enterprise_call(origin, token, org, enterprise, "plan", None, Some(body)).await;
         }
     };
     let (name, arguments) = command.request().await?;
@@ -253,14 +342,29 @@ pub(crate) async fn run(
     Ok(verdict)
 }
 
+/// How long `config approval --wait` keeps reading, and how often.
+struct ApprovalWait {
+    seconds: u64,
+    interval: Duration,
+}
+
 /// Print one approval's status receipt as the server sent it, so a status
-/// this CLI does not know yet still reaches the caller.
+/// this CLI does not know yet still reaches the caller. With a wait, read the
+/// same receipt again while it says `pending`, and print the last one.
 async fn approval(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
     approval_id: Uuid,
+    wait: Option<ApprovalWait>,
 ) -> anyhow::Result<Verdict> {
+    // Naming an environment token's organization takes an MCP call. This
+    // command sends only the approval read, so it asks the caller instead.
+    if token.is_some() && org.is_none() {
+        bail!(
+            "`config approval` with PROOFLINE_TOKEN needs its organization: name it with --org or PROOFLINE_ORGANIZATION_ID"
+        );
+    }
     let credential = credentials::load(&origin, token, org)
         .await
         .with_context(|| format!("sign in for the approval read with `{APPROVAL_LOGIN}`"))?;
@@ -269,29 +373,80 @@ async fn approval(
         credential.token,
         credential.organization_id,
     );
-    let receipt = match api.configuration_approval(approval_id).await {
+    let Some(wait) = wait else {
+        tools::json(&approval_receipt(&api, approval_id).await?)?;
+        return Ok(Verdict::Done);
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(wait.seconds);
+    let mut last = None;
+    while tokio::time::Instant::now() < deadline {
+        let Ok(result) =
+            tokio::time::timeout_at(deadline, approval_receipt(&api, approval_id)).await
+        else {
+            break;
+        };
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let receipt = result?;
+        let pending = receipt.get("status").and_then(Value::as_str) == Some("pending");
+        last = Some(receipt);
+        if !pending {
+            break;
+        }
+        tokio::time::sleep_until(deadline.min(now + wait.interval)).await;
+    }
+    let receipt = last.with_context(|| {
+        format!(
+            "no approval status was received before the {}-second deadline",
+            wait.seconds
+        )
+    })?;
+    tools::json(&receipt)?;
+    Ok(match receipt.get("status").and_then(Value::as_str) {
+        Some("applied") => Verdict::Done,
+        Some("pending") => {
+            eprintln!(
+                "proofline: the last approval receipt was still pending after {} seconds",
+                wait.seconds
+            );
+            Verdict::NotComplete
+        }
+        Some(ended @ ("rejected" | "expired")) => {
+            eprintln!("proofline: the approval is {ended}; nothing was applied");
+            Verdict::Refused
+        }
+        _ => {
+            eprintln!(
+                "proofline: the approval has a status this CLI does not know, so it is not counted as applied"
+            );
+            Verdict::Refused
+        }
+    })
+}
+
+/// One read of the approval's status receipt, with a refusal explained.
+async fn approval_receipt(api: &Api, approval_id: Uuid) -> anyhow::Result<Value> {
+    match api.configuration_approval(approval_id).await {
         Err(
             error @ ApiError::Problem {
                 status: 401 | 403, ..
             },
-        ) => {
-            return Err(anyhow::Error::new(error).context(format!(
-                "the approval read needs the org:read scope: run `{APPROVAL_LOGIN}`"
-            )));
-        }
+        ) => Err(anyhow::Error::new(error).context(format!(
+            "the approval read needs the org:read scope: run `{APPROVAL_LOGIN}`"
+        ))),
         Err(error) => {
             let refusal = error
                 .problem_type()
                 .map(|kind| format!("the approval read was refused ({kind})"));
-            return Err(match refusal {
+            Err(match refusal {
                 Some(refusal) => anyhow::Error::new(error).context(refusal),
                 None => error.into(),
-            });
+            })
         }
-        Ok(receipt) => receipt,
-    };
-    tools::json(&receipt)?;
-    Ok(Verdict::Done)
+        Ok(receipt) => Ok(receipt),
+    }
 }
 
 /// One variant of a generated binding: the public operation a command calls.
@@ -340,56 +495,221 @@ fn route(path: &str, parameters: &[(&str, &str)]) -> anyhow::Result<Vec<String>>
         .collect()
 }
 
-/// Read an enterprise's configuration once and print the API document as the
-/// server sent it. A refusal is the command's error: no retry, no fallback
-/// to an organization read.
-async fn enterprise_config(
+/// Call the enterprise operation that `config COMMAND --enterprise` binds,
+/// once, and print the API document as the server sent it. `query` is the
+/// one query parameter and `body` the JSON request body, if any. A refusal is
+/// the command's error: no retry, no fallback to an organization route.
+async fn enterprise_call(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
     enterprise: Uuid,
-    explain: bool,
+    command: &str,
+    query: Option<(&str, &str)>,
+    body: Option<Value>,
 ) -> anyhow::Result<Verdict> {
-    if org.is_some() {
+    no_organization(org, command)?;
+    // A stored sign-in belongs to one organization, and the server answers an
+    // organization token on an enterprise route as if the enterprise did not
+    // exist.
+    let token = token.with_context(|| {
+        format!(
+            "`config {command} --enterprise` needs an enterprise grant: set it as PROOFLINE_TOKEN"
+        )
+    })?;
+    let binding = binding(&format!("config {command}"), "enterprise")?;
+    let expected = if body.is_some() { "POST" } else { "GET" };
+    if binding.method != expected {
         bail!(
-            "`config get --enterprise` reads no organization: drop --org and unset PROOFLINE_ORGANIZATION_ID"
-        );
-    }
-    let token = token.context(ENTERPRISE_GRANT)?;
-    let binding = binding("config get", "enterprise")?;
-    if binding.method != "GET" {
-        bail!(
-            "the enterprise configuration read must be a GET, not {}",
+            "`config {command} --enterprise` must be a {expected}, not {}",
             binding.method
         );
     }
     let enterprise = enterprise.to_string();
-    let segments = route(&binding.path, &[("enterprise", &enterprise)])?;
+    let segments = route(
+        &binding.path,
+        &[("enterprise", &enterprise), ("enterprise_id", &enterprise)],
+    )?;
+    let document = send(origin, &token, &segments, query, body)
+        .await
+        .map_err(|error| refused(error, &format!("`config {command} --enterprise`")))?;
+    tools::json(&document)
+}
+
+/// Read the effective configuration of the selected organization, or of one
+/// repository by its ID, with its sources, and print the API document as the
+/// server sent it. A refusal is the command's error: no retry, no fallback to
+/// the MCP read.
+async fn organization_config(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    repository: Option<Uuid>,
+) -> anyhow::Result<Verdict> {
+    // Without an organization, an environment token would need another
+    // request to discover one.
+    if token.is_some() && org.is_none() {
+        bail!(
+            "`config get --explain` with PROOFLINE_TOKEN needs the organization: pass --org ORGANIZATION_ID or set PROOFLINE_ORGANIZATION_ID"
+        );
+    }
+    let (target, what) = match repository {
+        Some(_) => ("repository", "the repository configuration read"),
+        None => ("organization", "the organization configuration read"),
+    };
+    let binding = binding("config get", target)?;
+    if binding.method != "GET" {
+        bail!("{what} must be a GET, not {}", binding.method);
+    }
+    let credential = credentials::load(&origin, token, org)
+        .await
+        .with_context(|| format!("sign in for {what} with `{APPROVAL_LOGIN}`"))?;
+    let organization = credential.organization_id.to_string();
+    let repository = repository.map(|id| id.to_string());
+    let mut parameters = vec![("org_id", organization.as_str())];
+    if let Some(repository) = &repository {
+        parameters.push(("repo_id", repository));
+    }
+    let segments = route(&binding.path, &parameters)?;
+    let document = send(
+        origin,
+        &credential.token,
+        &segments,
+        Some(("explain", "true")),
+        None,
+    )
+    .await
+    .map_err(|error| {
+        let scope = matches!(
+            error,
+            ApiError::Problem {
+                status: 401 | 403,
+                ..
+            }
+        );
+        let error = refused(error, what);
+        if scope {
+            error.context(format!(
+                "{what} needs the org:read scope: run `{APPROVAL_LOGIN}`"
+            ))
+        } else {
+            error
+        }
+    })?;
+    tools::json(&document)
+}
+
+/// Send one request of a configuration operation, a POST when it has a body,
+/// and return the JSON document of its answer.
+async fn send(
+    origin: Origin,
+    token: &SecretString,
+    segments: &[String],
+    query: Option<(&str, &str)>,
+    body: Option<Value>,
+) -> Result<Value, ApiError> {
     let mut url = origin.join(segments.iter().map(String::as_str));
-    if explain {
-        url.query_pairs_mut().append_pair("explain", "true");
+    if let Some((name, value)) = query {
+        url.query_pairs_mut().append_pair(name, value);
     }
     let http = Http::new(origin)?;
+    let request = match body {
+        Some(body) => http.post(url).json(&body),
+        None => http.get(url),
+    };
     let (reply, _) = http
         .send(
-            http.get(url)
+            request
                 .bearer_auth(token.expose_secret())
                 .header(header::ACCEPT, "application/json"),
         )
         .await?;
     if !reply.status.is_success() {
-        let error = http.problem(&reply);
-        let refusal = error
-            .problem_type()
-            .map(|kind| format!("the enterprise configuration read was refused ({kind})"));
-        return Err(match refusal {
-            Some(refusal) => anyhow::Error::new(error).context(refusal),
-            None => error.into(),
-        });
+        return Err(http.problem(&reply));
     }
-    let document: Value =
-        serde_json::from_slice(&reply.body).map_err(|error| http.protocol(error.to_string()))?;
-    tools::json(&document)
+    serde_json::from_slice(&reply.body).map_err(|error| http.protocol(error.to_string()))
+}
+
+/// The command's error for a refusal, naming the server's problem type.
+fn refused(error: ApiError, what: &str) -> anyhow::Error {
+    let refusal = error
+        .problem_type()
+        .map(|kind| format!("{what} was refused ({kind})"));
+    match refusal {
+        Some(refusal) => anyhow::Error::new(error).context(refusal),
+        None => error.into(),
+    }
+}
+
+/// Refuse an organization selection on an enterprise command.
+fn no_organization(org: Option<Uuid>, command: &str) -> anyhow::Result<()> {
+    if org.is_some() {
+        bail!(
+            "`config {command} --enterprise` takes no organization: drop --org and unset PROOFLINE_ORGANIZATION_ID"
+        );
+    }
+    Ok(())
+}
+
+/// The plan's `input` object from a JSON or YAML file.
+async fn plan_input(file: &std::path::Path) -> anyhow::Result<Value> {
+    let bytes = tokio::fs::read(file)
+        .await
+        .with_context(|| format!("could not read {}", file.display()))?;
+    let input = if let Ok(input) = serde_json::from_slice::<Value>(&bytes) {
+        input
+    } else {
+        let text = std::str::from_utf8(&bytes)
+            .with_context(|| format!("{} is neither JSON nor UTF-8 YAML", file.display()))?;
+        yaml_input(text)
+            .with_context(|| format!("{} is neither valid JSON nor valid YAML", file.display()))?
+    };
+    if !input.is_object() {
+        bail!(
+            "{} must contain one object: `settings` and `locks` for put, `set`, `unset` and `locks` for patch",
+            file.display()
+        );
+    }
+    Ok(input)
+}
+
+/// One YAML document as JSON. Mapping keys must be strings.
+fn yaml_input(text: &str) -> anyhow::Result<Value> {
+    use yaml_rust2::{Yaml, YamlLoader};
+    fn convert(yaml: Yaml) -> anyhow::Result<Value> {
+        Ok(match yaml {
+            Yaml::Null => Value::Null,
+            Yaml::Boolean(value) => Value::Bool(value),
+            Yaml::Integer(value) => Value::from(value),
+            Yaml::Real(text) => {
+                let value: f64 = text
+                    .parse()
+                    .with_context(|| format!("{text} is not a number"))?;
+                serde_json::Number::from_f64(value)
+                    .map(Value::Number)
+                    .with_context(|| format!("{text} is not a finite number"))?
+            }
+            Yaml::String(value) => Value::String(value),
+            Yaml::Array(items) => {
+                Value::Array(items.into_iter().map(convert).collect::<Result<_, _>>()?)
+            }
+            Yaml::Hash(entries) => Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| match key {
+                        Yaml::String(key) => Ok((key, convert(value)?)),
+                        other => bail!("a mapping key must be a string, not {other:?}"),
+                    })
+                    .collect::<Result<_, _>>()?,
+            ),
+            Yaml::Alias(_) | Yaml::BadValue => bail!("unsupported YAML value"),
+        })
+    }
+    let mut documents = YamlLoader::load_from_str(text)?;
+    if documents.len() != 1 {
+        bail!("expected one YAML document, found {}", documents.len());
+    }
+    convert(documents.remove(0))
 }
 
 /// Call a hosted configuration or setup tool and keep its complete MCP result.
@@ -495,10 +815,6 @@ mod tests {
             async move { parsed.unwrap().command.request().await.unwrap() }
         };
         assert_eq!(
-            request(&["--explain"]).await,
-            ("get_config", json!({"explain": true}))
-        );
-        assert_eq!(
             request(&["--repo", "owner/name", "--explain"]).await,
             (
                 "get_config",
@@ -535,7 +851,29 @@ mod tests {
             ["v2", "enterprises", CONNECTION, "config"]
         );
         assert!(super::route(&binding.path, &[]).is_err());
-        assert!(super::binding("config get", "organization").is_err());
+        assert!(super::binding("config get", "environment").is_err());
+    }
+
+    #[test]
+    fn the_explained_reads_are_the_generated_public_operations() {
+        let organization = super::binding("config get", "organization").unwrap();
+        assert_eq!(
+            (organization.method.as_str(), organization.path.as_str()),
+            ("GET", "/v2/orgs/{org_id}/config")
+        );
+        let repository = super::binding("config get", "repository").unwrap();
+        assert_eq!(
+            (repository.method.as_str(), repository.path.as_str()),
+            ("GET", "/v2/orgs/{org_id}/repos/{repo_id}/config")
+        );
+        assert_eq!(
+            super::route(
+                &repository.path,
+                &[("org_id", CONNECTION), ("repo_id", CONNECTION)]
+            )
+            .unwrap(),
+            ["v2", "orgs", CONNECTION, "repos", CONNECTION, "config"]
+        );
     }
 
     #[test]
@@ -576,7 +914,22 @@ mod tests {
             parse(&["get"]).unwrap().command,
             Commands::Tool(Command::Get { .. })
         ));
-        for refused in [&["approval"][..], &["approval", "pending"]] {
+        assert!(matches!(
+            parse(&["approval", CONNECTION, "--wait", "600"])
+                .unwrap()
+                .command,
+            Commands::Approval {
+                wait: Some(600),
+                interval: 5,
+                ..
+            }
+        ));
+        for refused in [
+            &["approval"][..],
+            &["approval", "pending"],
+            &["approval", CONNECTION, "--wait", "0"],
+            &["approval", CONNECTION, "--interval", "1"],
+        ] {
             assert!(parse(refused).is_err(), "{refused:?}");
         }
     }

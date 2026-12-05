@@ -55,7 +55,9 @@ struct OAuthError {
 pub enum DeviceError {
     #[error(transparent)]
     Api(#[from] ApiError),
-    #[error("the sign-in code expired before it was approved; run `proofline login` again")]
+    #[error(
+        "the sign-in code expired before it was approved; rerun the same command for a new code"
+    )]
     Expired,
     #[error("the approval was refused: {0}")]
     Refused(String),
@@ -134,7 +136,8 @@ pub async fn start(
 }
 
 /// Polls until the person approves, refuses or the code expires.
-/// `organization` names the organization when the server does not report it.
+/// A reported organization must match the requested ID. Older servers may
+/// omit it, in which case the caller must supply the ID.
 pub async fn finish(
     http: &Http,
     challenge: &Challenge,
@@ -154,6 +157,13 @@ pub async fn finish(
                 .organization_id
                 .or(organization)
                 .ok_or_else(|| DeviceError::OrganizationUnknown(http.origin().to_string()))?;
+            if let Some(requested) = organization
+                && organization_id != requested
+            {
+                return Err(DeviceError::Refused(format!(
+                    "the approved organization {organization_id} differs from the requested organization {requested}"
+                )));
+            }
             return Ok(Attempt::Done(Credential {
                 token: SecretString::from(token.access_token),
                 organization_id,
