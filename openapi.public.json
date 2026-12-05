@@ -315,6 +315,20 @@
         ],
         "type": "string"
       },
+      "ApprovalState": {
+        "oneOf": [
+          {
+            "const": "pending",
+            "description": "No decision is recorded and the proposal can still be approved.",
+            "type": "string"
+          },
+          {
+            "const": "expired",
+            "description": "The proposal passed its expiry without a decision and applies nothing.",
+            "type": "string"
+          }
+        ]
+      },
       "AssessmentProjection": {
         "properties": {
           "assessment_id": {
@@ -1102,6 +1116,52 @@
         "required": [
           "commit_sha",
           "landed_at"
+        ],
+        "type": "object"
+      },
+      "ConfigurationApproval": {
+        "properties": {
+          "approval_categories": {
+            "description": "Why the change needs approval, as registry category names.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "base_revision": {
+            "description": "The configuration revision the change was planned against.",
+            "type": "string"
+          },
+          "changes": {
+            "description": "The change by setting key, with protected values masked. Each entry\n holds `before`, `after` or both; a missing side means the key was\n absent on that side."
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "repository_id": {
+            "description": "The repository whose configuration the change targets. Absent for the\n organization's configuration.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/ApprovalState"
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "base_revision",
+          "approval_categories",
+          "changes",
+          "expires_at"
         ],
         "type": "object"
       },
@@ -3011,6 +3071,103 @@
         ],
         "type": "object"
       },
+      "EnterpriseOrganization": {
+        "description": "One organization of an enterprise in API v2, with provider-neutral\n identity. An invitation names only the organization: the enterprise reads\n nothing of it before its owner accepts.",
+        "properties": {
+          "accepted_at": {
+            "description": "When the owner accepted the link. Absent for an invitation.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "display_name": {
+            "description": "Absent for an invitation, or when the organization sets none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "invited_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "link_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "namespace": {
+            "description": "The namespace on the source host, including any parent groups. Absent\n for an invitation.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "organization_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OrganizationSource"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The organization's source provider and host. Absent for an invitation."
+          },
+          "status": {
+            "$ref": "#/components/schemas/EnterpriseOrganizationStatus"
+          }
+        },
+        "required": [
+          "organization_id",
+          "link_id",
+          "status",
+          "invited_at"
+        ],
+        "type": "object"
+      },
+      "EnterpriseOrganizationPage": {
+        "description": "One page of an enterprise's organizations, ordered by `organization_id`,\n which is unique within the list.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/EnterpriseOrganization"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` for the next page, with the same `limit`. Null on the\n last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "EnterpriseOrganizationStatus": {
+        "description": "Where an organization stands with its enterprise in API v2.",
+        "oneOf": [
+          {
+            "const": "linked",
+            "description": "The organization's owner accepted the link, and it stands.",
+            "type": "string"
+          },
+          {
+            "const": "invited",
+            "description": "The enterprise invited the organization; its owner has not accepted.",
+            "type": "string"
+          }
+        ]
+      },
       "EnvironmentCheck": {
         "description": "One environment linked to the reviewed repository, and whether this\n review checked it.",
         "properties": {
@@ -4809,6 +4966,31 @@
           "serious_findings",
           "accepted_risks",
           "not_assessed"
+        ],
+        "type": "object"
+      },
+      "OrganizationSource": {
+        "description": "An organization's source provider and host. A row recorded before\n provider identity reads as GitHub on the deployment's configured host.",
+        "properties": {
+          "host": {
+            "description": "The provider's web host, with a port when it has one.",
+            "type": "string"
+          },
+          "namespace_url": {
+            "description": "The namespace's page on that host. Absent when the host or the\n namespace path gives no safe web address.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "description": "The recorded source provider, such as `github` or `gitlab`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "host"
         ],
         "type": "object"
       },
@@ -7612,7 +7794,7 @@
     "securitySchemes": {
       "bearerAuth": {
         "bearerFormat": "Proofline scoped token",
-        "description": "One organization and named review scopes; browser administrative actions reject tokens",
+        "description": "One organization and named review scopes, or one enterprise with org:read; browser administrative actions reject tokens",
         "scheme": "bearer",
         "type": "http"
       }
@@ -7620,7 +7802,7 @@
   },
   "info": {
     "title": "Proofline Review API",
-    "version": "11.2.0"
+    "version": "11.3.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -9748,6 +9930,141 @@
         ],
         "summary": "Stop your local review",
         "x-proofline-token-scope": "reviews:request"
+      }
+    },
+    "/api/v2/enterprises/{enterprise_id}/organizations": {
+      "get": {
+        "description": "Lists the enterprise's organizations: each organization whose owner accepted a standing link, with its source provider, host and namespace, and each open invitation, which names only the organization. An ended link and a deleted organization are not listed. Ordered by `organization_id`, with cursor pagination. An enterprise administrator's session or an enterprise read grant for this enterprise can call it.",
+        "operationId": "list_enterprise_organizations",
+        "parameters": [
+          {
+            "description": "The `next_cursor` of the previous page.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "The `next_cursor` of the previous page.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "1 to 100 organizations; 50 when absent.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "1 to 100 organizations; 50 when absent.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "enterprise_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnterpriseOrganizationPage"
+                }
+              }
+            },
+            "description": "One page of an enterprise's organizations, ordered by `organization_id`,\n which is unique within the list."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List enterprise organizations",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/approvals/{approval_id}": {
+      "get": {
+        "description": "Returns whether a proposed configuration change is `pending` or `expired`, with its target, base revision, approval categories and the setting changes, with protected values masked. It never returns the submitted input or the submitting credential. An ID that is unknown, belongs to another organization or is bound to a repository outside the token's restriction is `not_found`. Reads only: it does not approve, apply or extend the proposal.",
+        "operationId": "get_configuration_approval",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "approval_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationApproval"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get a configuration approval",
+        "x-proofline-token-scope": "org:read"
       }
     }
   }
