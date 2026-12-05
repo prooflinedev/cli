@@ -203,10 +203,32 @@ async fn assert_local_refusal(checkout: &Path, filename: &str, reason: &str) {
     assert_eq!(output.status.code(), Some(1));
     let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
-    assert_eq!(printed["status"], "INVALID");
-    assert_eq!(printed["file"], filename);
-    assert_eq!(printed["errors"][0]["file"], filename);
-    assert_eq!(printed["errors"][0]["message"], reason);
+    assert_eq!(
+        printed,
+        json!({
+            "file": filename,
+            "status": "INVALID",
+            "errors": [{"file": filename, "line": null, "key": "", "message": reason}],
+            "notices": [],
+        })
+    );
+}
+
+#[tokio::test]
+async fn doctor_reports_invalid_utf8_before_connecting() {
+    let (origin, fake) = serve(answer(invalid())).await;
+    for filename in [".proofline.yaml", ".proofline.yml"] {
+        let checkout = tempfile::tempdir().unwrap();
+        std::fs::write(checkout.path().join(filename), b"\xff\xfev\0").unwrap();
+        let reason = "configuration must be UTF-8 text";
+        assert_local_refusal(checkout.path(), filename, reason).await;
+
+        let output = doctor_in(&origin, checkout.path(), &[]).await;
+        assert_eq!(fake.requests.load(Ordering::Relaxed), 0);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+        assert_eq!(text(&output.stdout), format!("{filename}: {reason}\n"));
+    }
 }
 
 #[tokio::test]

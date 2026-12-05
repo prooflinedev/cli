@@ -164,8 +164,10 @@ async fn find(root: &Path) -> anyhow::Result<Found> {
     if bytes.len() > MAX_FILE_BYTES {
         return Ok(Found::Invalid(name, TOO_LARGE));
     }
-    let yaml = String::from_utf8(bytes).with_context(|| format!("{name} is not UTF-8 text"))?;
-    Ok(Found::One(name, yaml))
+    Ok(String::from_utf8(bytes).map_or(
+        Found::Invalid(name, "configuration must be UTF-8 text"),
+        |yaml| Found::One(name, yaml),
+    ))
 }
 
 fn diagnostics(file: &str, located: Vec<Located>) -> Vec<Diagnostic> {

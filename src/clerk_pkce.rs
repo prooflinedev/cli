@@ -1,7 +1,7 @@
 //! Clerk authorization-code flow for a native public client (RFC 8252).
 
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use axum::Router;
 use axum::extract::{Query, Request};
 use axum::http::{Method, StatusCode, header};
+use axum::serve::Listener;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use secrecy::{ExposeSecret as _, SecretString, zeroize::Zeroizing};
 use serde::Deserialize;
@@ -61,6 +62,26 @@ impl PublicClient {
     where
         F: Future<Output = io::Result<()>>,
     {
+        self.authorize_with_listener(
+            scopes,
+            timeout,
+            open,
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)),
+        )
+        .await
+    }
+
+    async fn authorize_with_listener<F, L>(
+        &self,
+        scopes: &[String],
+        timeout: Duration,
+        open: impl FnOnce(Url) -> F,
+        listener: impl Future<Output = io::Result<L>>,
+    ) -> Result<SecretString>
+    where
+        F: Future<Output = io::Result<()>>,
+        L: Listener<Addr = SocketAddr>,
+    {
         for endpoint in [&self.authorization_endpoint, &self.token_endpoint] {
             ensure!(
                 matches!(endpoint.scheme(), "http" | "https")
@@ -72,7 +93,7 @@ impl PublicClient {
                 "invalid Clerk OAuth endpoint"
             );
         }
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let listener = listener.await?;
         let address = listener.local_addr()?.to_string();
         let redirect = format!("http://{address}{CALLBACK_PATH}");
         let state = random_value()?;
@@ -204,7 +225,7 @@ fn callback_code(request: &Request, address: &str, state: &str) -> Result<Secret
 }
 
 async fn receive_code(
-    listener: TcpListener,
+    listener: impl Listener<Addr = SocketAddr>,
     address: String,
     state: String,
 ) -> Result<SecretString> {

@@ -1126,7 +1126,7 @@
             "description": "The effective value of each setting."
           },
           "explain": {
-            "description": "With `explain=true`: each setting's effective value and its source. A\n source names a layer, revision and author, or a file, commit and line."
+            "description": "With `explain=true`: each setting's effective value and its source. A\n source names a layer, revision and author, or a file, commit and line.\n Recorded document provenance includes `author_display_name` (falling\n back to the author's login) and the RFC 3339 `written_at` timestamp."
           },
           "overrides": {
             "description": "The target layer's saved overrides by setting key."
@@ -5468,6 +5468,88 @@
         ],
         "type": "object"
       },
+      "OrganizationConnectionGroup": {
+        "enum": [
+          "code",
+          "messages",
+          "clouds",
+          "errors",
+          "tickets"
+        ],
+        "type": "string"
+      },
+      "OrganizationConnectionRow": {
+        "properties": {
+          "account_display_name": {
+            "description": "The provider's account name or identifier, when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "connection_id": {
+            "description": "Stable identifier for actions on this connection, when it has an individual target.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "group": {
+            "$ref": "#/components/schemas/OrganizationConnectionGroup"
+          },
+          "installation_settings_url": {
+            "description": "The GitHub App installation settings for this organization.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "description": "Provider identifier, such as GITHUB, AWS or JIRA_CLOUD.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why the connection needs attention.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/OrganizationConnectionState"
+          }
+        },
+        "required": [
+          "group",
+          "provider",
+          "state"
+        ],
+        "type": "object"
+      },
+      "OrganizationConnectionState": {
+        "enum": [
+          "connected",
+          "needs_attention",
+          "not_connected"
+        ],
+        "type": "string"
+      },
+      "OrganizationConnections": {
+        "properties": {
+          "items": {
+            "description": "One row per visible connection, grouped by purpose. An available\n provider with no account has one row in the not_connected state.",
+            "items": {
+              "$ref": "#/components/schemas/OrganizationConnectionRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "OrganizationRule": {
         "properties": {
           "blocks_merge": {
@@ -5597,6 +5679,29 @@
         "required": [
           "provider",
           "host"
+        ],
+        "type": "object"
+      },
+      "OrganizationSsoStatus": {
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "provider_display_name": {
+            "description": "The administrator's display name for the provider. Null before setup.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "required": {
+            "description": "Members must present a live single sign-on assertion.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "configured",
+          "required"
         ],
         "type": "object"
       },
@@ -11329,6 +11434,55 @@
         "x-proofline-token-scope": "org:configure"
       }
     },
+    "/v2/orgs/{org_id}/connections": {
+      "get": {
+        "description": "Lists the providers visible to the caller, grouped by purpose, with their accounts and connection states. A GitHub installation includes its settings link. Requires access to the whole organization.",
+        "operationId": "list_organization_connections",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationConnections"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List the organization's connections",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
     "/v2/orgs/{org_id}/enterprise-rules": {
       "get": {
         "description": "Returns a name-ordered page of the latest rule revisions and the name of the enterprise whose link the organization accepted. A pending, removed or absent link returns an empty page. Requires unrestricted organization read access.",
@@ -11864,6 +12018,55 @@
         ],
         "summary": "Store a secret",
         "x-proofline-token-scope": "org:configure"
+      }
+    },
+    "/v2/orgs/{org_id}/sso": {
+      "get": {
+        "description": "Reports whether the organization has configured a provider, its display name and whether members must use single sign-on. A browser needs fresh customer administrator authority. An unrestricted bearer needs org:read and freshly verified GitHub organization ownership.",
+        "operationId": "get_organization_sso_status",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationSsoStatus"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read organization single sign-on status",
+        "x-proofline-token-scope": "org:read"
       }
     },
     "/v2/orgs/{org_id}/status": {

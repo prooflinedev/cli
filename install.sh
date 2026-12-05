@@ -15,7 +15,7 @@
 set -eu
 
 PROOFLINE_CLI=https://proofline.sh/cli
-PROOFLINE_INSTALLER_VERSION=0.20.0
+PROOFLINE_INSTALLER_VERSION=0.20.1
 
 say() {
   printf 'proofline install: %s\n' "$*" >&2
@@ -192,7 +192,13 @@ main() {
     "$directory/proofline" init "$@" || status=$?
     retry="$directory/proofline init${*:+ $*}"
     case "$status" in
-      0) say "setup brief printed above; a coding agent can follow it from its shell now; restart the agent or reload MCP only to use Proofline's MCP tools" ;;
+      0)
+        if [ "$binary" = proofline ]; then
+          say "setup brief printed above; a coding agent can follow it from its shell now; restart the agent or reload MCP only to use Proofline's MCP tools"
+        else
+          say "setup brief printed above; proofline is not on PATH in this shell, so a coding agent must run the brief's proofline commands as $binary, or run the export PATH line printed above first; restart the agent or reload MCP only to use Proofline's MCP tools"
+        fi
+        ;;
       2) say "the GitHub App installation was not recorded in time; the CLI and MCP entries remain installed; follow the install or approval instructions printed by init above, then run '$retry' to continue setup" ;;
       3) say "CLI sign-in did not finish; the CLI and MCP entries remain installed; sign in as proofline's message above says, then run '$retry' to continue setup" ;;
       4) say "Proofline could not be reached; the CLI and MCP entries remain installed; run '$retry' to continue setup" ;;
@@ -200,7 +206,7 @@ main() {
     esac
     return "$status"
   else
-    say "run '$binary login' to sign in"
+    say "run '$binary init' to sign in and start setup; '$binary login' only signs in"
   fi
 }
 

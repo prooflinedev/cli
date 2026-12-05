@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use axum::Json;
 use axum::extract::Form;
@@ -181,19 +181,67 @@ async fn refuses_invalid_callbacks_before_exchange() {
     }
 }
 
+/// Observe the lifecycle of the listener passed to Axum, not the state of
+/// a port that a subsequent socket could already have reused.
+struct ObservedListener {
+    socket: Option<TcpListener>,
+    closed: Arc<AtomicBool>,
+}
+
+impl Listener for ObservedListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        Listener::accept(self.socket.as_mut().unwrap()).await
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.as_ref().unwrap().local_addr()
+    }
+}
+
+impl Drop for ObservedListener {
+    fn drop(&mut self) {
+        drop(self.socket.take());
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn timeout_without_a_callback_skips_token_exchange() {
     let clerk = Clerk::start(|_| {}, false).await;
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let redirect = format!("http://{}{CALLBACK_PATH}", socket.local_addr().unwrap());
+    let closed = Arc::new(AtomicBool::new(false));
+    let listener = ObservedListener {
+        socket: Some(socket),
+        closed: Arc::clone(&closed),
+    };
     let mut opened = false;
     let result = clerk
         .client
-        .authorize_with(&[], Duration::from_secs(30), |_| {
-            opened = true;
-            std::future::ready(Ok(()))
-        })
+        .authorize_with_listener(
+            &[],
+            Duration::from_secs(30),
+            |url| {
+                assert_eq!(
+                    url.query_pairs()
+                        .find(|(key, _)| key == "redirect_uri")
+                        .unwrap()
+                        .1,
+                    redirect
+                );
+                assert!(!closed.load(Ordering::SeqCst));
+                opened = true;
+                std::future::ready(Ok(()))
+            },
+            std::future::ready(Ok(listener)),
+        )
         .await;
     assert!(opened);
     assert!(result.unwrap_err().to_string().contains("timed out"));
+    assert!(closed.load(Ordering::SeqCst));
     assert_eq!(clerk.exchanges.load(Ordering::SeqCst), 0);
 }
 

@@ -22,6 +22,9 @@ use crate::{
 
 pub(crate) const READ_REFUSAL_HELP: &str = "https://proofline.sh/help/ci-deploy-refused-read/";
 const SAME_RUN: &str = "Proofline records the landing of a run's deploy only after the run completes. Read it from a separate workflow";
+/// Printed with a reading that has no deploy checks. The response does not say
+/// why it has none, so the line names the private beta as one cause.
+const PRIVATE_BETA: &str = "Deploy verification is in private beta. If this organization has not joined it, an organization administrator can request access on the Private beta page of the organization's settings.";
 const SELECT_DEPLOY: &str = "Proofline recorded deploys of this commit in more than one Proofline environment. Select the intended deploy with --environment, --environment-id, --aws-run, --deployment or --run";
 
 /// How many reads in a row may fail in transport, time out or get a 5xx
@@ -552,6 +555,9 @@ async fn wait_with_output(
                      its timeout. Read the checks from a later pipeline.",
                 );
             }
+            if let Some(note) = private_beta_note(&readings) {
+                say(note);
+            }
             say(&ended);
             return Ok(verdict);
         }
@@ -861,6 +867,13 @@ fn ending(
             "A check through {checkpoint} did not record HEALTHY, or a deploy names a gap. The result is not established."
         ),
     }
+}
+
+/// The private beta line, for a commit Proofline verified no deploy of: it
+/// recorded none, or a deploy it recorded has no checks. An organization
+/// outside the beta reads both.
+fn private_beta_note(readings: &[Reading]) -> Option<&'static str> {
+    (readings.is_empty() || readings.contains(&Reading::Unverified)).then_some(PRIVATE_BETA)
 }
 
 /// The readings of a deploy that can no longer record the named check.
@@ -1305,6 +1318,26 @@ mod tests {
         .await;
         assert_eq!(verdict.unwrap(), Verdict::Done);
         assert_eq!(reads, 1);
+    }
+
+    /// A commit with no verified deploy gets the private beta line, since an
+    /// organization outside the beta reads exactly that. A verified deploy
+    /// gets none.
+    #[test]
+    fn only_a_commit_without_checks_names_the_private_beta() {
+        assert_eq!(private_beta_note(&[]), Some(PRIVATE_BETA));
+        assert_eq!(
+            private_beta_note(&[Reading::NoRegression, Reading::Unverified]),
+            Some(PRIVATE_BETA)
+        );
+        for verified in [
+            Reading::NoRegression,
+            Reading::Regressed,
+            Reading::Waiting,
+            Reading::Superseded,
+        ] {
+            assert_eq!(private_beta_note(&[verified]), None);
+        }
     }
 
     /// Each exit code from a stub console: 0 for a healthy landing with no
