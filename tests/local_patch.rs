@@ -1223,3 +1223,110 @@ async fn local_path_never_expands_a_file_replaced_by_a_directory() {
     assert_eq!(checkout.index().await, index);
     server.close().await;
 }
+
+#[tokio::test]
+async fn repeated_local_paths_select_several_literal_files_and_a_rename() {
+    let checkout = Checkout::new(&[
+        ("[file].txt", "base\n"),
+        ("second.txt", "base\n"),
+        ("old.txt", "moved\n"),
+        ("other.txt", "base\n"),
+    ])
+    .await;
+    checkout.write("[file].txt", "first\n").await;
+    checkout.write("second.txt", "second\n").await;
+    checkout.write("other.txt", "excluded\n").await;
+    checkout.git(&["mv", "old.txt", "new.txt"]).await;
+    let index = checkout.index().await;
+    let server = Server::start(true).await;
+    let output = checkout
+        .review(
+            &server,
+            &[],
+            &[
+                "--path",
+                "[file].txt",
+                "--path",
+                "second.txt",
+                "--path",
+                "second.txt",
+                "--path",
+                "old.txt",
+                "--path",
+                "new.txt",
+            ],
+        )
+        .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("review of 3 changed files"));
+    {
+        let uploads = server.fixture.uploads.lock().unwrap();
+        assert_eq!(uploads.len(), 1);
+        let patch = uploads[0]["patch"].as_str().unwrap();
+        assert!(patch.contains("+first"), "{patch}");
+        assert!(patch.contains("+second"), "{patch}");
+        assert!(
+            patch.contains("rename from old.txt\nrename to new.txt"),
+            "{patch}"
+        );
+        assert!(!patch.contains("excluded"), "{patch}");
+        assert_eq!(patch.matches("diff --git ").count(), 3);
+    }
+    assert_eq!(checkout.index().await, index);
+    server.close().await;
+}
+
+#[tokio::test]
+async fn one_invalid_local_path_refuses_every_path_before_http() {
+    let checkout = Checkout::new(&[("kept.txt", "base\n"), ("nested/file.txt", "base\n")]).await;
+    checkout.write("kept.txt", "changed\n").await;
+    let server = Server::start(true).await;
+    for invalid in ["nested", "missing.txt", "../kept.txt"] {
+        let output = checkout
+            .review(&server, &[], &["--path", "kept.txt", "--path", invalid])
+            .await;
+        assert!(!output.status.success(), "{invalid}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "{invalid:?} is not one exact repository-relative tracked file"
+            )),
+            "{stderr}"
+        );
+    }
+    server.assert_no_requests();
+    server.close().await;
+}
+
+#[tokio::test]
+async fn an_unreviewable_patch_names_path_and_a_selection_reviews_the_rest() {
+    let checkout = Checkout::new(&[("latin1.txt", "base\n"), ("kept.txt", "base\n")]).await;
+    tokio::fs::write(checkout.root().join("latin1.txt"), b"caf\xe9\n")
+        .await
+        .unwrap();
+    checkout.write("kept.txt", "changed\n").await;
+    let server = Server::start(true).await;
+    let refused = checkout.review(&server, &[], &[]).await;
+    assert_eq!(refused.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("not UTF-8"), "{stderr}");
+    assert!(stderr.contains("--path FILE"), "{stderr}");
+    server.assert_no_requests();
+    let reviewed = checkout.review(&server, &[], &["--path", "kept.txt"]).await;
+    assert!(
+        reviewed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reviewed.stderr)
+    );
+    {
+        let uploads = server.fixture.uploads.lock().unwrap();
+        let patch = uploads[0]["patch"].as_str().unwrap();
+        assert!(patch.contains("+changed"), "{patch}");
+        assert!(!patch.contains("latin1.txt"), "{patch}");
+    }
+    server.close().await;
+}

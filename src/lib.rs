@@ -413,8 +413,9 @@ struct ReviewArgs {
     )]
     range: Option<String>,
     /// Review only this literal repository-relative file in the local patch.
+    /// Repeat to review several files in one review.
     #[arg(long, value_name = "PATH", conflicts_with_all = ["pr", "commit", "range", "files"])]
-    path: Option<String>,
+    path: Vec<String>,
     /// Re-verify these open findings of one pull request against the local
     /// changes, and print each one's outcome. The outcome is local: the pull
     /// request's findings are unchanged. Needs an API token.
@@ -1328,9 +1329,17 @@ async fn review_local(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
         std::path::Path::new("."),
         &args.repository.remote,
         selection,
-        args.path.as_deref(),
+        &args.path,
     )
-    .await?;
+    .await
+    .map_err(|error| match error {
+        git::GitError::TooLarge(_) | git::GitError::TooManyFiles(_) | git::GitError::NotUtf8
+            if args.path.is_empty() =>
+        {
+            anyhow::anyhow!("{error}; to review some of the files, name each one with --path FILE")
+        }
+        error => error.into(),
+    })?;
     let files = changes.files();
     if files == 0 && !args.verify.is_empty() {
         bail!(
