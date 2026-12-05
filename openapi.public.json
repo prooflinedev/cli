@@ -6354,6 +6354,24 @@
         ],
         "type": "object"
       },
+      "RepositoryConfigurationOverrides": {
+        "properties": {
+          "items": {
+            "$ref": "#/components/schemas/RepositoryOverrideItems"
+          },
+          "next_cursor": {
+            "description": "Continue even after an empty page. Null means the traversal is complete.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "RepositoryGuidance": {
         "properties": {
           "additional_prompt": {
@@ -6406,6 +6424,75 @@
           "repositories"
         ],
         "type": "object"
+      },
+      "RepositoryOverrideGroup": {
+        "properties": {
+          "count": {
+            "description": "Number of live-authorized repositories overriding this key on this page.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key": {
+            "type": "string"
+          },
+          "repositories": {
+            "description": "The first five overriding repositories ordered by full name and ID.",
+            "items": {
+              "$ref": "#/components/schemas/RepositoryOverrideItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "key",
+          "count",
+          "repositories"
+        ],
+        "type": "object"
+      },
+      "RepositoryOverrideItem": {
+        "properties": {
+          "full_name": {
+            "type": "string"
+          },
+          "repository_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/RepositoryOverrideSource"
+          }
+        },
+        "required": [
+          "repository_id",
+          "full_name",
+          "source"
+        ],
+        "type": "object"
+      },
+      "RepositoryOverrideItems": {
+        "anyOf": [
+          {
+            "items": {
+              "$ref": "#/components/schemas/RepositoryOverrideGroup"
+            },
+            "type": "array"
+          },
+          {
+            "items": {
+              "$ref": "#/components/schemas/RepositoryOverrideItem"
+            },
+            "type": "array"
+          }
+        ]
+      },
+      "RepositoryOverrideSource": {
+        "enum": [
+          "api",
+          "file"
+        ],
+        "type": "string"
       },
       "RerunResponse": {
         "description": "Manual rerun: a new review of the same immutable subjects, under a fresh\n trigger key so history accumulates instead of overwriting.",
@@ -8637,7 +8724,7 @@
   },
   "info": {
     "title": "Proofline Review API",
-    "version": "11.7.0"
+    "version": "11.8.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -11372,6 +11459,97 @@
           }
         ],
         "summary": "Get the organization's configuration",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/config/overrides": {
+      "get": {
+        "description": "Checks up to 25 candidates per page against current GitHub permissions. Returns a page-local count and up to five visible examples per overridden organization key. Supply a key to list its matching repositories and whether each override comes from the API or the recorded file. Follow next_cursor even on an empty page. Combine counts and show a total after the final page. Each request reads current settings and permissions.",
+        "operationId": "list_repository_configuration_overrides",
+        "parameters": [
+          {
+            "description": "The preceding page’s next_cursor for the same organization and key.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "The preceding page’s next_cursor for the same organization and key.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Return the repositories overriding this organization key.",
+            "in": "query",
+            "name": "key",
+            "schema": {
+              "description": "Return the repositories overriding this organization key.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Candidate repositories to visit on this page, from 1 to 25. Defaults to 25.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Candidate repositories to visit on this page, from 1 to 25. Defaults to 25.",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryConfigurationOverrides"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List repositories that override organization settings",
         "x-proofline-token-scope": "org:read"
       }
     },

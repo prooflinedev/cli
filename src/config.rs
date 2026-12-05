@@ -89,8 +89,10 @@ pub(crate) enum Command {
         #[arg(long, value_name = "REPOSITORY_ID", conflicts_with = "enterprise")]
         repo: Option<Uuid>,
         /// The input as one JSON or YAML object. For PUT, supply the target's
-        /// full overrides map. Enterprise PUT takes a settings map and optional
-        /// locks. For PATCH, use set or unset, and locks for an enterprise.
+        /// full overrides as top-level keys, for example `strictness: HIGH`.
+        /// Enterprise PUT also accepts a top-level `locks` list. Omitting it
+        /// clears the locks. For PATCH, use `set` or `unset` and, for an
+        /// enterprise, an optional `locks` list.
         #[arg(long, value_name = "PATH")]
         file: PathBuf,
         /// PUT previews a replacement. PATCH previews changes to listed keys.
@@ -339,7 +341,8 @@ pub(crate) async fn run(
             file,
             method,
         } => {
-            let input = plan_input(&file).await?;
+            let enterprise_put = enterprise.is_some() && method == PlanMethod::Put;
+            let input = plan_input(&file, enterprise_put).await?;
             let body = json!({"method": method.wire(), "input": input});
             return match enterprise {
                 Some(enterprise) => {
@@ -763,7 +766,7 @@ fn no_organization(org: Option<Uuid>, command: &str) -> anyhow::Result<()> {
 }
 
 /// The plan's `input` object from a JSON or YAML file.
-async fn plan_input(file: &std::path::Path) -> anyhow::Result<Value> {
+async fn plan_input(file: &std::path::Path, enterprise_put: bool) -> anyhow::Result<Value> {
     let bytes = tokio::fs::read(file)
         .await
         .with_context(|| format!("could not read {}", file.display()))?;
@@ -776,10 +779,12 @@ async fn plan_input(file: &std::path::Path) -> anyhow::Result<Value> {
             .with_context(|| format!("{} is neither valid JSON nor valid YAML", file.display()))?
     };
     if !input.is_object() {
-        bail!(
-            "{} must contain one configuration input object",
-            file.display()
-        );
+        let shape = if enterprise_put {
+            "one configuration input object with top-level setting keys and an optional `locks` list"
+        } else {
+            "one configuration input object"
+        };
+        bail!("{} must contain {shape}", file.display());
     }
     Ok(input)
 }

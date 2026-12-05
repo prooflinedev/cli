@@ -159,7 +159,19 @@ The change file is a JSON object with `operation`, `parameters` and `input`, plu
 
 `plan --file PATH` previews changes to the selected organization's settings. Add `--repo REPOSITORY_ID` for one repository. It sends one request and prints the server's plan as JSON. Use a stored sign-in with `org:configure`, or supply `PROOFLINE_TOKEN` and its organization with `--org` or `PROOFLINE_ORGANIZATION_ID`.
 
-`plan --enterprise` previews a change to one enterprise's settings or locks with the public API v2 operation `plan_enterprise_configuration` and writes nothing. The file holds the request input as one JSON or YAML object. With `--method patch`, the default, it may give `set` (a map of keys to new values), `unset` (keys to remove) and `locks` (the full list of locked keys); with `--method put`, it gives the whole `settings` map and an optional `locks` list, which replace the current ones. The command prints the server's plan as JSON: the revision it planned against, the redacted diff, each key's validation and the approval category each change would need. Planning needs an enterprise grant issued with the `org:configure` scope, set as `PROOFLINE_TOKEN`; a read-only grant is refused. Like `get --enterprise`, it takes no organization, repository or environment, refuses `--org` and `PROOFLINE_ORGANIZATION_ID` before any request, and refuses an unreadable file or one that is not a single object before any request. It sends one request and never retries it. A refusal, such as a read-only grant, another enterprise, an expired or revoked grant, or invalid input, prints the server's problem type and exits nonzero.
+`plan --enterprise` previews a change to one enterprise's settings or locks with the public API v2 operation `plan_enterprise_configuration` and writes nothing. The file holds the request input as one JSON or YAML object. With `--method patch`, the default, use `set` to assign values and `unset` to remove overrides. Omit `locks` to keep the current locks, or supply the full list of keys to lock.
+
+With `--method put`, list the complete set of enterprise overrides as top-level keys, with an optional `locks` list alongside them. For example, this replacement sets and locks `strictness`.
+
+```yaml
+strictness: HIGH
+locks:
+  - strictness
+```
+
+The replacement removes any overrides omitted from the file. Omitting `locks` clears all current locks in the preview.
+
+The command prints the server's plan as JSON, including the revision it planned against, the redacted diff, each key's validation and the approval category each change would need. Planning needs an enterprise grant issued with the `org:configure` scope, set as `PROOFLINE_TOKEN`. Like `get --enterprise`, it takes no organization, repository or environment and refuses `--org` and `PROOFLINE_ORGANIZATION_ID` before any request. It also refuses an unreadable file or a file that does not contain a single object. It sends one request and never retries it. A refusal, such as a read-only grant, another enterprise, an expired or revoked grant, or invalid input, prints the server's problem type and exits nonzero.
 
 `apply` sends the change ID and selected organization. An ordinary change prints its route result; a sensitive change prints `applied: false`, the reason and approval link, then exits nonzero. An administrator must open that link and approve the exact diff in a fresh browser session. Server refusals, including stale revisions and another organization's resources, also exit nonzero. Commands use the existing MCP transport and its 8,192-byte request limit, and never retry a tool call.
 

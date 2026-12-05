@@ -41,9 +41,31 @@ enterprise and organization locks. If a key belongs to `.proofline.yaml`, change
 the file by pull request instead of proposing an API write for that key.
 The settings schema says which layers and files may set a key.
 
-Use `proofline config get` to read current values and `proofline config operations`
-to find a supported change. Describe the operation with the authorized path
-parameters to read its `input_schema`, `current` value, `revision` and sensitivity.
+To answer where a setting comes from, use the `config get --explain` examples
+below. Omit `--repo` for the organization. For a repository, use its Proofline
+UUID. If you only have its name, read `target.repository_id` from the setup
+inventory with `proofline config get --repo OWNER/REPO`.
+
+In `explain`, find the setting by key. Its `value` is the effective value and
+its `source` names the default, the stored `layer` and `revision`, or the file's
+`path`, `commit_sha` and `line`. If a setting combines values from several
+sources, check `member_sources` for the member in question. `file_owner` names
+the file that owns the key, and `lock_owner` names the layer that locked it.
+
+These explained reads need `org:read`, which first-review setup does not
+request. Ask for it only when the person asks to read the settings and their
+sources. If the current sign-in lacks the scope, run
+`proofline login --scope org:read` and have the person approve the grant in the
+browser for the same organization. Signing in replaces the stored sign-in, so
+repeat any already approved scopes you still need as `--scope` flags in that
+command. The organization read needs access to every repository. If the person
+declines or the CLI refuses, report why you could not establish the source.
+Do not try another organization or credential. First-review setup can continue
+without this read.
+
+Use `proofline config operations` to find a supported change. Describe the
+operation with the authorized path parameters to read its `input_schema`,
+`current` value, `revision` and sensitivity.
 Build the change from that schema and preserve unrelated values. The JSON change
 file carries `operation`, `parameters`, `input`, `expected_revision` and
 `cited_files`. The CLI supplies the request ID. Never invent an ID, field or
@@ -109,16 +131,18 @@ findings and any environment assessment. Say what the records do not establish.
 
 ## Commands available today
 
-Use the command beside each hosted tool when working from a terminal. Replace
-the example repository, pull request number, operation and UUIDs with the
-authorized values. Read the CLI's JSON even if a command exits nonzero, since
-the response may contain a refusal or approval link.
+Use the command beside each tool or operation when working from a terminal.
+Replace the example repository, pull request number, operation and UUIDs with
+the authorized values. Read the CLI's JSON even if a command exits nonzero,
+since the response may contain a refusal or approval link.
 
-| Hosted tool | Command |
+| Hosted tool or API operation | Command |
 | --- | --- |
 | `get_setup_status` | `proofline setup status --json` |
 | `list_setup_candidates` | `proofline setup candidates` |
 | `get_configuration` | `proofline config get` |
+| `get_config` | `proofline config get --explain` |
+| `get_repo_config` | `proofline config get --repo 00000000-0000-0000-0000-000000000003 --explain` |
 | `list_operations` | `proofline config operations` |
 | `describe_operation` | `proofline config describe OPERATION --param NAME=VALUE` |
 | `propose_change` | `proofline config propose change.json` |
@@ -127,6 +151,6 @@ the response may contain a refusal or approval link.
 | `get_review` | `proofline findings --review 00000000-0000-0000-0000-000000000002 --json` |
 
 If you need the signed-in installation page, run `proofline setup --print`.
-For a repository or environment configuration read, use `proofline config get`
+For a repository or environment setup inventory, use `proofline config get`
 with `--repo OWNER/REPO` or `--environment ID`. For an approved GKE installer,
 use `--gcp-installer CONNECTION_ID` and one `--namespace NS` per agreed namespace.
