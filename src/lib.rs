@@ -5,6 +5,7 @@
 mod agent;
 mod annotations;
 pub mod api;
+mod ci_failures;
 mod config;
 mod coverage;
 pub mod credentials;
@@ -209,6 +210,16 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum CiCommand {
+    /// Read the recorded causes of failed CI jobs for a pull-request review.
+    ///
+    /// Reads a retained review by UUID with `reviews:read`, starts no review,
+    /// and needs no commit or checkout. A GitHub Actions job can use its
+    /// read-only OIDC identity in place of `PROOFLINE_TOKEN`.
+    Failures {
+        /// UUID of the retained review to inspect.
+        #[arg(long, value_name = "REVIEW_ID")]
+        review: Uuid,
+    },
     /// Wait for the pull-request review of the commit under test and report it.
     ///
     /// The job authenticates with `PROOFLINE_TOKEN`. Without it, a GitHub Actions
@@ -685,6 +696,15 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             mcp::run(&http, &token).await?;
             Ok(Verdict::Done)
         }
+        Command::Ci(CiCommand::Failures { review }) => {
+            let http = Http::new(origin)?;
+            let result = async {
+                let api = ci_reader(http, token, cli.org).await?;
+                ci_failures::show(&api, review).await
+            }
+            .await;
+            ci_ending(result)
+        }
         Command::Ci(CiCommand::Review(args)) => {
             let commit = ci_commit(args.commit.as_deref())?;
             let http = Http::new(origin)?;
@@ -705,14 +725,8 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let commit = ci_commit(args.commit.as_deref())?;
             args.timeout_minutes()?;
             let http = Http::new(origin)?;
-            let issuer = github_actions::Issuer::from_environment();
             let result = async {
-                let api = match (token, issuer) {
-                    (None, Some(issuer)) => {
-                        github_actions::api(http, &issuer, cli.org, None).await?
-                    }
-                    (token, _) => connect(http, token, cli.org).await?,
-                };
+                let api = ci_reader(http, token, cli.org).await?;
                 deploy::wait(&api, &args, &commit, reader_run).await
             }
             .await;
@@ -1663,6 +1677,23 @@ fn ci_commit(flag: Option<&str>) -> anyhow::Result<String> {
             .context("name the commit under test with --commit, COMMIT_SHA or GITHUB_SHA")?,
     };
     Ok(git::commit_sha(&raw)?)
+}
+
+/// Connect for a CI read that never starts a review. `PROOFLINE_TOKEN` wins
+/// over GitHub Actions OIDC; without either, the stored sign-in is used. The
+/// OIDC exchange binds no pull-request head, so the credential can only read.
+async fn ci_reader(
+    http: Http,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+) -> anyhow::Result<Api> {
+    if let Some(token) = token {
+        return connect(http, Some(token), org).await;
+    }
+    match github_actions::Issuer::from_environment() {
+        Some(issuer) => github_actions::api(http, &issuer, org, None).await,
+        None => connect(http, None, org).await,
+    }
 }
 
 /// A CI command's result, with a failure that is Proofline's reported as
