@@ -538,6 +538,17 @@ pub async fn config(dir: &Path, key: &str) -> Result<Option<String>, GitError> {
     }
 }
 
+/// The repository's own hooks directory, where `hooks install` writes,
+/// whatever `core.hooksPath` names. Linked worktrees share it.
+pub async fn own_hooks_dir(dir: &Path) -> Result<PathBuf, GitError> {
+    line_in(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await
+    .map(|common| PathBuf::from(common).join("hooks"))
+}
+
 /// The directory Git runs this repository's hooks from. Linked worktrees
 /// share it.
 pub async fn hooks_dir(dir: &Path) -> Result<PathBuf, GitError> {
