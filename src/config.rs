@@ -1,11 +1,14 @@
-//! Configuration commands over the hosted MCP authorization boundary, and
-//! the API v2 status read of one configuration approval.
+//! Configuration commands over the hosted MCP authorization boundary, the
+//! API v2 status read of one configuration approval, and the API v2 read of
+//! an enterprise's configuration.
 
 use std::path::PathBuf;
 
-use anyhow::Context as _;
+use anyhow::{Context as _, bail};
 use clap::{Subcommand, ValueEnum};
-use secrecy::SecretString;
+use reqwest::header;
+use secrecy::{ExposeSecret as _, SecretString};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -30,6 +33,16 @@ const EXPLAINED_READ: &str = "get_config";
 /// takes `org:read`, which [`LOGIN`] does not ask for.
 const APPROVAL_LOGIN: &str = "proofline login --scope org:read";
 
+/// The CLI's API v2 bindings, generated from the public contract by
+/// `python3 -m tools.ci.generate_api_v2_bindings`.
+const BINDINGS: &str = include_str!("../api-v2-bindings.json");
+
+/// What an enterprise read needs instead of a sign-in: a stored sign-in
+/// belongs to one organization, and the server answers an organization token
+/// on an enterprise route as if the enterprise did not exist.
+const ENTERPRISE_GRANT: &str =
+    "`config get --enterprise` reads with an enterprise read grant: set it as PROOFLINE_TOKEN";
+
 /// The scopes [`LOGIN`] asks for, which `proofline init` requests too.
 pub(crate) const SETUP_SCOPES: [&str; 6] = [
     "reviews:read",
@@ -52,8 +65,20 @@ pub(crate) enum Command {
 /// The commands that call a hosted MCP tool.
 #[derive(Debug, Subcommand)]
 pub(crate) enum Tool {
-    /// Read effective configuration and setup problems as JSON.
+    /// Read effective configuration and setup problems as JSON. With
+    /// `--enterprise`, read an enterprise's saved settings, effective
+    /// settings and body revision instead.
     Get {
+        /// Read this enterprise's configuration with the enterprise read
+        /// grant in `PROOFLINE_TOKEN`. Takes no organization, repository or
+        /// environment; with `--explain`, each setting names its source and
+        /// the owner of any lock.
+        #[arg(
+            long,
+            value_name = "ENTERPRISE_ID",
+            conflicts_with_all = ["environment", "repo", "gcp_installer", "namespaces"]
+        )]
+        enterprise: Option<Uuid>,
         /// Read the configuration of this Proofline environment.
         #[arg(long, value_name = "ID")]
         environment: Option<Uuid>,
@@ -135,6 +160,7 @@ impl Tool {
                 gcp_installer,
                 namespaces,
                 explain,
+                ..
             } => {
                 if explain {
                     let mut arguments = json!({"explain": true});
@@ -211,6 +237,11 @@ pub(crate) async fn run(
     command: Command,
 ) -> anyhow::Result<Verdict> {
     let command = match command {
+        Command::Tool(Tool::Get {
+            enterprise: Some(enterprise),
+            explain,
+            ..
+        }) => return enterprise_config(origin, token, org, enterprise, explain).await,
         Command::Tool(command) => command,
         Command::Approval { approval_id } => {
             return approval(origin, token, org, approval_id).await;
@@ -261,6 +292,104 @@ async fn approval(
     };
     tools::json(&receipt)?;
     Ok(Verdict::Done)
+}
+
+/// One variant of a generated binding: the public operation a command calls.
+#[derive(Debug, Deserialize)]
+struct Binding {
+    method: String,
+    path: String,
+    target: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Bindings {
+    bindings: std::collections::BTreeMap<String, Vec<Binding>>,
+}
+
+/// The operation `command` calls for `target`, from the generated bindings.
+fn binding(command: &str, target: &str) -> anyhow::Result<Binding> {
+    let mut bindings: Bindings =
+        serde_json::from_str(BINDINGS).context("the generated API v2 bindings are malformed")?;
+    bindings
+        .bindings
+        .remove(command)
+        .into_iter()
+        .flatten()
+        .find(|binding| binding.target.as_deref() == Some(target))
+        .with_context(|| format!("no generated API v2 binding for `{command}` on an {target}"))
+}
+
+/// The binding's path with its path parameters filled in, one value each.
+fn route(path: &str, parameters: &[(&str, &str)]) -> anyhow::Result<Vec<String>> {
+    path.split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| {
+            let Some(name) = segment
+                .strip_prefix('{')
+                .and_then(|rest| rest.strip_suffix('}'))
+            else {
+                return Ok(segment.to_owned());
+            };
+            parameters
+                .iter()
+                .find(|(parameter, _)| *parameter == name)
+                .map(|(_, value)| (*value).to_owned())
+                .with_context(|| format!("no value for the route parameter {name}"))
+        })
+        .collect()
+}
+
+/// Read an enterprise's configuration once and print the API document as the
+/// server sent it. A refusal is the command's error: no retry, no fallback
+/// to an organization read.
+async fn enterprise_config(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    enterprise: Uuid,
+    explain: bool,
+) -> anyhow::Result<Verdict> {
+    if org.is_some() {
+        bail!(
+            "`config get --enterprise` reads no organization: drop --org and unset PROOFLINE_ORGANIZATION_ID"
+        );
+    }
+    let token = token.context(ENTERPRISE_GRANT)?;
+    let binding = binding("config get", "enterprise")?;
+    if binding.method != "GET" {
+        bail!(
+            "the enterprise configuration read must be a GET, not {}",
+            binding.method
+        );
+    }
+    let enterprise = enterprise.to_string();
+    let segments = route(&binding.path, &[("enterprise", &enterprise)])?;
+    let mut url = origin.join(segments.iter().map(String::as_str));
+    if explain {
+        url.query_pairs_mut().append_pair("explain", "true");
+    }
+    let http = Http::new(origin)?;
+    let (reply, _) = http
+        .send(
+            http.get(url)
+                .bearer_auth(token.expose_secret())
+                .header(header::ACCEPT, "application/json"),
+        )
+        .await?;
+    if !reply.status.is_success() {
+        let error = http.problem(&reply);
+        let refusal = error
+            .problem_type()
+            .map(|kind| format!("the enterprise configuration read was refused ({kind})"));
+        return Err(match refusal {
+            Some(refusal) => anyhow::Error::new(error).context(refusal),
+            None => error.into(),
+        });
+    }
+    let document: Value =
+        serde_json::from_slice(&reply.body).map_err(|error| http.protocol(error.to_string()))?;
+    tools::json(&document)
 }
 
 /// Call a hosted configuration or setup tool and keep its complete MCP result.
@@ -391,6 +520,41 @@ mod tests {
                 "--namespace",
                 "payments",
             ],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn the_enterprise_read_is_the_generated_public_operation() {
+        let binding = super::binding("config get", "enterprise").unwrap();
+        assert_eq!(binding.method, "GET");
+        assert_eq!(binding.path, "/v2/enterprises/{enterprise}/config");
+        assert_eq!(
+            super::route(&binding.path, &[("enterprise", CONNECTION)]).unwrap(),
+            ["v2", "enterprises", CONNECTION, "config"]
+        );
+        assert!(super::route(&binding.path, &[]).is_err());
+        assert!(super::binding("config get", "organization").is_err());
+    }
+
+    #[test]
+    fn an_enterprise_read_takes_no_other_selection() {
+        let parse = |args: &[&str]| Config::try_parse_from([&["config", "get"], args].concat());
+        assert!(parse(&["--enterprise", CONNECTION]).is_ok());
+        assert!(parse(&["--enterprise", CONNECTION, "--explain"]).is_ok());
+        for refused in [
+            &["--enterprise", CONNECTION, "--repo", "owner/name"][..],
+            &["--enterprise", CONNECTION, "--environment", CONNECTION],
+            &[
+                "--enterprise",
+                CONNECTION,
+                "--gcp-installer",
+                CONNECTION,
+                "--namespace",
+                "payments",
+            ],
+            &["--enterprise", "acme"],
         ] {
             assert!(parse(refused).is_err(), "{refused:?}");
         }

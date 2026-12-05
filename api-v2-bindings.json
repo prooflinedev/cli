@@ -1,4 +1,45 @@
 {
-  "bindings": {},
+  "bindings": {
+    "config get": [
+      {
+        "method": "GET",
+        "operation_id": "read_enterprise_config",
+        "parameters": [
+          {
+            "description": "Include the source of each effective setting and the owner of any lock.",
+            "in": "query",
+            "name": "explain",
+            "schema": {
+              "default": false,
+              "description": "Include the source of each effective setting and the owner of any lock.",
+              "type": "boolean"
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "enterprise",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/enterprises/{enterprise}/config",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "enterprise",
+        "token_scope": "org:read"
+      }
+    ]
+  },
   "components": {}
 }

@@ -3103,6 +3103,67 @@
         ],
         "type": "object"
       },
+      "EnterpriseConfigurationPlan": {
+        "properties": {
+          "approval_categories": {
+            "description": "Approval categories that apply to the proposed changes.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "diff": {
+            "description": "Changed settings and locks. Protected values are withheld.",
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "description": "Opaque revision of the current configuration snapshot.",
+            "type": "string"
+          },
+          "validation": {
+            "description": "Per-key refusals when a proposed change fails validation.",
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "revision",
+          "diff",
+          "validation",
+          "approval_categories"
+        ],
+        "type": "object"
+      },
+      "EnterpriseConfigurationPlanRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "input": {
+            "additionalProperties": true,
+            "description": "PUT takes a settings map with an optional locks array. PATCH takes optional\n set, unset and locks members. A supplied locks array replaces the whole list.",
+            "type": "object"
+          },
+          "method": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PlanMethod"
+              }
+            ],
+            "description": "PUT replaces the settings and locks. PATCH changes only the supplied fields."
+          }
+        },
+        "required": [
+          "method",
+          "input"
+        ],
+        "type": "object"
+      },
       "EnterpriseOrganization": {
         "description": "One organization of an enterprise in API v2, with provider-neutral\n identity. An invitation names only the organization: the enterprise reads\n nothing of it before its owner accepts.",
         "properties": {
@@ -5157,6 +5218,13 @@
           "iteration"
         ],
         "type": "object"
+      },
+      "PlanMethod": {
+        "enum": [
+          "PUT",
+          "PATCH"
+        ],
+        "type": "string"
       },
       "PlanProjection": {
         "properties": {
@@ -7861,7 +7929,7 @@
     "securitySchemes": {
       "bearerAuth": {
         "bearerFormat": "Proofline scoped token",
-        "description": "One organization and named review scopes, or one enterprise with org:read; browser administrative actions reject tokens",
+        "description": "One organization and named review scopes, or one enterprise with org:read and optional org:configure for previews; browser administrative actions reject tokens",
         "scheme": "bearer",
         "type": "http"
       }
@@ -7869,7 +7937,7 @@
   },
   "info": {
     "title": "Proofline Review API",
-    "version": "11.4.0"
+    "version": "11.5.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -9997,6 +10065,65 @@
         ],
         "summary": "Stop your local review",
         "x-proofline-token-scope": "reviews:request"
+      }
+    },
+    "/api/v2/enterprises/{enterprise_id}/config:plan": {
+      "post": {
+        "description": "Previews a proposed settings and lock change against one current enterprise snapshot. An enterprise administrator's full session or a grant with org:configure for this enterprise can call it. The preview creates no configuration, approval, audit event or workflow run.",
+        "operationId": "plan_enterprise_configuration",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "enterprise_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnterpriseConfigurationPlanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnterpriseConfigurationPlan"
+                }
+              }
+            },
+            "description": "Preview against the current enterprise configuration."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Preview enterprise configuration",
+        "x-proofline-token-scope": "org:configure"
       }
     },
     "/api/v2/enterprises/{enterprise_id}/organizations": {

@@ -227,6 +227,8 @@ async fn status_preserves_metadata_and_reports_failed_checks_with_exit_one() {
     ] {
         let requests = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&requests);
+        let setup_reads = Arc::new(AtomicUsize::new(0));
+        let observed_setup = Arc::clone(&setup_reads);
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let origin = format!("http://{}", socket.local_addr().unwrap());
@@ -261,6 +263,13 @@ async fn status_preserves_metadata_and_reports_failed_checks_with_exit_one() {
                 get(|headers: HeaderMap| async move {
                     assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {TOKEN}"));
                     Json(json!({ "scopes": ["setup:write", "org:configure"], "state": "ENDED" }))
+                }),
+            )
+            .route(
+                "/mcp",
+                post(move || async move {
+                    observed_setup.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::FORBIDDEN
                 }),
             );
                 tokio::spawn(async move {
@@ -308,6 +317,7 @@ async fn status_preserves_metadata_and_reports_failed_checks_with_exit_one() {
             requests.load(Ordering::SeqCst),
             usize::from(status.is_some())
         );
+        assert_eq!(setup_reads.load(Ordering::SeqCst), 0);
         if let Some(server) = server {
             server.abort();
         }
@@ -3318,11 +3328,15 @@ struct ConfigServer {
 
 impl ConfigServer {
     async fn start(result: Value) -> Self {
+        Self::with_routes(result, Router::new()).await
+    }
+
+    async fn with_routes(result: Value, routes: Router) -> Self {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let frames = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&calls);
         let observed_frames = Arc::clone(&frames);
-        let app = Router::new().route(
+        let app = routes.route(
             "/mcp",
             post(move |headers: HeaderMap, Json(body): Json<Value>| {
                 let calls = Arc::clone(&observed);
@@ -3380,6 +3394,23 @@ fn configuration_result(data: Value) -> Value {
         "_meta":{"untrustedContentHint":true}})
 }
 
+fn status_routes() -> Router {
+    Router::new()
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews"),
+            get(|| async {
+                Json(json!({
+                    "items": [], "next_cursor": null, "truncated": false,
+                    "filters": { "repositories": [] },
+                }))
+            }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/agent-delegation"),
+            get(|| async { Json(json!({"scopes":["setup:write"], "state":"ACTIVE"})) }),
+        )
+}
+
 #[tokio::test]
 async fn setup_status_prints_each_scoped_gap_or_the_empty_set_and_preserves_json() {
     let gaps = json!([
@@ -3397,7 +3428,24 @@ async fn setup_status_prints_each_scoped_gap_or_the_empty_set_and_preserves_json
         (json!([]), "Setup has no gaps.\n"),
     ] {
         let result = configuration_result(json!({"gaps":gaps, "blockers":[], "revision":7}));
-        let server = ConfigServer::start(result.clone()).await;
+        let server = ConfigServer::with_routes(result.clone(), status_routes()).await;
+        let output = cli(&server.origin, &["status"]).await;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            stdout.contains("server: accepted the token for reviews"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("setup delegation: active for setup:write"),
+            "{stdout}"
+        );
+        assert!(stdout.ends_with(expected), "{stdout}");
+        assert_eq!(
+            server.requests(),
+            [json!({"name":"get_setup_status", "arguments":{"organization_id":ORG}})]
+        );
+
         let output = cli(&server.origin, &["setup", "status"]).await;
         assert!(output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
@@ -3418,6 +3466,170 @@ async fn setup_status_prints_each_scoped_gap_or_the_empty_set_and_preserves_json
         serde_json::from_slice::<Value>(&output.stdout).unwrap(),
         old
     );
+}
+
+#[tokio::test]
+async fn setup_status_reports_the_github_import_instead_of_an_empty_gap_list() {
+    let running = json!({
+        "code":"GITHUB_IMPORT_RUNNING", "lane":"REPOSITORIES", "owner":"SYSTEM",
+        "subject":{"kind":"ORGANIZATION","id":ORG},
+        "detail":"The import from GitHub\nis still running.", "expected_within_seconds":60,
+    });
+    let mut failed = running.clone();
+    failed["code"] = json!("GITHUB_IMPORT_FAILED");
+    failed["owner"] = json!("PROOFLINE_OPERATOR");
+    failed["detail"] = json!("The import failed. It retries on the next GitHub event.");
+    let mut recoverable = failed.clone();
+    recoverable["action"] = json!({
+        "label":"Install the GitHub App\u{1b}[2J",
+        "external_url":"https://github.com/apps/proofline/installations/new",
+    });
+    let gap = json!({
+        "code":"NO_REPOSITORY_ACCESS", "scope":{"kind":"organization"},
+        "sentence":"The GitHub App reaches no repository.", "command":"proofline setup status --json",
+    });
+    let gap_line =
+        "Organization  The GitHub App reaches no repository.  proofline setup status --json\n";
+    for (blockers, gaps, expected) in [
+        (
+            json!([running]),
+            json!([]),
+            "GitHub repository import is running: The import from GitHub is still running.\n\
+             Read setup status again once the import finishes.\n"
+                .to_owned(),
+        ),
+        (
+            json!([failed]),
+            json!([]),
+            "GitHub repository import failed: The import failed. It retries on the next GitHub event.\n"
+                .to_owned(),
+        ),
+        (
+            json!([recoverable]),
+            json!([gap]),
+            format!(
+                "GitHub repository import failed: The import failed. It retries on the next GitHub event.\n\
+                 Action  Install the GitHub App\u{FFFD}[2J  https://github.com/apps/proofline/installations/new\n\
+                 {gap_line}"
+            ),
+        ),
+        // A later read without the import blocker reports its actual gaps.
+        (json!([]), json!([gap]), gap_line.to_owned()),
+    ] {
+        let result = configuration_result(json!({"gaps":gaps, "blockers":blockers, "revision":7}));
+        let server = ConfigServer::start(result.clone()).await;
+        let output = cli(&server.origin, &["setup", "status"]).await;
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(stdout, expected);
+        assert!(!stdout.contains("no gaps"), "{stdout}");
+        assert_eq!(
+            server.requests(),
+            [json!({"name":"get_setup_status", "arguments":{"organization_id":ORG}})]
+        );
+
+        let output = cli(&server.origin, &["setup", "status", "--json"]).await;
+        assert!(output.status.success());
+        assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap(), result);
+    }
+}
+
+#[tokio::test]
+async fn status_distinguishes_unavailable_setup_gaps_from_an_empty_set() {
+    for result in [
+        configuration_result(json!({"blockers":[]})),
+        configuration_result(json!({"gaps":{}})),
+        json!({"isError":true, "structuredContent":{
+            "ok":false, "error":{"code":"NOT_AUTHORIZED"}, "data":{"gaps":[]}
+        }}),
+    ] {
+        let server = ConfigServer::with_routes(result, status_routes()).await;
+        let output = cli(&server.origin, &["status"]).await;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            stdout.contains("server: accepted the token for reviews"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("setup gaps: unavailable"), "{stdout}");
+        assert!(!stdout.contains("Setup has no gaps"), "{stdout}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn status_keeps_review_and_scan_only_sign_ins_out_of_setup() {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let setup_reads = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&setup_reads);
+    let routes = status_routes()
+        .route(
+            &format!("/api/v1/organizations/{ORG}/scan-repository-names"),
+            get(|| async { Json(json!({"repositories":[]})) }),
+        )
+        .route_layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let observed = Arc::clone(&observed);
+                async move {
+                    if request.uri().path().ends_with("/agent-delegation") {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    next.run(request).await
+                }
+            },
+        ));
+    let server = ConfigServer::with_routes(configuration_result(json!({"gaps":[]})), routes).await;
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("proofline");
+    std::fs::create_dir_all(&config).unwrap();
+    let path = config.join("credentials.json");
+    for (scope, accepted) in [("reviews:read", "reviews"), ("scans:request", "scans")] {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        write!(
+            file,
+            "{}",
+            json!({
+                (&server.origin): {"token":TOKEN, "organization_id":ORG, "scope":scope}
+            })
+        )
+        .unwrap();
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+                .args(["--base-url", &server.origin, "--org", ORG, "status"])
+                .env_remove("PROOFLINE_TOKEN")
+                .env("XDG_CONFIG_HOME", directory.path())
+                .env(
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    "unix:path=/proofline-test-unavailable-bus",
+                )
+                .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+                .current_dir(directory.path())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            stdout.contains(&format!("server: accepted the token for {accepted}")),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("setup delegation"), "{stdout}");
+        assert!(!stdout.contains("Setup has no gaps"), "{stdout}");
+    }
+    assert_eq!(setup_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(server.frames.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

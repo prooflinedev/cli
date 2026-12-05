@@ -913,20 +913,21 @@ async fn logout(origin: &Origin, environment: bool) -> anyhow::Result<()> {
 }
 
 async fn status(http: Http, token: Option<SecretString>, org: Option<Uuid>) -> anyhow::Result<()> {
+    let credential = credentials::load(http.origin(), token, org).await?;
     let Credential {
-        token,
         organization_id,
-        scope,
+        ref scope,
         expires_at,
         source,
-    } = credentials::load(http.origin(), token, org).await?;
+        ..
+    } = credential;
     // A stored sign-in names its scopes; an environment token may hold any.
     let delegates = scope.as_deref().is_none_or(|scope| {
         scope
             .split_whitespace()
             .any(|scope| matches!(scope, "setup:write" | "org:configure"))
     });
-    let origin = http.origin().clone();
+    let origin = http.origin();
     let mut lines = vec![
         format!("console: {origin}"),
         format!("organization: {organization_id}"),
@@ -957,7 +958,7 @@ async fn status(http: Http, token: Option<SecretString>, org: Option<Uuid>) -> a
         !scopes.clone().any(|scope| scope == "reviews:read")
             && scopes.any(|scope| scope == "scans:request")
     });
-    let api = Api::new(http, token, organization_id);
+    let api = Api::new(http.clone(), credential.token.clone(), organization_id);
     let (result, accepted) = if scans_only {
         (
             api.scan_repository_names().await.map(drop),
@@ -977,26 +978,32 @@ async fn status(http: Http, token: Option<SecretString>, org: Option<Uuid>) -> a
         Err(error) => format!("server: {error}"),
     });
     if result.is_ok() && delegates {
-        lines.extend(delegation(&api).await);
+        setup_diagnostics(&api, &http, &credential, &mut lines).await;
     }
     writeln!(std::io::stdout().lock(), "{}", lines.join("\n"))?;
     result?;
     Ok(())
 }
 
-/// Whether the token's setup and configuration grants still work: they act
-/// for the browser session that approved them and end with it, while review
-/// access continues. `None` for a token that holds neither grant.
-async fn delegation(api: &Api) -> Option<String> {
+/// Report the browser-delegated grants and read setup only while its grant is active.
+async fn setup_diagnostics(
+    api: &Api,
+    http: &Http,
+    credential: &Credential,
+    lines: &mut Vec<String>,
+) {
     let delegation = match api.agent_delegation().await {
         Ok(delegation) => delegation,
-        Err(error) => return Some(format!("setup delegation: could not be read: {error}")),
+        Err(error) => {
+            lines.push(format!("setup delegation: could not be read: {error}"));
+            return;
+        }
     };
     if delegation.scopes.is_empty() {
-        return None;
+        return;
     }
     let scopes = text::one_line(&delegation.scopes.join(", "));
-    Some(match delegation.state {
+    lines.push(match delegation.state {
         Some(DelegationState::Active) => {
             format!("setup delegation: active for {scopes}")
         }
@@ -1004,7 +1011,15 @@ async fn delegation(api: &Api) -> Option<String> {
             "setup delegation: ended for {scopes} because the approving browser sign-in ended; review access still works. Run `{}` and approve it in the browser",
             config::LOGIN
         ),
-    })
+    });
+    if delegation.state == Some(DelegationState::Active)
+        && delegation.scopes.iter().any(|scope| scope == "setup:write")
+    {
+        match setup::read_gap_lines(http, credential).await {
+            Ok(gaps) => lines.extend(gaps),
+            Err(error) => lines.push(format!("setup gaps: unavailable ({error})")),
+        }
+    }
 }
 
 async fn repository_selector(args: &RepositoryArgs) -> anyhow::Result<RepositorySelector> {

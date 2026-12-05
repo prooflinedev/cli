@@ -7,10 +7,11 @@ use clap::Subcommand;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Verdict, text::one_line, tools};
+use crate::{Verdict, api::Http, credentials::Credential, mcp, text::one_line, tools};
 
 /// The versioned brief both coding-agent plugins read from this CLI release.
 pub(crate) const GUIDE: &str = include_str!("setup_guide.md");
+const STATUS_TOOL: &str = "get_setup_status";
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
@@ -34,7 +35,7 @@ impl Command {
     /// The hosted tool and arguments of a read, or `None` for the guide.
     pub(crate) fn request(&self) -> Option<(&'static str, Value)> {
         match self {
-            Self::Status { .. } => Some(("get_setup_status", json!({}))),
+            Self::Status { .. } => Some((STATUS_TOOL, json!({}))),
             Self::Candidates { query } => {
                 let mut arguments = json!({});
                 if let Some(query) = query {
@@ -49,24 +50,11 @@ impl Command {
     pub(crate) fn print_result(&self, result: &Value, verdict: Verdict) -> anyhow::Result<Verdict> {
         if matches!(self, Self::Status { json: false })
             && verdict == Verdict::Done
-            && let Some(gaps) = result.pointer("/structuredContent/data/gaps")
+            && let Some(lines) = status_lines(result)?
         {
-            let gaps = Vec::<Gap>::deserialize(gaps).context("could not read setup gaps")?;
             let mut stdout = std::io::stdout().lock();
-            if gaps.is_empty() {
-                writeln!(stdout, "Setup has no gaps.")?;
-            }
-            for gap in gaps {
-                let scope = match gap.scope {
-                    Scope::Organization => "Organization".to_owned(),
-                    Scope::Repository { full_name } => one_line(&full_name),
-                };
-                writeln!(
-                    stdout,
-                    "{scope}  {}  {}",
-                    one_line(&gap.sentence),
-                    one_line(&gap.command)
-                )?;
+            for line in lines {
+                writeln!(stdout, "{line}")?;
             }
         } else {
             // Older servers omit gaps. Their original status still carries readiness and blockers.
@@ -74,6 +62,101 @@ impl Command {
         }
         Ok(verdict)
     }
+}
+
+/// Read gaps for the already resolved sign-in. The hosted tool authorizes the
+/// read again, even if the earlier delegation check reported an active grant.
+pub(crate) async fn read_gap_lines(
+    http: &Http,
+    credential: &Credential,
+) -> anyhow::Result<Vec<String>> {
+    let result = mcp::call(http, credential, STATUS_TOOL, json!({})).await?;
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        anyhow::bail!("the server refused setup status");
+    }
+    anyhow::ensure!(
+        result
+            .pointer("/structuredContent/ok")
+            .and_then(Value::as_bool)
+            == Some(true),
+        "the server did not confirm setup status"
+    );
+    gap_lines(&result)?.context("the server returned no setup gap list")
+}
+
+/// The gaps of a status read, after the GitHub repository import when one is
+/// running or failed. The server emits no gap for either, so an empty gap list
+/// then means "wait" or "relay the failure", never "ready".
+fn status_lines(result: &Value) -> anyhow::Result<Option<Vec<String>>> {
+    let Some(mut gaps) = gap_lines(result)? else {
+        return Ok(None);
+    };
+    let Some(import) = result
+        .pointer("/structuredContent/data/blockers")
+        .and_then(Value::as_array)
+        .and_then(|blockers| {
+            blockers.iter().find(|blocker| {
+                matches!(
+                    blocker["code"].as_str(),
+                    Some("GITHUB_IMPORT_RUNNING" | "GITHUB_IMPORT_FAILED")
+                )
+            })
+        })
+    else {
+        return Ok(Some(gaps));
+    };
+    let failed = import["code"] == "GITHUB_IMPORT_FAILED";
+    let state = if failed { "failed" } else { "is running" };
+    let mut heading = format!("GitHub repository import {state}");
+    if let Some(detail) = import["detail"].as_str() {
+        heading = format!("{heading}: {}", one_line(detail));
+    }
+    let mut lines = vec![heading];
+    if let Some(label) = import.pointer("/action/label").and_then(Value::as_str) {
+        let mut line = format!("Action  {}", one_line(label));
+        if let Some(url) = import
+            .pointer("/action/external_url")
+            .and_then(Value::as_str)
+        {
+            line = format!("{line}  {}", one_line(url));
+        }
+        lines.push(line);
+    } else if !failed {
+        lines.push("Read setup status again once the import finishes.".to_owned());
+    }
+    let no_gaps = result
+        .pointer("/structuredContent/data/gaps")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    if !no_gaps {
+        lines.append(&mut gaps);
+    }
+    Ok(Some(lines))
+}
+
+fn gap_lines(result: &Value) -> anyhow::Result<Option<Vec<String>>> {
+    let Some(gaps) = result.pointer("/structuredContent/data/gaps") else {
+        return Ok(None);
+    };
+    let gaps = Vec::<Gap>::deserialize(gaps).context("could not read setup gaps")?;
+    if gaps.is_empty() {
+        return Ok(Some(vec!["Setup has no gaps.".to_owned()]));
+    }
+    let lines = gaps
+        .into_iter()
+        .map(|gap| {
+            let scope = match gap.scope {
+                Scope::Organization => "Organization".to_owned(),
+                Scope::Repository { full_name } => one_line(&full_name),
+            };
+            format!(
+                "{scope}  {}  {}",
+                one_line(&gap.sentence),
+                one_line(&gap.command)
+            )
+        })
+        .collect();
+    Ok(Some(lines))
 }
 
 #[derive(Deserialize)]
