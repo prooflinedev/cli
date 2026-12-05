@@ -27,7 +27,7 @@ pub(crate) struct HistoryArgs {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum Dataset {
+pub(crate) enum Dataset {
     Reviews,
     #[value(name = "finding_outcomes")]
     FindingOutcomes,
@@ -59,7 +59,7 @@ const fn versions(dataset: Dataset) -> &'static [&'static str] {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum Format {
+pub(crate) enum Format {
     Csv,
     Ndjson,
 }
@@ -123,59 +123,95 @@ pub(crate) async fn export(api: &Api, args: &ExportArgs) -> anyhow::Result<Verdi
     if args.group_by.is_some() && !matches!(args.dataset, Dataset::FindingOutcomes) {
         bail!("--group-by is available only for finding_outcomes");
     }
-    let (format, accept) = match args.format {
-        Format::Csv => ("csv", "text/csv"),
-        Format::Ndjson => ("ndjson", "application/x-ndjson"),
-    };
-    let mut query = vec![
-        ("from", args.from.clone()),
-        ("to", args.to.clone()),
-        ("format", format.to_owned()),
-    ];
-    if let Some(cursor) = &args.cursor {
-        query.push(("cursor", cursor.clone()));
-    }
-    if let Some(group) = &args.group_by {
-        query.push(("group_by", group.clone()));
-    }
-    let reply = api.export(args.dataset.name(), &query, accept).await?;
-    let content_type = reply
-        .headers
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    if content_type.split(';').next().map(str::trim) != Some(accept)
-        || !reply
-            .headers
-            .get("x-proofline-export-version")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|version| versions(args.dataset).contains(&version))
-    {
-        bail!("the server returned an unsupported export format or version");
-    }
-    let horizon = reply
-        .headers
-        .get("x-proofline-export-settled-until")
-        .context("the export has no settled horizon")?
-        .to_str()?;
-    let body = std::str::from_utf8(&reply.body).context("the export is not UTF-8")?;
+    let page = export_page(
+        api,
+        args.dataset,
+        args.format,
+        (&args.from, &args.to),
+        args.cursor.as_deref(),
+        args.group_by.as_deref(),
+    )
+    .await?;
+    let body = std::str::from_utf8(&page.body).context("the export is not UTF-8")?;
     let stdout = std::io::stdout();
     if stdout.is_terminal() {
         write!(stdout.lock(), "{}", crate::text::terminal_safe(body))?;
     } else {
-        stdout.lock().write_all(&reply.body)?;
+        stdout.lock().write_all(&page.body)?;
     }
     say(&format!(
         "settled-until: {}",
-        crate::text::terminal_safe(horizon)
+        crate::text::terminal_safe(&page.settled_until)
     ));
-    if let Some(cursor) = reply.headers.get("x-proofline-export-next-cursor") {
+    if let Some(cursor) = &page.next_cursor {
         say(&format!(
             "next-cursor: {}",
-            crate::text::terminal_safe(cursor.to_str()?)
+            crate::text::terminal_safe(cursor)
         ));
     }
     Ok(Verdict::Done)
+}
+
+/// One export page whose media type and row version this CLI reads.
+#[derive(Debug)]
+pub(crate) struct ExportPage {
+    pub(crate) body: Vec<u8>,
+    /// The frozen horizon, the same on every page of one export.
+    pub(crate) settled_until: String,
+    /// The continuation, absent on the last page.
+    pub(crate) next_cursor: Option<String>,
+}
+
+/// Reads one page of `dataset` for the window `(from, to)` and refuses a
+/// media type or row version this CLI does not know.
+pub(crate) async fn export_page(
+    api: &Api,
+    dataset: Dataset,
+    format: Format,
+    (from, to): (&str, &str),
+    cursor: Option<&str>,
+    group_by: Option<&str>,
+) -> anyhow::Result<ExportPage> {
+    let (format, accept) = match format {
+        Format::Csv => ("csv", "text/csv"),
+        Format::Ndjson => ("ndjson", "application/x-ndjson"),
+    };
+    let mut query = vec![
+        ("from", from.to_owned()),
+        ("to", to.to_owned()),
+        ("format", format.to_owned()),
+    ];
+    if let Some(cursor) = cursor {
+        query.push(("cursor", cursor.to_owned()));
+    }
+    if let Some(group) = group_by {
+        query.push(("group_by", group.to_owned()));
+    }
+    let reply = api.export(dataset.name(), &query, accept).await?;
+    let header = |name: &str| reply.headers.get(name).and_then(|v| v.to_str().ok());
+    let content_type = header("content-type").unwrap_or_default();
+    if content_type.split(';').next().map(str::trim) != Some(accept)
+        || !header("x-proofline-export-version")
+            .is_some_and(|version| versions(dataset).contains(&version))
+    {
+        bail!("the server returned an unsupported export format or version");
+    }
+    let settled_until = reply
+        .headers
+        .get("x-proofline-export-settled-until")
+        .context("the export has no settled horizon")?
+        .to_str()?
+        .to_owned();
+    let next_cursor = reply
+        .headers
+        .get("x-proofline-export-next-cursor")
+        .map(|cursor| cursor.to_str().map(str::to_owned))
+        .transpose()?;
+    Ok(ExportPage {
+        body: reply.body,
+        settled_until,
+        next_cursor,
+    })
 }
 
 #[derive(Debug, Args)]
