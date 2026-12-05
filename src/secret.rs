@@ -83,6 +83,6 @@ pub(crate) async fn set(
     value: &SecretString,
 ) -> anyhow::Result<Verdict> {
     api.put_secret(&args.name, value).await?;
-    writeln!(std::io::stdout().lock(), "Stored secret {}.", args.name)?;
+    writeln!(std::io::stdout().lock(), "{}", args.name)?;
     Ok(Verdict::Done)
 }

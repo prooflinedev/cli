@@ -20,7 +20,7 @@ async fn serve(status: StatusCode, reply: Value) -> (String, Received) {
     let received = Received::default();
     let seen = Arc::clone(&received);
     let app = Router::new().route(
-        &format!("/api/v2/organizations/{ORG}/secrets/{{name}}"),
+        &format!("/v2/orgs/{ORG}/secrets/{{name}}"),
         put(
             move |Path(name): Path<String>, headers: HeaderMap, Json(body): Json<Value>| {
                 let seen = Arc::clone(&seen);
@@ -92,10 +92,7 @@ async fn set_sends_the_value_once_from_the_environment_or_a_file_and_never_print
             *received.lock().unwrap(),
             [("MODEL_KEY".to_owned(), json!({ "value": VALUE }))]
         );
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            "Stored secret MODEL_KEY.\n"
-        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "MODEL_KEY\n");
         silent_about_the_value(&output);
     }
 }

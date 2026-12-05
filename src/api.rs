@@ -779,7 +779,7 @@ impl Api {
         let (reply, _) = self
             .http
             .send(
-                self.request(Method::PUT, self.url_put_organization_secret(name))
+                self.request(Method::PUT, self.url_set_organization_secret(name))
                     .await?
                     .json(&serde_json::json!({ "value": value.expose_secret() })),
             )

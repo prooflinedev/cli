@@ -44,7 +44,7 @@ const OPERATIONS: &[(&str, &str, &[&str])] = &[
     ("post", "start_agent_session", &["finding_id"]),
     ("post", "stop_review", &["review_id"]),
     ("post", "upload_coverage_reports", &["repo_id"]),
-    ("put", "put_organization_secret", &["name"]),
+    ("put", "set_organization_secret", &["name"]),
 ];
 
 // A source checkout keeps the public contract beside the SDKs, and this

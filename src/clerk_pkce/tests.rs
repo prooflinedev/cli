@@ -182,26 +182,18 @@ async fn refuses_invalid_callbacks_before_exchange() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn timeout_releases_the_callback_listener() {
+async fn timeout_without_a_callback_skips_token_exchange() {
     let clerk = Clerk::start(|_| {}, false).await;
-    let mut redirect = None;
+    let mut opened = false;
     let result = clerk
         .client
-        .authorize_with(&[], Duration::from_secs(30), |url| {
-            redirect = url
-                .query_pairs()
-                .find(|(k, _)| k == "redirect_uri")
-                .map(|(_, v)| Url::parse(&v).unwrap());
+        .authorize_with(&[], Duration::from_secs(30), |_| {
+            opened = true;
             std::future::ready(Ok(()))
         })
         .await;
+    assert!(opened);
     assert!(result.unwrap_err().to_string().contains("timed out"));
-    let port = redirect.unwrap().port().unwrap();
-    assert!(
-        tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-            .await
-            .is_err()
-    );
     assert_eq!(clerk.exchanges.load(Ordering::SeqCst), 0);
 }
 

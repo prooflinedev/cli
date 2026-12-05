@@ -295,6 +295,22 @@ async fn a_disabled_scan_limit_shows_the_servers_reason() {
 }
 
 #[tokio::test]
+async fn a_private_beta_refusal_explains_how_to_request_access() {
+    let reason = "Scans and audits are in private beta. An organization administrator can request access in Settings → Private beta.";
+    let (origin, _) = serve(refused(StatusCode::FORBIDDEN, reason)).await;
+    let output = cli(&origin, &["--ref", "main", "--budget", "5"]).await;
+    assert_eq!(output.status.code(), Some(1));
+    let message = stderr(&output);
+    let advice: Vec<_> = message
+        .lines()
+        .filter(|line| line.contains("Scans are in private beta"))
+        .collect();
+    assert_eq!(advice.len(), 1, "{message}");
+    assert!(advice[0].contains("Settings → Private beta"), "{message}");
+    assert!(!message.contains("proofline login"), "{message}");
+}
+
+#[tokio::test]
 async fn an_unreadable_answer_leaves_the_outcome_unknown() {
     let reply: Arc<dyn Fn() -> Response + Send + Sync> =
         Arc::new(|| (StatusCode::OK, "<html>gateway</html>").into_response());

@@ -15,7 +15,7 @@
 set -eu
 
 PROOFLINE_CLI=https://proofline.sh/cli
-PROOFLINE_INSTALLER_VERSION=0.19.0
+PROOFLINE_INSTALLER_VERSION=0.20.0
 
 say() {
   printf 'proofline install: %s\n' "$*" >&2
@@ -193,7 +193,7 @@ main() {
     retry="$directory/proofline init${*:+ $*}"
     case "$status" in
       0) say "setup brief printed above; a coding agent can follow it from its shell now; restart the agent or reload MCP only to use Proofline's MCP tools" ;;
-      2) say "the GitHub App installation was not recorded in time; the CLI and MCP entries remain installed; install the App at the address printed above, then run '$retry' to continue setup" ;;
+      2) say "the GitHub App installation was not recorded in time; the CLI and MCP entries remain installed; follow the install or approval instructions printed by init above, then run '$retry' to continue setup" ;;
       3) say "CLI sign-in did not finish; the CLI and MCP entries remain installed; sign in as proofline's message above says, then run '$retry' to continue setup" ;;
       4) say "Proofline could not be reached; the CLI and MCP entries remain installed; run '$retry' to continue setup" ;;
       *) say "proofline init failed; the CLI and MCP entries remain installed; fix the reported problem and run '$retry'" ;;

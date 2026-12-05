@@ -1,7 +1,4 @@
-//! Configuration commands over the hosted MCP authorization boundary, the
-//! API v2 status read of one configuration approval, the API v2 read and
-//! plan of an enterprise's configuration, and the API v2 reads of an
-//! organization's or a repository's configuration.
+//! Hosted configuration catalog commands and public API reads and plans.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -35,6 +32,7 @@ const EXPLAINED_READ: &str = "get_config";
 /// organization and repository configuration reads take `org:read`, which
 /// [`LOGIN`] does not ask for.
 const APPROVAL_LOGIN: &str = "proofline login --scope org:read";
+const PLAN_LOGIN: &str = "proofline login --scope org:configure";
 
 /// The CLI's API v2 bindings, generated from the public contract by
 /// `python3 -m tools.ci.generate_api_v2_bindings`.
@@ -80,27 +78,28 @@ pub(crate) enum Command {
         )]
         interval: u64,
     },
-    /// Preview a change to an enterprise's settings or locks as JSON: the
-    /// base revision, the redacted diff, each key's validation and approval
-    /// category. Writes nothing.
+    /// Preview a settings change for the selected organization, repository or
+    /// enterprise. Prints the server's plan as JSON and writes nothing.
     Plan {
         /// Plan for this enterprise with the enterprise configure grant in
         /// `PROOFLINE_TOKEN`. Takes no organization.
         #[arg(long, value_name = "ENTERPRISE_ID")]
-        enterprise: Uuid,
-        /// The request input, as JSON or YAML: for `put`, a `settings` map
-        /// and an optional `locks` array; for `patch`, optional `set`,
-        /// `unset` and `locks` members.
+        enterprise: Option<Uuid>,
+        /// Plan settings for this repository in the selected organization.
+        #[arg(long, value_name = "REPOSITORY_ID", conflicts_with = "enterprise")]
+        repo: Option<Uuid>,
+        /// The input as one JSON or YAML object. For PUT, supply the target's
+        /// full overrides map. Enterprise PUT takes a settings map and optional
+        /// locks. For PATCH, use set or unset, and locks for an enterprise.
         #[arg(long, value_name = "PATH")]
         file: PathBuf,
-        /// `put` replaces the settings and locks; `patch` changes only the
-        /// fields the file supplies.
+        /// PUT previews a replacement. PATCH previews changes to listed keys.
         #[arg(long, value_enum, default_value_t = PlanMethod::Patch)]
         method: PlanMethod,
     },
 }
 
-/// How a plan's input changes the enterprise document.
+/// How the input changes the selected configuration document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum PlanMethod {
     Put,
@@ -320,7 +319,7 @@ pub(crate) async fn run(
             .is_none_or(|repo| Uuid::parse_str(repo).is_ok()) =>
         {
             let repository = repo.as_deref().map(Uuid::parse_str).transpose()?;
-            return organization_config(origin, token, org, repository).await;
+            return organization_config(origin, token, org, repository, None).await;
         }
         Command::Tool(command) => command,
         Command::Approval {
@@ -336,22 +335,27 @@ pub(crate) async fn run(
         }
         Command::Plan {
             enterprise,
+            repo,
             file,
             method,
         } => {
-            no_organization(org, "config plan")?;
             let input = plan_input(&file).await?;
             let body = json!({"method": method.wire(), "input": input});
-            return enterprise_call(
-                origin,
-                token,
-                org,
-                "config plan",
-                &[("enterprise_id", &enterprise.to_string())],
-                &[],
-                Some(body),
-            )
-            .await;
+            return match enterprise {
+                Some(enterprise) => {
+                    enterprise_call(
+                        origin,
+                        token,
+                        org,
+                        "config plan",
+                        &[("enterprise_id", &enterprise.to_string())],
+                        &[],
+                        Some(body),
+                    )
+                    .await
+                }
+                None => organization_config(origin, token, org, repo, Some(body)).await,
+            };
         }
     };
     let (name, arguments) = command.request().await?;
@@ -575,7 +579,7 @@ pub(crate) async fn read_rules(
         parameters.push(("enterprise", &enterprise));
         enterprise_call(origin, token, org, command, &parameters, &query, None).await
     } else {
-        organization_read(
+        organization_call(
             origin,
             token,
             org,
@@ -583,6 +587,7 @@ pub(crate) async fn read_rules(
             "organization",
             &parameters,
             &query,
+            None,
         )
         .await
     }
@@ -620,34 +625,39 @@ async fn enterprise_call(
     tools::json(&document)
 }
 
-/// Read the effective configuration of the selected organization, or of one
-/// repository by its ID, with its sources, and print the API document as the
-/// server sent it. A refusal is the command's error: no retry, no fallback to
-/// the MCP read.
+/// Send one explained read or plan for the selected organization or repository.
 async fn organization_config(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
     repository: Option<Uuid>,
+    plan: Option<Value>,
 ) -> anyhow::Result<Verdict> {
     let repository = repository.map(|id| id.to_string());
     let (target, parameter) = repository.as_deref().map_or(("organization", None), |id| {
         ("repository", Some(("repo_id", id)))
     });
-    organization_read(
+    let (command, query) = if plan.is_some() {
+        ("config plan", None)
+    } else {
+        ("config get", Some(("explain", "true")))
+    };
+    organization_call(
         origin,
         token,
         org,
-        "config get",
+        command,
         target,
         parameter.as_slice(),
-        &[("explain", "true")],
+        query.as_slice(),
+        plan,
     )
     .await
 }
 
-/// Read one generated GET binding using the selected organization's credential.
-async fn organization_read(
+/// Send one generated organization binding using the selected organization's
+/// credential: a GET read, or a POST plan when it has a body.
+async fn organization_call(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
@@ -655,7 +665,13 @@ async fn organization_read(
     target: &str,
     parameters: &[(&str, &str)],
     query: &[(&str, &str)],
+    body: Option<Value>,
 ) -> anyhow::Result<Verdict> {
+    let (method, scope, login) = if body.is_some() {
+        ("POST", "org:configure", PLAN_LOGIN)
+    } else {
+        ("GET", "org:read", APPROVAL_LOGIN)
+    };
     // An environment token without an organization would require a discovery request.
     if token.is_some() && org.is_none() {
         bail!(
@@ -664,20 +680,20 @@ async fn organization_read(
     }
     let binding = binding(command, target)?;
     let what = format!("`{command}` on the {target}");
-    if binding.method != "GET" {
-        bail!("{what} must be a GET, not {}", binding.method);
+    if binding.method != method {
+        bail!("{what} must be a {method}, not {}", binding.method);
     }
     let credential = credentials::load(&origin, token, org)
         .await
-        .with_context(|| format!("sign in for {what} with `{APPROVAL_LOGIN}`"))?;
+        .with_context(|| format!("sign in for {what} with `{login}`"))?;
     let organization = credential.organization_id.to_string();
     let mut parameters = parameters.to_vec();
     parameters.push(("org_id", &organization));
     let segments = route(&binding.path, &parameters)?;
-    let document = send(origin, &credential.token, &segments, query, None)
+    let document = send(origin, &credential.token, &segments, query, body)
         .await
         .map_err(|error| {
-            let scope = matches!(
+            let needs_scope = matches!(
                 error,
                 ApiError::Problem {
                     status: 401 | 403,
@@ -685,10 +701,8 @@ async fn organization_read(
                 }
             );
             let error = refused(error, &what);
-            if scope {
-                error.context(format!(
-                    "{what} needs the org:read scope: run `{APPROVAL_LOGIN}`"
-                ))
+            if needs_scope {
+                error.context(format!("{what} needs the {scope} scope: run `{login}`"))
             } else {
                 error
             }
@@ -763,7 +777,7 @@ async fn plan_input(file: &std::path::Path) -> anyhow::Result<Value> {
     };
     if !input.is_object() {
         bail!(
-            "{} must contain one object: `settings` and `locks` for put, `set`, `unset` and `locks` for patch",
+            "{} must contain one configuration input object",
             file.display()
         );
     }
