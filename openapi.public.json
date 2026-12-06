@@ -315,6 +315,59 @@
         ],
         "type": "string"
       },
+      "ApprovalRequiredProblem": {
+        "description": "A configuration change is waiting for an administrator's decision.",
+        "properties": {
+          "approval_categories": {
+            "description": "The registry categories recorded when the proposal was submitted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "approval_id": {
+            "description": "The stored proposal to use for approval status reads.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "approval_url": {
+            "description": "The absolute browser link for an administrator to review this proposal.",
+            "format": "uri",
+            "type": "string"
+          },
+          "detail": {
+            "description": "How the caller can continue.",
+            "type": "string"
+          },
+          "status": {
+            "const": 409,
+            "description": "The HTTP status of the response.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "description": "A short description of the conflict.",
+            "type": "string"
+          },
+          "type": {
+            "const": "urn:proofline:api:v2:approval_required",
+            "description": "Identifies a pending approval to clients handling an API v2 conflict.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail",
+          "approval_id",
+          "approval_url",
+          "approval_categories"
+        ],
+        "type": "object"
+      },
       "ApprovalState": {
         "oneOf": [
           {
@@ -326,6 +379,73 @@
             "const": "expired",
             "description": "The proposal passed its expiry without a decision and applies nothing.",
             "type": "string"
+          }
+        ]
+      },
+      "ApprovedVerification": {
+        "description": "What the provider verifier admitted after approval.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "Receipt for the asynchronous watch. Its verdict arrives later.",
+            "properties": {
+              "connection_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "provider": {
+                "const": "AWS",
+                "type": "string"
+              },
+              "verification_generation": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "verification_watch": {
+                "$ref": "#/components/schemas/Watch"
+              }
+            },
+            "required": [
+              "provider",
+              "connection_id",
+              "verification_generation",
+              "verification_watch"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "provider": {
+                "const": "GCP",
+                "type": "string"
+              },
+              "report": {
+                "$ref": "#/components/schemas/VerifyReport"
+              }
+            },
+            "required": [
+              "provider",
+              "report"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "provider": {
+                "const": "AZURE",
+                "type": "string"
+              },
+              "report": {
+                "$ref": "#/components/schemas/AzureVerifyReport"
+              }
+            },
+            "required": [
+              "provider",
+              "report"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -390,6 +510,78 @@
         },
         "required": [
           "id"
+        ],
+        "type": "object"
+      },
+      "AzureVerifyReport": {
+        "properties": {
+          "connection_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/AzureVerifyState"
+          }
+        },
+        "required": [
+          "connection_id",
+          "state"
+        ],
+        "type": "object"
+      },
+      "AzureVerifyState": {
+        "enum": [
+          "PENDING",
+          "VERIFIED",
+          "REFUSED"
+        ],
+        "type": "string"
+      },
+      "Capability": {
+        "description": "One credited capability's probe result.\n\n The three-way shape of AWS's `RdsInstancesCapability`, and\n for the same reason: a permission proven held, a permission the project\n reports it does not hold, and a probe that never reached a settled answer.\n Only an explicit `Denied` blocks a connection; an `Inconclusive` proves\n nothing and never downgrades one.",
+        "oneOf": [
+          {
+            "const": "GRANTED",
+            "description": "Google reported the service account holds this permission on the\n resource the connector reads.",
+            "type": "string"
+          },
+          {
+            "const": "DENIED",
+            "description": "Google reported the service account does not hold this permission: the\n manifest credits it and the grant was never made.",
+            "type": "string"
+          },
+          {
+            "const": "INCONCLUSIVE",
+            "description": "The probe never settled -- the token could not be minted, the resource\n did not answer, or the bound tripped. Neither a grant nor a denial.",
+            "type": "string"
+          }
+        ]
+      },
+      "CapabilityReport": {
+        "description": "One credited capability and how the probe found it, for the operator.",
+        "properties": {
+          "outcome": {
+            "$ref": "#/components/schemas/Capability"
+          },
+          "permission": {
+            "description": "The IAM permission, e.g. `run.services.get`.",
+            "type": "string"
+          },
+          "purpose": {
+            "description": "What reading it lets the connector observe.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "permission",
+          "purpose",
+          "outcome"
         ],
         "type": "object"
       },
@@ -1126,7 +1318,18 @@
             "description": "The effective value of each setting."
           },
           "explain": {
-            "description": "With `explain=true`: each setting's effective value and its source. A\n source names a layer, revision and author, or a file, commit and line.\n Recorded document provenance includes `author_display_name` (falling\n back to the author's login) and the RFC 3339 `written_at` timestamp."
+            "description": "With `explain=true`: each setting's effective value and its source. A\n source names a layer, revision and author, or a file, commit and line.\n An inherited task model names the immediate fallback task in `inherited_from`.\n Recorded document provenance includes `author_display_name` (falling\n back to the author's login) and the RFC 3339 `written_at` timestamp."
+          },
+          "model_key_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelKeyStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With an explained organization read and model settings access, key presence\n for the effective proof provider."
           },
           "overrides": {
             "description": "The target layer's saved overrides by setting key."
@@ -5037,6 +5240,28 @@
         ],
         "type": "object"
       },
+      "LearningReviewMdMove": {
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "pull_request_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/ReviewMdMoveStatus"
+          }
+        },
+        "required": [
+          "id",
+          "status"
+        ],
+        "type": "object"
+      },
       "LearningScope": {
         "oneOf": [
           {
@@ -5078,6 +5303,15 @@
           "retired"
         ],
         "type": "string"
+      },
+      "LearningStatusFilter": {
+        "oneOf": [
+          {
+            "const": "proposed",
+            "description": "Learnings that wait for a decision.",
+            "type": "string"
+          }
+        ]
       },
       "LinkedIssueCapture": {
         "description": "The count and outcome of a review's linked-issue receipt. Issue numbers,\n titles and the receipt's gaps stay in the receipt.",
@@ -5240,6 +5474,35 @@
         ],
         "type": "string"
       },
+      "ModelKeyStatus": {
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "source": {
+            "$ref": "#/components/schemas/ModelKeyStatusSource"
+          }
+        },
+        "required": [
+          "configured",
+          "source"
+        ],
+        "type": "object"
+      },
+      "ModelKeyStatusSource": {
+        "oneOf": [
+          {
+            "const": "deployment",
+            "description": "The deployment-managed provider takes no organization key.",
+            "type": "string"
+          },
+          {
+            "const": "organization_credentials",
+            "description": "The organization's active provider credential, matched to the endpoint for Custom.",
+            "type": "string"
+          }
+        ]
+      },
       "ModelWarning": {
         "description": "Why a review started now would run without its model.",
         "properties": {
@@ -5276,6 +5539,198 @@
           "environment_display_name"
         ],
         "type": "object"
+      },
+      "NotificationDefault": {
+        "description": "One kind's inbox default for members who made no choice of their own.",
+        "properties": {
+          "catalog_default": {
+            "description": "Whether the kind reaches the inbox when the organization sets no default.",
+            "type": "boolean"
+          },
+          "enabled": {
+            "description": "The organization's default, or null when it sets none and\n `catalog_default` applies.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NotificationKind"
+          }
+        },
+        "required": [
+          "kind",
+          "catalog_default"
+        ],
+        "type": "object"
+      },
+      "NotificationDefaultPatch": {
+        "additionalProperties": false,
+        "description": "A change to one kind's inbox default.",
+        "properties": {
+          "enabled": {
+            "description": "The organization's default, or null to clear it so the catalog's\n default applies again. Required: a body that leaves it out is refused\n instead of being read as a clear.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NotificationKind"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "NotificationDefaults": {
+        "description": "The organization's inbox defaults.",
+        "properties": {
+          "defaults": {
+            "description": "Every kind whose inbox default an organization can set, in catalog order.",
+            "items": {
+              "$ref": "#/components/schemas/NotificationDefault"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "description": "The opaque revision of these defaults, also sent as the strong `ETag`.\n Send it quoted as `If-Match` on a patch.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "defaults"
+        ],
+        "type": "object"
+      },
+      "NotificationKind": {
+        "oneOf": [
+          {
+            "enum": [
+              "REVIEW_PUBLISHED",
+              "REVIEW_UPDATED",
+              "TERRAFORM_REQUEST",
+              "TERRAFORM_OUTCOME",
+              "TERRAFORM_RETRY",
+              "DEPLOYMENT_GATE",
+              "DEPLOYMENT_OUTCOME"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "DEPLOY_REGRESSION",
+            "description": "A deploy that regressed after it landed, or after it failed\n once its rollout began. Its source is the deploy\n verification.",
+            "type": "string"
+          },
+          {
+            "const": "INVESTIGATION_RESULT",
+            "description": "An alert investigation that found a likely cause or ranked leads.\n Its source is the investigation, which spans its\n environment's repositories, so the notice names no repository.",
+            "type": "string"
+          },
+          {
+            "const": "EVIDENCE_RECHECK",
+            "description": "A re-check of a watched assessment that found a requirement no longer\n holds on the revision that runs. Its source is the re-check,\n and its repository the watched assessment's.",
+            "type": "string"
+          },
+          {
+            "const": "SETUP_TASK_OPENED",
+            "description": "A blocker the organization's own people clear opened. Its\n source is the blocker's open interval, and the\n notice names no repository.",
+            "type": "string"
+          },
+          {
+            "const": "INTEGRATION_BROKEN",
+            "description": "An integration stopped working while nothing else of it was broken.\n Its source is the Slack refusal condition that opened, and\n the notice names no repository.",
+            "type": "string"
+          },
+          {
+            "const": "CREDITS_LOW",
+            "description": "A charge left the shared credit balance low, or spent it.\n Its source is the ledger entry of that charge. This and the three\n kinds below name no repository.",
+            "type": "string"
+          },
+          {
+            "const": "SPEND_LIMIT_REACHED",
+            "description": "A charge took a month's spend to a monthly limit. Its source is the\n limit's crossing at 100 percent.",
+            "type": "string"
+          },
+          {
+            "const": "TOPUP_FAILED",
+            "description": "An automatic top-up could not charge its card, which turned automatic\n top-up off. Its source is the organization, and its transition names\n the top-up's generation.",
+            "type": "string"
+          },
+          {
+            "const": "TRIAL_ENDING",
+            "description": "A free review month funded a review in its last seven days. Its\n source is the organization, which has one free review month.",
+            "type": "string"
+          },
+          {
+            "const": "ANSWER_READY",
+            "description": "Proofline replied to a question someone asked on a pull request, in\n Slack or in the console. Its source is the question, its\n requester the person who asked and its repository the question's.",
+            "type": "string"
+          },
+          {
+            "const": "LATENT_RISK_FOUND",
+            "description": "A latent-risk scan recorded problems no earlier scan of the\n environment reported. Its source is the scan, which examines\n an environment and no change, so the notice names no repository.",
+            "type": "string"
+          },
+          {
+            "const": "FIX_OFFERED",
+            "description": "Proofline marked a fix pull request ready for review after Kian's\n re-check of its commit found no counterexample. Its source\n is that re-check, and its repository the fix's.",
+            "type": "string"
+          },
+          {
+            "const": "FIX_RECHECK_FAILED",
+            "description": "Kian's re-check of a fix pull request's commit found that the problem\n remains. Its source is that re-check.",
+            "type": "string"
+          },
+          {
+            "const": "WEEKLY_SUMMARY",
+            "description": "An organization administrator's opt-in summary of one week.\n Its source is the person's summary of the week, and its requester the\n person, so the notice names no repository.",
+            "type": "string"
+          }
+        ]
+      },
+      "NotificationSubjectKind": {
+        "description": "What a subscription's subject is.",
+        "oneOf": [
+          {
+            "enum": [
+              "REPOSITORY"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "ENVIRONMENT",
+            "description": "A Proofline environment.",
+            "type": "string"
+          }
+        ]
+      },
+      "NotificationWatchLevel": {
+        "description": "How closely the person follows the subject.",
+        "oneOf": [
+          {
+            "const": "PARTICIPATING",
+            "description": "Notices the person takes part in. A person with no subscription\n follows every subject this way.",
+            "type": "string"
+          },
+          {
+            "const": "ALL_ACTIVITY",
+            "description": "Every notice the person is eligible for.",
+            "type": "string"
+          },
+          {
+            "const": "CUSTOM",
+            "description": "Notices the person takes part in, and every notice of the chosen\n kinds.",
+            "type": "string"
+          },
+          {
+            "const": "IGNORE",
+            "description": "No notice.",
+            "type": "string"
+          }
+        ]
       },
       "OpenFindingCounts": {
         "properties": {
@@ -5751,6 +6206,13 @@
               "$ref": "#/components/schemas/SetupGap"
             },
             "type": "array"
+          },
+          "github_repository_access_url": {
+            "description": "Where a GitHub organization owner closes the gaps only they can: the\n installation settings page on GitHub, or the App's install page while\n the organization has no live installation. Present only while\n `GITHUB_APP_SUSPENDED`, `GITHUB_PERMISSIONS_PENDING`,\n `NO_REPOSITORY_ACCESS` or `REPOSITORY_ACCESS_LOST` is open.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -6042,6 +6504,133 @@
         ],
         "type": "object"
       },
+      "PersonalSubscription": {
+        "description": "How closely the caller follows one repository or environment.",
+        "properties": {
+          "kinds": {
+            "description": "The kinds a `CUSTOM` subscription keeps for a person who does not take\n part in the notice, by name. Empty at every other level.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "level": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/NotificationWatchLevel"
+              }
+            ],
+            "description": "`CUSTOM` is a level saved outside this API. It stays, with its\n `kinds`, until this subject is edited."
+          },
+          "revision": {
+            "description": "The opaque revision of this subscription. Send it quoted as `If-Match`\n to edit the subject.",
+            "type": "string"
+          },
+          "subject": {
+            "description": "The subscription's name in this collection: `repository:{id}` or\n `environment:{id}`.",
+            "type": "string"
+          },
+          "subject_id": {
+            "description": "The repository's or the environment's id.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "subject_kind": {
+            "$ref": "#/components/schemas/NotificationSubjectKind"
+          }
+        },
+        "required": [
+          "subject",
+          "subject_kind",
+          "subject_id",
+          "level",
+          "kinds",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "PersonalSubscriptionLevel": {
+        "description": "The levels this API sets.",
+        "oneOf": [
+          {
+            "const": "PARTICIPATING",
+            "description": "Notices the person takes part in.",
+            "type": "string"
+          },
+          {
+            "const": "ALL_ACTIVITY",
+            "description": "Every notice the person is eligible for.",
+            "type": "string"
+          },
+          {
+            "const": "IGNORE",
+            "description": "No notice.",
+            "type": "string"
+          }
+        ]
+      },
+      "PersonalSubscriptionPage": {
+        "properties": {
+          "items": {
+            "description": "The caller's subscriptions to subjects they can still see,\n repositories first and then by subject id. Every other subject is\n followed at `PARTICIPATING`. A page can hold fewer items than `limit`,\n or none, while `next_cursor` is set.",
+            "items": {
+              "$ref": "#/components/schemas/PersonalSubscription"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` for the next page. Null on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "PersonalSubscriptionProblem": {
+        "description": "An API v2 problem. Clients branch on `type`.",
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "status": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "description": "`urn:proofline:api:v2:` followed by `invalid_request`, `not_found`,\n `revision_mismatch` or `precondition_required`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "PersonalSubscriptionUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "level": {
+            "$ref": "#/components/schemas/PersonalSubscriptionLevel"
+          }
+        },
+        "required": [
+          "level"
+        ],
+        "type": "object"
+      },
       "PlanMethod": {
         "enum": [
           "PUT",
@@ -6101,10 +6690,61 @@
         ],
         "type": "object"
       },
+      "Population": {
+        "description": "What one read of the approved population found.\n\n Read only after every credited capability proved held, so a refusal here\n is not a missing grant: it is the API disabled on the project, a condition\n on the binding, or a coordinate Google does not know. Each is a settled\n answer the operator acts on, and each is spelled apart from \"nothing\n there\", which is the one state this enum exists to make visible.",
+        "oneOf": [
+          {
+            "const": "OBSERVED",
+            "description": "The read answered and the population has at least one member.",
+            "type": "string"
+          },
+          {
+            "const": "EMPTY",
+            "description": "The read answered and the population has no member: no build created\n since the window's start, or no service of that name in that region.",
+            "type": "string"
+          },
+          {
+            "const": "DENIED",
+            "description": "Google refused the read although it reported the permission held.",
+            "type": "string"
+          },
+          {
+            "const": "UNAVAILABLE",
+            "description": "Google does not know the coordinate the scope names, or the API is not\n enabled on the project.",
+            "type": "string"
+          },
+          {
+            "const": "INCONCLUSIVE",
+            "description": "The read never settled: no answer, or an answer this build could not\n read. Neither presence nor absence.",
+            "type": "string"
+          }
+        ]
+      },
+      "PopulationReport": {
+        "description": "One read of the approved population and what it found, for the operator.",
+        "properties": {
+          "outcome": {
+            "$ref": "#/components/schemas/Population"
+          },
+          "resource": {
+            "description": "What was read, e.g. `builds in us-central1 created since\n 2026-09-01T00:00:00Z` or `service orbit-api in us-central1`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "resource",
+          "outcome"
+        ],
+        "type": "object"
+      },
       "Problem": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "RFC 9457 problem-details body. `type` is omitted and therefore\n `about:blank`: the `title`/`detail` pair carries the meaning.",
         "properties": {
+          "code": {
+            "description": "The refusal's cause, when the server establishes one a client can act on, such as `private_beta_required` for a feature in private beta the organization is not admitted to. Absent when the cause has no code.",
+            "type": "string"
+          },
           "detail": {
             "description": "A caller-safe explanation of this occurrence, absent when the cause is an internal\n error that is logged rather than returned.",
             "type": [
@@ -6761,6 +7401,39 @@
         ],
         "type": "string"
       },
+      "RequestIdConflictProblem": {
+        "description": "The request ID was already used for a different submission.\n The response says nothing about that earlier submission.",
+        "properties": {
+          "detail": {
+            "description": "How the caller can continue.",
+            "type": "string"
+          },
+          "status": {
+            "const": 409,
+            "description": "The HTTP status of the response.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "description": "A short description of the conflict.",
+            "type": "string"
+          },
+          "type": {
+            "const": "urn:proofline:api:v2:request_id_conflict",
+            "description": "Identifies a reused request ID to clients handling an API v2 conflict.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail"
+        ],
+        "type": "object"
+      },
       "RerunResponse": {
         "description": "Manual rerun: a new review of the same immutable subjects, under a fresh\n trigger key so history accumulates instead of overwriting.",
         "properties": {
@@ -7040,6 +7713,15 @@
           "citations"
         ],
         "type": "object"
+      },
+      "ReviewMdMoveStatus": {
+        "description": "The state of one request, exhaustively.",
+        "enum": [
+          "PENDING",
+          "OPENED",
+          "FAILED"
+        ],
+        "type": "string"
       },
       "ReviewOpenItems": {
         "properties": {
@@ -8866,6 +9548,107 @@
         ],
         "type": "object"
       },
+      "VerificationConflict": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/ApprovalRequiredProblem"
+          },
+          {
+            "$ref": "#/components/schemas/RequestIdConflictProblem"
+          }
+        ],
+        "description": "Both conflicts use the v2 Problem media type. Clients distinguish them by `type`."
+      },
+      "VerificationProvider": {
+        "enum": [
+          "AWS",
+          "GCP",
+          "AZURE"
+        ],
+        "type": "string"
+      },
+      "VerifyConnectionRequest": {
+        "additionalProperties": false,
+        "description": "The organization comes from the authorized path. The provider and ID select\n its recorded connection, which owns all account and credential coordinates.",
+        "properties": {
+          "connection_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/VerificationProvider"
+          }
+        },
+        "required": [
+          "provider",
+          "connection_id"
+        ],
+        "type": "object"
+      },
+      "VerifyReport": {
+        "description": "The full report of one verify pass.",
+        "properties": {
+          "capabilities": {
+            "items": {
+              "$ref": "#/components/schemas/CapabilityReport"
+            },
+            "type": "array"
+          },
+          "connection_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "detail": {
+            "description": "The condition the operator acts on, in server words: which capability\n was denied, what was empty, or why nothing settled. Server text, never\n markup.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "population": {
+            "description": "The population reads, in scope order. Empty when the pass did not read\n the population: a kind with no population read of its own (Artifact\n Registry, Pub/Sub, GKE), or a pass whose capability probe did not\n settle every grant, since a read under a missing grant proves nothing\n about presence.",
+            "items": {
+              "$ref": "#/components/schemas/PopulationReport"
+            },
+            "type": "array"
+          },
+          "state": {
+            "$ref": "#/components/schemas/VerifyState"
+          }
+        },
+        "required": [
+          "connection_id",
+          "state",
+          "capabilities",
+          "population"
+        ],
+        "type": "object"
+      },
+      "VerifyState": {
+        "description": "The settled verdict of one connection's verify pass: the typed outcome the\n route returns and `gcp_connections.verify_state` stores.",
+        "oneOf": [
+          {
+            "const": "USABLE",
+            "description": "Every credited capability was proven held, and where the pass reads\n the population, something was there to read.",
+            "type": "string"
+          },
+          {
+            "const": "PENDING",
+            "description": "Nothing was denied, and something was not settled: the token could not\n be minted yet, or a resource did not answer. The operator's to retry\n once the installer has run, never a refusal on its own.",
+            "type": "string"
+          },
+          {
+            "const": "FAILING",
+            "description": "At least one credited capability was proven not held, or a credited\n read was refused or addressed a coordinate Google does not know. A\n settled refusal the Google Cloud administrator repairs, whatever the\n rest of the pass found.",
+            "type": "string"
+          },
+          {
+            "const": "EMPTY",
+            "description": "Every credited capability was proven held and the approved population\n has no member. Nothing is refused and nothing is unsettled;\n there is nothing to read until the population exists or the scope\n changes. Never usable on its own.",
+            "type": "string"
+          }
+        ]
+      },
       "WalkthroughFileView": {
         "properties": {
           "additions": {
@@ -8978,6 +9761,21 @@
           "groups"
         ],
         "type": "object"
+      },
+      "Watch": {
+        "description": "Which watch proves one confirmation.\n\n Recorded on the connection, not derived from the installer, because the\n two come apart: an `OTHER_TOOLING` connection whose administrator says\n the apply ran is watched fast. A screen that derived the wait from intent\n would promise fourteen days of checking beside a detail reading \"attempt\n 12 of 40\".",
+        "oneOf": [
+          {
+            "const": "FAST",
+            "description": "Forty attempts fifteen seconds apart, then `ROLE_UNAVAILABLE`: the\n right shape whenever the role is already supposed to exist.",
+            "type": "string"
+          },
+          {
+            "const": "SLOW",
+            "description": "Every five minutes for the first hour, then every thirty, for\n fourteen days, then parked.",
+            "type": "string"
+          }
+        ]
       }
     },
     "securitySchemes": {
@@ -8997,7 +9795,7 @@
   },
   "info": {
     "title": "Proofline Review API",
-    "version": "11.10.0"
+    "version": "11.11.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -10196,7 +10994,7 @@
                 }
               }
             },
-            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative. A `403` whose `code` is `private_beta_required` means the organization is not admitted to this feature's private beta."
           }
         },
         "security": [
@@ -11718,6 +12516,226 @@
         "summary": "Change your product news choice"
       }
     },
+    "/v2/me/orgs/{org_id}/subscriptions": {
+      "get": {
+        "description": "Returns one page of the token holder's subscriptions in the organization, each with its level and the opaque `revision` an edit sends as `If-Match`. A subject without a subscription is followed at `PARTICIPATING` and is not listed. The list leaves out a removed environment and a repository GitHub no longer lets the holder read, so a page can hold fewer items than `limit` while `next_cursor` is set. Items are ordered repositories first, then by subject id. A subscription grants no access to its subject and does not make its holder eligible for a notice.",
+        "operationId": "list_my_subscriptions",
+        "parameters": [
+          {
+            "description": "The previous page's `next_cursor`.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "The previous page's `next_cursor`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Stored subscriptions examined per page, from 1 to 100. Defaults to 50.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Stored subscriptions examined per page, from 1 to 100. Defaults to 50.",
+              "format": "uint16",
+              "maximum": 100,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalSubscriptionPage"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List the repositories and environments you follow",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/me/orgs/{org_id}/subscriptions/{subject}": {
+      "put": {
+        "description": "Sets the token holder's level for one subject, named `repository:{id}` or `environment:{id}`, to `PARTICIPATING`, `ALL_ACTIVITY` or `IGNORE`, and changes no other subject. Send the listed subscription's quoted `revision` as `If-Match`, or `If-None-Match: *` for a subject the list does not return; a missing header is `precondition_required` and a stale one `revision_mismatch`. A `CUSTOM` subscription keeps its kinds until its own subject is edited. Another organization's subject, a removed environment and a repository GitHub does not let the holder read now are `not_found`.",
+        "operationId": "put_my_subscription",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The followed subject: `repository:{id}` or `environment:{id}`.",
+            "in": "path",
+            "name": "subject",
+            "required": true,
+            "schema": {
+              "description": "The followed subject: `repository:{id}` or `environment:{id}`.",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The quoted `revision` of the subscription the list returned for this subject. Exactly one of `If-Match` and `If-None-Match` is required.",
+            "in": "header",
+            "name": "If-Match",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "`*`, for a subject the list does not return.",
+            "in": "header",
+            "name": "If-None-Match",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PersonalSubscriptionUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalSubscription"
+                }
+              }
+            },
+            "description": "The saved subscription.",
+            "headers": {
+              "ETag": {
+                "description": "The quoted `revision` of the saved subscription.",
+                "required": true,
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "title": "string",
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalSubscriptionProblem"
+                }
+              }
+            },
+            "description": "An API v2 problem. Clients branch on `type`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalSubscriptionProblem"
+                }
+              }
+            },
+            "description": "An API v2 problem. Clients branch on `type`."
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalSubscriptionProblem"
+                }
+              }
+            },
+            "description": "An API v2 problem. Clients branch on `type`."
+          },
+          "428": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalSubscriptionProblem"
+                }
+              }
+            },
+            "description": "An API v2 problem. Clients branch on `type`."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Set how closely you follow a repository or environment",
+        "x-proofline-token-scope": "org:configure"
+      }
+    },
     "/v2/orgs/{org_id}": {
       "get": {
         "description": "Returns the organization's name, login and avatar. For callers with organization-wide billing read access, `billing` contains the current plan, shared credit balance in microcredits, and counts of developers who hold a seat or could be given one. Otherwise, `billing` is null.",
@@ -12096,6 +13114,89 @@
         "x-proofline-token-scope": "org:read"
       }
     },
+    "/v2/orgs/{org_id}/connections:verify": {
+      "post": {
+        "description": "Records a cloud_trust approval proposal for an AWS, GCP or Azure connection in this organization. Returns the approval link without running the verifier. Repeat the same request with the same Idempotency-Key to recover the original proposal.",
+        "operationId": "verify_connection",
+        "parameters": [
+          {
+            "description": "A UUID identifying this request.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerifyConnectionRequest"
+              }
+            }
+          },
+          "description": "The organization comes from the authorized path. The provider and ID select\n its recorded connection, which owns all account and credential coordinates.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovedVerification"
+                }
+              }
+            },
+            "description": "Verification result after browser approval. Submitting a proposal returns 409."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerificationConflict"
+                }
+              }
+            },
+            "description": "Both conflicts use the v2 Problem media type. Clients distinguish them by `type`."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Request verification of a cloud connection",
+        "x-proofline-token-scope": "org:configure"
+      }
+    },
     "/v2/orgs/{org_id}/enterprise-rules": {
       "get": {
         "description": "Returns a name-ordered page of the latest rule revisions and the name of the enterprise whose link the organization accepted. A pending, removed or absent link returns an empty page. Requires unrestricted organization read access.",
@@ -12180,11 +13281,11 @@
         "operationId": "list_learnings",
         "parameters": [
           {
-            "description": "Continue with the previous page's next_cursor and the same repository filter.",
+            "description": "Continue with the previous page's next_cursor and the same repository and status filters.",
             "in": "query",
             "name": "cursor",
             "schema": {
-              "description": "Continue with the previous page's next_cursor and the same repository filter.",
+              "description": "Continue with the previous page's next_cursor and the same repository and status filters.",
               "type": [
                 "string",
                 "null"
@@ -12219,6 +13320,23 @@
                 "string",
                 "null"
               ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "List only learnings with this status. Omit it to list every status.",
+            "in": "query",
+            "name": "status",
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/LearningStatusFilter"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "List only learnings with this status. Omit it to list every status."
             },
             "style": "form"
           },
@@ -12263,6 +13381,73 @@
           }
         ],
         "summary": "List evidence-backed learnings",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/learnings/{learning_id}/moves/{move_id}": {
+      "get": {
+        "description": "Returns the recorded move for this learning, including the pull request URL when available. Requires current read access to the repository and a grant that includes it.",
+        "operationId": "get_learning_review_md_move",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "learning_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "move_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LearningReviewMdMove"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read a learning’s REVIEW.md pull request status",
         "x-proofline-token-scope": "org:read"
       }
     },
@@ -12342,6 +13527,161 @@
         ],
         "summary": "List organization members",
         "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/notification-defaults": {
+      "get": {
+        "description": "Returns each notification kind whose inbox default an organization can set, with the organization's saved default (`enabled`, null when it sets none) and the catalog's default that applies then. Members who made no choice of their own inherit these. Email and the weekly summary are each person's choice and are not listed. The opaque `revision` is also the strong `ETag`. Requires GitHub organization ownership.",
+        "operationId": "get_notification_defaults",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationDefaults"
+                }
+              }
+            },
+            "description": "The organization's saved inbox defaults.",
+            "headers": {
+              "ETag": {
+                "description": "Strong validator for these defaults.",
+                "required": true,
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "title": "string",
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get the organization's inbox notification defaults",
+        "x-proofline-token-scope": "org:read"
+      },
+      "patch": {
+        "description": "Sets one kind's inbox default with `enabled` true or false, or clears it with null so the catalog's default applies again. Every other default and each member's own choices stay as they are. Send the quoted `ETag` of the read as `If-Match` and a client UUID as `Idempotency-Key`. A missing `If-Match` is `precondition_required`; defaults changed since the read are `revision_mismatch`. Repeating the same patch with the same key within 24 hours returns the first attempt's result and changes nothing; the key with a different patch is `request_id_conflict`. Returns the saved defaults and their new `ETag`. Requires GitHub organization ownership.",
+        "operationId": "patch_notification_defaults",
+        "parameters": [
+          {
+            "description": "The quoted `ETag` of the read this patch follows.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "A UUID the client chooses for this patch. Repeating the patch with the same key within 24 hours returns the first attempt's result and changes nothing.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotificationDefaultPatch"
+              }
+            }
+          },
+          "description": "A change to one kind's inbox default.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationDefaults"
+                }
+              }
+            },
+            "description": "The organization's saved inbox defaults.",
+            "headers": {
+              "ETag": {
+                "description": "Strong validator for these defaults.",
+                "required": true,
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "title": "string",
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Set or clear one inbox notification default",
+        "x-proofline-token-scope": "org:configure"
       }
     },
     "/v2/orgs/{org_id}/repos": {
@@ -12445,6 +13785,88 @@
           }
         ],
         "summary": "List repositories and their review settings",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/repos/config": {
+      "get": {
+        "description": "Selects one repository by `OWNER/NAME` within the organization and the caller's repository grant. An unknown, ambiguous or unreadable name returns `not_found`. The configuration document, `explain` option and revision validator are the same as for the repository ID read.",
+        "operationId": "get_repo_config_by_name",
+        "parameters": [
+          {
+            "description": "Also return the source of each effective value.",
+            "in": "query",
+            "name": "explain",
+            "schema": {
+              "default": false,
+              "description": "Also return the source of each effective value.",
+              "type": "boolean"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Full repository name, `OWNER/NAME`. This selects a repository within the caller's grant.",
+            "in": "query",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "description": "Full repository name, `OWNER/NAME`. This selects a repository within the caller's grant.",
+              "type": "string"
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Configuration"
+                }
+              }
+            },
+            "description": "One configuration read.",
+            "headers": {
+              "ETag": {
+                "description": "Quoted strong revision of the canonical response. Absent with `explain=true`.",
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "title": "string",
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get a repository's configuration by name",
         "x-proofline-token-scope": "org:read"
       }
     },

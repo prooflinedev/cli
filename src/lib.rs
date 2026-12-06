@@ -8,6 +8,7 @@ pub mod api;
 pub mod clerk_pkce;
 pub mod clerk_sign_in;
 mod config;
+mod connections;
 mod coverage;
 pub mod credentials;
 mod deploy;
@@ -104,6 +105,9 @@ enum Command {
     /// Read the organization's learnings queue with an org:read grant.
     #[command(subcommand)]
     Learnings(config::LearningsCommand),
+    /// Read the organization's provider connections with an org:read grant.
+    #[command(subcommand)]
+    Connections(connections::Command),
     /// Read fix context and verify fixes at an explicitly pushed commit.
     #[command(subcommand)]
     Fix(fixes::FixCommand),
@@ -610,6 +614,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         Command::Learnings(command) => {
             config::read_learnings(origin, token, cli.org, command).await
         }
+        Command::Connections(command) => connections::run(origin, token, cli.org, command).await,
         Command::Config(command) => config::run(origin, token, cli.org, command).await,
         Command::Secret(secret::Command::Set(args)) => {
             let value = secret::value(&args)?;
@@ -892,7 +897,9 @@ async fn login(
         bail!("PROOFLINE_TOKEN is set, and it takes precedence over a sign-in; unset it first");
     }
     if args.mcp && clerk.is_none() {
-        bail!("login --mcp needs PROOFLINE_CLERK_ISSUER and PROOFLINE_CLERK_CLIENT_ID");
+        bail!(
+            "login --mcp needs PROOFLINE_CLERK_DISCOVERY=1 or both PROOFLINE_CLERK_ISSUER and PROOFLINE_CLERK_CLIENT_ID"
+        );
     }
     // Refuse before the person approves anything if the token cannot be kept.
     if let Err(error) = credentials::probe(http.origin()).await {
@@ -902,8 +909,9 @@ async fn login(
         };
         return Err(StorageRefused(storage_refusal(http.origin(), &args.scopes, &detail)).into());
     }
-    if let Some(clerk) = &clerk {
-        return clerk_login(http, clerk, args, org).await;
+    if let Some(clerk) = clerk {
+        let settings = clerk.resolve(http).await?;
+        return clerk_login(http, &settings, args, org).await;
     }
     let challenge = device::start(http, &args.scopes, args.organization.as_deref()).await?;
     let code = challenge.user_code.expose_secret();
@@ -949,7 +957,7 @@ async fn login(
 /// without it, the Clerk token is kept for the selected resource.
 async fn clerk_login(
     http: &Http,
-    clerk: &clerk_sign_in::Config,
+    clerk: &clerk_sign_in::Settings,
     args: &LoginArgs,
     org: Option<Uuid>,
 ) -> anyhow::Result<Credential> {

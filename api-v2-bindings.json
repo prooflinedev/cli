@@ -163,6 +163,55 @@
         ],
         "target": "repository",
         "token_scope": "org:read"
+      },
+      {
+        "method": "GET",
+        "operation_id": "get_repo_config_by_name",
+        "parameters": [
+          {
+            "description": "Also return the source of each effective value.",
+            "in": "query",
+            "name": "explain",
+            "schema": {
+              "default": false,
+              "description": "Also return the source of each effective value.",
+              "type": "boolean"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Full repository name, `OWNER/NAME`. This selects a repository within the caller's grant.",
+            "in": "query",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "description": "Full repository name, `OWNER/NAME`. This selects a repository within the caller's grant.",
+              "type": "string"
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/repos/config",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "repository_name",
+        "token_scope": "org:read"
       }
     ],
     "config plan": [
@@ -285,17 +334,98 @@
         "token_scope": "org:configure"
       }
     ],
+    "connect verify": [
+      {
+        "method": "POST",
+        "operation_id": "verify_connection",
+        "parameters": [
+          {
+            "description": "A UUID identifying this request.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/connections:verify",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerifyConnectionRequest"
+              }
+            }
+          },
+          "description": "The organization comes from the authorized path. The provider and ID select\n its recorded connection, which owns all account and credential coordinates.",
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:configure"
+      }
+    ],
+    "connections list": [
+      {
+        "method": "GET",
+        "operation_id": "list_organization_connections",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/connections",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
     "learnings list": [
       {
         "method": "GET",
         "operation_id": "list_learnings",
         "parameters": [
           {
-            "description": "Continue with the previous page's next_cursor and the same repository filter.",
+            "description": "Continue with the previous page's next_cursor and the same repository and status filters.",
             "in": "query",
             "name": "cursor",
             "schema": {
-              "description": "Continue with the previous page's next_cursor and the same repository filter.",
+              "description": "Continue with the previous page's next_cursor and the same repository and status filters.",
               "type": [
                 "string",
                 "null"
@@ -330,6 +460,23 @@
                 "string",
                 "null"
               ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "List only learnings with this status. Omit it to list every status.",
+            "in": "query",
+            "name": "status",
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/LearningStatusFilter"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "List only learnings with this status. Omit it to list every status."
             },
             "style": "form"
           },
@@ -592,12 +739,47 @@
         ],
         "type": "object"
       },
+      "LearningStatusFilter": {
+        "oneOf": [
+          {
+            "const": "proposed",
+            "description": "Learnings that wait for a decision.",
+            "type": "string"
+          }
+        ]
+      },
       "PlanMethod": {
         "enum": [
           "PUT",
           "PATCH"
         ],
         "type": "string"
+      },
+      "VerificationProvider": {
+        "enum": [
+          "AWS",
+          "GCP",
+          "AZURE"
+        ],
+        "type": "string"
+      },
+      "VerifyConnectionRequest": {
+        "additionalProperties": false,
+        "description": "The organization comes from the authorized path. The provider and ID select\n its recorded connection, which owns all account and credential coordinates.",
+        "properties": {
+          "connection_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/VerificationProvider"
+          }
+        },
+        "required": [
+          "provider",
+          "connection_id"
+        ],
+        "type": "object"
       }
     }
   }

@@ -41,10 +41,10 @@ enterprise and organization locks. If a key belongs to `.proofline.yaml`, change
 the file by pull request instead of proposing an API write for that key.
 The settings schema says which layers and files may set a key.
 
-To answer where a setting comes from, use the `config get --explain` examples
-below. Omit `--repo` for the organization. For a repository, use its Proofline
-UUID. If you only have its name, read `target.repository_id` from the setup
-inventory with `proofline config get --repo OWNER/REPO`.
+To answer where a repository setting comes from, run
+`proofline config get --explain --repo OWNER/REPO` with the full repository name.
+You can also pass its Proofline UUID to `--repo`. Omit `--repo` to read the
+organization's settings.
 
 In `explain`, find the setting by key. Its `value` is the effective value and
 its `source` names the default, the stored `layer` and `revision`, or the file's
@@ -143,6 +143,7 @@ since the response may contain a refusal or approval link.
 | `get_configuration` | `proofline config get` |
 | `get_config` | `proofline config get --explain` |
 | `get_repo_config` | `proofline config get --repo 00000000-0000-0000-0000-000000000003 --explain` |
+| `get_repo_config_by_name` | `proofline config get --explain --repo OWNER/REPO` |
 | `list_operations` | `proofline config operations` |
 | `describe_operation` | `proofline config describe OPERATION --param NAME=VALUE` |
 | `propose_change` | `proofline config propose change.json` |

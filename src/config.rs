@@ -24,10 +24,6 @@ use crate::{
 /// scopes alone are refused before any tool runs.
 pub(crate) const LOGIN: &str = "proofline login --scope reviews:read --scope findings:read --scope guidance:read --scope reviews:request --scope setup:write --scope org:configure";
 
-/// The tool `config get --repo OWNER/NAME --explain` calls. It needs
-/// `org:read`, which [`LOGIN`] does not ask for.
-const EXPLAINED_READ: &str = "get_config";
-
 /// The sign-in the API v2 reads need: the approval status read and the
 /// organization and repository configuration reads take `org:read`, which
 /// [`LOGIN`] does not ask for.
@@ -141,8 +137,8 @@ pub(crate) enum Tool {
         /// Read the configuration of this Proofline environment.
         #[arg(long, value_name = "ID")]
         environment: Option<Uuid>,
-        /// Read the configuration of this repository. With `--explain`, a
-        /// repository ID reads it with the public API v2 operation.
+        /// Read the configuration of this repository. With `--explain`, the
+        /// name or repository ID selects a public API v2 read.
         #[arg(long, value_name = "OWNER/NAME|ID")]
         repo: Option<String>,
         /// Generate this GKE connection's installer with the organization read.
@@ -219,18 +215,8 @@ impl Tool {
                 repo,
                 gcp_installer,
                 namespaces,
-                explain,
                 ..
             } => {
-                // `run` reads an organization or a repository ID directly, so
-                // only a repository name reaches the tool.
-                if explain {
-                    let mut arguments = json!({"explain": true});
-                    if let Some(repository) = repo {
-                        arguments["repository"] = json!(repository);
-                    }
-                    return Ok((EXPLAINED_READ, arguments));
-                }
                 let mut arguments = json!({});
                 if let Some(id) = environment {
                     arguments["environment_id"] = json!(id);
@@ -320,12 +306,8 @@ pub(crate) async fn run(
             explain: true,
             repo,
             ..
-        }) if repo
-            .as_deref()
-            .is_none_or(|repo| Uuid::parse_str(repo).is_ok()) =>
-        {
-            let repository = repo.as_deref().map(Uuid::parse_str).transpose()?;
-            return organization_config(origin, token, org, repository, None).await;
+        }) => {
+            return organization_config(origin, token, org, repo.as_deref(), None).await;
         }
         Command::Tool(command) => command,
         Command::Approval {
@@ -354,20 +336,20 @@ pub(crate) async fn run(
             let enterprise_put = enterprise.is_some() && method == PlanMethod::Put;
             let input = plan_input(&file, enterprise_put).await?;
             let body = json!({"method": method.wire(), "input": input});
-            return match enterprise {
-                Some(enterprise) => {
-                    enterprise_call(
-                        origin,
-                        token,
-                        org,
-                        "config plan",
-                        &[("enterprise_id", &enterprise.to_string())],
-                        &[],
-                        Some(body),
-                    )
-                    .await
-                }
-                None => organization_config(origin, token, org, repo, Some(body)).await,
+            return if let Some(enterprise) = enterprise {
+                enterprise_call(
+                    origin,
+                    token,
+                    org,
+                    "config plan",
+                    &[("enterprise_id", &enterprise.to_string())],
+                    &[],
+                    Some(body),
+                )
+                .await
+            } else {
+                let repo = repo.map(|id| id.to_string());
+                organization_config(origin, token, org, repo.as_deref(), Some(body)).await
             };
         }
     };
@@ -734,22 +716,31 @@ fn enterprise_request(
     Ok((token, route(&binding.path, parameters)?))
 }
 
-/// Send one explained read or plan for the selected organization or repository.
+/// Send one explained read or plan for the selected organization, or for one
+/// repository by ID or, for a read, by name. A refusal is the command's error:
+/// no retry and no fallback to the MCP read.
 async fn organization_config(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
-    repository: Option<Uuid>,
+    repository: Option<&str>,
     plan: Option<Value>,
 ) -> anyhow::Result<Verdict> {
-    let repository = repository.map(|id| id.to_string());
-    let (target, parameter) = repository.as_deref().map_or(("organization", None), |id| {
-        ("repository", Some(("repo_id", id)))
-    });
-    let (command, query) = if plan.is_some() {
-        ("config plan", None)
+    let (command, mut query) = if plan.is_some() {
+        ("config plan", Vec::new())
     } else {
-        ("config get", Some(("explain", "true")))
+        ("config get", vec![("explain", "true")])
+    };
+    let repo_id = repository
+        .and_then(|repository| Uuid::parse_str(repository).ok())
+        .map(|id| id.to_string());
+    let (target, parameter) = match (repo_id.as_deref(), repository) {
+        (Some(id), _) => ("repository", Some(("repo_id", id))),
+        (None, Some(repository)) => {
+            query.push(("repository", repository));
+            ("repository_name", None)
+        }
+        (None, None) => ("organization", None),
     };
     organization_call(
         origin,
@@ -758,14 +749,13 @@ async fn organization_config(
         command,
         target,
         parameter.as_slice(),
-        query.as_slice(),
+        &query,
         plan,
     )
     .await
 }
 
-/// Send one generated organization binding using the selected organization's
-/// credential: a GET read, or a POST plan when it has a body.
+/// Send one generated organization binding and print its JSON response.
 async fn organization_call(
     origin: Origin,
     token: Option<SecretString>,
@@ -776,6 +766,24 @@ async fn organization_call(
     query: &[(&str, &str)],
     body: Option<Value>,
 ) -> anyhow::Result<Verdict> {
+    let document =
+        organization_document(origin, token, org, command, target, parameters, query, body).await?;
+    tools::json(&document)
+}
+
+/// Send one generated organization binding using the selected organization's
+/// credential, a GET read or a POST plan when it has a body, and return the
+/// JSON document of its answer.
+pub(crate) async fn organization_document(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    target: &str,
+    parameters: &[(&str, &str)],
+    query: &[(&str, &str)],
+    body: Option<Value>,
+) -> anyhow::Result<Value> {
     let (method, scope, login) = if body.is_some() {
         ("POST", "org:configure", PLAN_LOGIN)
     } else {
@@ -801,7 +809,7 @@ async fn organization_call(
     parameters.push(("org_id", &organization));
     let segments = route(&binding.path, &parameters)?;
     let http = Http::new(origin)?;
-    let document = send(&http, &credential.token, &segments, query, body)
+    send(&http, &credential.token, &segments, query, body)
         .await
         .map_err(|error| {
             let needs_scope = matches!(
@@ -817,8 +825,7 @@ async fn organization_call(
             } else {
                 error
             }
-        })?;
-    tools::json(&document)
+        })
 }
 
 /// Send one request of a configuration operation, a POST when it has a body,
@@ -965,13 +972,7 @@ pub(crate) async fn call(
         .and_then(Value::as_str)
         == Some("NOT_AUTHORIZED")
     {
-        if name == EXPLAINED_READ {
-            eprintln!(
-                "`config get --explain` needs the org:read scope: run `proofline login --scope reviews:read --scope org:read`. The organization read also needs a token for every repository."
-            );
-        } else {
-            eprintln!("If a required scope is missing, run `{LOGIN}`.");
-        }
+        eprintln!("If a required scope is missing, run `{LOGIN}`.");
     }
     let held = name == "apply_change"
         && value
@@ -1037,18 +1038,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explain_reads_the_settings_document_with_its_sources() {
+    async fn explain_conflicts_with_setup_flags_and_plain_reads_stay_on_mcp() {
         let request = |args: &[&str]| {
             let parsed = Config::try_parse_from([&["config", "get"], args].concat());
             async move { parsed.unwrap().command.request().await.unwrap() }
         };
-        assert_eq!(
-            request(&["--repo", "owner/name", "--explain"]).await,
-            (
-                "get_config",
-                json!({"repository": "owner/name", "explain": true})
-            )
-        );
         // Without the flag the read is the setup one, unchanged.
         assert_eq!(
             request(&["--repo", "owner/name"]).await,

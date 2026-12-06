@@ -1,6 +1,5 @@
-//! Clerk sign-in for `proofline login` and `proofline init`. It is on only
-//! when the run sets both [`ISSUER_VARIABLE`] and [`CLIENT_ID_VARIABLE`];
-//! without them both commands keep Proofline's own device sign-in.
+//! Clerk sign-in for `proofline login` and `proofline init`. A run can supply
+//! the issuer and public client ID or opt in to reading them from its console.
 //!
 //! The person signs in at Clerk in a browser on this machine (the PKCE flow),
 //! or on Proofline's device page when no browser can open here. Both ask for a
@@ -23,6 +22,7 @@ use crate::device::{self, DeviceError, clerk};
 use crate::origin::Origin;
 
 pub const ISSUER_VARIABLE: &str = "PROOFLINE_CLERK_ISSUER";
+pub const DISCOVERY_VARIABLE: &str = "PROOFLINE_CLERK_DISCOVERY";
 pub const CLIENT_ID_VARIABLE: &str = "PROOFLINE_CLERK_CLIENT_ID";
 
 /// How long the browser flow waits for the person to finish at Clerk.
@@ -30,9 +30,17 @@ const BROWSER_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The Clerk instance and public application this run signs in with.
 #[derive(Debug)]
-pub struct Config {
+pub struct Settings {
     issuer: Origin,
     client_id: String,
+}
+
+/// Where this run gets its Clerk settings. Credential lookup only needs to
+/// know whether Clerk is enabled. Only sign-in resolves the settings.
+#[derive(Debug)]
+pub enum Config {
+    Explicit(Settings),
+    Deployment,
 }
 
 impl Config {
@@ -44,7 +52,12 @@ impl Config {
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
         };
-        Self::read(variable(ISSUER_VARIABLE), variable(CLIENT_ID_VARIABLE))
+        let explicit = Self::read(variable(ISSUER_VARIABLE), variable(CLIENT_ID_VARIABLE))?;
+        Ok(explicit.or_else(|| {
+            std::env::var_os(DISCOVERY_VARIABLE)
+                .is_some_and(|value| value == "1")
+                .then_some(Self::Deployment)
+        }))
     }
 
     /// One variable without the other is refused: half an opt-in must not
@@ -66,7 +79,45 @@ impl Config {
         };
         let issuer = Origin::parse(&issuer)
             .with_context(|| format!("{ISSUER_VARIABLE} does not name a Clerk issuer"))?;
-        Ok(Some(Self { issuer, client_id }))
+        Ok(Some(Self::Explicit(Settings { issuer, client_id })))
+    }
+
+    /// Resolves the issuer and public client ID for a new sign-in.
+    pub async fn resolve(self, http: &Http) -> anyhow::Result<Settings> {
+        match self {
+            Self::Explicit(settings) => Ok(settings),
+            Self::Deployment => Settings::discover(http).await.with_context(|| {
+                format!(
+                    "could not read /auth/clerk/cli-config from {}",
+                    http.origin()
+                )
+            }),
+        }
+    }
+}
+
+impl Settings {
+    async fn discover(http: &Http) -> anyhow::Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct Response {
+            issuer: String,
+            client_id: String,
+        }
+
+        let url = http.origin().join(["auth", "clerk", "cli-config"]);
+        let (reply, _) = http.send(http.get(url)).await?;
+        if !reply.status.is_success() {
+            return Err(http.problem(&reply).into());
+        }
+        let response: Response = serde_json::from_slice(&reply.body)?;
+        let issuer = Origin::parse(&response.issuer)
+            .map_err(|_| anyhow::anyhow!("issuer must be a Clerk origin"))?;
+        let client_id = response.client_id.trim();
+        anyhow::ensure!(!client_id.is_empty(), "client_id is empty");
+        Ok(Self {
+            issuer,
+            client_id: client_id.to_owned(),
+        })
     }
 }
 
@@ -99,7 +150,7 @@ fn device_lines(code: &str, address: &Url) -> [String; 4] {
 /// otherwise. `say` prints progress.
 pub async fn sign_in(
     proofline: &Origin,
-    config: &Config,
+    config: &Settings,
     browser: bool,
     say: impl Fn(&str),
 ) -> anyhow::Result<SignIn> {
@@ -137,7 +188,7 @@ pub async fn sign_in(
 /// Clerk's device grant cannot issue the audience the shared MCP resource requires.
 pub(crate) async fn sign_in_mcp(
     proofline: &Origin,
-    config: &Config,
+    config: &Settings,
     say: impl Fn(&str),
 ) -> anyhow::Result<SignIn> {
     let issuer = Http::new(config.issuer.clone())?;
@@ -153,7 +204,7 @@ pub(crate) async fn sign_in_mcp(
 }
 
 fn browser_client(
-    config: &Config,
+    config: &Settings,
     issuer: &Http,
     document: &[u8],
     resource: Url,
@@ -204,11 +255,13 @@ mod tests {
     }
 
     #[test]
-    fn clerk_is_on_only_with_both_variables() {
+    fn explicit_settings_need_both_variables() {
         assert!(read(None, None).unwrap().is_none());
-        let config = read(Some("https://clerk.example.com"), Some("cli"))
-            .unwrap()
-            .unwrap();
+        let Some(Config::Explicit(config)) =
+            read(Some("https://clerk.example.com"), Some("cli")).unwrap()
+        else {
+            panic!("expected explicit settings")
+        };
         assert_eq!(config.issuer.to_string(), "https://clerk.example.com");
         assert_eq!(config.client_id, "cli");
     }
