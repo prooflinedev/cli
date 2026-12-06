@@ -160,13 +160,8 @@ pub async fn sign_in(
     if browser {
         let client = browser_client(config, &issuer, &document, resource.clone())?;
         say("Finish signing in to Proofline in the browser window that opens. Waiting...");
-        match client.authorize(&[], BROWSER_TIMEOUT).await {
-            Ok(access_token) => {
-                return Ok(SignIn {
-                    access_token,
-                    expires_at: None,
-                });
-            }
+        match client.authorize_sign_in(&[], BROWSER_TIMEOUT).await {
+            Ok(signed) => return Ok(signed),
             Err(error) if error.is::<BrowserUnavailable>() => say("No browser could open here."),
             Err(error) => return Err(error),
         }

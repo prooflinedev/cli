@@ -160,7 +160,7 @@ async fn exchanges_one_matching_code_per_browser_login() {
 
 #[tokio::test]
 async fn refuses_invalid_callbacks_before_exchange() {
-    let cases: [fn(&mut Url); 4] = [
+    let cases: [fn(&mut Url); 6] = [
         |url| {
             url.set_query(Some("code=code&state=wrong"));
         },
@@ -173,10 +173,25 @@ async fn refuses_invalid_callbacks_before_exchange() {
         |url| {
             url.query_pairs_mut().append_pair("error", "access_denied");
         },
+        |url| {
+            url.set_query(Some("error=access_denied&state=wrong"));
+        },
+        |url| {
+            let state = url
+                .query_pairs()
+                .find(|(key, _)| key == "state")
+                .unwrap()
+                .1
+                .into_owned();
+            url.query_pairs_mut()
+                .clear()
+                .extend_pairs([("state", state.as_str()), ("error", "server_error")]);
+        },
     ];
     for change in cases {
         let clerk = Clerk::start(change, false).await;
-        assert!(clerk.login(StatusCode::BAD_REQUEST).await.is_err());
+        let error = clerk.login(StatusCode::BAD_REQUEST).await.unwrap_err();
+        assert!(!error.is::<AuthorizationRefused>(), "{error}");
         assert_eq!(clerk.exchanges.load(Ordering::SeqCst), 0);
     }
 }

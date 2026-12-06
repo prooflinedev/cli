@@ -188,10 +188,21 @@ async fn cli_for_organization(
     organization: &str,
     use_flag: bool,
 ) -> std::process::Output {
+    cli_with_token(origin, args, directory, organization, use_flag, TOKEN).await
+}
+
+async fn cli_with_token(
+    origin: &str,
+    args: &[&str],
+    directory: &std::path::Path,
+    organization: &str,
+    use_flag: bool,
+    token: &str,
+) -> std::process::Output {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
     command
         .args(["--base-url", origin])
-        .env("PROOFLINE_TOKEN", TOKEN)
+        .env("PROOFLINE_TOKEN", token)
         // An explicit token must work without a reachable keychain bus.
         .env(
             "DBUS_SESSION_BUS_ADDRESS",
@@ -3333,6 +3344,10 @@ impl ConfigServer {
     }
 
     async fn with_routes(result: Value, routes: Router) -> Self {
+        Self::with_token(result, routes, TOKEN).await
+    }
+
+    async fn with_token(result: Value, routes: Router, token: &'static str) -> Self {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let frames = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&calls);
@@ -3344,7 +3359,7 @@ impl ConfigServer {
                 let frames = Arc::clone(&observed_frames);
                 let result = result.clone();
                 async move {
-                    assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {TOKEN}"));
+                    assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {token}"));
                     assert_eq!(body["jsonrpc"], "2.0");
                     frames.fetch_add(1, Ordering::SeqCst);
                     match body["method"].as_str().unwrap() {
@@ -4410,6 +4425,171 @@ async fn ci_deploy_with_a_commit_and_selector_needs_no_workflow_run_event_file()
     }
 }
 
+#[tokio::test]
+async fn ci_deploy_selector_mismatch_omits_private_beta_note_when_another_target_is_verified() {
+    let deploy_json = |environment_id: &str,
+                       github_environment: &str,
+                       state: &str,
+                       landing: Option<&str>,
+                       url: &str| {
+        json!({
+            "environment_id": environment_id,
+            "github_environment": github_environment,
+            "deployment_task": "deploy",
+            "workflow_run_id": 7,
+            "workflow_run_attempt": 1,
+            "workflow_run_attempts": [1],
+            "state": state,
+            "regressed": false,
+            "checkpoints": [
+                { "checkpoint": "LANDING", "result": landing, "due_at": "2026-11-21T00:00:00Z" },
+                { "checkpoint": "MINUTES_20", "result": null, "due_at": "2026-11-21T00:20:00Z" },
+                { "checkpoint": "HOUR_1", "result": null, "due_at": "2026-11-21T01:00:00Z" },
+                { "checkpoint": "DAY_1", "result": null, "due_at": "2026-11-22T00:00:00Z" }
+            ],
+            "gaps": [],
+            "deploy_url": url
+        })
+    };
+    let verified_staging = deploy_json(
+        "0190f3a0-0000-7000-8000-0000000000e1",
+        "staging",
+        "VERIFIED",
+        Some("HEALTHY"),
+        "https://console.proofline.example/deploys/1",
+    );
+    let unverified_staging = deploy_json(
+        "0190f3a0-0000-7000-8000-0000000000e1",
+        "staging",
+        "UNVERIFIED",
+        None,
+        "https://console.proofline.example/deploys/1",
+    );
+    let unverified_production = deploy_json(
+        "0190f3a0-0000-7000-8000-0000000000e2",
+        "production",
+        "UNVERIFIED",
+        None,
+        "https://console.proofline.example/deploys/2",
+    );
+    let selector_ending = format!(
+        "Proofline recorded 1 deploy of acme/app at {CI_HEAD}, and none matches --environment-id, --aws-run, --environment, --task, --deployment, --run or --attempt after 0 minutes. The result is not established."
+    );
+    let unverified_ending = format!(
+        "Proofline has no deploy checks of the deploy of acme/app at {CI_HEAD}, as when deploy checks were off at its landing: https://console.proofline.example/deploys/2. The result is not established."
+    );
+    let no_record_ending = format!(
+        "No deploy of acme/app at {CI_HEAD} was recorded after 0 minutes. The result is not established."
+    );
+    let cases = [
+        (
+            "verified other target excluded by selector",
+            json!({ "recorded": true, "deploys": [verified_staging.clone()] }),
+            false,
+            selector_ending.as_str(),
+        ),
+        (
+            "unverified selected deploy alongside verified other target",
+            json!({ "recorded": true, "deploys": [verified_staging, unverified_production] }),
+            true,
+            unverified_ending.as_str(),
+        ),
+        (
+            "no deploy recorded for commit",
+            json!({ "recorded": false, "deploys": [] }),
+            true,
+            no_record_ending.as_str(),
+        ),
+        (
+            "unverified other target excluded by selector",
+            json!({ "recorded": true, "deploys": [unverified_staging] }),
+            true,
+            selector_ending.as_str(),
+        ),
+    ];
+
+    for (name, body, expects_beta_note, expected_last_line) in cases {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        let response = body.clone();
+        let app = Router::new()
+            .route(
+                &format!("/api/v1/organizations/{ORG}/repository-names"),
+                get(|| async {
+                    Json(json!({ "repositories": [{ "id": REPOSITORY, "full_name": "acme/app" }] }))
+                }),
+            )
+            .route(
+                &format!(
+                    "/api/v1/organizations/{ORG}/repositories/{REPOSITORY}/commits/{CI_HEAD}/deploy-verifications"
+                ),
+                get(move || {
+                    let counted = Arc::clone(&counted);
+                    let response = response.clone();
+                    async move {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        Json(response)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let directory = tempfile::tempdir().unwrap();
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+                .args(["--base-url", &origin, "--org", ORG, "ci", "deploy"])
+                .args([
+                    "--repo",
+                    "acme/app",
+                    "--commit",
+                    CI_HEAD,
+                    "--environment",
+                    "production",
+                    "--timeout",
+                    "0",
+                    "--json",
+                ])
+                .env("PROOFLINE_TOKEN", TOKEN)
+                .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+                .env_remove("GITHUB_EVENT_NAME")
+                .env_remove("GITHUB_EVENT_PATH")
+                .env_remove("GITHUB_RUN_ID")
+                .env_remove("COMMIT_SHA")
+                .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
+                .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+                .current_dir(directory.path())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.abort();
+
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{name}: {stderr}");
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "{name}: {stderr}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&stdout).unwrap(),
+            body,
+            "{name}: {stdout}"
+        );
+        assert_eq!(
+            stderr.contains("Deploy verification is in private beta."),
+            expects_beta_note,
+            "{name}: {stderr}"
+        );
+        assert_eq!(
+            stderr.lines().last(),
+            Some(expected_last_line),
+            "{name}: {stderr}"
+        );
+    }
+}
+
 const APPROVAL: &str = "0190f3a0-0000-7000-8000-0000000000a1";
 const APPROVAL_ENTERPRISE: &str = "0190f3a0-0000-7000-8000-0000000000e1";
 const ENTERPRISE_READ_GRANT: &str = "ple_enterpriseapprovals";
@@ -4829,5 +5009,119 @@ async fn config_approval_reports_enterprise_target_and_scope_refusals() {
         assert!(stderr.contains(diagnostic), "{stderr}");
         assert!(!stderr.contains(ENTERPRISE_READ_GRANT), "{stderr}");
         assert_eq!(*seen.lock().unwrap(), [enterprise_approval_read()]);
+    }
+}
+
+const PERSONAL_ASK_TOKEN: &str = "plp_ask_fixture";
+#[tokio::test]
+async fn ask_starts_and_reads_a_private_question_with_the_personal_grant_alone() {
+    const INVESTIGATION: &str = "0190f3a0-0000-7000-8000-000000000044";
+    let asked: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let recorded = Arc::clone(&asked);
+    let routes = Router::new()
+        .route(
+            &format!("/api/v1/organizations/{ORG}/investigations/questions"),
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let recorded = Arc::clone(&recorded);
+                async move {
+                    assert_eq!(
+                        headers[header::AUTHORIZATION],
+                        format!("Bearer {PERSONAL_ASK_TOKEN}")
+                    );
+                    recorded.lock().unwrap().push(body);
+                    (
+                        StatusCode::CREATED,
+                        Json(json!({"outcome": "STARTED", "investigation_id": INVESTIGATION})),
+                    )
+                }
+            }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/investigations/questions/{INVESTIGATION}"),
+            get(|headers: HeaderMap| async move {
+                assert_eq!(
+                    headers[header::AUTHORIZATION],
+                    format!("Bearer {PERSONAL_ASK_TOKEN}")
+                );
+                Json(json!({"id": INVESTIGATION, "status": "RUNNING"}))
+            }),
+        );
+    let server = ConfigServer::with_token(Value::Null, routes, PERSONAL_ASK_TOKEN).await;
+    let directory = tempfile::tempdir().unwrap();
+    let args = [
+        "ask",
+        "--repo",
+        "acme/api",
+        "production: why did checkout fail?",
+    ];
+    for _ in 0..2 {
+        let output = cli_with_token(
+            &server.origin,
+            &args,
+            directory.path(),
+            ORG,
+            false,
+            PERSONAL_ASK_TOKEN,
+        )
+        .await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(printed["status"], "RUNNING");
+    }
+    assert_eq!(server.frames.load(Ordering::SeqCst), 0);
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0]["repository"], "acme/api");
+    assert_eq!(asked[0]["question"], "production: why did checkout fail?");
+    assert_eq!(asked[0]["request_key"], asked[1]["request_key"]);
+    assert_eq!(asked[0]["request_key"].as_str().unwrap().len(), 64);
+}
+
+#[tokio::test]
+async fn ask_routes_code_questions_to_mcp_and_preserves_a_private_start_refusal() {
+    let directory = tempfile::tempdir().unwrap();
+    let pointer = json!({"environment_question": true, "detail": "Ask with a personal grant."});
+    let code = json!({"status": "ANSWERED"});
+    let args = ["ask", "--repo", "acme/api", "example"];
+    for (status, data, token) in [
+        (StatusCode::OK, &code, PERSONAL_ASK_TOKEN),
+        (StatusCode::FORBIDDEN, &code, PERSONAL_ASK_TOKEN),
+        (StatusCode::FORBIDDEN, &pointer, PERSONAL_ASK_TOKEN),
+        (StatusCode::FORBIDDEN, &pointer, TOKEN),
+    ] {
+        let routes = Router::new().route(
+            &format!("/api/v1/organizations/{ORG}/investigations/questions"),
+            post(move |headers: HeaderMap| async move {
+                assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {PERSONAL_ASK_TOKEN}"));
+                let body = if status == StatusCode::OK {
+                    json!({"outcome": "CODE_QUESTION"})
+                } else {
+                    json!({"title": "Forbidden", "status": 403, "detail": "Private beta admission required."})
+                };
+                (status, Json(body))
+            }),
+        );
+        let result = configuration_result(data.clone());
+        let server = ConfigServer::with_token(result.clone(), routes, token).await;
+        let output =
+            cli_with_token(&server.origin, &args, directory.path(), ORG, false, token).await;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            result
+        );
+        assert_eq!(server.requests()[0]["name"], "ask_codebase");
+        if data == &pointer && token == PERSONAL_ASK_TOKEN {
+            assert!(!output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("Private beta admission required.")
+            );
+        } else {
+            assert!(output.status.success(), "{output:?}");
+        }
     }
 }

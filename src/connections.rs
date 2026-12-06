@@ -1,13 +1,16 @@
-//! The organization's provider connections, read through the public API.
+//! The organization's provider connections, read through the public API, and
+//! the verification proposal for a recorded cloud connection.
 
 use std::io::Write as _;
 
 use anyhow::Context as _;
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 use secrecy::SecretString;
 use serde::Deserialize;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::api::{ApiError, ConfigurationProblem};
 use crate::{Verdict, config, origin::Origin, text::one_line, tools};
 
 #[derive(Debug, Subcommand)]
@@ -116,6 +119,195 @@ fn table(rows: &[Row]) -> Vec<String> {
         }
     }
     out
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ConnectCommand {
+    /// Propose verifying a recorded AWS, GCP or Azure connection with an
+    /// org:configure grant.
+    ///
+    /// Sends one request naming the provider and the connection ID that
+    /// `proofline connections list` shows. Proofline answers with an approval
+    /// link for an administrator, or with the verification result once one
+    /// exists. The command lists nothing and contacts no provider.
+    /// Availability follows Proofline's rollout of connection verification.
+    ///
+    /// Exit status:
+    ///   0  Proofline returned a verification result
+    ///   2  the verification waits for an administrator's approval
+    ///   1  the request was refused or failed
+    #[command(verbatim_doc_comment)]
+    Verify {
+        /// The recorded connection's ID.
+        connection_id: Uuid,
+        /// The connection's cloud provider.
+        #[arg(long, value_enum)]
+        provider: Provider,
+        /// Print the service's JSON document instead of the summary.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Provider {
+    Aws,
+    Gcp,
+    Azure,
+}
+
+impl Provider {
+    const fn wire(self) -> &'static str {
+        match self {
+            Self::Aws => "AWS",
+            Self::Gcp => "GCP",
+            Self::Azure => "AZURE",
+        }
+    }
+}
+
+/// The verification result the service returns, by provider. An AWS
+/// verification is watched and reports its verdict later.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "provider")]
+enum Verification {
+    #[serde(rename = "AWS")]
+    Aws {
+        connection_id: Uuid,
+        verification_generation: i64,
+        verification_watch: String,
+    },
+    #[serde(rename = "GCP")]
+    Gcp { report: Report },
+    #[serde(rename = "AZURE")]
+    Azure { report: Report },
+}
+
+#[derive(Debug, Deserialize)]
+struct Report {
+    connection_id: Uuid,
+    state: String,
+    detail: Option<String>,
+}
+
+/// Send one `connect verify` request with a new `Idempotency-Key`, and print
+/// the approval link or the result the service returns.
+pub(crate) async fn verify(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: ConnectCommand,
+) -> anyhow::Result<Verdict> {
+    let ConnectCommand::Verify {
+        connection_id,
+        provider,
+        json,
+    } = command;
+    let (_, answer) = config::organization_request(
+        origin,
+        token,
+        org,
+        "connect verify",
+        "organization",
+        &[],
+        &[],
+        Some(json!({"provider": provider.wire(), "connection_id": connection_id})),
+        Some(Uuid::now_v7()),
+    )
+    .await?;
+    let lines = match answer {
+        Ok(document) if json => return tools::json(&document),
+        Ok(document) => result(document)?,
+        Err(error) => {
+            let Some(ConfigurationProblem::ApprovalRequired {
+                approval_id,
+                approval_url,
+                approval_categories,
+            }) = error.configuration().cloned()
+            else {
+                return Err(refusal(error));
+            };
+            if json {
+                tools::json(&json!({
+                    "type": "urn:proofline:api:v2:approval_required",
+                    "approval_id": approval_id,
+                    "approval_url": approval_url,
+                    "approval_categories": approval_categories,
+                }))?;
+            } else {
+                let mut out = std::io::stdout().lock();
+                for line in approval(provider, connection_id, &approval_url, &approval_categories) {
+                    writeln!(out, "{line}")?;
+                }
+            }
+            return Ok(Verdict::NotComplete);
+        }
+    };
+    let mut out = std::io::stdout().lock();
+    for line in lines {
+        writeln!(out, "{line}")?;
+    }
+    Ok(Verdict::Done)
+}
+
+fn refusal(error: ApiError) -> anyhow::Error {
+    config::organization_refusal(
+        error,
+        "`connect verify` on the organization",
+        "organization",
+        "org:configure",
+        config::PLAN_LOGIN,
+    )
+}
+
+/// What an administrator approves before Proofline verifies the connection.
+fn approval(
+    provider: Provider,
+    connection_id: Uuid,
+    url: &str,
+    categories: &[String],
+) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "Verifying the {} connection {connection_id} waits for an administrator's approval.",
+            provider.wire()
+        ),
+        format!("Approve: {url}"),
+    ];
+    if !categories.is_empty() {
+        let categories: Vec<String> = categories.iter().map(|text| one_line(text)).collect();
+        lines.push(format!("Categories: {}", categories.join(", ")));
+    }
+    lines
+}
+
+/// The verification result as the service reported it.
+fn result(document: Value) -> anyhow::Result<Vec<String>> {
+    let verification: Verification = serde_json::from_value(document)
+        .context("the service's verification result is not the published document")?;
+    let (provider, report) = match verification {
+        Verification::Aws {
+            connection_id,
+            verification_generation,
+            verification_watch,
+        } => {
+            return Ok(vec![format!(
+                "Proofline is verifying the AWS connection {connection_id} (verification {verification_generation}, {} watch). The verdict arrives later: `proofline connections list` shows it.",
+                one_line(&verification_watch).to_ascii_lowercase()
+            )]);
+        }
+        Verification::Gcp { report } => ("GCP", report),
+        Verification::Azure { report } => ("AZURE", report),
+    };
+    let mut lines = vec![format!(
+        "Verification of the {provider} connection {}: {}",
+        report.connection_id,
+        one_line(&report.state)
+    )];
+    if let Some(detail) = &report.detail {
+        lines.push(format!("  detail: {}", one_line(detail)));
+    }
+    Ok(lines)
 }
 
 #[cfg(test)]

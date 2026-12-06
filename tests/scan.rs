@@ -306,32 +306,38 @@ async fn an_uncoded_private_beta_refusal_explains_how_to_request_access() {
 /// The code selects the private beta message whatever the detail says.
 #[tokio::test]
 async fn a_coded_private_beta_refusal_explains_how_to_request_access() {
-    let reply: Arc<dyn Fn() -> Response + Send + Sync> = Arc::new(|| {
-        (
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "title": "forbidden",
-                "status": 403,
-                "detail": "This organization has not joined the beta.",
-                "code": "private_beta_required",
-            })),
-        )
-            .into_response()
-    });
-    let (origin, _) = serve(reply).await;
-    private_beta_advice(&origin).await;
+    for detail in [
+        "This organization has not joined the beta.",
+        "Scans and audits are part of the Scheduled scans private beta. An organization administrator can request access in Settings → Organization → Private beta.",
+    ] {
+        let reply: Arc<dyn Fn() -> Response + Send + Sync> = Arc::new(move || {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "title": "forbidden",
+                    "status": 403,
+                    "detail": detail,
+                    "code": "private_beta_required",
+                })),
+            )
+                .into_response()
+        });
+        let (origin, _) = serve(reply).await;
+        private_beta_advice(&origin).await;
+    }
 }
 
 async fn private_beta_advice(origin: &str) {
     let output = cli(origin, &["--ref", "main", "--budget", "5"]).await;
     assert_eq!(output.status.code(), Some(1));
     let message = stderr(&output);
-    let advice: Vec<_> = message
+    let expected = "Scans are part of the Scheduled scans private beta. An organization administrator can request access in Settings → Organization → Private beta.";
+    let advice_lines = message
         .lines()
-        .filter(|line| line.contains("Scans are in private beta"))
-        .collect();
-    assert_eq!(advice.len(), 1, "{message}");
-    assert!(advice[0].contains("Settings → Private beta"), "{message}");
+        .filter(|line| line.contains(expected))
+        .count();
+    assert_eq!(advice_lines, 1, "{message}");
+    assert!(!message.contains("Settings → Private beta"), "{message}");
     assert!(!message.contains("proofline login"), "{message}");
 }
 

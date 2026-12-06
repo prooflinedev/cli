@@ -36,6 +36,11 @@ pub struct PublicClient {
 #[error("could not open the browser for Clerk sign-in")]
 pub struct BrowserUnavailable;
 
+/// Clerk returned a validated denial of the browser authorization.
+#[derive(Debug, thiserror::Error)]
+#[error("Clerk sign-in was cancelled or refused")]
+pub(crate) struct AuthorizationRefused;
+
 /// The access token Clerk issued. Its refresh token is never kept.
 #[derive(Debug)]
 pub struct SignIn {
@@ -242,8 +247,10 @@ fn callback_code(request: &Request, address: &str, state: &str) -> Result<Secret
         callback.state == state,
         "Clerk callback state did not match"
     );
-    if callback.error.is_some() {
-        bail!("Clerk sign-in was cancelled or refused");
+    match callback.error.as_deref() {
+        Some("access_denied") if callback.code.is_none() => bail!(AuthorizationRefused),
+        Some(_) => bail!("Clerk sign-in was cancelled or refused"),
+        None => {}
     }
     callback
         .code

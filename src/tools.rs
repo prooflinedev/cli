@@ -17,6 +17,38 @@ pub(crate) struct RerunArgs {
     output: OutputArgs,
 }
 
+/// What `proofline recheck` checks again. Evidence is re-checked from the
+/// console: an API token does not reach it.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub(crate) enum RecheckSubject {
+    /// A finding of a pull request review, by finding ID.
+    Finding,
+    /// A fix pull request Proofline opened, by fix application ID.
+    Fix,
+}
+
+impl RecheckSubject {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Finding => "finding",
+            Self::Fix => "fix",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct RecheckArgs {
+    subject: RecheckSubject,
+    id: Uuid,
+    /// The full commit to re-check: required for a finding, and for a fix the
+    /// pull request head you expect.
+    #[arg(long = "commit", conflicts_with = "list")]
+    commit_sha: Option<String>,
+    /// List the subject's re-checks, newest first, instead of asking for one.
+    #[arg(long)]
+    list: bool,
+}
+
 #[derive(Debug, Args)]
 pub(crate) struct HistoryArgs {
     /// Pull request number.
@@ -117,6 +149,18 @@ pub(crate) async fn rerun(api: &Api, args: &RerunArgs) -> anyhow::Result<Verdict
         None,
     )
     .await
+}
+
+/// Prints the re-check's one result, or the subject's re-checks, as JSON.
+pub(crate) async fn recheck(api: &Api, args: &RecheckArgs) -> anyhow::Result<Verdict> {
+    let subject = args.subject.name();
+    if args.list {
+        return json(&api.rechecks(subject, args.id).await?);
+    }
+    json(
+        &api.recheck(subject, args.id, args.commit_sha.as_deref())
+            .await?,
+    )
 }
 
 pub(crate) async fn export(api: &Api, args: &ExportArgs) -> anyhow::Result<Verdict> {

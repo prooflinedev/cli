@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::api::{ApiError, Http, McpHttpError};
+use crate::clerk_pkce::AuthorizationRefused;
 use crate::credentials::{self, Credential};
 use crate::device::{self, DeviceError};
 use crate::mcp::{self, McpError};
@@ -196,6 +197,9 @@ async fn device_sign_in(
 /// Sorts a failed sign-in into a refusal, an unavailable Proofline, or a
 /// local failure that stays an error.
 fn sign_in_stop(error: anyhow::Error) -> anyhow::Result<Stop> {
+    if let Some(refused) = error.downcast_ref::<AuthorizationRefused>() {
+        return Ok(Stop::Refused(refused.to_string()));
+    }
     if let Some(StorageRefused(message)) = error.downcast_ref::<StorageRefused>() {
         return Ok(Stop::Refused(message.clone()));
     }

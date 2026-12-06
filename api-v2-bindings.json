@@ -423,6 +423,70 @@
         "token_scope": "org:configure"
       }
     ],
+    "connections disconnect": [
+      {
+        "method": "DELETE",
+        "operation_id": "disconnect_connection",
+        "parameters": [
+          {
+            "description": "Recorded connection ID, or the shared installation ID for Slack.",
+            "in": "path",
+            "name": "connection_id",
+            "required": true,
+            "schema": {
+              "description": "Recorded connection ID, or the shared installation ID for Slack.",
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "Organization in which the caller may propose the disconnect.",
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "description": "Organization in which the caller may propose the disconnect.",
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "A UUID identifying this request.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/connections/{connection_id}",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DisconnectConnectionRequest"
+              }
+            }
+          },
+          "description": "The provider must match the recorded target. AWS also needs the confirmations\n required by its existing removal preview.",
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:configure"
+      }
+    ],
     "connections list": [
       {
         "method": "GET",
@@ -518,6 +582,102 @@
         ],
         "path": "/v2/orgs/{org_id}/status",
         "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "learnings approve": [
+      {
+        "method": "POST",
+        "operation_id": "request_learning_decision_handoff",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "learning_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/learnings/{learning_id}/decision-handoff",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LearningDecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "learnings decline": [
+      {
+        "method": "POST",
+        "operation_id": "request_learning_decision_handoff",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "learning_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/learnings/{learning_id}/decision-handoff",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LearningDecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "security": [
           {
             "bearerAuth": []
@@ -884,6 +1044,89 @@
         ],
         "type": "object"
       },
+      "DisconnectConnectionRequest": {
+        "description": "The provider must match the recorded target. AWS also needs the confirmations\n required by its existing removal preview.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "confirmation": {
+                "description": "Resource name shown in the AWS removal preview.",
+                "type": "string"
+              },
+              "provider": {
+                "const": "AWS",
+                "type": "string"
+              },
+              "provider_cleanup_acknowledged": {
+                "const": true,
+                "description": "Must be true to acknowledge that the customer removes the AWS role.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "provider",
+              "confirmation",
+              "provider_cleanup_acknowledged"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A Google Cloud evidence connection.",
+            "properties": {
+              "provider": {
+                "const": "GCP",
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "provider": {
+                "const": "AZURE",
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "The organization's shared Slack installation.",
+            "properties": {
+              "provider": {
+                "const": "SLACK",
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "provider": {
+                "const": "SENTRY",
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "EnterpriseConfigurationPlanRequest": {
         "additionalProperties": false,
         "properties": {
@@ -904,6 +1147,25 @@
         "required": [
           "method",
           "input"
+        ],
+        "type": "object"
+      },
+      "LearningDecisionAction": {
+        "enum": [
+          "APPROVE",
+          "DECLINE"
+        ],
+        "type": "string"
+      },
+      "LearningDecisionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "decision": {
+            "$ref": "#/components/schemas/LearningDecisionAction"
+          }
+        },
+        "required": [
+          "decision"
         ],
         "type": "object"
       },

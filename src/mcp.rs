@@ -39,6 +39,10 @@ pub(crate) enum McpError {
     Organization,
     #[error("MCP output could not be written")]
     Output,
+    /// The bridge's credential got HTTP 401; the text names the step that
+    /// replaces it, and never the token or the server's answer.
+    #[error("{0}")]
+    SignIn(String),
 }
 
 impl McpError {
@@ -47,6 +51,7 @@ impl McpError {
             Self::Utf8 | Self::Parse => -32700,
             Self::TooLarge | Self::Incomplete | Self::Envelope | Self::Organization => -32600,
             Self::Http(_)
+            | Self::SignIn(_)
             | Self::Input
             | Self::Lifecycle
             | Self::Version
@@ -58,6 +63,7 @@ impl McpError {
     fn category(&self) -> &'static str {
         match self {
             Self::Http(error) => error.category(),
+            Self::SignIn(_) => "http",
             Self::TooLarge | Self::Utf8 | Self::Incomplete | Self::Input | Self::Organization => {
                 "input"
             }
@@ -70,8 +76,10 @@ impl McpError {
 
     fn response(&self, id: Option<&RequestId>) -> Value {
         let mut data = json!({"category": self.category()});
-        if let Self::Http(McpHttpError::Http(status)) = self {
-            data["http_status"] = json!(status);
+        match self {
+            Self::Http(McpHttpError::Http(status)) => data["http_status"] = json!(status),
+            Self::SignIn(_) => data["http_status"] = json!(401),
+            _ => {}
         }
         json!({
             "jsonrpc": "2.0",
@@ -323,7 +331,9 @@ async fn write(output: &mut Stdout, response: &Value) -> Result<(), McpError> {
     output.flush().await.map_err(|_| McpError::Output)
 }
 
-pub(crate) async fn run(http: &Http, token: &SecretString) -> Result<(), McpError> {
+/// Runs the stdio bridge. `renew` is the message that answers a request
+/// Proofline refuses with HTTP 401, naming how to replace this credential.
+pub(crate) async fn run(http: &Http, token: &SecretString, renew: &str) -> Result<(), McpError> {
     let mut input = BufReader::with_capacity(FRAME_LIMIT, tokio::io::stdin());
     let mut output = tokio::io::stdout();
     let mut session = Session::New;
@@ -349,6 +359,12 @@ pub(crate) async fn run(http: &Http, token: &SecretString) -> Result<(), McpErro
             Ok(Some(response)) => write(&mut output, &response).await?,
             Ok(None) => {}
             Err(error) => {
+                // An expired or revoked sign-in is the common 401. Name its
+                // remedy here, where `proofline status` is out of the agent's sight.
+                let error = match error {
+                    McpError::Http(McpHttpError::Http(401)) => McpError::SignIn(renew.to_owned()),
+                    error => error,
+                };
                 if let Some(id) = &message.id {
                     write(&mut output, &error.response(Some(id))).await?;
                 }

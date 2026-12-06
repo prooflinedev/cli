@@ -71,12 +71,12 @@ const SCAN_SIGN_IN: &str = "this sign-in cannot request scans; run `proofline lo
 fn scan_refused(error: ApiError) -> anyhow::Error {
     // A server that predates `private_beta_required` sends this refusal
     // without a code, and only this detail tells it from a scope failure.
-    const PRIVATE_BETA_REASON: &str = "Scans and audits are in private beta. An organization administrator can request access in Settings → Private beta.";
+    const LEGACY_PRIVATE_BETA_REASON: &str = "Scans and audits are in private beta. An organization administrator can request access in Settings → Private beta.";
     if error.code() == Some("private_beta_required")
-        || matches!(&error, ApiError::Problem { detail, .. } if detail == PRIVATE_BETA_REASON)
+        || matches!(&error, ApiError::Problem { detail, .. } if detail == LEGACY_PRIVATE_BETA_REASON)
     {
         return anyhow::anyhow!(
-            "Scans are in private beta. An organization administrator can request access in Settings → Private beta."
+            "Scans are part of the Scheduled scans private beta. An organization administrator can request access in Settings → Organization → Private beta."
         );
     }
     match error.code() {

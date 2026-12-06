@@ -555,7 +555,7 @@ async fn wait_with_output(
                      its timeout. Read the checks from a later pipeline.",
                 );
             }
-            if let Some(note) = private_beta_note(&readings) {
+            if let Some(note) = private_beta_note(&readings, &read.deploys) {
                 say(note);
             }
             say(&ended);
@@ -869,11 +869,28 @@ fn ending(
     }
 }
 
-/// The private beta line, for a commit Proofline verified no deploy of: it
-/// recorded none, or a deploy it recorded has no checks. An organization
-/// outside the beta reads both.
-fn private_beta_note(readings: &[Reading]) -> Option<&'static str> {
-    (readings.is_empty() || readings.contains(&Reading::Unverified)).then_some(PRIVATE_BETA)
+/// Whether a deploy holds recorded verification evidence (at least one
+/// checkpoint recorded a result).
+fn has_recorded_verification(deploy: &CommitDeploy) -> bool {
+    deploy
+        .checkpoints
+        .iter()
+        .any(|check| check.result.is_some())
+}
+
+/// The private beta line, for a commit read where verification evidence is
+/// absent: either a selected deploy has no checks (`UNVERIFIED`), or no deploy
+/// matched and none of the commit's recorded deploys holds a recorded
+/// checkpoint. When another deploy on the commit already has recorded
+/// verification and the job's filters excluded it, omitting the note avoids
+/// suggesting that joining the beta can fix a selector mismatch.
+fn private_beta_note(readings: &[Reading], deploys: &[CommitDeploy]) -> Option<&'static str> {
+    let absent = if readings.is_empty() {
+        !deploys.iter().any(has_recorded_verification)
+    } else {
+        readings.contains(&Reading::Unverified)
+    };
+    absent.then_some(PRIVATE_BETA)
 }
 
 /// The readings of a deploy that can no longer record the named check.
@@ -1320,14 +1337,35 @@ mod tests {
         assert_eq!(reads, 1);
     }
 
-    /// A commit with no verified deploy gets the private beta line, since an
-    /// organization outside the beta reads exactly that. A verified deploy
-    /// gets none.
+    /// A commit read without verification evidence gets the private beta line,
+    /// including an unverified selected deploy even when another deploy on the
+    /// commit has recorded verification. A selector mismatch when another
+    /// deploy on the commit already has a recorded checkpoint gets none.
     #[test]
     fn only_a_commit_without_checks_names_the_private_beta() {
-        assert_eq!(private_beta_note(&[]), Some(PRIVATE_BETA));
+        let verified_json = deploy("deploy:api", &[1], &["HEALTHY"], &[]);
+        let mut unverified_json = deploy("deploy:api", &[1], &[], &[]);
+        unverified_json["state"] = json!("UNVERIFIED");
+        let parsed = |value: &Value| serde_json::from_value::<CommitDeploy>(value.clone()).unwrap();
+
+        assert_eq!(private_beta_note(&[], &[]), Some(PRIVATE_BETA));
         assert_eq!(
-            private_beta_note(&[Reading::NoRegression, Reading::Unverified]),
+            private_beta_note(&[], &[parsed(&unverified_json)]),
+            Some(PRIVATE_BETA)
+        );
+        assert_eq!(private_beta_note(&[], &[parsed(&verified_json)]), None);
+        assert_eq!(
+            private_beta_note(
+                &[Reading::Unverified],
+                &[parsed(&verified_json), parsed(&unverified_json)]
+            ),
+            Some(PRIVATE_BETA)
+        );
+        assert_eq!(
+            private_beta_note(
+                &[Reading::NoRegression, Reading::Unverified],
+                &[parsed(&verified_json), parsed(&unverified_json)]
+            ),
             Some(PRIVATE_BETA)
         );
         for verified in [
@@ -1336,7 +1374,10 @@ mod tests {
             Reading::Waiting,
             Reading::Superseded,
         ] {
-            assert_eq!(private_beta_note(&[verified]), None);
+            assert_eq!(
+                private_beta_note(&[verified], &[parsed(&verified_json)]),
+                None
+            );
         }
     }
 

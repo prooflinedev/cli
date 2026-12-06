@@ -25,6 +25,7 @@ const FRAME_LIMIT: usize = 8192;
 const BODY_LIMIT: usize = 8 * 1024 * 1024;
 const WAIT: Duration = Duration::from_secs(10);
 const REFUSAL_CANARY: &str = "RAW_REFUSAL_BODY_CANARY";
+const ENVIRONMENT_RENEWAL: &str = "Proofline refused PROOFLINE_TOKEN with HTTP 401 because it is expired, revoked or malformed; replace PROOFLINE_TOKEN in the agent's environment, then restart the agent's MCP server";
 
 #[derive(Clone, Debug)]
 struct Seen {
@@ -319,6 +320,39 @@ impl Bridge {
         Self::spawn(origin, Some(organization), Some(deadline))
     }
 
+    /// A bridge with no `PROOFLINE_TOKEN` that reads `TOKEN` from a stored
+    /// sign-in in the credential file under `home`: the device slot, or with
+    /// `clerk` the Clerk MCP slot and a Clerk configuration.
+    fn stored(origin: &str, home: &std::path::Path, scope: Option<&str>, clerk: bool) -> Self {
+        let directory = home.join("proofline");
+        std::fs::create_dir_all(&directory).unwrap();
+        let key = if clerk {
+            format!("{origin}#clerk-mcp")
+        } else {
+            origin.to_owned()
+        };
+        let record = json!({"token": TOKEN, "organization_id": ORG, "scope": scope});
+        let file = directory.join("credentials.json");
+        std::fs::write(&file, json!({ key: record }).to_string()).unwrap();
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command
+            .env_clear()
+            .env("XDG_CONFIG_HOME", home)
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/proofline-test-unavailable-bus",
+            )
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1");
+        if clerk {
+            command
+                .env("PROOFLINE_CLERK_CLIENT_ID", "public-cli")
+                .env("PROOFLINE_CLERK_ISSUER", "https://clerk.example");
+        }
+        Self::run(command, origin)
+    }
+
     fn spawn(origin: &str, organization: Option<&str>, deadline: Option<Duration>) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
         command.env_clear().env("PROOFLINE_TOKEN", TOKEN);
@@ -331,6 +365,10 @@ impl Bridge {
         if let Some(organization) = organization {
             command.env("PROOFLINE_ORGANIZATION_ID", organization);
         }
+        Self::run(command, origin)
+    }
+
+    fn run(mut command: Command, origin: &str) -> Self {
         let mut child = command
             .env("PATH", "")
             .current_dir(std::env::temp_dir())
@@ -804,6 +842,54 @@ async fn a_request_timeout_keeps_the_stdio_session_open() {
 }
 
 #[tokio::test]
+async fn a_refused_stored_sign_in_names_its_renewal_at_initialize_and_on_a_later_call() {
+    let device = format!(
+        "Proofline refused the sign-in for {{origin}} with HTTP 401 because it expired or was revoked; run `proofline login --org {ORG} --scope reviews:read --scope reviews:request`, then restart the agent's MCP server"
+    );
+    let clerk = format!(
+        "Proofline refused the sign-in for {{origin}} with HTTP 401 because it expired or was revoked; run `proofline login --mcp --org {ORG}`, then restart the agent's MCP server"
+    );
+    for (clerk_slot, expected) in [(false, device), (true, clerk)] {
+        for later in [false, true] {
+            let mut fixture = Fixture::start().await;
+            let home = tempfile::tempdir().unwrap();
+            let mut bridge = Bridge::stored(
+                &fixture.origin,
+                home.path(),
+                Some("reviews:read reviews:request"),
+                clerk_slot,
+            );
+            let message = if later {
+                negotiate(&mut bridge, &mut fixture, false).await;
+                status_call(json!(3))
+            } else {
+                initialize(json!(1))
+            };
+            bridge.send(&message).await;
+            let captured = fixture.request().await;
+            assert_request(&captured, &fixture.origin, &message, later);
+            captured.respond(Reply::bytes(401, REFUSAL_CANARY.as_bytes().to_vec()));
+            let response = bridge.response().await;
+            assert_error(&response, &message["id"], -32000, "http");
+            assert_eq!(response["error"]["data"]["http_status"], 401);
+            let text = expected.replace("{origin}", &fixture.origin);
+            assert_eq!(response["error"]["message"], text);
+            let finished = bridge.finish(false).await;
+            assert_failure(&finished);
+            assert_eq!(
+                String::from_utf8(finished.diagnostic).unwrap(),
+                format!("proofline: {text}\n")
+            );
+            assert_eq!(
+                fixture.finish().await.len(),
+                if later { 3 } else { 1 },
+                "a refused sign-in is never retried"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn evolving_status_never_survives_a_live_transport_refusal_or_leaks_to_another_origin() {
     let second = Fixture::start().await;
     for status in [401, 403, 404, 429, 503, 302] {
@@ -836,10 +922,12 @@ async fn evolving_status_never_survives_a_live_transport_refusal_or_leaks_to_ano
         let response = bridge.response().await;
         assert_error(&response, &message["id"], -32000, "http");
         assert_eq!(response["error"]["data"]["http_status"], status);
-        assert_eq!(
-            response["error"]["message"],
+        let message = if status == 401 {
+            ENVIRONMENT_RENEWAL.to_owned()
+        } else {
             format!("the MCP server refused the request with HTTP {status}")
-        );
+        };
+        assert_eq!(response["error"]["message"], message);
         assert!(
             response["error"]
                 .get("data")
@@ -849,6 +937,10 @@ async fn evolving_status_never_survives_a_live_transport_refusal_or_leaks_to_ano
         );
         let finished = bridge.finish(false).await;
         assert_failure(&finished);
+        assert_eq!(
+            String::from_utf8(finished.diagnostic.clone()).unwrap(),
+            format!("proofline: {message}\n")
+        );
         assert_eq!(finished.frames.len(), 4);
         release.send(()).unwrap();
         assert_eq!(

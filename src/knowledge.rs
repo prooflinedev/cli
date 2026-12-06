@@ -1,8 +1,15 @@
 //! Native knowledge commands over the existing MCP authorization boundary.
-use crate::{Verdict, api::Http, credentials, git, mcp, origin::Origin, tools};
+use crate::{
+    Verdict,
+    api::{Api, Http},
+    credentials, git, mcp,
+    origin::Origin,
+    tools,
+};
 use clap::{Args, Subcommand};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 type Request = (&'static str, Value);
@@ -57,11 +64,90 @@ pub(crate) struct AskArgs {
     repository: Repository,
 }
 impl AskArgs {
-    pub fn request(self) -> anyhow::Result<Request> {
+    pub fn request(&self) -> anyhow::Result<Request> {
         let mut args = self.repository.arguments()?;
         args["question"] = json!(self.question);
         Ok(("ask_codebase", args))
     }
+
+    /// The key that makes the same question about the same repository on
+    /// the same UTC day return the same investigation, as `ask_codebase`
+    /// does for code questions, so asking again reads its progress.
+    fn request_key(&self) -> String {
+        let day = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs() / 86_400);
+        let mut hasher = Sha256::new();
+        for part in [self.repository.repo.as_bytes(), self.question.as_bytes()] {
+            hasher.update(part.len().to_be_bytes());
+            hasher.update(part);
+        }
+        hasher.update(day.to_be_bytes());
+        format!("{:x}", hasher.finalize())
+    }
+}
+
+/// A personal grant can start an investigation without any MCP scopes.
+/// Proofline classifies the question and checks the grant on the server.
+pub(crate) async fn ask(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    args: AskArgs,
+) -> anyhow::Result<Verdict> {
+    let credential = credentials::mcp_credential(&origin, token, org).await?;
+    let http = Http::new(origin)?;
+    let (name, arguments) = args.request()?;
+    if credential.token.expose_secret().starts_with("plp_") {
+        let api = Api::new(
+            http.clone(),
+            credential.token.clone(),
+            credential.organization_id,
+        );
+        let body = json!({
+            "repository": args.repository.repo,
+            "question": args.question,
+            "request_key": args.request_key(),
+        });
+        match api.ask_environment_question(&body).await {
+            Ok(outcome) if outcome["outcome"] == "CODE_QUESTION" => {}
+            Ok(outcome) => {
+                if let Some(investigation) = outcome["investigation_id"].as_str() {
+                    return tools::json(&api.environment_question(investigation).await?);
+                }
+                tools::json(&outcome)?;
+                return Ok(Verdict::Blocked);
+            }
+            Err(denial) if denial.status() == Some(403) => {
+                // A code-only personal credential can still ask through MCP.
+                let Ok(value) = mcp::call(&http, &credential, name, arguments).await else {
+                    return Err(denial.into());
+                };
+                if value.pointer("/structuredContent/data/environment_question")
+                    == Some(&json!(true))
+                    || value["isError"] == true
+                {
+                    tools::json(&value)?;
+                    return Err(denial.into());
+                }
+                return print(&value);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let value = mcp::call(&http, &credential, name, arguments).await?;
+    print(&value)
+}
+
+fn print(value: &Value) -> anyhow::Result<Verdict> {
+    tools::json(value)?;
+    Ok(
+        if value.get("isError").and_then(Value::as_bool) == Some(true) {
+            Verdict::Blocked
+        } else {
+            Verdict::Done
+        },
+    )
 }
 #[derive(Debug, Subcommand)]
 pub(crate) enum PlanCommand {
@@ -98,12 +184,5 @@ pub(crate) async fn run(
 ) -> anyhow::Result<Verdict> {
     let credential = credentials::mcp_credential(&origin, token, org).await?;
     let value = mcp::call(&Http::new(origin)?, &credential, name, arguments).await?;
-    tools::json(&value)?;
-    Ok(
-        if value.get("isError").and_then(Value::as_bool) == Some(true) {
-            Verdict::Blocked
-        } else {
-            Verdict::Done
-        },
-    )
+    print(&value)
 }

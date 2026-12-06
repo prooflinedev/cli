@@ -10,6 +10,7 @@
 //! credential for each [`Resource`], filed beside the device sign-in under its
 //! own key. Each is stored and chosen alone.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use keyring_core::{CredentialStore, Entry, Error};
@@ -325,16 +326,56 @@ pub(crate) async fn mcp_credential(
     stored_mcp(origin, org).await
 }
 
+/// The bridge's token and the message that answers its HTTP 401.
+pub(crate) struct McpSignIn {
+    pub(crate) token: SecretString,
+    pub(crate) renew: String,
+}
+
 /// The stdio bridge passes an explicit token through without organization discovery.
 pub(crate) async fn mcp_token(
     origin: &Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
-) -> anyhow::Result<SecretString> {
+) -> anyhow::Result<McpSignIn> {
+    const RESTART: &str = "then restart the agent's MCP server";
     if let Some(token) = token {
-        return Ok(token);
+        return Ok(McpSignIn {
+            token,
+            renew: format!(
+                "Proofline refused PROOFLINE_TOKEN with HTTP 401 because it is expired, revoked or malformed; replace PROOFLINE_TOKEN in the agent's environment, {RESTART}"
+            ),
+        });
     }
-    Ok(mcp_credential(origin, None, org).await?.token)
+    let clerk = clerk_sign_in::Config::from_environment()?.is_some();
+    let credential = mcp_credential(origin, None, org).await?;
+    // With Clerk configured, a plain `proofline login` stores an API sign-in,
+    // which the bridge does not use, so the MCP sign-in is the one to renew.
+    let command = if clerk {
+        format!("proofline login --mcp --org {}", credential.organization_id)
+    } else {
+        let mut command = format!("proofline login --org {}", credential.organization_id);
+        for scope in credential
+            .scope
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace()
+        {
+            if scope
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || matches!(byte, b':' | b'_' | b'-' | b'.'))
+            {
+                let _ = write!(command, " --scope {scope}");
+            }
+        }
+        command
+    };
+    Ok(McpSignIn {
+        token: credential.token,
+        renew: format!(
+            "Proofline refused the sign-in for {origin} with HTTP 401 because it expired or was revoked; run `{command}`, {RESTART}"
+        ),
+    })
 }
 
 async fn stored_mcp(origin: &Origin, org: Option<Uuid>) -> anyhow::Result<Credential> {

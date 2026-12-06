@@ -789,6 +789,44 @@ impl Api {
         self.decode(&reply.body)
     }
 
+    /// Checks a finding or a fix again, or converges on the re-check already
+    /// recorded for the same input.
+    pub(crate) async fn recheck(
+        &self,
+        subject: &str,
+        id: Uuid,
+        commit_sha: Option<&str>,
+    ) -> Result<serde_json::Value, ApiError> {
+        let mut body = serde_json::json!({ "subject": subject, "id": id });
+        if let Some(commit_sha) = commit_sha {
+            body["commit_sha"] = commit_sha.into();
+        }
+        let (reply, _) = self
+            .http
+            .send(
+                self.request(Method::POST, self.url_request_recheck())
+                    .await?
+                    .json(&body),
+            )
+            .await?;
+        if !reply.status.is_success() {
+            return Err(self.http.problem(&reply));
+        }
+        self.decode(&reply.body)
+    }
+
+    pub(crate) async fn rechecks(
+        &self,
+        subject: &str,
+        id: Uuid,
+    ) -> Result<serde_json::Value, ApiError> {
+        let mut url = self.url_list_rechecks();
+        url.query_pairs_mut()
+            .append_pair("subject", subject)
+            .append_pair("id", &id.to_string());
+        self.get(url).await
+    }
+
     /// Stores a secret value. The request body is the only place the value
     /// goes: the server answers with the name alone, and a refusal names no value.
     pub(crate) async fn put_secret(
@@ -917,6 +955,24 @@ impl Api {
 
     /// The token's browser-delegated grants and whether they still work. The
     /// route belongs to the first-party CLI contract, not the public one.
+    /// Asks an environment question under a personal token (#59521).
+    pub(crate) async fn ask_environment_question(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, ApiError> {
+        self.tool_post(self.url(&["investigations", "questions"]), body)
+            .await
+    }
+
+    /// The investigation an environment question started, as its asker reads it.
+    pub(crate) async fn environment_question(
+        &self,
+        investigation: &str,
+    ) -> Result<serde_json::Value, ApiError> {
+        self.get(self.url(&["investigations", "questions", investigation]))
+            .await
+    }
+
     pub(crate) async fn agent_delegation(&self) -> Result<AgentDelegation, ApiError> {
         let raw = self.get(self.url(&["agent-delegation"])).await?;
         serde_json::from_value(raw).map_err(|error| self.http.protocol(error.to_string()))

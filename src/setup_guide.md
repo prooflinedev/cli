@@ -144,13 +144,18 @@ not count.
 
 If a counting run is `PENDING`, `RUNNING`, `COMPLETED` or `INCOMPLETE`, do not
 request another review. Follow that run by its `id` with
-`proofline findings --review ID --json`. A refused or unavailable read, a
-repository name that matches more than one repository, or a report that the
-repository has no reviews this sign-in can read does not establish that no
-review exists. Tell the person what the read returned, and request a review only
-if they still want one.
+`proofline findings --review ID --json`, even if more history is available.
 
-When no run counts, explain that requesting a review uses normal review usage.
+If no run counts and the response has `truncated: true` or a non-null
+`next_cursor`, tell the person that the current head's review status is unknown
+because a matching run could be on a later page. The status is also unknown if
+the read is refused or unavailable, the repository name is ambiguous, or the CLI
+reports that this sign-in can read no reviews for the repository. A complete,
+successful response with an empty `items` list means there are no readable runs
+for the pull request.
+
+When no run counts, tell the person what the read established before explaining
+that requesting a review uses normal review usage.
 Request it once with the person's agreement and use the returned review ID to
 read its status and findings. Distinguish an in-progress review, completed code
 findings and any environment assessment. Say what the records do not establish.

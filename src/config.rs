@@ -1,5 +1,6 @@
 //! Hosted configuration catalog commands and public API reads and plans.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ pub(crate) const LOGIN: &str = "proofline login --scope reviews:read --scope fin
 /// organization and repository configuration reads take `org:read`, which
 /// [`LOGIN`] does not ask for.
 const APPROVAL_LOGIN: &str = "proofline login --scope org:read";
-const PLAN_LOGIN: &str = "proofline login --scope org:configure";
+pub(crate) const PLAN_LOGIN: &str = "proofline login --scope org:configure";
 
 /// The CLI's API v2 bindings, generated from the public contract by
 /// `python3 -m tools.ci.generate_api_v2_bindings`.
@@ -398,7 +399,7 @@ async fn approval(
     )?;
     let http = Http::new(origin)?;
     read_approval(wait, async || {
-        send(&http, &credential.token, &segments, &[], None)
+        send(&http, &credential.token, &segments, &[], None, None)
             .await
             .map_err(approval_refusal)
     })
@@ -426,7 +427,7 @@ async fn enterprise_approval(
     )?;
     let http = Http::new(origin)?;
     read_approval(wait, async || {
-        send(&http, &token, &segments, &[], None)
+        send(&http, &token, &segments, &[], None, None)
             .await
             .map_err(|error| refused(error, "`config approval --enterprise`"))
     })
@@ -511,6 +512,7 @@ fn approval_refusal(error: ApiError) -> anyhow::Error {
 /// One variant of a generated binding: the public operation a command calls.
 #[derive(Debug, Deserialize)]
 struct Binding {
+    token_scope: String,
     method: String,
     path: String,
     target: Option<String>,
@@ -666,6 +668,18 @@ pub(crate) async fn read_rules(
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum LearningsCommand {
+    /// Print the browser link for a repository writer to confirm approval.
+    ///
+    /// The `request_learning_decision_handoff` operation requires org:read and
+    /// access to the repository. Open the link to review the proposed sentence.
+    /// Confirming approval requests a pull request that adds it to REVIEW.md.
+    Approve { learning_id: Uuid },
+    /// Print the browser link for a repository writer to confirm a decline.
+    ///
+    /// The `request_learning_decision_handoff` operation requires org:read and
+    /// access to the repository. Open the link to review the proposed sentence
+    /// and confirm the decline.
+    Decline { learning_id: Uuid },
     /// List one page of the organization's learnings with an org:read grant.
     ///
     /// Organization learnings come first, then repository learnings by
@@ -705,40 +719,63 @@ impl LearningStatus {
     }
 }
 
-pub(crate) async fn read_learnings(
+pub(crate) async fn learnings(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
     command: LearningsCommand,
 ) -> anyhow::Result<Verdict> {
-    let LearningsCommand::List {
-        repository,
-        limit,
-        status,
-        cursor,
-    } = command;
-    let repository = repository.map(|id| id.to_string());
-    let limit = limit.map(|limit| limit.to_string());
-    let query: Vec<(&str, &str)> = [
-        ("repository_id", repository.as_deref()),
-        ("limit", limit.as_deref()),
-        ("status", status.map(LearningStatus::wire)),
-        ("cursor", cursor.as_deref()),
-    ]
-    .into_iter()
-    .filter_map(|(name, value)| Some((name, value?)))
-    .collect();
-    organization_call(
+    let (command, learning_id, decision) = match command {
+        LearningsCommand::Approve { learning_id } => ("learnings approve", learning_id, "APPROVE"),
+        LearningsCommand::Decline { learning_id } => ("learnings decline", learning_id, "DECLINE"),
+        LearningsCommand::List {
+            repository,
+            limit,
+            status,
+            cursor,
+        } => {
+            let repository = repository.map(|id| id.to_string());
+            let limit = limit.map(|limit| limit.to_string());
+            let query: Vec<(&str, &str)> = [
+                ("repository_id", repository.as_deref()),
+                ("limit", limit.as_deref()),
+                ("status", status.map(LearningStatus::wire)),
+                ("cursor", cursor.as_deref()),
+            ]
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?)))
+            .collect();
+            return organization_call(
+                origin,
+                token,
+                org,
+                "learnings list",
+                "organization",
+                &[],
+                &query,
+                None,
+            )
+            .await;
+        }
+    };
+    let (_, answer) = organization_request(
         origin,
         token,
         org,
-        "learnings list",
+        command,
         "organization",
+        &[("learning_id", &learning_id.to_string())],
         &[],
-        &query,
+        Some(json!({"decision": decision})),
         None,
     )
-    .await
+    .await?;
+    let handoff = answer.map_err(|error| refused(error, command))?;
+    let url = handoff["confirmation_url"]
+        .as_str()
+        .context("the learning handoff is missing its confirmation URL")?;
+    writeln!(std::io::stdout().lock(), "{url}")?;
+    Ok(Verdict::Done)
 }
 
 /// Execute one generated enterprise binding with the explicit grant and print its JSON response.
@@ -754,7 +791,7 @@ async fn enterprise_call(
     let expected = if body.is_some() { "POST" } else { "GET" };
     let (token, segments) = enterprise_request(token, org, command, parameters, expected)?;
     let http = Http::new(origin)?;
-    let document = send(&http, &token, &segments, query, body)
+    let document = send(&http, &token, &segments, query, body, None)
         .await
         .map_err(|error| refused(error, &format!("`{command} --enterprise`")))?;
     tools::json(&document)
@@ -859,29 +896,136 @@ pub(crate) async fn organization_document(
         ("org:read", APPROVAL_LOGIN)
     };
     let what = format!("`{command}` on the {target}");
-    let (_, answer) =
-        organization_request(origin, token, org, command, target, parameters, query, body).await?;
-    answer.map_err(|error| {
-        let needs_scope = matches!(
-            error,
-            ApiError::Problem {
-                status: 401 | 403,
-                ..
+    let (_, answer) = organization_request(
+        origin, token, org, command, target, parameters, query, body, None,
+    )
+    .await?;
+    answer.map_err(|error| organization_refusal(error, &what, target, scope, login))
+}
+
+/// The cause of an HTTP 401 or 403 refusal on an organization endpoint,
+/// when the API's problem detail establishes one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AuthRefusal {
+    /// HTTP 401: missing, expired, or invalid credential.
+    Unauthenticated,
+    /// HTTP 403 whose problem detail establishes a repository restriction.
+    RepositoryRestriction,
+    /// HTTP 403 whose problem detail establishes a missing scope.
+    MissingScope,
+    /// HTTP 403 without enough detail to distinguish a missing scope from a
+    /// repository restriction or another refusal.
+    AmbiguousForbidden,
+}
+
+fn classify_auth_refusal(error: &ApiError, scope: &str) -> Option<AuthRefusal> {
+    let ApiError::Problem { status, detail, .. } = error else {
+        return None;
+    };
+    match *status {
+        401 => Some(AuthRefusal::Unauthenticated),
+        403 => {
+            if is_repository_restriction(detail) {
+                Some(AuthRefusal::RepositoryRestriction)
+            } else if is_missing_scope(detail, scope) {
+                Some(AuthRefusal::MissingScope)
+            } else {
+                Some(AuthRefusal::AmbiguousForbidden)
             }
-        );
-        let error = refused(error, &what);
-        if needs_scope {
-            error.context(format!("{what} needs the {scope} scope: run `{login}`"))
-        } else {
-            error
         }
-    })
+        _ => None,
+    }
+}
+
+fn is_repository_restriction(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    let requires_broader_repo_access = (lower.contains("every repository")
+        || lower.contains("all repositories"))
+        && [
+            "need",
+            "needs",
+            "require",
+            "requires",
+            "must",
+            "restricted",
+            "limited",
+            "without",
+            "cannot",
+            "can't",
+            "does not have",
+            "doesn't have",
+            "lacks",
+        ]
+        .iter()
+        .any(|cue| lower.contains(cue))
+        && !lower.contains("has access to all repositories")
+        && !lower.contains("has access to every repository");
+    requires_broader_repo_access
+        || lower.contains("repository-restricted")
+        || lower.contains("repository restriction")
+        || (lower.contains("repositor")
+            && (lower.contains("restricted") || lower.contains("limited")))
+}
+
+fn is_missing_scope(detail: &str, scope: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    let scope_lower = scope.to_ascii_lowercase();
+    lower.contains(&scope_lower)
+        && [
+            "needs",
+            "lacks",
+            "missing",
+            "requires",
+            "without",
+            "does not have",
+            "does not include",
+            "doesn't have",
+            "doesn't include",
+        ]
+        .iter()
+        .any(|cue| lower.contains(cue))
+}
+
+/// Add refusal guidance to an organization endpoint error while retaining
+/// the service's problem type and detail in the error chain.
+pub(crate) fn organization_refusal(
+    error: ApiError,
+    what: &str,
+    target: &str,
+    scope: &str,
+    login: &str,
+) -> anyhow::Error {
+    let classification = classify_auth_refusal(&error, scope);
+    let error = refused(error, what);
+    let organization_wide = !matches!(target, "repository" | "repository_name");
+    match classification {
+        Some(AuthRefusal::Unauthenticated) => error.context(format!(
+            "{what} needs a valid sign-in with the {scope} scope: run `{login}`"
+        )),
+        Some(AuthRefusal::RepositoryRestriction) if organization_wide => error.context(format!(
+            "{what} requires access to every repository in the organization; use an unrestricted sign-in or token instead of a repository-restricted credential"
+        )),
+        Some(AuthRefusal::RepositoryRestriction) => error.context(format!(
+            "{what} requires a sign-in or token with access to the selected repository instead of a credential restricted to other repositories"
+        )),
+        Some(AuthRefusal::MissingScope) => {
+            error.context(format!("{what} needs the {scope} scope: run `{login}`"))
+        }
+        Some(AuthRefusal::AmbiguousForbidden) if organization_wide => error.context(format!(
+            "if your credential lacks the {scope} scope, run `{login}`; if it is restricted to specific repositories, use a credential with access to every repository"
+        )),
+        Some(AuthRefusal::AmbiguousForbidden) => error.context(format!(
+            "if your credential lacks the {scope} scope, run `{login}`"
+        )),
+        None => error,
+    }
 }
 
 /// Send one generated organization binding as [`organization_document`]
 /// does, and return the organization it addressed with the service's answer
 /// untouched, so the caller words its own refusal. An environment token
-/// without an organization is refused before any request.
+/// without an organization is refused before any request. A write whose
+/// operation takes an `Idempotency-Key` sends `idempotency_key` with it.
 pub(crate) async fn organization_request(
     origin: Origin,
     token: Option<SecretString>,
@@ -891,12 +1035,9 @@ pub(crate) async fn organization_request(
     parameters: &[(&str, &str)],
     query: &[(&str, &str)],
     body: Option<Value>,
+    idempotency_key: Option<Uuid>,
 ) -> anyhow::Result<(Uuid, Result<Value, ApiError>)> {
-    let (method, login) = if body.is_some() {
-        ("POST", PLAN_LOGIN)
-    } else {
-        ("GET", APPROVAL_LOGIN)
-    };
+    let method = if body.is_some() { "POST" } else { "GET" };
     // An environment token without an organization would require a discovery request.
     if token.is_some() && org.is_none() {
         bail!(
@@ -910,14 +1051,27 @@ pub(crate) async fn organization_request(
     }
     let credential = credentials::load_api(&origin, token, org)
         .await
-        .with_context(|| format!("sign in for {what} with `{login}`"))?
+        .with_context(|| {
+            format!(
+                "sign in for {what} with `proofline login --scope {}`",
+                binding.token_scope
+            )
+        })?
         .credential;
     let organization = credential.organization_id.to_string();
     let mut parameters = parameters.to_vec();
     parameters.push(("org_id", &organization));
     let segments = route(&binding.path, &parameters)?;
     let http = Http::new(origin)?;
-    let answer = send(&http, &credential.token, &segments, query, body).await;
+    let answer = send(
+        &http,
+        &credential.token,
+        &segments,
+        query,
+        body,
+        idempotency_key,
+    )
+    .await;
     Ok((credential.organization_id, answer))
 }
 
@@ -929,15 +1083,19 @@ async fn send(
     segments: &[String],
     query: &[(&str, &str)],
     body: Option<Value>,
+    idempotency_key: Option<Uuid>,
 ) -> Result<Value, ApiError> {
     let mut url = http.origin().join(segments.iter().map(String::as_str));
     if !query.is_empty() {
         url.query_pairs_mut().extend_pairs(query.iter().copied());
     }
-    let request = match body {
+    let mut request = match body {
         Some(body) => http.post(url).json(&body),
         None => http.get(url),
     };
+    if let Some(key) = idempotency_key {
+        request = request.header("Idempotency-Key", key.to_string());
+    }
     let (reply, _) = http
         .send(
             request
@@ -1270,5 +1428,154 @@ mod tests {
         for refused in ["console-only", "CONSOLE_ONLY", "admin"] {
             assert!(parse(refused).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn organization_refusal_distinguishes_missing_scope_repository_restriction_and_ambiguous_403() {
+        use crate::api::ApiError;
+
+        let problem = |status: u16, detail: &str| ApiError::Problem {
+            origin: "https://api.example".to_owned(),
+            status,
+            detail: detail.to_owned(),
+            code: None,
+            problem_type: Some("urn:proofline:api:v2:forbidden".to_owned()),
+            configuration: None,
+        };
+
+        for detail in [
+            "this API token needs the org:read scope",
+            "This token lacks org:read.",
+            "This token has access to all repositories but lacks org:read.",
+        ] {
+            let error = problem(403, detail);
+            assert_eq!(
+                super::classify_auth_refusal(&error, "org:read"),
+                Some(super::AuthRefusal::MissingScope),
+                "{detail}"
+            );
+            let rendered = format!(
+                "{:#}",
+                super::organization_refusal(
+                    error,
+                    "`connections list` on the organization",
+                    "organization",
+                    "org:read",
+                    super::APPROVAL_LOGIN,
+                )
+            );
+            assert!(
+                rendered
+                    .contains("needs the org:read scope: run `proofline login --scope org:read`"),
+                "{rendered}"
+            );
+            assert!(rendered.contains(detail), "{rendered}");
+        }
+
+        for detail in [
+            "organization configuration needs access to every repository",
+            "this token has org:read, but is restricted to one repository",
+        ] {
+            let error = problem(403, detail);
+            assert_eq!(
+                super::classify_auth_refusal(&error, "org:read"),
+                Some(super::AuthRefusal::RepositoryRestriction),
+                "{detail}"
+            );
+            let rendered = format!(
+                "{:#}",
+                super::organization_refusal(
+                    error,
+                    "`connections list` on the organization",
+                    "organization",
+                    "org:read",
+                    super::APPROVAL_LOGIN,
+                )
+            );
+            assert!(rendered.contains(detail), "{rendered}");
+            assert!(rendered.contains("repository-restricted"), "{rendered}");
+            assert!(!rendered.contains("needs the org:read scope"), "{rendered}");
+            assert!(
+                !rendered.contains("proofline login --scope org:read"),
+                "{rendered}"
+            );
+        }
+
+        let ambiguous = problem(403, "Access refused.");
+        assert_eq!(
+            super::classify_auth_refusal(&ambiguous, "org:read"),
+            Some(super::AuthRefusal::AmbiguousForbidden)
+        );
+        let org_rendered = format!(
+            "{:#}",
+            super::organization_refusal(
+                ambiguous,
+                "`connections list` on the organization",
+                "organization",
+                "org:read",
+                super::APPROVAL_LOGIN,
+            )
+        );
+        assert!(org_rendered.contains("Access refused."), "{org_rendered}");
+        assert!(
+            org_rendered.contains("if your credential lacks the org:read scope"),
+            "{org_rendered}"
+        );
+        assert!(
+            org_rendered.contains("restricted to specific repositories"),
+            "{org_rendered}"
+        );
+        assert!(
+            !org_rendered.contains("needs the org:read scope"),
+            "{org_rendered}"
+        );
+
+        let repo_rendered = format!(
+            "{:#}",
+            super::organization_refusal(
+                problem(403, "Refused."),
+                "`config get` on the repository",
+                "repository",
+                "org:read",
+                super::APPROVAL_LOGIN,
+            )
+        );
+        assert!(
+            repo_rendered.contains("if your credential lacks the org:read scope"),
+            "{repo_rendered}"
+        );
+        assert!(
+            !repo_rendered.contains("every repository"),
+            "{repo_rendered}"
+        );
+
+        let unauthorized = problem(401, "authentication required");
+        assert_eq!(
+            super::classify_auth_refusal(&unauthorized, "org:configure"),
+            Some(super::AuthRefusal::Unauthenticated)
+        );
+        let unauth_rendered = format!(
+            "{:#}",
+            super::organization_refusal(
+                unauthorized,
+                "`config plan` on the organization",
+                "organization",
+                "org:configure",
+                super::PLAN_LOGIN,
+            )
+        );
+        assert!(
+            unauth_rendered.contains("proofline login --scope org:configure"),
+            "{unauth_rendered}"
+        );
+        assert!(
+            unauth_rendered.contains("authentication required"),
+            "{unauth_rendered}"
+        );
+
+        assert_eq!(
+            super::classify_auth_refusal(&problem(404, "not found"), "org:read"),
+            None
+        );
     }
 }

@@ -100,6 +100,11 @@ The CLI prints the request ID before it sends anything and never repeats the req
 
 ## Fix verification and agent sessions
 
+If your organization has re-checks enabled, use `proofline recheck finding FINDING_ID --commit FULL_PUSHED_SHA`
+or `proofline recheck fix FIX_APPLICATION_ID` to request a re-check and see its recorded result.
+Use `--list` to read the subject's recent re-checks. Requests need `reviews:request` and GitHub
+write access to the repository. Listing needs `reviews:read`.
+
 `review` and `findings` print each finding’s ID in text output for use with `fix context`, `fix-prompt`, and `review --verify`.
 
 ```sh
@@ -124,7 +129,15 @@ proofline ask --repo owner/name 'Where is authentication enforced?'
 proofline architecture ENVIRONMENT_ID
 ```
 
-Knowledge commands return the MCP tool result as JSON, including untrusted-text wrappers, citations, and `isError`. A refused tool exits nonzero. They use the same origin and credential as the MCP bridge and never retry a tool call. Knowledge reads require `reviews:read` and `knowledge:read`.
+Code questions use `ask_codebase`. Code answers and architecture reads return the MCP tool result as JSON, including untrusted-text wrappers, citations, and `isError`. A refused tool exits nonzero. They use the same origin and credential as the MCP bridge and never retry a tool call. These MCP reads require `reviews:read` and `knowledge:read`.
+
+To ask about a linked environment, select your organization and use a personal token with `investigations:request`. Your organization must be in the investigations beta, and you must be a current member with GitHub read access to the repository.
+
+```sh
+proofline --org ORG_ID ask --repo owner/name 'production: why did checkout fail?'
+```
+
+Only you can read the private investigation. Repeat the command on the same UTC day to see its progress or answer. Device credentials and the hosted MCP tool return a pointer for environment questions.
 
 ## Configuration
 
@@ -221,6 +234,25 @@ shows each connection's group, provider, state, account and ID, along with the
 reason for any connection that needs attention. An available provider with no
 account appears as `not_connected`. Use `--json` to print the API response.
 
+```sh
+proofline connect verify CONNECTION_ID --provider aws|gcp|azure [--json]
+```
+
+`connect verify` proposes verifying a recorded AWS, GCP or Azure connection.
+Take the ID from `connections list`. The command needs `org:configure` and access
+to the whole organization, and uses the stored sign-in or `PROOFLINE_TOKEN` with
+`--org` or `PROOFLINE_ORGANIZATION_ID`. It sends one request with a new request
+ID and contacts no provider. An administrator approves the verification in the
+browser at the link the command prints. The command reports a verification
+result only when Proofline returns one. Connection verification reaches
+organizations as Proofline rolls it out; until then the request is refused as
+not found.
+
+- `0` means Proofline returned a verification result.
+- `2` means the verification waits for an administrator's approval.
+- `1` means the request was refused or failed. The error names the service's
+  problem type, such as `request_id_conflict`, `invalid_request` or `not_found`.
+
 ## Organization and enterprise rules
 
 To read an organization's stored rules, sign in with `proofline login --scope org:read`,
@@ -236,6 +268,13 @@ proofline rules get RULE_NAME --org ORGANIZATION_ID
 
 When an enterprise rule shadows a listed organization rule, `shadowed_by` names
 the linked enterprise. The named read returns the organization's stored rule.
+
+To list the rules the organization inherits from its linked enterprise, use
+`--inherited` with an organization-wide `org:read` grant.
+
+```sh
+proofline rules list --inherited --org ORGANIZATION_ID
+```
 
 Use an enterprise grant with `org:read` to read the markdown rules that
 linked organizations inherit. Set the grant in `PROOFLINE_TOKEN` and leave
@@ -279,6 +318,22 @@ to some repositories sees only theirs. The command sends one request. A
 refusal prints the API error, including its problem type when present, and
 exits nonzero. If repository access checks cannot complete a page, narrow
 the read with `--repository`.
+
+For a repository learning, request the confirmation link for the action you
+want the writer to take. These commands are available to organizations in
+the repository learning decisions beta. The caller needs the `org:read` grant
+for `request_learning_decision_handoff` and access to the repository.
+
+```sh
+proofline learnings approve LEARNING_ID --org ORGANIZATION_ID
+proofline learnings decline LEARNING_ID --org ORGANIZATION_ID
+```
+
+Each command prints the returned URL after one request. The repository writer
+opens it, checks the repository, proposed sentence and action, and submits the
+decision in the browser. Confirming approval requests a pull request against
+`REVIEW.md`. Confirming a decline records the decision. If the API refuses
+the handoff, the CLI prints the problem type and exits nonzero.
 
 ## Secrets
 

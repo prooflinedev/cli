@@ -102,12 +102,15 @@ enum Command {
     /// Read organization or enterprise rule documents with an org:read grant.
     #[command(subcommand)]
     Rules(config::RulesCommand),
-    /// Read the organization's learnings queue with an org:read grant.
+    /// List learnings and request browser confirmation for a repository decision with org:read.
     #[command(subcommand)]
     Learnings(config::LearningsCommand),
     /// Read the organization's provider connections with an org:read grant.
     #[command(subcommand)]
     Connections(connections::Command),
+    /// Propose verifying a recorded cloud connection with an org:configure grant.
+    #[command(subcommand)]
+    Connect(connections::ConnectCommand),
     /// Read fix context and verify fixes at an explicitly pushed commit.
     #[command(subcommand)]
     Fix(fixes::FixCommand),
@@ -126,7 +129,7 @@ enum Command {
     /// Read published wiki pages.
     #[command(subcommand, hide = true)]
     Wiki(knowledge::WikiCommand),
-    /// Ask a codebase question at an optional indexed commit.
+    /// Ask about code or investigate a question about a linked environment.
     Ask(knowledge::AskArgs),
     /// Read an environment's published architecture document.
     Architecture { environment_id: Uuid },
@@ -150,6 +153,8 @@ enum Command {
     },
     /// Rerun the original immutable review subject.
     Rerun(tools::RerunArgs),
+    /// Check a finding or a fix pull request again, or list its re-checks.
+    Recheck(tools::RecheckArgs),
     /// Scan the whole repository at one ref or commit, within a credit budget.
     ///
     /// Whole-repository scans are in private beta. An organization
@@ -622,10 +627,9 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             Ok(Verdict::Done)
         }
         Command::Rules(command) => config::read_rules(origin, token, cli.org, command).await,
-        Command::Learnings(command) => {
-            config::read_learnings(origin, token, cli.org, command).await
-        }
+        Command::Learnings(command) => config::learnings(origin, token, cli.org, command).await,
         Command::Connections(command) => connections::run(origin, token, cli.org, command).await,
+        Command::Connect(command) => connections::verify(origin, token, cli.org, command).await,
         Command::Config(command) => config::run(origin, token, cli.org, command).await,
         Command::Secret(secret::Command::Set(args)) => {
             let value = secret::value(&args)?;
@@ -639,7 +643,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         }
         Command::Fix(command) => knowledge::run(origin, token, cli.org, command.request()?).await,
         Command::Wiki(command) => knowledge::run(origin, token, cli.org, command.request()?).await,
-        Command::Ask(args) => knowledge::run(origin, token, cli.org, args.request()?).await,
+        Command::Ask(args) => knowledge::ask(origin, token, cli.org, args).await,
         Command::Architecture { environment_id } => {
             knowledge::run(
                 origin,
@@ -712,6 +716,10 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             tools::rerun(&api, &args).await
         }
+        Command::Recheck(args) => {
+            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            tools::recheck(&api, &args).await
+        }
         Command::Scan(args) => {
             let request = scan::request(&args)?;
             let api = connect(Http::new(origin)?, token, cli.org).await?;
@@ -748,8 +756,8 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         }
         Command::Mcp => {
             let http = Http::new(origin)?;
-            let token = credentials::mcp_token(http.origin(), token, cli.org).await?;
-            mcp::run(&http, &token).await?;
+            let sign_in = credentials::mcp_token(http.origin(), token, cli.org).await?;
+            mcp::run(&http, &sign_in.token, &sign_in.renew).await?;
             Ok(Verdict::Done)
         }
         Command::Ci(CiCommand::Review(args)) => {
