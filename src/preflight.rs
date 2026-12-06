@@ -13,6 +13,10 @@ pub(crate) enum PreflightError {
     )]
     EnvironmentPath(String),
     #[error(
+        "local patch includes the Terraform state path {0:?}, which stores resource attributes such as passwords and keys in plaintext; remove it before upload, or pass --allow-path for that exact path"
+    )]
+    TerraformStatePath(String),
+    #[error(
         "local patch contains {kind} at {path:?}:{line} ({coordinate}); remove it before upload, or pass --allow-path for that exact path"
     )]
     Secret {
@@ -44,6 +48,7 @@ pub(crate) fn check(changes: &LocalChanges, allowed: &[String]) -> Result<(), Pr
         if line.starts_with("diff --git ") {
             let file = paths.next().ok_or(PreflightError::InvalidPatch)?;
             environment_paths(file, allowed)?;
+            terraform_state_paths(file, allowed)?;
             current = Some(file);
             hunk = None;
             continue;
@@ -84,6 +89,36 @@ fn environment_paths(file: &PatchPaths, allowed: &[String]) -> Result<(), Prefli
         }
     }
     Ok(())
+}
+
+/// Terraform state, its backups, per-workspace state, and the `.terraform`
+/// working directory (which caches backend state and configuration) carry
+/// resource attributes in plaintext. The lock file `.terraform.lock.hcl` is
+/// meant to be committed and stays reviewable.
+fn terraform_state_paths(file: &PatchPaths, allowed: &[String]) -> Result<(), PreflightError> {
+    for path in [&file.old, &file.new]
+        .iter()
+        .filter_map(|path| path.as_deref())
+    {
+        if !is_allowed(path, allowed) && is_terraform_state(path) {
+            return Err(PreflightError::TerraformStatePath(path.to_owned()));
+        }
+    }
+    Ok(())
+}
+
+fn is_terraform_state(path: &str) -> bool {
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_some() {
+            if part == ".terraform" {
+                return true;
+            }
+        } else {
+            return part.ends_with(".tfstate") || part.ends_with(".tfstate.backup");
+        }
+    }
+    false
 }
 
 fn hunk_lines(line: &str) -> Result<Lines, PreflightError> {
@@ -291,7 +326,104 @@ fn secret_shape(text: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::secret_shape;
+    use super::{PreflightError, check, is_terraform_state, secret_shape};
+    use crate::git::{LocalChanges, PatchPaths};
+
+    fn changes(old: Option<&str>, new: Option<&str>) -> LocalChanges {
+        let a = old.or(new).unwrap();
+        let b = new.or(old).unwrap();
+        LocalChanges {
+            base_commit_sha: "0".repeat(40),
+            patch: format!("diff --git a/{a} b/{b}\n"),
+            paths: vec![PatchPaths {
+                old: old.map(str::to_owned),
+                new: new.map(str::to_owned),
+            }],
+        }
+    }
+
+    #[test]
+    fn terraform_state_paths_are_recognised_but_lock_files_and_sources_are_not() {
+        for path in [
+            "terraform.tfstate",
+            "infra/prod/terraform.tfstate",
+            "terraform.tfstate.backup",
+            "infra/terraform.tfstate.d/staging/terraform.tfstate",
+            "exported.tfstate",
+            ".terraform/terraform.tfstate",
+            "infra/.terraform/providers/registry.terraform.io/hashicorp/aws/plugin",
+        ] {
+            assert!(is_terraform_state(path), "{path}");
+        }
+        for path in [
+            ".terraform.lock.hcl",
+            "infra/.terraform.lock.hcl",
+            "main.tf",
+            "infra/terraform.tfvars",
+            "docs/tfstate.md",
+            "terraform.tfstate.md",
+            ".terraform",
+            "notes/.terraform-version",
+        ] {
+            assert!(!is_terraform_state(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn terraform_state_is_refused_on_add_delete_and_both_rename_endpoints() {
+        let cases = [
+            (
+                None,
+                Some("infra/terraform.tfstate"),
+                "infra/terraform.tfstate",
+            ),
+            (
+                Some("infra/terraform.tfstate"),
+                None,
+                "infra/terraform.tfstate",
+            ),
+            (
+                Some("state/old.tfstate"),
+                Some("state/old.json"),
+                "state/old.tfstate",
+            ),
+            (
+                Some("state/old.json"),
+                Some("state/new.tfstate"),
+                "state/new.tfstate",
+            ),
+        ];
+        for (old, new, refused) in cases {
+            match check(&changes(old, new), &[]) {
+                Err(PreflightError::TerraformStatePath(path)) => assert_eq!(path, refused),
+                other => panic!("{old:?} -> {new:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn terraform_state_needs_every_exact_endpoint_allowed() {
+        let rename = changes(Some("old.tfstate"), Some("infra/new.tfstate"));
+        let error = check(&rename, &["old.tfstate".to_owned()]).unwrap_err();
+        assert!(
+            matches!(error, PreflightError::TerraformStatePath(path) if path == "infra/new.tfstate")
+        );
+        let error = check(&rename, &["infra".to_owned()]).unwrap_err();
+        assert!(matches!(error, PreflightError::TerraformStatePath(path) if path == "old.tfstate"));
+        check(
+            &rename,
+            &["old.tfstate".to_owned(), "infra/new.tfstate".to_owned()],
+        )
+        .unwrap();
+        let message = check(&changes(None, Some("terraform.tfstate")), &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("Terraform state path \"terraform.tfstate\""),
+            "{message}"
+        );
+        assert!(message.contains("--allow-path"), "{message}");
+    }
 
     #[test]
     fn credential_families_refuse_minimum_bodies_but_accept_short_or_invalid_ones() {
