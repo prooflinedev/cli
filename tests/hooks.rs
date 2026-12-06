@@ -826,7 +826,7 @@ const PRE_PUSH: [&str; 5] = [
 /// Each review finishes only once every branch has been requested, so waiting
 /// out the first branch before requesting the second runs out the timeout.
 #[tokio::test]
-async fn a_push_requests_every_branch_before_waiting_on_any() {
+async fn a_push_requests_every_branch_before_any_review_finishes() {
     let checkout = Checkout::new().await;
     let input = two_branch_push(&checkout).await;
     checkout
@@ -882,6 +882,95 @@ async fn progress_lines_name_the_branch_they_are_about() {
                 || line.starts_with("Review of main ")),
         "{text}"
     );
+}
+
+/// A console where the second upload takes 3.5 seconds and every read takes 2.
+/// The first review is complete with a SERIOUS finding. Returns the origin and
+/// what happened, in order.
+async fn serve_slow_second_upload() -> (String, Arc<Mutex<Vec<String>>>) {
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let uploads = Arc::new(AtomicUsize::new(0));
+    let (uploading, reading) = (events.clone(), events.clone());
+    let app = Router::new()
+        .route(
+            &format!("/api/v1/organizations/{ORG}/review-repository-source"),
+            get(async || Json(json!({ "repository_id": REPOSITORY }))),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/repositories/{REPOSITORY}/patch-reviews"),
+            post(move || async move {
+                let n = uploads.fetch_add(1, Ordering::SeqCst) + 1;
+                uploading.lock().unwrap().push(format!("upload {n} starts"));
+                let takes = if n == 1 { 200 } else { 3_500 };
+                tokio::time::sleep(std::time::Duration::from_millis(takes)).await;
+                uploading.lock().unwrap().push(format!("upload {n} ends"));
+                let id = format!("0190f3a0-0000-7000-8000-0000000001{n:02}");
+                Json(json!({ "review_id": id, "existing": false, "patch_digest": "a".repeat(64) }))
+            }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews/{{id}}"),
+            get(
+                move |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    let first = id.ends_with("01");
+                    let n = if first { 1 } else { 2 };
+                    reading.lock().unwrap().push(format!("read {n} starts"));
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    Json(json!({
+                        "id": id,
+                        "kind": "PATCH",
+                        "status": "COMPLETED",
+                        "assessment_count": 0,
+                        "assessments": [],
+                        "code_assessment": {
+                            "id": "0190f3a0-0000-7000-8000-000000000066",
+                            "status": "COMPLETED",
+                            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+                            "head_commit_sha": "89abcdef0123456789abcdef0123456789abcdef",
+                            "findings": if first { findings("SERIOUS", true, "ACTIVE") } else { json!([]) },
+                        },
+                    }))
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (origin, events)
+}
+
+/// An accepted review is read while later branches upload. Read only after the
+/// last upload, the first branch's finding would miss the deadline.
+#[tokio::test]
+async fn a_slow_later_upload_does_not_hide_an_earlier_finding() {
+    let checkout = Checkout::new().await;
+    let input = two_branch_push(&checkout).await;
+    for (key, value) in [
+        ("timeout", "5"),
+        ("mode", "block"),
+        ("onIncomplete", "warn"),
+    ] {
+        let key = format!("proofline.hook.pre-push.{key}");
+        checkout.git(&["config", &key, value]).await;
+    }
+    let (origin, events) = serve_slow_second_upload().await;
+    let output = checkout.proofline(&origin, &PRE_PUSH, &input).await;
+    let text = stderr(&output);
+    let events = events.lock().unwrap().clone();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{events:?}
+{text}"
+    );
+    assert!(
+        text.contains("blocked this push: a finding at or above SERIOUS."),
+        "{text}"
+    );
+    let at = |event: &str| events.iter().position(|seen| seen == event).unwrap();
+    assert!(at("read 1 starts") < at("upload 2 ends"), "{events:?}");
+    // Uploads still go one at a time, in Git's order.
+    assert!(at("upload 1 ends") < at("upload 2 starts"), "{events:?}");
 }
 
 /// Real pushes through the installed hook: the destination ref, not the

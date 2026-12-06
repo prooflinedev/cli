@@ -498,8 +498,9 @@ fn ready(changes: Result<LocalChanges, git::GitError>) -> Result<LocalChanges, R
     Ok(changes)
 }
 
-/// Requests each subject's review in order, then waits for all of them side
-/// by side, so a push takes as long as its slowest review, not their sum.
+/// Uploads the subjects one at a time, in order, and reads each review from
+/// the moment it is accepted, while later subjects still upload. A push takes
+/// about as long as its slowest review, not their sum.
 async fn review(
     api: &Api,
     repository: &RepositoryArgs,
@@ -507,17 +508,18 @@ async fn review(
     ready: Vec<(String, Result<LocalChanges, Report>)>,
     deadline: tokio::time::Instant,
 ) -> Vec<(String, Report)> {
-    let mut repository_id = None;
-    let mut requested = Vec::new();
-    for (label, ready) in ready {
-        let next = match ready {
-            Ok(changes) => request(api, repository, &mut repository_id, hook, changes).await,
+    // Its holder uploads; waiters get it in the order they asked.
+    let repository_id = tokio::sync::Mutex::new(None);
+    let repository_id = &repository_id;
+    join_all(ready.into_iter().map(|(label, ready)| async move {
+        let requested = match ready {
+            Ok(changes) => {
+                let mut repository_id = repository_id.lock().await;
+                request(api, repository, &mut repository_id, hook, changes).await
+            }
             Err(report) => Err(report),
         };
-        requested.push((label, next));
-    }
-    join_all(requested.into_iter().map(|(label, next)| async move {
-        let report = match next {
+        let report = match requested {
             Ok(review_id) => wait(api, &label, review_id, deadline).await,
             Err(report) => report,
         };
