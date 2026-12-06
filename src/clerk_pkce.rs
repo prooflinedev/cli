@@ -36,16 +36,33 @@ pub struct PublicClient {
 #[error("could not open the browser for Clerk sign-in")]
 pub struct BrowserUnavailable;
 
+/// The access token Clerk issued. Its refresh token is never kept.
+#[derive(Debug)]
+pub struct SignIn {
+    pub access_token: SecretString,
+    /// Seconds since the Unix epoch, when Clerk gave a lifetime.
+    pub expires_at: Option<u64>,
+}
+
 #[derive(Deserialize)]
 struct Token {
     access_token: SecretString,
     token_type: String,
+    expires_in: Option<u64>,
 }
 
 impl PublicClient {
     /// Opens the system browser and returns the access token to the caller
     /// for audience, scope and organization-grant verification.
     pub async fn authorize(&self, scopes: &[String], timeout: Duration) -> Result<SecretString> {
+        Ok(self.authorize_sign_in(scopes, timeout).await?.access_token)
+    }
+
+    pub(crate) async fn authorize_sign_in(
+        &self,
+        scopes: &[String],
+        timeout: Duration,
+    ) -> Result<SignIn> {
         self.authorize_with(scopes, timeout, |url| async move {
             // A terminal browser can keep its launcher blocked until its window
             // closes. Let the callback or timeout finish independently of it.
@@ -63,7 +80,7 @@ impl PublicClient {
         scopes: &[String],
         timeout: Duration,
         open: impl FnOnce(Url) -> F,
-    ) -> Result<SecretString>
+    ) -> Result<SignIn>
     where
         F: Future<Output = io::Result<()>>,
     {
@@ -82,7 +99,7 @@ impl PublicClient {
         timeout: Duration,
         open: impl FnOnce(Url) -> F,
         listener: impl Future<Output = io::Result<L>>,
-    ) -> Result<SecretString>
+    ) -> Result<SignIn>
     where
         F: Future<Output = io::Result<()>>,
         L: Listener<Addr = SocketAddr>,
@@ -141,7 +158,7 @@ impl PublicClient {
         redirect: &str,
         code: SecretString,
         verifier: SecretString,
-    ) -> Result<SecretString> {
+    ) -> Result<SignIn> {
         let client = crate::api::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -185,7 +202,12 @@ impl PublicClient {
                 && !token.access_token.expose_secret().trim().is_empty(),
             "Clerk did not return a bearer access token"
         );
-        Ok(token.access_token)
+        Ok(SignIn {
+            access_token: token.access_token,
+            expires_at: token
+                .expires_in
+                .map(|seconds| crate::device::now().saturating_add(seconds)),
+        })
     }
 }
 

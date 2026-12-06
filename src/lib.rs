@@ -101,6 +101,9 @@ enum Command {
     /// Read organization or enterprise rule documents with an org:read grant.
     #[command(subcommand)]
     Rules(config::RulesCommand),
+    /// Read the organization's learnings queue with an org:read grant.
+    #[command(subcommand)]
+    Learnings(config::LearningsCommand),
     /// Read fix context and verify fixes at an explicitly pushed commit.
     #[command(subcommand)]
     Fix(fixes::FixCommand),
@@ -307,6 +310,9 @@ struct CiReviewArgs {
 
 #[derive(Debug, Args)]
 struct LoginArgs {
+    /// Sign in separately for the shared MCP resource (Clerk browser sign-in).
+    #[arg(long, conflicts_with_all = ["scopes", "no_browser"])]
+    mcp: bool,
     /// Review API scope to ask for; repeat for several. The approval page can
     /// narrow them.
     #[arg(long = "scope", value_name = "SCOPE", default_values_t = DEFAULT_SCOPES.map(str::to_owned))]
@@ -601,6 +607,9 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             Ok(Verdict::Done)
         }
         Command::Rules(command) => config::read_rules(origin, token, cli.org, command).await,
+        Command::Learnings(command) => {
+            config::read_learnings(origin, token, cli.org, command).await
+        }
         Command::Config(command) => config::run(origin, token, cli.org, command).await,
         Command::Secret(secret::Command::Set(args)) => {
             let value = secret::value(&args)?;
@@ -718,7 +727,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         }
         Command::Mcp => {
             let http = Http::new(origin)?;
-            let token = credentials::load_token(http.origin(), token, cli.org).await?;
+            let token = credentials::mcp_token(http.origin(), token, cli.org).await?;
             mcp::run(&http, &token).await?;
             Ok(Verdict::Done)
         }
@@ -882,6 +891,9 @@ async fn login(
     if environment {
         bail!("PROOFLINE_TOKEN is set, and it takes precedence over a sign-in; unset it first");
     }
+    if args.mcp && clerk.is_none() {
+        bail!("login --mcp needs PROOFLINE_CLERK_ISSUER and PROOFLINE_CLERK_CLIENT_ID");
+    }
     // Refuse before the person approves anything if the token cannot be kept.
     if let Err(error) = credentials::probe(http.origin()).await {
         let detail = match error {
@@ -934,8 +946,7 @@ async fn login(
 
 /// Signs in through Clerk. With `--scope` (and for `init`), the Clerk token is
 /// exchanged for a Proofline token limited to those scopes and then dropped;
-/// without it, the Clerk token is kept for the API with the person's full
-/// access.
+/// without it, the Clerk token is kept for the selected resource.
 async fn clerk_login(
     http: &Http,
     clerk: &clerk_sign_in::Config,
@@ -951,7 +962,17 @@ async fn clerk_login(
             "a Clerk sign-in without --scope does not say which organization it acts in; pass --org with the organization ID"
         ),
     };
-    let signed = clerk_sign_in::sign_in(http.origin(), clerk, !args.no_browser, say).await?;
+    let (signed, resource) = if args.mcp {
+        (
+            clerk_sign_in::sign_in_mcp(http.origin(), clerk, say).await?,
+            Resource::Mcp,
+        )
+    } else {
+        (
+            clerk_sign_in::sign_in(http.origin(), clerk, !args.no_browser, say).await?,
+            Resource::Api,
+        )
+    };
     let (credential, kept) = if let Some(organization_id) = kept_for {
         let credential = Credential {
             token: signed.access_token,
@@ -960,10 +981,15 @@ async fn clerk_login(
             expires_at: signed.expires_at,
             source: Source::Keychain,
         };
-        let kept = credentials::store_clerk(http.origin(), Resource::Api, &credential).await?;
+        let kept = credentials::store_clerk(http.origin(), resource, &credential).await?;
         say(&format!(
-            "Signed in to {} through Clerk for organization {organization_id} with your full access.",
-            http.origin()
+            "Signed in to {} through Clerk for organization {organization_id} with your full access{}.",
+            http.origin(),
+            if args.mcp {
+                " on the shared MCP resource"
+            } else {
+                ""
+            }
         ));
         (credential, kept)
     } else {
@@ -982,7 +1008,7 @@ async fn clerk_login(
         drop(signed);
         let kept = credentials::store(http.origin(), &credential).await?;
         // An earlier unscoped sign-in must not leave its full-access token.
-        credentials::remove_clerk(http.origin(), Resource::Api).await?;
+        credentials::remove_clerk_sign_ins(http.origin()).await?;
         say(&format!(
             "Signed in to {} for organization {}{}.",
             http.origin(),

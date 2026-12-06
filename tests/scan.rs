@@ -294,11 +294,36 @@ async fn a_disabled_scan_limit_shows_the_servers_reason() {
     assert!(!message.contains("--request-id"), "{message}");
 }
 
+/// A server that predates `private_beta_required` sends the refusal without
+/// a code, so its exact detail still selects the private beta message.
 #[tokio::test]
-async fn a_private_beta_refusal_explains_how_to_request_access() {
+async fn an_uncoded_private_beta_refusal_explains_how_to_request_access() {
     let reason = "Scans and audits are in private beta. An organization administrator can request access in Settings → Private beta.";
     let (origin, _) = serve(refused(StatusCode::FORBIDDEN, reason)).await;
-    let output = cli(&origin, &["--ref", "main", "--budget", "5"]).await;
+    private_beta_advice(&origin).await;
+}
+
+/// The code selects the private beta message whatever the detail says.
+#[tokio::test]
+async fn a_coded_private_beta_refusal_explains_how_to_request_access() {
+    let reply: Arc<dyn Fn() -> Response + Send + Sync> = Arc::new(|| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "title": "forbidden",
+                "status": 403,
+                "detail": "This organization has not joined the beta.",
+                "code": "private_beta_required",
+            })),
+        )
+            .into_response()
+    });
+    let (origin, _) = serve(reply).await;
+    private_beta_advice(&origin).await;
+}
+
+async fn private_beta_advice(origin: &str) {
+    let output = cli(origin, &["--ref", "main", "--budget", "5"]).await;
     assert_eq!(output.status.code(), Some(1));
     let message = stderr(&output);
     let advice: Vec<_> = message

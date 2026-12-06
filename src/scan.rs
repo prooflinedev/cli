@@ -69,11 +69,11 @@ const SCAN_SIGN_IN: &str = "this sign-in cannot request scans; run `proofline lo
 /// Only a refusal without a known code is the sign-in's: signing in again
 /// cannot raise the organization's limit or grant GitHub write access.
 fn scan_refused(error: ApiError) -> anyhow::Error {
-    // Older servers use the general forbidden code for scope failures. Only
-    // this public detail names the scheduled-scans private beta refusal.
+    // A server that predates `private_beta_required` sends this refusal
+    // without a code, and only this detail tells it from a scope failure.
     const PRIVATE_BETA_REASON: &str = "Scans and audits are in private beta. An organization administrator can request access in Settings → Private beta.";
-    if let ApiError::Problem { detail, .. } = &error
-        && detail == PRIVATE_BETA_REASON
+    if error.code() == Some("private_beta_required")
+        || matches!(&error, ApiError::Problem { detail, .. } if detail == PRIVATE_BETA_REASON)
     {
         return anyhow::anyhow!(
             "Scans are in private beta. An organization administrator can request access in Settings → Private beta."

@@ -16,6 +16,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::api::Http;
+pub use crate::clerk_pkce::SignIn;
 use crate::clerk_pkce::{BrowserUnavailable, PublicClient};
 use crate::credentials::Credential;
 use crate::device::{self, DeviceError, clerk};
@@ -69,14 +70,6 @@ impl Config {
     }
 }
 
-/// The access token Clerk issued. Its refresh token is never kept.
-#[derive(Debug)]
-pub struct SignIn {
-    pub access_token: SecretString,
-    /// Seconds since the Unix epoch, when Clerk gave a lifetime.
-    pub expires_at: Option<u64>,
-}
-
 /// The Proofline API resource a CLI token names as its audience.
 fn api_resource(proofline: &Origin) -> Url {
     proofline.join(["api"])
@@ -114,13 +107,7 @@ pub async fn sign_in(
     let document = clerk::document(&issuer).await?;
     let resource = api_resource(proofline);
     if browser {
-        let (authorization_endpoint, token_endpoint) = clerk::browser_metadata(&issuer, &document)?;
-        let client = PublicClient {
-            client_id: config.client_id.clone(),
-            authorization_endpoint,
-            token_endpoint,
-            resource: resource.clone(),
-        };
+        let client = browser_client(config, &issuer, &document, resource.clone())?;
         say("Finish signing in to Proofline in the browser window that opens. Waiting...");
         match client.authorize(&[], BROWSER_TIMEOUT).await {
             Ok(access_token) => {
@@ -129,9 +116,7 @@ pub async fn sign_in(
                     expires_at: None,
                 });
             }
-            Err(error) if error.is::<BrowserUnavailable>() => {
-                say("No browser could open here.");
-            }
+            Err(error) if error.is::<BrowserUnavailable>() => say("No browser could open here."),
             Err(error) => return Err(error),
         }
     }
@@ -146,6 +131,39 @@ pub async fn sign_in(
     Ok(SignIn {
         access_token: tokens.access_token,
         expires_at: tokens.expires_at,
+    })
+}
+
+/// Clerk's device grant cannot issue the audience the shared MCP resource requires.
+pub(crate) async fn sign_in_mcp(
+    proofline: &Origin,
+    config: &Config,
+    say: impl Fn(&str),
+) -> anyhow::Result<SignIn> {
+    let issuer = Http::new(config.issuer.clone())?;
+    let document = clerk::document(&issuer).await?;
+    let client = browser_client(config, &issuer, &document, proofline.join(["mcp"]))?;
+    say("Finish signing in for MCP in the browser window that opens. Waiting...");
+    match client.authorize_sign_in(&[], BROWSER_TIMEOUT).await {
+        Err(error) if error.is::<BrowserUnavailable>() => anyhow::bail!(
+            "MCP sign-in needs a browser on this machine; run `proofline login --mcp --org ORGANIZATION_ID` on a host with a browser"
+        ),
+        result => result,
+    }
+}
+
+fn browser_client(
+    config: &Config,
+    issuer: &Http,
+    document: &[u8],
+    resource: Url,
+) -> anyhow::Result<PublicClient> {
+    let (authorization_endpoint, token_endpoint) = clerk::browser_metadata(issuer, document)?;
+    Ok(PublicClient {
+        client_id: config.client_id.clone(),
+        authorization_endpoint,
+        token_endpoint,
+        resource,
     })
 }
 

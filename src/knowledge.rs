@@ -96,7 +96,7 @@ pub(crate) async fn run(
     org: Option<Uuid>,
     (name, arguments): Request,
 ) -> anyhow::Result<Verdict> {
-    let credential = credentials::load(&origin, token, org).await?;
+    let credential = credentials::mcp_credential(&origin, token, org).await?;
     let value = mcp::call(&Http::new(origin)?, &credential, name, arguments).await?;
     tools::json(&value)?;
     Ok(

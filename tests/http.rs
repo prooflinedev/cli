@@ -4346,16 +4346,19 @@ async fn ci_deploy_with_a_commit_and_selector_needs_no_workflow_run_event_file()
 }
 
 const APPROVAL: &str = "0190f3a0-0000-7000-8000-0000000000a1";
+const APPROVAL_ENTERPRISE: &str = "0190f3a0-0000-7000-8000-0000000000e1";
+const ENTERPRISE_READ_GRANT: &str = "ple_enterpriseapprovals";
 
 /// Serves one approval read and records every request, so a test sees an MCP
 /// call or a second read.
 async fn approval_server(status: StatusCode, reply: Value) -> (Origin, Arc<Mutex<Vec<String>>>) {
-    approval_sequence(vec![(status, reply)], None).await
+    approval_sequence(TOKEN, vec![(status, reply)], None).await
 }
 
 /// Serves `replies` in order, the last one again for any later request, and
 /// records every request. The selected reply can be delayed past the deadline.
 async fn approval_sequence(
+    token: &'static str,
     replies: Vec<(StatusCode, Value)>,
     slow_reply: Option<usize>,
 ) -> (Origin, Arc<Mutex<Vec<String>>>) {
@@ -4367,11 +4370,11 @@ async fn approval_sequence(
         async move {
             assert_eq!(
                 request.headers()[header::AUTHORIZATION],
-                format!("Bearer {TOKEN}")
+                format!("Bearer {token}")
             );
             let served = {
                 let mut recorded = recorded.lock().unwrap();
-                recorded.push(format!("{} {}", request.method(), request.uri().path()));
+                recorded.push(format!("{} {}", request.method(), request.uri()));
                 recorded.len() - 1
             };
             if slow_reply == Some(served) {
@@ -4465,7 +4468,7 @@ async fn approval_wait(
     replies: Vec<(StatusCode, Value)>,
     slow_reply: Option<usize>,
 ) -> (Option<i32>, Option<Value>, String, Vec<String>) {
-    let (origin, seen) = approval_sequence(replies, slow_reply).await;
+    let (origin, seen) = approval_sequence(TOKEN, replies, slow_reply).await;
     let output = cli(
         &origin.to_string(),
         &[
@@ -4598,4 +4601,138 @@ async fn config_approval_refuses_an_environment_token_without_an_organization() 
         );
     }
     assert!(seen.lock().unwrap().is_empty());
+}
+
+fn enterprise_approval_command(origin: &Origin) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .args([
+            "--base-url",
+            &origin.to_string(),
+            "config",
+            "approval",
+            APPROVAL,
+        ])
+        .args(["--enterprise", APPROVAL_ENTERPRISE])
+        .env("PROOFLINE_TOKEN", ENTERPRISE_READ_GRANT)
+        .env_remove("PROOFLINE_ORGANIZATION_ID")
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1");
+    command
+}
+
+fn enterprise_approval_read() -> String {
+    format!("GET /v2/enterprises/{APPROVAL_ENTERPRISE}/approvals/{APPROVAL}")
+}
+
+fn enterprise_approval_receipt(status: &str) -> Value {
+    let mut receipt = json!({
+        "id": APPROVAL,
+        "status": status,
+        "approval_categories": ["spend"],
+        "changes": {"code_review_ceiling_microdollars": {"before": 20_000_000, "after": "[masked]"}},
+        "expires_at": "2026-12-06T10:00:00Z",
+    });
+    if matches!(status, "applied" | "rejected") {
+        receipt["decided_at"] = json!("2026-12-06T09:00:00Z");
+    }
+    receipt
+}
+
+#[tokio::test]
+async fn config_approval_reads_an_enterprise_receipt_once() {
+    for status in ["pending", "expired", "applied", "rejected"] {
+        let receipt = enterprise_approval_receipt(status);
+        let (origin, seen) = approval_sequence(
+            ENTERPRISE_READ_GRANT,
+            vec![(StatusCode::OK, receipt.clone())],
+            None,
+        )
+        .await;
+        let output = enterprise_approval_command(&origin).output().await.unwrap();
+        assert!(output.status.success(), "{status}: {output:?}");
+        let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(printed, receipt);
+        assert_eq!(*seen.lock().unwrap(), [enterprise_approval_read()]);
+    }
+}
+
+#[tokio::test]
+async fn config_approval_waits_on_the_same_enterprise_receipt_until_applied() {
+    let receipt = enterprise_approval_receipt("applied");
+    let (origin, seen) = approval_sequence(
+        ENTERPRISE_READ_GRANT,
+        vec![
+            (StatusCode::OK, enterprise_approval_receipt("pending")),
+            (StatusCode::OK, receipt.clone()),
+        ],
+        None,
+    )
+    .await;
+    let output = enterprise_approval_command(&origin)
+        .args(["--wait", "5", "--interval", "1"])
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(printed, receipt);
+    assert_eq!(*seen.lock().unwrap(), vec![enterprise_approval_read(); 2]);
+}
+
+#[tokio::test]
+async fn config_approval_refuses_an_enterprise_with_an_organization_or_no_grant() {
+    let (origin, seen) = approval_sequence(
+        ENTERPRISE_READ_GRANT,
+        vec![(StatusCode::OK, enterprise_approval_receipt("pending"))],
+        None,
+    )
+    .await;
+    let mut flag = enterprise_approval_command(&origin);
+    flag.args(["--org", ORG]);
+    let mut env = enterprise_approval_command(&origin);
+    env.env("PROOFLINE_ORGANIZATION_ID", ORG);
+    let mut no_grant = enterprise_approval_command(&origin);
+    no_grant.env_remove("PROOFLINE_TOKEN");
+    for (mut command, diagnostic) in [
+        (flag, "takes no organization"),
+        (env, "takes no organization"),
+        (
+            no_grant,
+            "needs an enterprise grant: set it as PROOFLINE_TOKEN",
+        ),
+    ] {
+        let output = command.output().await.unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(stderr.contains(diagnostic), "{stderr}");
+    }
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn config_approval_reports_enterprise_target_and_scope_refusals() {
+    let not_found = "urn:proofline:api:v2:not_found";
+    let required_scope = "This operation needs an enterprise grant with the required scope or an administrator session.";
+    for (status, problem, diagnostic) in [
+        (
+            StatusCode::NOT_FOUND,
+            json!({"type": not_found, "title": "Not Found", "status": 404}),
+            not_found,
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            json!({"title": "forbidden", "status": 403, "detail": required_scope}),
+            required_scope,
+        ),
+    ] {
+        let (origin, seen) =
+            approval_sequence(ENTERPRISE_READ_GRANT, vec![(status, problem)], None).await;
+        let output = enterprise_approval_command(&origin).output().await.unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(stderr.contains(diagnostic), "{stderr}");
+        assert!(!stderr.contains(ENTERPRISE_READ_GRANT), "{stderr}");
+        assert_eq!(*seen.lock().unwrap(), [enterprise_approval_read()]);
+    }
 }

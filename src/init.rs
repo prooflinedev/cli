@@ -181,6 +181,7 @@ async fn device_sign_in(
     args: &InitArgs,
 ) -> anyhow::Result<Result<Credential, Stop>> {
     let login_args = LoginArgs {
+        mcp: false,
         scopes: config::SETUP_SCOPES.map(str::to_owned).to_vec(),
         scoped: true,
         no_browser: args.no_browser,

@@ -64,6 +64,10 @@ pub(crate) enum Command {
     #[command(verbatim_doc_comment)]
     Approval {
         approval_id: Uuid,
+        /// Read this enterprise's approval with its `org:read` grant in
+        /// `PROOFLINE_TOKEN`. Takes no organization.
+        #[arg(long, value_name = "ENTERPRISE_ID")]
+        enterprise: Option<Uuid>,
         /// Read again while the approval is pending, for at most this many
         /// seconds. Without it the command reads once.
         #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=86_400))]
@@ -326,6 +330,7 @@ pub(crate) async fn run(
         Command::Tool(command) => command,
         Command::Approval {
             approval_id,
+            enterprise,
             wait,
             interval,
         } => {
@@ -333,7 +338,12 @@ pub(crate) async fn run(
                 seconds,
                 interval: Duration::from_secs(interval),
             });
-            return approval(origin, token, org, approval_id, wait).await;
+            return match enterprise {
+                Some(enterprise) => {
+                    enterprise_approval(origin, token, org, enterprise, approval_id, wait).await
+                }
+                None => approval(origin, token, org, approval_id, wait).await,
+            };
         }
         Command::Plan {
             enterprise,
@@ -373,9 +383,7 @@ struct ApprovalWait {
     interval: Duration,
 }
 
-/// Print one approval's status receipt as the server sent it, so a status
-/// this CLI does not know yet still reaches the caller. With a wait, read the
-/// same receipt again while it says `pending`, and print the last one.
+/// Read an organization's approval with its existing sign-in.
 async fn approval(
     origin: Origin,
     token: Option<SecretString>,
@@ -393,16 +401,51 @@ async fn approval(
     let api = crate::connect(Http::new(origin)?, token, org)
         .await
         .with_context(|| format!("sign in for the approval read with `{APPROVAL_LOGIN}`"))?;
+    read_approval(wait, async || approval_receipt(&api, approval_id).await).await
+}
+
+/// Read an enterprise's approval with the explicit grant and bound route.
+async fn enterprise_approval(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    enterprise: Uuid,
+    approval_id: Uuid,
+    wait: Option<ApprovalWait>,
+) -> anyhow::Result<Verdict> {
+    let (token, segments) = enterprise_request(
+        token,
+        org,
+        "config approval",
+        &[
+            ("enterprise", &enterprise.to_string()),
+            ("approval_id", &approval_id.to_string()),
+        ],
+        "GET",
+    )?;
+    let http = Http::new(origin)?;
+    read_approval(wait, async || {
+        send(&http, &token, &segments, &[], None)
+            .await
+            .map_err(|error| refused(error, "`config approval --enterprise`"))
+    })
+    .await
+}
+
+/// Print the receipt as sent. With a wait, read the same receipt again while
+/// it says `pending` and print the last one received before the deadline.
+async fn read_approval(
+    wait: Option<ApprovalWait>,
+    read: impl AsyncFn() -> anyhow::Result<Value>,
+) -> anyhow::Result<Verdict> {
     let Some(wait) = wait else {
-        tools::json(&approval_receipt(&api, approval_id).await?)?;
+        tools::json(&read().await?)?;
         return Ok(Verdict::Done);
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait.seconds);
     let mut last = None;
     while tokio::time::Instant::now() < deadline {
-        let Ok(result) =
-            tokio::time::timeout_at(deadline, approval_receipt(&api, approval_id)).await
-        else {
+        let Ok(result) = tokio::time::timeout_at(deadline, read()).await else {
             break;
         };
         let now = tokio::time::Instant::now();
@@ -591,6 +634,62 @@ pub(crate) async fn read_rules(
     }
 }
 
+#[derive(Debug, Subcommand)]
+pub(crate) enum LearningsCommand {
+    /// List one page of the organization's learnings with an org:read grant.
+    ///
+    /// Organization learnings come first, then repository learnings by
+    /// repository ID. Each learning prints its sentence, scope, status (from
+    /// its latest decision), last confirmation time and evidence references.
+    /// Select the organization with --org or the stored sign-in.
+    List {
+        /// List only this repository's learnings. Keep it when continuing with
+        /// a cursor.
+        #[arg(long, value_name = "REPOSITORY_ID")]
+        repository: Option<Uuid>,
+        /// Learnings to return, from 1 to 100. The service defaults to 50.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=100))]
+        limit: Option<u16>,
+        /// The preceding page's `next_cursor`.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+}
+
+pub(crate) async fn read_learnings(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: LearningsCommand,
+) -> anyhow::Result<Verdict> {
+    let LearningsCommand::List {
+        repository,
+        limit,
+        cursor,
+    } = command;
+    let repository = repository.map(|id| id.to_string());
+    let limit = limit.map(|limit| limit.to_string());
+    let query: Vec<(&str, &str)> = [
+        ("repository_id", repository.as_deref()),
+        ("limit", limit.as_deref()),
+        ("cursor", cursor.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((name, value?)))
+    .collect();
+    organization_call(
+        origin,
+        token,
+        org,
+        "learnings list",
+        "organization",
+        &[],
+        &query,
+        None,
+    )
+    .await
+}
+
 /// Execute one generated enterprise binding with the explicit grant and print its JSON response.
 async fn enterprise_call(
     origin: Origin,
@@ -601,6 +700,23 @@ async fn enterprise_call(
     query: &[(&str, &str)],
     body: Option<Value>,
 ) -> anyhow::Result<Verdict> {
+    let expected = if body.is_some() { "POST" } else { "GET" };
+    let (token, segments) = enterprise_request(token, org, command, parameters, expected)?;
+    let http = Http::new(origin)?;
+    let document = send(&http, &token, &segments, query, body)
+        .await
+        .map_err(|error| refused(error, &format!("`{command} --enterprise`")))?;
+    tools::json(&document)
+}
+
+/// Resolve one enterprise route and its explicit grant before any request.
+fn enterprise_request(
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    parameters: &[(&str, &str)],
+    expected: &str,
+) -> anyhow::Result<(SecretString, Vec<String>)> {
     no_organization(org, command)?;
     // A stored sign-in belongs to one organization, and the server answers an
     // organization token on an enterprise route as if the enterprise did not
@@ -609,18 +725,13 @@ async fn enterprise_call(
         format!("`{command} --enterprise` needs an enterprise grant: set it as PROOFLINE_TOKEN")
     })?;
     let binding = binding(command, "enterprise")?;
-    let expected = if body.is_some() { "POST" } else { "GET" };
     if binding.method != expected {
         bail!(
             "`{command} --enterprise` must be a {expected}, not {}",
             binding.method
         );
     }
-    let segments = route(&binding.path, parameters)?;
-    let document = send(origin, &token, &segments, query, body)
-        .await
-        .map_err(|error| refused(error, &format!("`{command} --enterprise`")))?;
-    tools::json(&document)
+    Ok((token, route(&binding.path, parameters)?))
 }
 
 /// Send one explained read or plan for the selected organization or repository.
@@ -689,7 +800,8 @@ async fn organization_call(
     let mut parameters = parameters.to_vec();
     parameters.push(("org_id", &organization));
     let segments = route(&binding.path, &parameters)?;
-    let document = send(origin, &credential.token, &segments, query, body)
+    let http = Http::new(origin)?;
+    let document = send(&http, &credential.token, &segments, query, body)
         .await
         .map_err(|error| {
             let needs_scope = matches!(
@@ -712,17 +824,16 @@ async fn organization_call(
 /// Send one request of a configuration operation, a POST when it has a body,
 /// and return the JSON document of its answer.
 async fn send(
-    origin: Origin,
+    http: &Http,
     token: &SecretString,
     segments: &[String],
     query: &[(&str, &str)],
     body: Option<Value>,
 ) -> Result<Value, ApiError> {
-    let mut url = origin.join(segments.iter().map(String::as_str));
+    let mut url = http.origin().join(segments.iter().map(String::as_str));
     if !query.is_empty() {
         url.query_pairs_mut().extend_pairs(query.iter().copied());
     }
-    let http = Http::new(origin)?;
     let request = match body {
         Some(body) => http.post(url).json(&body),
         None => http.get(url),
@@ -832,9 +943,14 @@ pub(crate) async fn call(
     name: &'static str,
     arguments: Value,
 ) -> anyhow::Result<(Value, Verdict, Uuid)> {
-    let credential = credentials::load(&origin, token, org)
+    let credential = credentials::mcp_credential(&origin, token, org)
         .await
-        .with_context(|| format!("sign in for configuration with `{LOGIN}`"))?;
+        .map_err(
+            |error| match error.downcast_ref::<credentials::CredentialError>() {
+                None | Some(credentials::CredentialError::Expired { .. }) => error,
+                Some(_) => error.context(format!("sign in for configuration with `{LOGIN}`")),
+            },
+        )?;
     let value = match mcp::call(&Http::new(origin)?, &credential, name, arguments).await {
         // MCP admission refuses a sign-in without `reviews:read` before any
         // tool runs, so no tool refusal names the missing scope.

@@ -140,7 +140,7 @@ impl Clerk {
             assert!(!body.contains(TEST_CODE));
         };
         let (result, ()) = tokio::join!(login, browser);
-        result
+        result.map(|signed| signed.access_token)
     }
 }
 

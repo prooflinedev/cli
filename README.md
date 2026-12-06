@@ -207,6 +207,31 @@ markdown, path patterns and `blocks_merge`. The named read prints the
 latest saved revision. Both commands send one request. A refusal prints the
 API problem type and exits nonzero.
 
+## Learnings
+
+Proofline proposes learnings from review replies, dismissals, reactions and
+confirmed incident causes. To read the queue, sign in with
+`proofline login --scope org:read`, or set `PROOFLINE_TOKEN` to an organization
+token with that scope and select its organization with `--org` or
+`PROOFLINE_ORGANIZATION_ID`.
+
+```sh
+proofline learnings list --org ORGANIZATION_ID
+proofline learnings list --org ORGANIZATION_ID --repository REPOSITORY_ID
+proofline learnings list --org ORGANIZATION_ID --limit 20 --cursor NEXT_CURSOR
+```
+
+The list prints one JSON page: organization learnings first, then repository
+learnings by repository ID. Each learning has its sentence, scope, `status`
+(`proposed`, `approved`, `declined` or `retired`), `last_confirmed_at`
+and up to 50 evidence references, each with its `kind` and `source_id`.
+`--repository` lists one repository's learnings; keep the same filter when you
+pass `next_cursor` on the next call, until the value is null. A token limited
+to some repositories sees only theirs. The command sends one request. A
+refusal prints the API error, including its problem type when present, and
+exits nonzero. If repository access checks cannot complete a page, narrow
+the read with `--repository`.
+
 ## Secrets
 
 ```sh

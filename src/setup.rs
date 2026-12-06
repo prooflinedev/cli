@@ -8,7 +8,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{Verdict, api::Http, credentials::Credential, mcp, text::one_line, tools};
+use crate::{
+    Verdict,
+    api::Http,
+    credentials::{self, Credential, Source},
+    mcp,
+    text::one_line,
+    tools,
+};
 
 /// The versioned brief both coding-agent plugins read from this CLI release.
 pub(crate) const GUIDE: &str = include_str!("setup_guide.md");
@@ -77,7 +84,10 @@ pub(crate) async fn read_gap_lines(
     http: &Http,
     credential: &Credential,
 ) -> anyhow::Result<Vec<String>> {
-    let result = mcp::call(http, credential, STATUS_TOOL, json!({})).await?;
+    let token = (credential.source == Source::Environment).then(|| credential.token.clone());
+    let credential =
+        credentials::mcp_credential(http.origin(), token, Some(credential.organization_id)).await?;
+    let result = mcp::call(http, &credential, STATUS_TOOL, json!({})).await?;
     if result.get("isError").and_then(Value::as_bool) == Some(true) {
         anyhow::bail!("the server refused setup status");
     }

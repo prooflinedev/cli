@@ -278,6 +278,56 @@ pub async fn load_clerk(
     load_slot(&stores, origin, slot, environment_token, organization).await
 }
 
+/// Native MCP commands resolve the organization of an explicit token as usual.
+pub(crate) async fn mcp_credential(
+    origin: &Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+) -> anyhow::Result<Credential> {
+    if token.is_some() || clerk_sign_in::Config::from_environment()?.is_none() {
+        return Ok(load(origin, token, org).await?);
+    }
+    stored_mcp(origin, org).await
+}
+
+/// The stdio bridge passes an explicit token through without organization discovery.
+pub(crate) async fn mcp_token(
+    origin: &Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+) -> anyhow::Result<SecretString> {
+    if let Some(token) = token {
+        return Ok(token);
+    }
+    Ok(mcp_credential(origin, None, org).await?.token)
+}
+
+async fn stored_mcp(origin: &Origin, org: Option<Uuid>) -> anyhow::Result<Credential> {
+    let stores = Stores::platform();
+    let command = "proofline login --mcp --org ORGANIZATION_ID";
+    match load_slot(&stores, origin, Slot::Clerk(Resource::Mcp), None, org).await {
+        Ok(credential) => Ok(credential),
+        Err(CredentialError::OtherOrganization(id)) => anyhow::bail!(
+            "MCP sign-in to {origin} is for organization {id}; run `{command}` for the intended organization"
+        ),
+        Err(CredentialError::Missing(_)) => {
+            // A Clerk API sign-in selects the Clerk path even before a separate
+            // MCP sign-in exists. Only a standalone Proofline sign-in can serve MCP.
+            if read(&stores, &Slot::Clerk(Resource::Api).key(origin))
+                .await?
+                .is_none()
+            {
+                match load_slot(&stores, origin, Slot::Device, None, org).await {
+                    Err(CredentialError::Missing(_)) => {}
+                    result => return Ok(result?),
+                }
+            }
+            anyhow::bail!("no MCP sign-in for {origin}; run `{command}`");
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 async fn load_slot(
     stores: &Stores,
     origin: &Origin,
@@ -375,7 +425,10 @@ async fn stored_for(
     {
         let renew = match resource {
             Resource::Api => format!("proofline login --org {}", stored.organization_id),
-            Resource::Mcp => "proofline login".to_owned(),
+            Resource::Mcp => format!(
+                "proofline login --mcp --org {}",
+                organization.unwrap_or(stored.organization_id)
+            ),
         };
         return Err(CredentialError::Expired {
             origin: origin.to_string(),
@@ -507,6 +560,11 @@ pub async fn remove(origin: &Origin) -> Result<bool, CredentialError> {
 pub async fn remove_clerk(origin: &Origin, resource: Resource) -> Result<bool, CredentialError> {
     let keys = vec![Slot::Clerk(resource).key(origin)];
     remove_keys(&Stores::platform(), keys).await
+}
+
+pub(crate) async fn remove_clerk_sign_ins(origin: &Origin) -> Result<bool, CredentialError> {
+    let keys = [Resource::Api, Resource::Mcp].map(|r| Slot::Clerk(r).key(origin));
+    remove_keys(&Stores::platform(), keys.into()).await
 }
 
 async fn remove_in(stores: &Stores, origin: &Origin) -> Result<bool, CredentialError> {

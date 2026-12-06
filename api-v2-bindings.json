@@ -1,5 +1,44 @@
 {
   "bindings": {
+    "config approval": [
+      {
+        "method": "GET",
+        "operation_id": "read_enterprise_approval",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "approval_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "enterprise",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/enterprises/{enterprise}/approvals/{approval_id}",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "enterprise",
+        "token_scope": "org:read"
+      }
+    ],
     "config get": [
       {
         "method": "GET",
@@ -244,6 +283,78 @@
         ],
         "target": "repository",
         "token_scope": "org:configure"
+      }
+    ],
+    "learnings list": [
+      {
+        "method": "GET",
+        "operation_id": "list_learnings",
+        "parameters": [
+          {
+            "description": "Continue with the previous page's next_cursor and the same repository filter.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "Continue with the previous page's next_cursor and the same repository filter.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Proposals per page, from 1 to 100. Defaults to 50.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Proposals per page, from 1 to 100. Defaults to 50.",
+              "format": "uint16",
+              "maximum": 100,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "List only this repository's proposals.",
+            "in": "query",
+            "name": "repository_id",
+            "schema": {
+              "description": "List only this repository's proposals.",
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/learnings",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
       }
     ],
     "rules get": [
