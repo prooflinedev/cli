@@ -5340,6 +5340,13 @@
       },
       "LearningReviewMdMove": {
         "properties": {
+          "failure": {
+            "description": "What the writer can fix before approving again, when the move failed\n for a reason Proofline recorded for them. Absent for other failures,\n including a pull request closed without merging.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -9328,6 +9335,127 @@
         ],
         "type": "object"
       },
+      "ServiceAccountGrantAccess": {
+        "description": "What a grant admits. `WRITE` also admits review requests and reruns, and\n needs the granting administrator's own GitHub write access.",
+        "enum": [
+          "READ",
+          "WRITE"
+        ],
+        "type": "string"
+      },
+      "ServiceAccountInventoryItem": {
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "keys": {
+            "items": {
+              "$ref": "#/components/schemas/ServiceAccountKeyMetadata"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "repository_grants": {
+            "items": {
+              "$ref": "#/components/schemas/ServiceAccountRepositoryAccess"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "enabled",
+          "keys",
+          "repository_grants"
+        ],
+        "type": "object"
+      },
+      "ServiceAccountInventoryPage": {
+        "properties": {
+          "items": {
+            "description": "Accounts in ascending ID order. A large account can span pages.",
+            "items": {
+              "$ref": "#/components/schemas/ServiceAccountInventoryItem"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Null on the last page. Append further keys and grants by account ID.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "ServiceAccountKeyMetadata": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "last_used_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revoked_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "created_at",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "ServiceAccountRepositoryAccess": {
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/ServiceAccountGrantAccess"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "repository_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "repository_id",
+          "access"
+        ],
+        "type": "object"
+      },
       "SetupGap": {
         "description": "One missing condition and the command that closes it.",
         "properties": {
@@ -10207,7 +10335,7 @@
   },
   "info": {
     "title": "Proofline Review API",
-    "version": "11.12.0"
+    "version": "11.13.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -10886,7 +11014,7 @@
     },
     "/api/v1/organizations/{org_id}/repositories/{repo_id}/commits/{commit_sha}/deploy-verifications": {
       "get": {
-        "description": "Returns each deploy of one exact commit in the repository that Proofline recorded, across the organization's environments: its environment ID, where its verification stands, whether a check regressed, each check's result and due time, the gaps that leave it unproven and its console page. A GitHub deploy is selected by `github_environment`, `deployment_task`, `github_deployment_ids`, `workflow_run_id` and `workflow_run_attempts`. An AWS deploy omits those fields and is selected by `aws_provider` and `aws_run_id`: a `CodePipeline` execution ID when `aws_provider` is `AWS_CODEPIPELINE`, or an Amplify job ID, always a string, when it is `AWS_AMPLIFY`. `commit_sha` must be a full 40-character lowercase commit SHA; a branch, tag or abbreviated SHA gets 400. A commit with no recorded deploy returns `recorded: false` and no deploys, which is never a result about a deploy. A repository outside the token's repository restriction or organization returns 404.",
+        "description": "Returns each deploy of one exact commit in the repository that Proofline recorded, across the organization's environments: its environment ID, where its verification stands, whether a check regressed, each check's result and due time, the gaps that leave it unproven and its console page. A GitHub deploy is selected by `github_environment`, `deployment_task`, `github_deployment_ids`, `workflow_run_id` and `workflow_run_attempts`. An AWS deploy omits those fields and is selected by `aws_provider` and `aws_run_id`: a `CodePipeline` execution ID when `aws_provider` is `AWS_CODEPIPELINE`, or an Amplify job ID, always a string, when it is `AWS_AMPLIFY`. `commit_sha` must be a full 40-character lowercase commit SHA; a branch, tag or abbreviated SHA gets 400. A commit with no recorded deploy returns `recorded: false` and no deploys, which is never a result about a deploy. Deploy verification is in private beta: for an organization that is not admitted, deploys after its gate are not recorded, so the read answers `recorded: false`, while verifications recorded earlier stay readable. A repository outside the token's repository restriction or organization returns 404.",
         "operationId": "get_commit_deploy_verifications",
         "parameters": [
           {
@@ -11622,11 +11750,11 @@
             "style": "form"
           },
           {
-            "description": "Use the weekly summary’s run and environment-assessment counting rules.",
+            "description": "Count runs and environment assessments as the organization's weekly\n digest does: list every run rather than each pull request's latest, and\n read a completed review with an incomplete non-shadow environment\n assessment as incomplete. The other filters apply as usual; the list\n reads stored reviews and builds or sends no digest.",
             "in": "query",
             "name": "weekly_runs",
             "schema": {
-              "description": "Use the weekly summary’s run and environment-assessment counting rules.",
+              "description": "Count runs and environment assessments as the organization's weekly\n digest does: list every run rather than each pull request's latest, and\n read a completed review with an incomplete non-shadow environment\n assessment as incomplete. The other filters apply as usual; the list\n reads stored reviews and builds or sends no digest.",
               "type": [
                 "boolean",
                 "null"
@@ -11920,11 +12048,11 @@
             "style": "form"
           },
           {
-            "description": "Use the weekly summary’s run and environment-assessment counting rules.",
+            "description": "Count runs and environment assessments as the organization's weekly\n digest does: list every run rather than each pull request's latest, and\n read a completed review with an incomplete non-shadow environment\n assessment as incomplete. The other filters apply as usual; the list\n reads stored reviews and builds or sends no digest.",
             "in": "query",
             "name": "weekly_runs",
             "schema": {
-              "description": "Use the weekly summary’s run and environment-assessment counting rules.",
+              "description": "Count runs and environment assessments as the organization's weekly\n digest does: list every run rather than each pull request's latest, and\n read a completed review with an incomplete non-shadow environment\n assessment as incomplete. The other filters apply as usual; the list\n reads stored reviews and builds or sends no digest.",
               "type": [
                 "boolean",
                 "null"
@@ -14208,7 +14336,7 @@
     },
     "/v2/orgs/{org_id}/notification-defaults": {
       "get": {
-        "description": "Returns each notification kind whose inbox default an organization can set, with the organization's saved default (`enabled`, null when it sets none) and the catalog's default that applies then. Members who made no choice of their own inherit these. Email and the weekly summary are each person's choice and are not listed. The opaque `revision` is also the strong `ETag`. Requires GitHub organization ownership.",
+        "description": "Returns each notification kind whose inbox default an organization can set, with the organization's saved default (`enabled`, null when it sets none) and the catalog's default that applies then. Members who made no choice of their own inherit these. The response leaves out each person's email selections, an administrator's personal choice of how to receive the organization's weekly digest, and the organization's separate Slack opt-in for that digest. The opaque `revision` is also the strong `ETag`. Requires GitHub organization ownership.",
         "operationId": "get_notification_defaults",
         "parameters": [
           {
@@ -14999,6 +15127,84 @@
         ],
         "summary": "Store a secret",
         "x-proofline-token-scope": "org:configure"
+      }
+    },
+    "/v2/orgs/{org_id}/service-accounts": {
+      "get": {
+        "description": "Requires fresh customer administrator membership. A bearer also needs unrestricted org:read. Accounts appear in ascending ID order, with key metadata and active repository grants in ascending key or repository ID order. A page holds at most 100 inventory records. Follow next_cursor and append keys and grants by account ID when an account spans pages.",
+        "operationId": "list_service_accounts",
+        "parameters": [
+          {
+            "description": "Continue from the previous page's next_cursor.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "Continue from the previous page's next_cursor.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Maximum number of accounts, from 1 to 100. Defaults to 50.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Maximum number of accounts, from 1 to 100. Defaults to 50.",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceAccountInventoryPage"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List service accounts and their access",
+        "x-proofline-token-scope": "org:read"
       }
     },
     "/v2/orgs/{org_id}/sso": {

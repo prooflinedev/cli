@@ -155,11 +155,11 @@ proofline config plan --file change.yaml [--repo REPOSITORY_ID] [--method put|pa
 PROOFLINE_TOKEN=ENTERPRISE_CONFIGURE_GRANT proofline config plan --enterprise ENTERPRISE_ID --file change.yaml [--method put|patch]
 ```
 
-All five commands print the hosted MCP tool result as JSON, except `get --explain`, `get --enterprise` and `plan --enterprise`, described below. `get --gcp-installer` reads the organization and generates that GKE connection's installer script for the namespaces you approved; give each with `--namespace`. It cannot be combined with `--environment` or `--repo`. `get --explain` prints the effective settings document with the source of each value, for the organization or with `--repo` for one repository, including the keys its `.proofline.yaml` sets. It needs `org:read`. `operations --agent-access` lists only the operations an agent applies (`apply`), an administrator approves in the browser (`approval`), or a person makes in the console (`console_only`); it combines with `--area` and `--subject`. `get` needs `setup:write`; `describe` and `apply` need `org:configure`; `operations` and `propose` accept either scope, although an ordinary proposal needs `org:configure`. A missing scope prints the server's refusal and a sign-in hint. `setup:write` and `org:configure` end when the approving browser session ends. `proofline status` reports whether they are active or ended.
+`get`, `operations`, `describe`, `propose` and `apply` print the hosted MCP tool result as JSON. The `get --explain` and `get --enterprise` variants use API v2. `get --gcp-installer` reads the organization and generates that GKE connection's installer script for the namespaces you approved; give each with `--namespace`. It cannot be combined with `--environment` or `--repo`. `get --explain` prints the effective settings document with the source of each value, for the organization or with `--repo` for one repository, including the keys its `.proofline.yaml` sets. It needs `org:read`. `operations --agent-access` lists only the operations an agent applies (`apply`), an administrator approves in the browser (`approval`), or a person makes in the console (`console_only`); it combines with `--area` and `--subject`. `get` needs `setup:write`; `describe` and `apply` need `org:configure`; `operations` and `propose` accept either scope, although an ordinary proposal needs `org:configure`. A missing scope prints the server's refusal and a sign-in hint. `setup:write` and `org:configure` end when the approving browser session ends. `proofline status` reports whether they are active or ended.
 
 When a hosted `setup` or `config` tool reports that the browser sign-in has ended, the CLI prints the server's message and the setup sign-in command above on the next line, both on standard error. If a stored sign-in includes either setup scope, `proofline status` also names that command when the token has expired or the server rejects it as invalid.
 
-The change file is a JSON object with `operation`, `parameters` and `input`, plus optional `expected_revision` from `describe` and `cited_files`. Each citation names a `repository_id`, full `commit_sha` and repository-relative `path`. Omit `input` for an operation without a body. `propose` adds a fresh `request_id` on each invocation and prints the diff and change ID; a sensitive proposal also includes its browser approval link. An optional top-level `organization_id` must be a UUID matching the selected organization; a conflicting or invalid value is refused before any request. The file stays unchanged. Proposing applies nothing and exits successfully when the server records it. After an uncertain response, run `proofline config get` and read `configuration.pending_changes` before proposing again. It lists up to 20 of the newest sensitive changes still waiting for approval that you may see, with their approval links, and up to 20 ordinary proposals that `apply` can still apply, by change ID. A change missing from it may still have been recorded and since decided, expired or fallen outside the list, so check the console's approval list before proposing it again.
+The change file is a JSON object with `operation`, `parameters` and `input`, plus optional `expected_revision` from `describe` and `cited_files`. Each citation names a `repository_id`, full `commit_sha` and repository-relative `path`. Omit `input` for an operation without a body. `propose` adds a fresh `request_id` on each invocation and prints the diff and change ID; a sensitive proposal also includes its browser approval link. An optional top-level `organization_id` must be a UUID matching the selected organization; a conflicting or invalid value is refused before any request. The file stays unchanged. Proposing applies nothing and exits successfully when the server records it. After an uncertain response, run `proofline config get` and read `configuration.pending_changes` before proposing again. It lists up to 20 of the newest sensitive changes still waiting for approval that you may see, with their approval links, and up to 20 ordinary proposals that `apply` can still apply, by change ID. A change missing from the list may still have been recorded. If you have an API v2 configuration approval ID, check it with [`config approval`](#approval-status) before proposing again. For an MCP proposal, check its browser approval link if you have it, or check the console's approval list.
 
 `get --explain` reads organization configuration over API v2 instead of MCP. Add `--repo REPOSITORY_ID` or `--repo owner/name` to read one repository through the same API. The repository ID is the stable Proofline UUID that `describe` takes as `repo_id`; it survives a rename. Reuse the combined sign-in above. For read-only use, sign in with `proofline login --scope org:read`, or set `PROOFLINE_TOKEN` together with `--org` or `PROOFLINE_ORGANIZATION_ID`: with a token and no organization the command refuses before any request. It sends one request, prints the API document as JSON and never retries; a refusal prints the server's problem type and exits nonzero without falling back to MCP. A repository name selects one match within the credential's repository grant. An unknown, ambiguous or unreadable name returns `not_found`.
 
@@ -181,7 +181,45 @@ The replacement removes any overrides omitted from the file. Omitting `locks` cl
 
 The command prints the server's plan as JSON, including the revision it planned against, the redacted diff, each key's validation and the approval category each change would need. Planning needs an enterprise grant issued with the `org:configure` scope, set as `PROOFLINE_TOKEN`. Like `get --enterprise`, it takes no organization, repository or environment and refuses `--org` and `PROOFLINE_ORGANIZATION_ID` before any request. It also refuses an unreadable file or a file that does not contain a single object. It sends one request and never retries it. A refusal, such as a read-only grant, another enterprise, an expired or revoked grant, or invalid input, prints the server's problem type and exits nonzero.
 
-`apply` sends the change ID and selected organization. An ordinary change prints its route result; a sensitive change prints `applied: false`, the reason and approval link, then exits nonzero. An administrator must open that link and approve the exact diff in a fresh browser session. Server refusals, including stale revisions and another organization's resources, also exit nonzero. Commands use the existing MCP transport and its 8,192-byte request limit, and never retry a tool call.
+`apply` sends the change ID and selected organization. An ordinary change prints its route result; a sensitive change prints `applied: false`, the reason and approval link, then exits nonzero. An administrator must open that link and approve the exact diff in a fresh browser session. Server refusals, including stale revisions and another organization's resources, also exit nonzero. The MCP transport has an 8,192-byte request limit and never retries a tool call.
+
+### Approval status
+
+```sh
+proofline config approval APPROVAL_ID [--wait SECONDS] [--enterprise ENTERPRISE_ID]
+```
+
+`config approval` reads an API v2 configuration approval and prints its JSON
+receipt, including the status, expiry and redacted changes. It needs `org:read`.
+For an organization, use a stored sign-in or set `PROOFLINE_TOKEN` and select its
+organization with `--org` or `PROOFLINE_ORGANIZATION_ID`. With `--enterprise`,
+set `PROOFLINE_TOKEN` to that enterprise's `org:read` grant and omit both
+organization selectors. Use the API v2 approval ID, which is distinct from the
+change ID returned by MCP `config propose`.
+
+Without `--wait`, the command reads once and exits `0` if it receives a receipt,
+regardless of the status. With `--wait`, it reads again while the approval is
+pending and prints the last receipt unless the read fails. The exit code reports
+the outcome.
+
+- `0` means the change was applied.
+- `2` means the last receipt was still pending when the wait ended.
+- `3` means the approval was rejected, expired or has an unrecognized status.
+- `1` means a read failed or no receipt arrived before the deadline.
+
+The organization API reports `pending` or `expired`. The enterprise API can
+also report `applied` or `rejected`.
+
+### Connections
+
+```sh
+proofline connections list [--json]
+```
+
+`connections list` needs `org:read` and access to the whole organization. It
+shows each connection's group, provider, state, account and ID, along with the
+reason for any connection that needs attention. An available provider with no
+account appears as `not_connected`. Use `--json` to print the API response.
 
 ## Organization and enterprise rules
 

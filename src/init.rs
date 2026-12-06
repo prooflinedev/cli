@@ -83,7 +83,7 @@ pub(crate) async fn run(
                     say(&format!(
                         "The stored sign-in was refused for setup ({reason}). Signing in again."
                     ));
-                    match device_sign_in(&http, org, args).await? {
+                    match device_sign_in(&http, Some(credential.organization_id), args).await? {
                         Ok(credential) => {
                             wait_for_installation(&http, &credential, args, wait).await
                         }
@@ -321,6 +321,7 @@ async fn setup_status(http: &Http, credential: &Credential) -> Result<Value, Sto
             .and_then(|error| error.get("code"))
             .and_then(Value::as_str)
         {
+            Some("NOT_AUTHENTICATED") => Stop::Refused(message),
             Some("NOT_AUTHORIZED") => Stop::Refused(format!(
                 "{message}. Setup needs a browser-approved sign-in with setup:write; a personal token cannot carry it"
             )),

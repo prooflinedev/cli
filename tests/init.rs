@@ -2,12 +2,13 @@
 //! installed and not-installed paths. The scoped sign-in case also exercises
 //! the device flow and credential file for a host without a keychain.
 
+use std::path::Path;
 use std::process::Output;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::post;
 use serde_json::{Value, json};
@@ -16,6 +17,9 @@ const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
 const TOKEN: &str = "pld_CLI_INIT_SYNTHETIC_TOKEN";
 const INSTALL: &str = "https://github.com/apps/proofline/installations/new";
 const GUIDE: &str = include_str!("../src/setup_guide.md");
+const APPROVAL: &str = "https://proofline.example/auth/device";
+const ENDED: &str = "The browser sign-in that approved this agent has ended; sign in to Proofline in the browser, then reconnect the agent and approve setup:write again.";
+const RENEWED: &str = "fixture-renewed";
 
 /// One answer to a `tools/call`: an HTTP failure, or a tool result.
 #[derive(Clone)]
@@ -29,6 +33,15 @@ fn status(blockers: &Value) -> Answer {
         "isError": false,
         "content": [],
         "structuredContent": {"ok": true, "data": {"blockers": blockers, "refresh_after_ms": 10}},
+    }))
+}
+
+fn tool_error(code: &str, message: &str, retryable: bool) -> Answer {
+    Answer::Result(json!({
+        "isError": true,
+        "content": [],
+        "structuredContent": {"ok": false, "error": {
+            "code": code, "message": message, "retryable": retryable}},
     }))
 }
 
@@ -55,16 +68,25 @@ fn installed() -> Answer {
     status(&json!([{"code": "MODEL_MISSING"}]))
 }
 
-/// Serves `answers` in order, repeating the last, and counts the calls.
-async fn serve(answers: Vec<Answer>) -> (String, Arc<Mutex<Vec<Value>>>) {
+struct StatusRead {
+    params: Value,
+    authorization: String,
+}
+
+async fn serve(answers: Vec<Answer>) -> (String, Arc<Mutex<Vec<StatusRead>>>) {
+    serve_with(Router::new(), answers).await
+}
+
+/// Serves `answers` in order, repeating the last, and records the calls.
+async fn serve_with(app: Router, answers: Vec<Answer>) -> (String, Arc<Mutex<Vec<StatusRead>>>) {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&calls);
-    let app = Router::new().route(
+    let app = app.route(
         "/mcp",
-        post(move |body: axum::Json<Value>| {
+        post(move |headers: HeaderMap, body: axum::Json<Value>| {
             let seen = Arc::clone(&seen);
             let answers = answers.clone();
-            async move { answer(&body.0, &seen, &answers) }
+            async move { answer(&headers, &body.0, &seen, &answers) }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -73,7 +95,12 @@ async fn serve(answers: Vec<Answer>) -> (String, Arc<Mutex<Vec<Value>>>) {
     (origin, calls)
 }
 
-fn answer(body: &Value, seen: &Mutex<Vec<Value>>, answers: &[Answer]) -> Response {
+fn answer(
+    headers: &HeaderMap,
+    body: &Value,
+    seen: &Mutex<Vec<StatusRead>>,
+    answers: &[Answer],
+) -> Response {
     match body["method"].as_str().unwrap() {
         "initialize" => axum::Json(json!({"jsonrpc": "2.0", "id": 1,
             "result": {"protocolVersion": "2025-11-25"}}))
@@ -81,7 +108,10 @@ fn answer(body: &Value, seen: &Mutex<Vec<Value>>, answers: &[Answer]) -> Respons
         "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
         "tools/call" => {
             let mut seen = seen.lock().unwrap();
-            seen.push(body["params"].clone());
+            seen.push(StatusRead {
+                params: body["params"].clone(),
+                authorization: headers[header::AUTHORIZATION].to_str().unwrap().to_owned(),
+            });
             match &answers[(seen.len() - 1).min(answers.len() - 1)] {
                 Answer::Http(status) => status.into_response(),
                 Answer::Result(result) => {
@@ -95,12 +125,25 @@ fn answer(body: &Value, seen: &Mutex<Vec<Value>>, answers: &[Answer]) -> Respons
 
 async fn init(origin: &str, args: &[&str]) -> Output {
     let home = tempfile::tempdir().unwrap();
+    let mut command = init_command(origin, home.path());
+    command
+        .args(["--org", ORG])
+        .args(args)
+        .env("PROOFLINE_TOKEN", TOKEN);
+    run_init(command).await
+}
+
+fn init_command(origin: &str, home: &Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
     command
-        .args(["--base-url", origin, "--org", ORG, "init", "--no-browser"])
-        .args(args)
-        .env("PROOFLINE_TOKEN", TOKEN)
-        .env("HOME", home.path())
+        .args(["--base-url", origin, "init", "--no-browser"])
+        .env_remove("PROOFLINE_TOKEN")
+        .env_remove("PROOFLINE_ORGANIZATION_ID")
+        .env_remove("PROOFLINE_CLERK_DISCOVERY")
+        .env_remove("PROOFLINE_CLERK_ISSUER")
+        .env_remove("PROOFLINE_CLERK_CLIENT_ID")
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
         // An environment token must work without a reachable keychain bus.
         .env(
             "DBUS_SESSION_BUS_ADDRESS",
@@ -108,7 +151,11 @@ async fn init(origin: &str, args: &[&str]) -> Output {
         )
         .env("PROOFLINE_NO_UPDATE_CHECK", "1")
         .env("PATH", "")
-        .current_dir(home.path());
+        .current_dir(home);
+    command
+}
+
+async fn run_init(mut command: tokio::process::Command) -> Output {
     tokio::time::timeout(Duration::from_secs(15), command.kill_on_drop(true).output())
         .await
         .unwrap()
@@ -131,10 +178,15 @@ async fn an_installed_organization_gets_the_brief_and_exit_zero() {
     assert!(brief.contains("`--wait SECONDS`"));
     assert!(brief.contains("proofline config propose change.json"));
     assert!(!stderr(&output).contains(INSTALL));
+    let calls = calls.lock().unwrap();
+    let [read] = calls.as_slice() else {
+        panic!("expected exactly one setup status read");
+    };
     assert_eq!(
-        *calls.lock().unwrap(),
-        [json!({"name": "get_setup_status", "arguments": {"organization_id": ORG}})]
+        read.params,
+        json!({"name": "get_setup_status", "arguments": {"organization_id": ORG}})
     );
+    assert_eq!(read.authorization, format!("Bearer {TOKEN}"));
 }
 
 #[tokio::test]
@@ -162,29 +214,38 @@ async fn an_installation_not_recorded_in_time_exits_two_without_the_brief() {
 
 #[tokio::test]
 async fn a_refused_token_exits_three() {
-    let not_authorized = Answer::Result(json!({
-        "isError": true,
-        "content": [],
-        "structuredContent": {"ok": false, "error": {
-            "code": "NOT_AUTHORIZED", "message": "setup:write is required", "retryable": false}},
-    }));
-    for answer in [Answer::Http(StatusCode::UNAUTHORIZED), not_authorized] {
-        let (origin, _) = serve(vec![answer]).await;
+    for (answer, reason) in [
+        (Answer::Http(StatusCode::UNAUTHORIZED), "HTTP 401"),
+        (
+            tool_error("NOT_AUTHORIZED", "setup:write is required", false),
+            "setup:write is required",
+        ),
+        (tool_error("NOT_AUTHENTICATED", ENDED, false), ENDED),
+    ] {
+        let challenges = Arc::new(Mutex::new(Vec::new()));
+        let (origin, _) = serve_with(device_routes(ORG, &challenges), vec![answer]).await;
         let output = init(&origin, &[]).await;
         let stderr = stderr(&output);
         assert_eq!(output.status.code(), Some(3), "{stderr}");
         assert!(output.stdout.is_empty());
+        assert!(stderr.contains(reason), "{stderr}");
         assert!(stderr.contains("proofline setup guide"), "{stderr}");
         assert!(!stderr.contains(TOKEN));
+        assert!(challenges.lock().unwrap().is_empty());
     }
 }
 
 #[tokio::test]
 async fn an_api_failure_exits_four() {
-    let (origin, _) = serve(vec![Answer::Http(StatusCode::SERVICE_UNAVAILABLE)]).await;
-    let output = init(&origin, &[]).await;
-    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
-    assert!(output.stdout.is_empty());
+    for answer in [
+        Answer::Http(StatusCode::SERVICE_UNAVAILABLE),
+        tool_error("BACKEND_UNAVAILABLE", "setup status failed", true),
+    ] {
+        let (origin, _) = serve(vec![answer]).await;
+        let output = init(&origin, &[]).await;
+        assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+        assert!(output.stdout.is_empty());
+    }
 
     // Nothing listens on a port the listener released.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -194,20 +255,9 @@ async fn an_api_failure_exits_four() {
     assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
 }
 
-/// A scoped signup must leave another team's valid sign-in untouched if the
-/// browser returns a credential for the wrong team.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn scoped_init_refuses_another_organization_before_status_or_storage() {
-    use std::os::unix::fs::PermissionsExt as _;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    const OTHER: &str = "0190f3a0-0000-7000-8000-000000000002";
-    let challenges = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&challenges);
-    let status_calls = Arc::new(AtomicUsize::new(0));
-    let calls = Arc::clone(&status_calls);
-    let app = Router::new()
+fn device_routes(approved_org: &'static str, challenges: &Arc<Mutex<Vec<Value>>>) -> Router {
+    let seen = Arc::clone(challenges);
+    Router::new()
         .route(
             "/auth/device/code",
             post(move |body: axum::Json<Value>| {
@@ -215,7 +265,7 @@ async fn scoped_init_refuses_another_organization_before_status_or_storage() {
                 async {
                     axum::Json(json!({
                         "device_code": "fixture", "user_code": "TEST-CODE",
-                        "verification_uri": "https://proofline.example/auth/device",
+                        "verification_uri": APPROVAL,
                         "expires_in": 300, "interval": 1
                     }))
                 }
@@ -223,67 +273,127 @@ async fn scoped_init_refuses_another_organization_before_status_or_storage() {
         )
         .route(
             "/auth/device/token",
-            post(|| async {
+            post(move || async move {
                 axum::Json(
-                    json!({"access_token": "fixture-returned", "organization_id": OTHER,
+                    json!({"access_token": RENEWED, "organization_id": approved_org,
                 "scope": "setup:write", "expires_in": 300}),
                 )
             }),
         )
-        .route(
-            "/mcp",
-            post(move || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                async { StatusCode::FORBIDDEN }
-            }),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+}
 
-    let home = tempfile::tempdir().unwrap();
-    let directory = home.path().join("proofline");
+#[cfg(target_os = "linux")]
+fn store_sign_in(home: &Path, origin: &str, org: &str) -> (std::path::PathBuf, String) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = home.join("proofline");
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
     let file = directory.join("credentials.json");
-    let stored = json!({(&origin): {
-        "token": "fixture-stored", "organization_id": OTHER, "scope": "setup:write",
+    let stored = json!({(origin): {
+        "token": "fixture-stored", "organization_id": org, "scope": "setup:write",
         "expires_at": proofline_cli::device::now() + 3600
     }})
     .to_string();
     std::fs::write(&file, &stored).unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    (file, stored)
+}
 
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
-    command
-        .args([
-            "--base-url",
-            &origin,
-            "init",
-            "--org",
-            ORG,
-            "--organization",
-            "github/Northstar",
-            "--no-browser",
-        ])
-        .env_remove("PROOFLINE_TOKEN")
-        .env("XDG_CONFIG_HOME", home.path())
-        .env(
-            "DBUS_SESSION_BUS_ADDRESS",
-            "unix:path=/proofline-test-unavailable-bus",
-        )
-        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
-        .current_dir(home.path());
-    let output = tokio::time::timeout(Duration::from_secs(15), command.kill_on_drop(true).output())
-        .await
-        .unwrap()
-        .unwrap();
+/// A scoped signup must leave another team's valid sign-in untouched if the
+/// browser returns a credential for the wrong team.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn scoped_init_refuses_another_organization_before_status_or_storage() {
+    const OTHER: &str = "0190f3a0-0000-7000-8000-000000000002";
+    let challenges = Arc::new(Mutex::new(Vec::new()));
+    let (origin, status_calls) =
+        serve_with(device_routes(OTHER, &challenges), vec![installed()]).await;
+    let home = tempfile::tempdir().unwrap();
+    let (file, stored) = store_sign_in(home.path(), &origin, OTHER);
+    let mut command = init_command(&origin, home.path());
+    command.args(["--org", ORG, "--organization", "github/Northstar"]);
+    let output = run_init(command).await;
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     let challenges = challenges.lock().unwrap();
     assert_eq!(challenges.len(), 1);
     assert_eq!(challenges[0]["organization"], "github/Northstar");
-    assert_eq!(status_calls.load(Ordering::SeqCst), 0);
+    assert!(status_calls.lock().unwrap().is_empty());
     assert_eq!(std::fs::read_to_string(file).unwrap(), stored);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_ended_setup_session_renews_a_stored_sign_in_only_once() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for (second, exit) in [
+        (installed(), 0),
+        (tool_error("NOT_AUTHENTICATED", ENDED, false), 3),
+    ] {
+        let challenges = Arc::new(Mutex::new(Vec::new()));
+        let (origin, reads) = serve_with(
+            device_routes(ORG, &challenges),
+            vec![tool_error("NOT_AUTHENTICATED", ENDED, false), second],
+        )
+        .await;
+        let home = tempfile::tempdir().unwrap();
+        store_sign_in(home.path(), &origin, ORG);
+        let browser = home.path().join("browser");
+        std::fs::write(&browser, "#!/bin/sh\n: > opened-address\n").unwrap();
+        std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = init_command(&origin, home.path());
+        command
+            .args(["--org", ORG, "--organization", "github/Northstar"])
+            .env("BROWSER", &browser);
+        let output = run_init(command).await;
+        let stderr = stderr(&output);
+        assert_eq!(output.status.code(), Some(exit), "{stderr}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            if exit == 0 { GUIDE } else { "" }
+        );
+        assert!(stderr.lines().any(|line| line == APPROVAL), "{stderr}");
+        assert!(!home.path().join("opened-address").exists());
+        if exit == 3 {
+            assert!(
+                stderr
+                    .lines()
+                    .any(|line| line == format!("proofline: {ENDED}")),
+                "{stderr}"
+            );
+        }
+        let challenges = challenges.lock().unwrap();
+        assert_eq!(challenges.len(), 1);
+        assert_eq!(challenges[0]["organization"], "github/Northstar");
+        let reads = reads.lock().unwrap();
+        let [first, retry] = reads.as_slice() else {
+            panic!("expected an initial check and one retry")
+        };
+        assert_eq!(first.authorization, "Bearer fixture-stored");
+        assert_eq!(retry.authorization, format!("Bearer {RENEWED}"));
+        assert_eq!(retry.params, first.params);
+        assert_eq!(retry.params["arguments"]["organization_id"], ORG);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn renewal_cannot_replace_the_stored_organization_when_no_org_flag_was_set() {
+    const OTHER: &str = "0190f3a0-0000-7000-8000-000000000002";
+    let challenges = Arc::new(Mutex::new(Vec::new()));
+    let (origin, reads) = serve_with(
+        device_routes(OTHER, &challenges),
+        vec![tool_error("NOT_AUTHENTICATED", ENDED, false), installed()],
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let (file, stored) = store_sign_in(home.path(), &origin, ORG);
+    let output = run_init(init_command(&origin, home.path())).await;
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(output.stdout.is_empty());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), stored);
+    assert_eq!(reads.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
