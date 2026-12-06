@@ -577,9 +577,9 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             ..
         } => {
             if let Some((name, arguments)) = command.request() {
-                let (result, verdict) =
+                let (result, verdict, organization) =
                     config::call(origin, token, cli.org, name, arguments).await?;
-                command.print_result(&result, verdict)
+                command.print_result(&result, verdict, organization)
             } else {
                 write!(std::io::stdout().lock(), "{}", setup::GUIDE)?;
                 Ok(Verdict::Done)
@@ -771,7 +771,9 @@ async fn connect(
     token: Option<SecretString>,
     org: Option<Uuid>,
 ) -> anyhow::Result<Api> {
-    let credential = credentials::load(http.origin(), token, org).await?;
+    let credential = credentials::load_api(http.origin(), token, org)
+        .await?
+        .credential;
     Ok(Api::new(http, credential.token, credential.organization_id))
 }
 
@@ -1016,7 +1018,10 @@ async fn logout(origin: &Origin, environment: bool) -> anyhow::Result<()> {
 }
 
 async fn status(http: Http, token: Option<SecretString>, org: Option<Uuid>) -> anyhow::Result<()> {
-    let credential = credentials::load(http.origin(), token, org).await?;
+    let credentials::ApiCredential {
+        credential,
+        from_clerk,
+    } = credentials::load_api(http.origin(), token, org).await?;
     let Credential {
         organization_id,
         ref scope,
@@ -1076,11 +1081,16 @@ async fn status(http: Http, token: Option<SecretString>, org: Option<Uuid>) -> a
     lines.push(match &result {
         Ok(()) => accepted.to_owned(),
         Err(error) if error.status() == Some(401) => {
-            "server: the token is expired, revoked or malformed; run `proofline login`".to_owned()
+            let renew = if from_clerk {
+                format!("proofline login --org {organization_id}")
+            } else {
+                "proofline login".to_owned()
+            };
+            format!("server: the token is expired, revoked or malformed; run `{renew}`")
         }
         Err(error) => format!("server: {error}"),
     });
-    if result.is_ok() && delegates {
+    if result.is_ok() && !from_clerk && delegates {
         setup_diagnostics(&api, &http, &credential, &mut lines).await;
     }
     writeln!(std::io::stdout().lock(), "{}", lines.join("\n"))?;

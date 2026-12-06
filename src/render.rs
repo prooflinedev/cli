@@ -217,6 +217,9 @@ pub fn review(review: &ReviewDetail, state: Option<Outcome>, url: &Url) -> Strin
         out.push(format!("Review incomplete: {reason}"));
     }
     out.extend(selected_files(review));
+    if let Some(coverage) = review.environment_coverage {
+        out.push(format!("Environments: {}", coverage.label()));
+    }
     if let Some(code) = outcome::code_assessment(review) {
         out.push(String::new());
         code_assessment(&mut out, code);
@@ -271,6 +274,7 @@ mod tests {
             repository_full_name: Some("acme/web".to_owned()),
             run_number: Some(2),
             local_reverifications: Vec::new(),
+            environment_coverage: None,
         }
     }
 
@@ -362,5 +366,58 @@ mod tests {
         let text = review(&detail, None, &url());
         assert!(!text.contains('\u{1b}'));
         assert!(text.contains("x\u{FFFD}[2J y"));
+    }
+
+    /// The review as a server returns it with `value` in
+    /// `environment_coverage`, or without the field, and its state line.
+    fn coverage_line(value: Option<serde_json::Value>) -> (String, Option<String>) {
+        let mut document = serde_json::to_value(sample("COMPLETED", Vec::new())).unwrap();
+        let fields = document.as_object_mut().unwrap();
+        fields.remove("environment_coverage");
+        if let Some(value) = value {
+            fields.insert("environment_coverage".to_owned(), value);
+        }
+        let detail: ReviewDetail = serde_json::from_value(document).unwrap();
+        let text = review(&detail, None, &url());
+        let line = text.lines().find(|line| line.starts_with("Environments: "));
+        if let Some(line) = line {
+            // The state comes before every assessment block.
+            assert!(text.find(line) < text.find("\nproduction: "), "{text}");
+        }
+        let line = line.map(str::to_owned);
+        (text, line)
+    }
+
+    #[test]
+    fn each_environment_state_prints_its_own_line() {
+        for (value, line) in [
+            ("CHECKED", "Environments: checked"),
+            ("NOT_CHECKED", "Environments: not checked"),
+            ("UNKNOWN", "Environments: unknown"),
+        ] {
+            assert_eq!(coverage_line(Some(value.into())).1.as_deref(), Some(line));
+        }
+    }
+
+    #[test]
+    fn an_unrecognized_environment_state_reads_as_unknown() {
+        assert_eq!(
+            coverage_line(Some("PARTIALLY_CHECKED".into())).1.as_deref(),
+            Some("Environments: unknown")
+        );
+    }
+
+    #[test]
+    fn a_server_without_environment_state_keeps_the_old_output() {
+        let (text, line) = coverage_line(None);
+        assert_eq!(line, None);
+        assert_eq!(
+            text,
+            "acme/web #42 run 2 at 0123456789ab: COMPLETED\n\
+             https://proofline.sh/orgs/by-id/o/reviews/r\n\
+             \n\
+             production: COMPLETED, no findings\n"
+        );
+        assert_eq!(coverage_line(Some(serde_json::Value::Null)).1, None);
     }
 }

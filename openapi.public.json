@@ -5563,6 +5563,94 @@
         ],
         "type": "object"
       },
+      "OrganizationMember": {
+        "description": "One person who belongs to the organization.",
+        "properties": {
+          "avatar_url": {
+            "description": "The person's avatar, when the provider gave one. Display only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "display_name": {
+            "description": "The person's display name, when the provider gave one. Display only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "login": {
+            "description": "The person's current login at the provider. Display only.",
+            "type": "string"
+          },
+          "provider": {
+            "description": "The source provider that owns the identity, such as `github`.",
+            "type": "string"
+          },
+          "provider_host": {
+            "description": "The provider's host, which tells one deployment of a provider from another.",
+            "type": "string"
+          },
+          "provider_object_id": {
+            "description": "The provider's stable identifier for the person. With `provider` and\n `provider_host` it identifies the member.",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/OrganizationMemberRole"
+          },
+          "seat": {
+            "description": "Whether the person holds a developer seat in this organization.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "provider",
+          "provider_host",
+          "provider_object_id",
+          "login",
+          "role",
+          "seat"
+        ],
+        "type": "object"
+      },
+      "OrganizationMemberPage": {
+        "properties": {
+          "items": {
+            "description": "Members in display name order.",
+            "items": {
+              "$ref": "#/components/schemas/OrganizationMember"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` for the next page. Null on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "OrganizationMemberRole": {
+        "description": "The role stored for a member of the organization.",
+        "oneOf": [
+          {
+            "const": "administrator",
+            "description": "Administers the organization.",
+            "type": "string"
+          },
+          {
+            "const": "member",
+            "description": "Belongs to the organization without administering it.",
+            "type": "string"
+          }
+        ]
+      },
       "OrganizationRule": {
         "properties": {
           "blocks_merge": {
@@ -5718,6 +5806,76 @@
         ],
         "type": "object"
       },
+      "OrganizationSummary": {
+        "properties": {
+          "avatar_url": {
+            "description": "The organization's GitHub avatar, or null when its source host is not\n GitHub.com.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "billing": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OrganizationSummaryBilling"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Plan, balance and seats. Null when the caller's access is limited to\n some repositories."
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "login": {
+            "description": "The organization's login on its source host. Display metadata only.",
+            "type": "string"
+          },
+          "name": {
+            "description": "The organization's display name, or its login when it has none.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "login"
+        ],
+        "type": "object"
+      },
+      "OrganizationSummaryBilling": {
+        "properties": {
+          "credit_balance_microcredits": {
+            "description": "The shared credit balance, in millionths of a credit. 1 credit is\n 1 US cent.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "plan": {
+            "description": "The current period's plan name, such as `Free` or `Team`.",
+            "type": "string"
+          },
+          "seats_available": {
+            "description": "Developers Proofline has seen who hold no seat and can be given one.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "seats_used": {
+            "description": "Developers who hold a seat.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "plan",
+          "credit_balance_microcredits",
+          "seats_used",
+          "seats_available"
+        ],
+        "type": "object"
+      },
       "Outcome": {
         "enum": [
           "ALLOW",
@@ -5839,6 +5997,48 @@
         "required": [
           "finding_id",
           "iteration"
+        ],
+        "type": "object"
+      },
+      "PersonalNotifications": {
+        "properties": {
+          "announcements_available": {
+            "type": "boolean"
+          },
+          "product_announcements": {
+            "type": "boolean"
+          },
+          "wording": {
+            "type": "string"
+          },
+          "wording_version": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "product_announcements",
+          "announcements_available",
+          "wording",
+          "wording_version"
+        ],
+        "type": "object"
+      },
+      "PersonalNotificationsUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "product_announcements": {
+            "type": "boolean"
+          },
+          "wording_version": {
+            "description": "The version returned with the wording the person saw.",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "product_announcements",
+          "wording_version"
         ],
         "type": "object"
       },
@@ -6402,6 +6602,60 @@
         },
         "required": [
           "repository_id"
+        ],
+        "type": "object"
+      },
+      "RepositoryListItem": {
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "file_overrides_known": {
+            "description": "False while the default branch's configuration has no usable observation.",
+            "type": "boolean"
+          },
+          "full_name": {
+            "type": "string"
+          },
+          "overrides": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/RepositoryOverrideSource"
+            },
+            "description": "Repository override by setting key. A current file value takes precedence.",
+            "type": "object"
+          },
+          "repository_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_id",
+          "full_name",
+          "enabled",
+          "overrides",
+          "file_overrides_known"
+        ],
+        "type": "object"
+      },
+      "RepositoryListPage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RepositoryListItem"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Continue even after a short or empty page. Null ends the list.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -8732,12 +8986,18 @@
         "description": "One organization and named review scopes, or one enterprise with org:read and optional org:configure for previews; browser administrative actions reject tokens",
         "scheme": "bearer",
         "type": "http"
+      },
+      "browserSession": {
+        "description": "The signed-in person's browser session.",
+        "in": "cookie",
+        "name": "proofline_session",
+        "type": "apiKey"
       }
     }
   },
   "info": {
     "title": "Proofline Review API",
-    "version": "11.8.0"
+    "version": "11.10.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -11345,6 +11605,168 @@
         "x-proofline-token-scope": "org:read"
       }
     },
+    "/v2/me/notifications": {
+      "get": {
+        "operationId": "get_personal_notifications",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalNotifications"
+                }
+              }
+            },
+            "description": "Your account-wide product news settings.",
+            "headers": {
+              "ETag": {
+                "description": "The quoted revision for a conditional change.",
+                "required": true,
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "title": "string",
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "browserSession": []
+          }
+        ],
+        "summary": "Read your product news choice"
+      },
+      "patch": {
+        "description": "Echo the displayed wording version and the ETag from your read. Only the signed-in person may consent. A withdrawal remains available if delivery stops.",
+        "operationId": "update_personal_notifications",
+        "parameters": [
+          {
+            "description": "The quoted ETag from your latest read.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PersonalNotificationsUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalNotifications"
+                }
+              }
+            },
+            "description": "Your account-wide product news settings.",
+            "headers": {
+              "ETag": {
+                "description": "The quoted revision for a conditional change.",
+                "required": true,
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "title": "string",
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "browserSession": []
+          }
+        ],
+        "summary": "Change your product news choice"
+      }
+    },
+    "/v2/orgs/{org_id}": {
+      "get": {
+        "description": "Returns the organization's name, login and avatar. For callers with organization-wide billing read access, `billing` contains the current plan, shared credit balance in microcredits, and counts of developers who hold a seat or could be given one. Otherwise, `billing` is null.",
+        "operationId": "get_organization",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationSummary"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get the organization",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
     "/v2/orgs/{org_id}/approvals/{approval_id}": {
       "get": {
         "description": "Returns whether a proposed configuration change is `pending` or `expired`, with its target, base revision, approval categories and the setting changes, with protected values masked. It never returns the submitted input or the submitting credential. An ID that is unknown, belongs to another organization or is bound to a repository outside the token's restriction is `not_found`. Reads only: it does not approve, apply or extend the proposal.",
@@ -11841,6 +12263,188 @@
           }
         ],
         "summary": "List evidence-backed learnings",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/members": {
+      "get": {
+        "description": "Returns the organization's active members in display name order, each keyed by provider identity, with the stored role and whether the person holds a developer seat. Name, login and avatar are display data. Use next_cursor to continue.",
+        "operationId": "list_organization_members",
+        "parameters": [
+          {
+            "description": "The previous page's `next_cursor`.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "The previous page's `next_cursor`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "How many members to return, from 1 to 100. Defaults to 50.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "How many members to return, from 1 to 100. Defaults to 50.",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationMemberPage"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List organization members",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/repos": {
+      "get": {
+        "description": "Lists linked repositories visible to the caller in ascending repository ID order. Filter by effective review state or a case-insensitive substring of the full name. Follow next_cursor with the same filters until it is null, including after a short or empty page.",
+        "operationId": "list_organization_configuration_repositories",
+        "parameters": [
+          {
+            "description": "Continuation returned by the preceding page with the same filters.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "Continuation returned by the preceding page with the same filters.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Maximum items to return, from 1 to 100. Defaults to 50.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Maximum items to return, from 1 to 100. Defaults to 50.",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Include repositories with this effective review-enabled value.",
+            "in": "query",
+            "name": "reviewed",
+            "schema": {
+              "description": "Include repositories with this effective review-enabled value.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Case-insensitive literal substring of the repository's full name.",
+            "in": "query",
+            "name": "search",
+            "schema": {
+              "description": "Case-insensitive literal substring of the repository's full name.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryListPage"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List repositories and their review settings",
         "x-proofline-token-scope": "org:read"
       }
     },

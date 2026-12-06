@@ -362,7 +362,7 @@ pub(crate) async fn run(
         }
     };
     let (name, arguments) = command.request().await?;
-    let (result, verdict) = call(origin, token, org, name, arguments).await?;
+    let (result, verdict, _) = call(origin, token, org, name, arguments).await?;
     tools::json(&result)?;
     Ok(verdict)
 }
@@ -390,14 +390,9 @@ async fn approval(
             "`config approval` with PROOFLINE_TOKEN needs its organization: name it with --org or PROOFLINE_ORGANIZATION_ID"
         );
     }
-    let credential = credentials::load(&origin, token, org)
+    let api = crate::connect(Http::new(origin)?, token, org)
         .await
         .with_context(|| format!("sign in for the approval read with `{APPROVAL_LOGIN}`"))?;
-    let api = Api::new(
-        Http::new(origin)?,
-        credential.token,
-        credential.organization_id,
-    );
     let Some(wait) = wait else {
         tools::json(&approval_receipt(&api, approval_id).await?)?;
         return Ok(Verdict::Done);
@@ -686,9 +681,10 @@ async fn organization_call(
     if binding.method != method {
         bail!("{what} must be a {method}, not {}", binding.method);
     }
-    let credential = credentials::load(&origin, token, org)
+    let credential = credentials::load_api(&origin, token, org)
         .await
-        .with_context(|| format!("sign in for {what} with `{login}`"))?;
+        .with_context(|| format!("sign in for {what} with `{login}`"))?
+        .credential;
     let organization = credential.organization_id.to_string();
     let mut parameters = parameters.to_vec();
     parameters.push(("org_id", &organization));
@@ -828,14 +824,14 @@ fn yaml_input(text: &str) -> anyhow::Result<Value> {
     convert(documents.remove(0))
 }
 
-/// Call a hosted configuration or setup tool and keep its complete MCP result.
+/// Call a hosted configuration or setup tool and keep its MCP result and target.
 pub(crate) async fn call(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
     name: &'static str,
     arguments: Value,
-) -> anyhow::Result<(Value, Verdict)> {
+) -> anyhow::Result<(Value, Verdict, Uuid)> {
     let credential = credentials::load(&origin, token, org)
         .await
         .with_context(|| format!("sign in for configuration with `{LOGIN}`"))?;
@@ -871,7 +867,7 @@ pub(crate) async fn call(
     } else {
         Verdict::Done
     };
-    Ok((value, verdict))
+    Ok((value, verdict, credential.organization_id))
 }
 
 #[cfg(test)]

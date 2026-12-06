@@ -312,7 +312,7 @@ async fn status(api: &crate::api::Api, json: bool) -> anyhow::Result<Verdict> {
             "No setup gaps were reported. This view does not show waits such as the GitHub repository import. Run `proofline setup status --org {org}` for details."
         )?;
     } else {
-        for line in crate::setup::gap_list_lines(gaps)? {
+        for line in crate::setup::gap_list_lines(gaps, org)? {
             writeln!(stdout, "{line}")?;
         }
     }

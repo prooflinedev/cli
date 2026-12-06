@@ -98,6 +98,33 @@ pub struct ReviewDetail {
     /// every other review.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_reverifications: Vec<LocalReverification>,
+    /// Whether the review checked its environments. An older server omits
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_coverage: Option<EnvironmentCoverage>,
+}
+
+/// The review-wide environment state the server derives from the recorded
+/// selection and its qualified assessments.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EnvironmentCoverage {
+    Checked,
+    NotChecked,
+    /// A check is running or the record cannot establish coverage. A value
+    /// this CLI does not know reads as unknown, never as checked.
+    #[serde(other)]
+    Unknown,
+}
+
+impl EnvironmentCoverage {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Checked => "checked",
+            Self::NotChecked => "not checked",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// One finding a patch review re-verified against the local changes. The

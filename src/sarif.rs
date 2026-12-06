@@ -34,9 +34,10 @@ const DOMAINS: [&str; 18] = [
 ];
 // Baseline and quality code categories, then the deterministic and
 // rule-based CODE rules in the order they were added, which keeps earlier
-// rule indexes stable. committed_secret is no longer produced, but recorded
-// findings keep it. bin/check-client-contracts reads every rule's
-// RISK_DOMAIN from the control plane.
+// rule indexes stable. New findings no longer use committed_secret,
+// architecture_rule or repository_rule. Recorded findings retain those
+// domains. bin/check-client-contracts reads every rule's RISK_DOMAIN
+// from the control plane.
 const CODE_DOMAINS: [&str; 29] = [
     "logic",
     "edge_case",

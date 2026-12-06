@@ -3426,16 +3426,14 @@ async fn setup_status_prints_each_scoped_gap_or_the_empty_set_and_preserves_json
          "scope":{"kind":"repository","repository_id":REPOSITORY,"full_name":"acme/web;extra\u{1b}[2J"},
          "sentence":"Check repository settings.", "command":"proofline config get --repo OWNER/REPO"}
     ]);
+    let expected_gaps = format!(
+        "Organization  Install the GitHub App.  proofline setup --print\n\
+         acme/web  Enable code reviews.  proofline --org {ORG} config get --repo acme/web\n\
+         acme/web  Restore GitHub App access.  proofline --org {ORG} setup status --json\n\
+         acme/web;extra\u{fffd}[2J  Check repository settings.  proofline --org {ORG} config get --repo OWNER/REPO\n"
+    );
     for (gaps, expected) in [
-        (
-            gaps,
-            concat!(
-                "Organization  Install the GitHub App.  proofline setup --print\n",
-                "acme/web  Enable code reviews.  proofline config get --repo acme/web\n",
-                "acme/web  Restore GitHub App access.  proofline setup status --json\n",
-                "acme/web;extra\u{fffd}[2J  Check repository settings.  proofline config get --repo OWNER/REPO\n",
-            ),
-        ),
+        (gaps, expected_gaps.as_str()),
         (json!([]), "Setup has no gaps.\n"),
     ] {
         let result = configuration_result(json!({"gaps":gaps, "blockers":[], "revision":7}));
@@ -3480,6 +3478,74 @@ async fn setup_status_prints_each_scoped_gap_or_the_empty_set_and_preserves_json
 }
 
 #[tokio::test]
+async fn setup_gaps_keep_the_explicit_organization_in_copied_commands() {
+    let result = configuration_result(json!({
+        "organizations": [{"organization_id": OTHER_ORG}, {"organization_id": ORG}],
+        "gaps": [
+            {"scope":{"kind":"organization"}, "sentence":"Restore GitHub App access.",
+             "command":"proofline setup status --json"},
+            {"scope":{"kind":"repository","full_name":"acme/web"}, "sentence":"Enable code reviews.",
+             "command":"proofline config get --repo OWNER/REPO"}
+        ],
+        "blockers": []
+    }));
+    let server = ConfigServer::with_routes(result.clone(), status_routes()).await;
+    let invoke = |args: &[&str]| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command
+            .args(["--base-url", &server.origin])
+            .args(args)
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .kill_on_drop(true);
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let without_org = invoke(&["setup", "status"]).await;
+    assert!(!without_org.status.success());
+    assert!(
+        String::from_utf8_lossy(&without_org.stderr)
+            .contains("does not name a single organization")
+    );
+    let output = invoke(&["--org", ORG, "setup", "status"]).await;
+    assert!(output.status.success(), "{output:?}");
+    let setup = String::from_utf8(output.stdout).unwrap();
+    let output = invoke(&["--org", ORG, "status"]).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).ends_with(&setup));
+    for (line, expected) in setup.lines().zip([
+        format!("proofline --org {ORG} setup status --json"),
+        format!("proofline --org {ORG} config get --repo acme/web"),
+    ]) {
+        let (_, command) = line.rsplit_once("  ").unwrap();
+        assert_eq!(command, expected);
+        let args = command.split_ascii_whitespace().skip(1).collect::<Vec<_>>();
+        let output = invoke(&args).await;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            result
+        );
+    }
+    let read = json!({"name":"get_setup_status", "arguments":{"organization_id":ORG}});
+    assert_eq!(
+        server.requests(),
+        [
+            json!({"name":"list_organizations", "arguments":{}}),
+            read.clone(),
+            read.clone(),
+            read,
+            json!({"name":"get_configuration", "arguments":{"organization_id":ORG,"repository":"acme/web"}})
+        ]
+    );
+}
+
+#[tokio::test]
 async fn setup_and_plain_status_report_the_github_import_instead_of_an_empty_gap_list() {
     let running = json!({
         "code":"GITHUB_IMPORT_RUNNING", "lane":"REPOSITORIES", "owner":"SYSTEM",
@@ -3499,8 +3565,9 @@ async fn setup_and_plain_status_report_the_github_import_instead_of_an_empty_gap
         "code":"NO_REPOSITORY_ACCESS", "scope":{"kind":"organization"},
         "sentence":"The GitHub App reaches no repository.", "command":"proofline setup status --json",
     });
-    let gap_line =
-        "Organization  The GitHub App reaches no repository.  proofline setup status --json\n";
+    let gap_line = format!(
+        "Organization  The GitHub App reaches no repository.  proofline --org {ORG} setup status --json\n"
+    );
     for (blockers, gaps, expected) in [
         (
             json!([running]),
@@ -3525,7 +3592,7 @@ async fn setup_and_plain_status_report_the_github_import_instead_of_an_empty_gap
             ),
         ),
         // A later read without the import blocker reports its actual gaps.
-        (json!([]), json!([gap]), gap_line.to_owned()),
+        (json!([]), json!([gap]), gap_line),
     ] {
         let result = configuration_result(json!({"gaps":gaps, "blockers":blockers, "revision":7}));
         let server = ConfigServer::with_routes(result.clone(), status_routes()).await;

@@ -359,12 +359,12 @@ async fn doctor_status_prints_the_v2_setup_gaps_without_a_checkout() {
     let no_gaps = format!(
         "No setup gaps were reported. This view does not show waits such as the GitHub repository import. Run `proofline setup status --org {ORG}` for details.\n"
     );
+    let expected_gaps = format!(
+        "Organization  Install the GitHub App.  proofline --org {ORG} init\n\
+         acme/web\u{FFFD}[2J  Enable code reviews.  proofline --org {ORG} config get --repo OWNER/REPO\n"
+    );
     for (body, expected) in [
-        (
-            status.clone(),
-            "Organization  Install the GitHub App.  proofline init\n\
-             acme/web\u{FFFD}[2J  Enable code reviews.  proofline config get --repo OWNER/REPO\n",
-        ),
+        (status.clone(), expected_gaps.as_str()),
         // The v2 gap list is empty while the repository import runs.
         (json!({"gaps": []}), no_gaps.as_str()),
     ] {

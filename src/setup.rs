@@ -6,6 +6,7 @@ use anyhow::Context as _;
 use clap::Subcommand;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::{Verdict, api::Http, credentials::Credential, mcp, text::one_line, tools};
 
@@ -47,10 +48,15 @@ impl Command {
         }
     }
 
-    pub(crate) fn print_result(&self, result: &Value, verdict: Verdict) -> anyhow::Result<Verdict> {
+    pub(crate) fn print_result(
+        &self,
+        result: &Value,
+        verdict: Verdict,
+        organization: Uuid,
+    ) -> anyhow::Result<Verdict> {
         if matches!(self, Self::Status { json: false })
             && verdict == Verdict::Done
-            && let Some(lines) = status_lines(result)?
+            && let Some(lines) = status_lines(result, organization)?
         {
             let mut stdout = std::io::stdout().lock();
             for line in lines {
@@ -82,16 +88,18 @@ pub(crate) async fn read_gap_lines(
             == Some(true),
         "the server did not confirm setup status"
     );
-    status_lines(&result)?.context("the server returned no setup gap list")
+    status_lines(&result, credential.organization_id)?
+        .context("the server returned no setup gap list")
 }
 
 /// The gaps of a status read, after the GitHub repository import when one is
 /// running or failed. The server emits no gap for either, so an empty gap list
 /// then means "wait" or "relay the failure", never "ready".
-fn status_lines(result: &Value) -> anyhow::Result<Option<Vec<String>>> {
-    let Some(mut gaps) = gap_lines(result)? else {
+fn status_lines(result: &Value, organization: Uuid) -> anyhow::Result<Option<Vec<String>>> {
+    let Some(gaps) = result.pointer("/structuredContent/data/gaps") else {
         return Ok(None);
     };
+    let mut gaps = gap_list_lines(gaps, organization)?;
     let Some(import) = result
         .pointer("/structuredContent/data/blockers")
         .and_then(Value::as_array)
@@ -135,24 +143,26 @@ fn status_lines(result: &Value) -> anyhow::Result<Option<Vec<String>>> {
     Ok(Some(lines))
 }
 
-fn gap_lines(result: &Value) -> anyhow::Result<Option<Vec<String>>> {
-    let Some(gaps) = result.pointer("/structuredContent/data/gaps") else {
-        return Ok(None);
-    };
-    gap_list_lines(gaps).map(Some)
-}
-
 /// One line per gap with its scope, sentence and closing command, or the
 /// empty-set line for a confirmed empty list.
-pub(crate) fn gap_list_lines(gaps: &Value) -> anyhow::Result<Vec<String>> {
+pub(crate) fn gap_list_lines(gaps: &Value, organization: Uuid) -> anyhow::Result<Vec<String>> {
     let gaps = Vec::<Gap>::deserialize(gaps).context("could not read setup gaps")?;
     if gaps.is_empty() {
         return Ok(vec!["Setup has no gaps.".to_owned()]);
     }
+    let target = format!("proofline --org {organization} ");
     let lines = gaps
         .into_iter()
         .map(|gap| {
-            let mut command = gap.command;
+            let mut command = match gap.command.as_str() {
+                "proofline init"
+                | "proofline setup status --json"
+                | "proofline config get"
+                | "proofline config get --repo OWNER/REPO" => {
+                    gap.command.replacen("proofline ", &target, 1)
+                }
+                _ => gap.command,
+            };
             let scope = match gap.scope {
                 Scope::Organization => "Organization".to_owned(),
                 Scope::Repository { full_name } => {

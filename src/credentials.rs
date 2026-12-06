@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::Http;
+use crate::clerk_sign_in;
 use crate::device;
 use crate::mcp;
 use crate::origin::Origin;
@@ -88,8 +89,8 @@ pub enum CredentialError {
         "this sign-in works in organization {0}; run `proofline login` and choose the other organization"
     )]
     OtherOrganization(Uuid),
-    #[error("the sign-in to {0} has expired; run `proofline login` again")]
-    Expired(String),
+    #[error("the sign-in to {origin} has expired; run `{renew}` again")]
+    Expired { origin: String, renew: String },
     #[error(
         "the operating system keychain is unavailable ({0}); set PROOFLINE_TOKEN to a personal token instead"
     )]
@@ -212,8 +213,40 @@ impl Slot {
     }
 }
 
-/// Resolves the credential for `origin`. An environment token wins over the
-/// keychain, and `organization` wins over the stored organization.
+/// The sign-in selected for an API command. Only a Proofline credential can
+/// also be used for the browser-delegated setup diagnostics in `status`.
+pub(crate) struct ApiCredential {
+    pub credential: Credential,
+    pub from_clerk: bool,
+}
+
+/// An explicit token wins. With Clerk enabled, only an absent API entry
+/// permits using the Proofline slot (where scoped sign-in keeps its token).
+pub(crate) async fn load_api(
+    origin: &Origin,
+    environment_token: Option<SecretString>,
+    organization: Option<Uuid>,
+) -> anyhow::Result<ApiCredential> {
+    if environment_token.is_none() && clerk_sign_in::Config::from_environment()?.is_some() {
+        match load_clerk(origin, Resource::Api, None, organization).await {
+            Ok(credential) => {
+                return Ok(ApiCredential {
+                    credential,
+                    from_clerk: true,
+                });
+            }
+            Err(CredentialError::Missing(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(ApiCredential {
+        credential: load(origin, environment_token, organization).await?,
+        from_clerk: false,
+    })
+}
+
+/// Resolves an environment token or the Proofline sign-in for `origin`.
+/// A stored sign-in refuses a different `organization`.
 pub async fn load(
     origin: &Origin,
     environment_token: Option<SecretString>,
@@ -337,8 +370,17 @@ async fn stored_for(
     let (stored, source) = read(stores, &slot.key(origin))
         .await?
         .ok_or_else(|| CredentialError::Missing(origin.to_string()))?;
-    if matches!(slot, Slot::Clerk(_)) && expired(&stored, device::now()) {
-        return Err(CredentialError::Expired(origin.to_string()));
+    if let Slot::Clerk(resource) = slot
+        && expired(&stored, device::now())
+    {
+        let renew = match resource {
+            Resource::Api => format!("proofline login --org {}", stored.organization_id),
+            Resource::Mcp => "proofline login".to_owned(),
+        };
+        return Err(CredentialError::Expired {
+            origin: origin.to_string(),
+            renew,
+        });
     }
     Ok((for_organization(stored, organization)?, source))
 }
@@ -871,10 +913,10 @@ mod resource_tests {
                 .unwrap();
             assert!(matches!(
                 clerk(&stores, &origin, Resource::Mcp, Some(ORGANIZATION)).await,
-                Err(CredentialError::Expired(_))
+                Err(CredentialError::Expired { .. })
             ));
             let token = load_slot_token(&stores, &origin, Slot::Clerk(Resource::Mcp), None, None);
-            assert!(matches!(token.await, Err(CredentialError::Expired(_))));
+            assert!(matches!(token.await, Err(CredentialError::Expired { .. })));
 
             let mut elsewhere = credential("mcp-token", "findings:read", now + 3600);
             elsewhere.organization_id = Uuid::from_u128(2);
