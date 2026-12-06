@@ -429,6 +429,26 @@ async fn uninstall_from_linked_worktree_removes_shared_git_hooks() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn install_does_not_follow_symlinked_git_hooks_directory() {
+    let checkout = Checkout::new().await;
+    let hooks = checkout.root().join(".git/hooks");
+    let original = checkout.temporary.path().join("original-hooks");
+    let shared = checkout.temporary.path().join("shared-hooks");
+    tokio::fs::rename(&hooks, &original).await.unwrap();
+    tokio::fs::create_dir_all(&shared).await.unwrap();
+    std::os::unix::fs::symlink(&shared, &hooks).unwrap();
+
+    let install = checkout
+        .proofline("http://127.0.0.1:9", &["hooks", "install"], "")
+        .await;
+    assert!(install.status.success(), "{}", stderr(&install));
+    assert_eq!(read(&shared.join("pre-commit")), None);
+    assert_eq!(read(&shared.join("pre-push")), None);
+    assert!(stderr(&install).contains("nothing was written"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn uninstall_does_not_follow_symlinked_git_hooks_directory() {
     for custom_path in [false, true] {
         let checkout = Checkout::new().await;
