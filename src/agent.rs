@@ -84,6 +84,8 @@ enum InstallError {
         "CLAUDE_CONFIG_DIR is a relative path, which Claude Code resolves from the directory it starts in; use --print and configure Claude Code manually"
     )]
     RelativeClaudeHome,
+    #[error("CLAUDE_CONFIG_DIR is not an existing directory: {}; start Claude Code once to create it, or use --print and configure Claude Code manually", .0.display())]
+    MissingClaudeHome(PathBuf),
     #[error("could not find an absolute user home directory")]
     Home,
     #[error(
@@ -171,6 +173,9 @@ pub(crate) async fn run(args: AgentArgs, origin: Origin) -> anyhow::Result<()> {
             home = PathBuf::from(selected);
             if !home.is_absolute() {
                 return Err(InstallError::RelativeClaudeHome);
+            }
+            if !home.is_dir() {
+                return Err(InstallError::MissingClaudeHome(home));
             }
         }
         let stdin = io::stdin();

@@ -209,6 +209,19 @@ fn claude_config_dir_selects_the_file_claude_code_reads() {
 
     install(Path::new(""));
     assert!(home.join(".claude.json").exists());
+
+    let missing = root.path().join("new profile");
+    let refused = command(binary, &home)
+        .env("CLAUDE_CONFIG_DIR", &missing)
+        .args(["agent", "install", "claude-code", "--yes"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("CLAUDE_CONFIG_DIR is not an existing directory")
+    );
+    assert!(!missing.exists());
 }
 
 #[cfg(unix)]
