@@ -5751,6 +5751,7 @@
         "type": "object"
       },
       "NotificationKind": {
+        "description": "The kind of a notice. `TERRAFORM_REQUEST`, `TERRAFORM_OUTCOME` and\n `TERRAFORM_RETRY` are kept only for recorded Terraform requests.",
         "oneOf": [
           {
             "enum": [
@@ -5831,7 +5832,7 @@
           },
           {
             "const": "WEEKLY_SUMMARY",
-            "description": "An organization administrator's opt-in summary of one week.\n Its source is the person's summary of the week, and its requester the\n person, so the notice names no repository.",
+            "description": "The organization's weekly digest, for each administrator who chose its\n delivery. Its source is the organization's digest of the week, and its\n requester the administrator, so the notice names no repository.",
             "type": "string"
           }
         ]
