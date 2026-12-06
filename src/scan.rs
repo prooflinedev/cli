@@ -157,6 +157,7 @@ pub(crate) async fn run(
         &args.output,
         OutputFormat::from_json(args.output.json),
         None,
+        None,
     )
     .await
     {

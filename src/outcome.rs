@@ -33,6 +33,31 @@ pub(crate) fn same_review(detail: &ReviewDetail, requested: Uuid) -> Result<(), 
     }
 }
 
+/// A review was asked for by head commit, or read with `--head`, but the
+/// server's own account of it names a different head or none. `returned` is
+/// already safe to print on one line.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "proofline asked for the review of {requested}, but the server returned head commit {returned}"
+)]
+pub(crate) struct WrongHead {
+    pub(crate) requested: String,
+    pub(crate) returned: String,
+}
+
+/// Confirms `detail` is of the `requested` head commit. A hexadecimal SHA
+/// names the same commit in either letter case, so case is not compared. A
+/// review that records no head is not of any requested head.
+pub(crate) fn same_head(detail: &ReviewDetail, requested: &str) -> Result<(), WrongHead> {
+    match detail.head_commit_sha.as_deref() {
+        Some(head) if head.eq_ignore_ascii_case(requested) => Ok(()),
+        returned => Err(WrongHead {
+            requested: requested.to_owned(),
+            returned: returned.map_or_else(|| "none".to_owned(), crate::text::one_line),
+        }),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Completed,
@@ -342,6 +367,32 @@ mod tests {
             local_reverifications: Vec::new(),
             environment_coverage: None,
         }
+    }
+
+    #[test]
+    fn same_head_ignores_letter_case_and_refuses_another_or_no_head() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut detail = review("COMPLETED", Vec::new(), 0);
+        detail.head_commit_sha = Some(sha.to_ascii_uppercase());
+        assert!(same_head(&detail, sha).is_ok());
+        detail.head_commit_sha = Some(sha.to_owned());
+        assert!(same_head(&detail, &sha.to_ascii_uppercase()).is_ok());
+
+        let other = "89abcdef0123456789abcdef0123456789abcdef";
+        detail.head_commit_sha = Some(format!("{other}\u{1b}[2J"));
+        let refused = same_head(&detail, sha).unwrap_err();
+        assert_eq!(refused.requested, sha);
+        assert_eq!(refused.returned, format!("{other}\u{FFFD}[2J"));
+
+        detail.head_commit_sha = None;
+        let refused = same_head(&detail, sha).unwrap_err();
+        assert_eq!(refused.returned, "none");
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "proofline asked for the review of {sha}, but the server returned head commit none"
+            )
+        );
     }
 
     fn finding(severity: &str, lifecycle_state: &str) -> Finding {
