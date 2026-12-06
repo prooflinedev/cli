@@ -21,6 +21,10 @@ pub(crate) enum PreflightError {
         coordinate: &'static str,
         kind: &'static str,
     },
+    #[error(
+        "local patch includes {0:?} as a binary diff the preflight cannot inspect; remove it before upload, or pass --allow-path for that exact path"
+    )]
+    Binary(String),
     #[error("could not map the local patch to file paths and lines; no review was requested")]
     InvalidPatch,
 }
@@ -49,6 +53,26 @@ pub(crate) fn check(changes: &LocalChanges, allowed: &[String]) -> Result<(), Pr
             continue;
         }
         let file = current.ok_or(PreflightError::InvalidPatch)?;
+        // A binary diff carries no hunk lines for its file: content that is
+        // not text, or that a `.gitattributes` `-diff` attribute marks
+        // binary, would otherwise leave the checkout unmentioned and its
+        // content uninspected. Refuse it by path. A whole-patch encoding
+        // refusal (`GitError::NotUtf8`, src/git.rs) runs before this check,
+        // so a sibling file that is not UTF-8 can still hide this one behind
+        // an encoding note (prooflinedev/cli#131).
+        if hunk.is_none()
+            && (line.starts_with("Binary files ") || line.starts_with("GIT binary patch"))
+        {
+            let path = file
+                .new
+                .as_deref()
+                .or(file.old.as_deref())
+                .ok_or(PreflightError::InvalidPatch)?;
+            if !is_allowed(path, allowed) {
+                return Err(PreflightError::Binary(path.to_owned()));
+            }
+            continue;
+        }
         if line.starts_with("@@ ") {
             // A section heading can quote a line outside the hunk. Its exact
             // coordinate is a patch line, not a guessed source-file line.

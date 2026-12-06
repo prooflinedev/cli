@@ -680,6 +680,77 @@ async fn added_context_deleted_and_quoted_content_refuses_before_http() {
 }
 
 #[tokio::test]
+async fn a_binary_diff_refuses_the_staged_file_before_http() {
+    let private = "-----BEGIN PRIVATE KEY-----";
+    let github = format!("ghp_{}", "C".repeat(36));
+    // Content with a NUL byte is binary to git whatever its text says; a
+    // `.gitattributes` `-diff` attribute hides textual content too. Both
+    // render as a binary diff, so the hunk scan never reads their lines.
+    for (files, mark) in [
+        (vec![("cert.pem", "pinned\n")], true),
+        (
+            vec![
+                (".gitattributes", "*.pem -diff\n"),
+                ("cert.pem", "pinned\n"),
+            ],
+            false,
+        ),
+    ] {
+        let checkout = Checkout::new(&files).await;
+        let mut bytes = format!("{private}\nchanged\n{github}\n").into_bytes();
+        if mark {
+            bytes.push(0);
+        }
+        tokio::fs::write(checkout.root().join("cert.pem"), &bytes)
+            .await
+            .unwrap();
+        checkout.git(&["add", "cert.pem"]).await;
+        let index = checkout.index().await;
+        let server = Server::start(true).await;
+        let output = checkout.review(&server, &[], &[]).await;
+        assert_refusal(
+            &output,
+            "local patch includes \"cert.pem\" as a binary diff the preflight cannot inspect",
+            private,
+        );
+        server.assert_no_requests();
+        assert_eq!(checkout.index().await, index);
+        server.close().await;
+    }
+}
+
+#[tokio::test]
+async fn the_exact_allow_path_permits_a_binary_diffed_file() {
+    let checkout = Checkout::new(&[
+        (".gitattributes", "*.pem -diff\n"),
+        ("cert.pem", "pinned\n"),
+    ])
+    .await;
+    checkout.write("cert.pem", "changed\n").await;
+    checkout.git(&["add", "cert.pem"]).await;
+    let index = checkout.index().await;
+    let expected = checkout.index_patch().await;
+    let server = Server::start(true).await;
+    let output = checkout.review(&server, &["cert.pem"], &[]).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains(REVIEW));
+    assert_eq!(
+        *server.fixture.uploads.lock().unwrap(),
+        vec![json!({ "base_commit_sha": checkout.base, "patch": expected })]
+    );
+    assert!(server.fixture.uploads.lock().unwrap()[0]["patch"]
+        .as_str()
+        .unwrap()
+        .contains("Binary files a/cert.pem and b/cert.pem differ"));
+    assert_eq!(checkout.index().await, index);
+    server.close().await;
+}
+
+#[tokio::test]
 async fn exact_overrides_keep_other_paths_blocked_and_upload_the_original_patch() {
     let github = format!("ghp_{}", "B".repeat(36));
     let checkout = Checkout::new(&[]).await;
