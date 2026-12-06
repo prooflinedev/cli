@@ -8239,6 +8239,106 @@
         ],
         "type": "object"
       },
+      "RepositoryCluster": {
+        "description": "A repository cluster at its current revision.",
+        "properties": {
+          "archived": {
+            "description": "Whether the cluster was archived. An archived cluster has no members.",
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/RepositoryClusterMember"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "revision": {
+            "description": "The current revision's number. Each change writes a new revision.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "revision",
+          "archived",
+          "members",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "RepositoryClusterMember": {
+        "description": "One repository of the cluster's current revision.",
+        "properties": {
+          "repository_id": {
+            "description": "The repository's stable ID. A stored member conveys no current\n repository access and may name a repository since transferred.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/RepositoryClusterRole"
+          }
+        },
+        "required": [
+          "repository_id",
+          "role"
+        ],
+        "type": "object"
+      },
+      "RepositoryClusterPage": {
+        "properties": {
+          "items": {
+            "description": "Clusters in creation order.",
+            "items": {
+              "$ref": "#/components/schemas/RepositoryCluster"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` for the next page. Null on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "RepositoryClusterRole": {
+        "description": "How a member relates to the other repositories of its cluster.",
+        "oneOf": [
+          {
+            "const": "consumer",
+            "description": "Uses an interface, schema or package another member provides.",
+            "type": "string"
+          },
+          {
+            "const": "provider",
+            "description": "Provides an interface, schema or package another member uses.",
+            "type": "string"
+          },
+          {
+            "const": "peer",
+            "description": "Changes with the other members without a direction.",
+            "type": "string"
+          }
+        ]
+      },
       "RepositoryConfigurationOverrides": {
         "properties": {
           "items": {
@@ -8635,12 +8735,16 @@
       },
       "ReviewActions": {
         "properties": {
+          "prepare_kian_session_target": {
+            "description": "Whether this browser caller may set a session target on a Kian finding\n that carries a session anchor.",
+            "type": "boolean"
+          },
           "promote_findings": {
             "description": "Whether a browser caller may request publication of a routed finding.",
             "type": "boolean"
           },
           "publish": {
-            "description": "Whether the caller may publish this pull request review's withheld\n results, which requires a browser session and repository write access.",
+            "description": "Whether the caller may publish this pull request review's withheld\n results under repository write or fresh platform authority.",
             "type": "boolean"
           },
           "rerun": {
@@ -11214,7 +11318,7 @@
   },
   "info": {
     "title": "Proofline Review API",
-    "version": "11.14.0"
+    "version": "11.15.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -16320,6 +16424,84 @@
           }
         ],
         "summary": "Validate a repository configuration file",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/repository-clusters": {
+      "get": {
+        "description": "Returns the organization's repository clusters in creation order, each at its current revision with its member repositories by repository ID and role. A stored member grants no code read. A browser needs the organization administrator permission; an API token with org:read reads only while the person who granted it administers the organization. A token limited to some repositories is refused. Use next_cursor to continue.",
+        "operationId": "list_repository_clusters",
+        "parameters": [
+          {
+            "description": "The previous page's `next_cursor`.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "The previous page's `next_cursor`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Clusters per page, from 1 to 100. Defaults to 50.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Clusters per page, from 1 to 100. Defaults to 50.",
+              "format": "uint16",
+              "maximum": 100,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryClusterPage"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List repository clusters",
         "x-proofline-token-scope": "org:read"
       }
     },

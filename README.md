@@ -104,6 +104,9 @@ If your organization has re-checks enabled, use `proofline recheck finding FINDI
 or `proofline recheck fix FIX_APPLICATION_ID` to request a re-check and see its recorded result.
 Use `--list` to read the subject's recent re-checks. Requests need `reviews:request` and GitHub
 write access to the repository. Listing needs `reviews:read`.
+Until the organization has re-checks, the server answers as if the finding or fix did not exist, so
+the command says that either it found no such finding or fix, or the organization does not have
+re-checks yet. Evidence is re-checked from the console.
 
 `review` and `findings` print each finding’s ID in text output for use with `fix context`, `fix-prompt`, and `review --verify`.
 

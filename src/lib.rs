@@ -160,6 +160,10 @@ enum Command {
     /// Rerun the original immutable review subject.
     Rerun(tools::RerunArgs),
     /// Check a finding or a fix pull request again, or list its re-checks.
+    ///
+    /// Works only when the organization has re-checks enabled; until then the
+    /// server answers as if the finding or fix were not found. Evidence is
+    /// re-checked from the console, not with this command.
     Recheck(tools::RecheckArgs),
     /// Scan the whole repository at one ref or commit, within a credit budget.
     ///

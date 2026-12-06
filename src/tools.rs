@@ -5,7 +5,11 @@ use anyhow::{Context as _, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use uuid::Uuid;
 
-use crate::{OutputArgs, OutputFormat, RepositoryArgs, Verdict, api::Api, say, show};
+use crate::{
+    OutputArgs, OutputFormat, RepositoryArgs, Verdict,
+    api::{Api, ApiError},
+    say, show,
+};
 
 #[derive(Debug, Args)]
 pub(crate) struct RerunArgs {
@@ -154,13 +158,25 @@ pub(crate) async fn rerun(api: &Api, args: &RerunArgs) -> anyhow::Result<Verdict
 /// Prints the re-check's one result, or the subject's re-checks, as JSON.
 pub(crate) async fn recheck(api: &Api, args: &RecheckArgs) -> anyhow::Result<Verdict> {
     let subject = args.subject.name();
-    if args.list {
-        return json(&api.rechecks(subject, args.id).await?);
+    let reply = if args.list {
+        api.rechecks(subject, args.id).await
+    } else {
+        api.recheck(subject, args.id, args.commit_sha.as_deref())
+            .await
+    };
+    json(&reply.map_err(|error| recheck_error(error, subject, args.id))?)
+}
+
+/// The server answers 404 both for a subject it cannot find and for an
+/// organization outside the re-check rollout, and cannot tell the caller
+/// which: name both causes instead of a bare `not found`.
+fn recheck_error(error: ApiError, subject: &str, id: Uuid) -> anyhow::Error {
+    match error {
+        ApiError::Problem { status: 404, .. } => anyhow::anyhow!(
+            "Proofline found no {subject} {id} to re-check, or this organization does not have re-checks yet"
+        ),
+        error => error.into(),
     }
-    json(
-        &api.recheck(subject, args.id, args.commit_sha.as_deref())
-            .await?,
-    )
 }
 
 pub(crate) async fn export(api: &Api, args: &ExportArgs) -> anyhow::Result<Verdict> {
