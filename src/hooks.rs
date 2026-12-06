@@ -173,6 +173,16 @@ pub(crate) async fn manage(args: HooksArgs) -> anyhow::Result<()> {
         }
         HooksAction::Uninstall(selection) => {
             let dir = git::hooks_dir(here).await?;
+            if let Some(path) = git::config(here, "core.hooksPath").await? {
+                for hook in selection.hooks() {
+                    say(&format!(
+                        "core.hooksPath is {}, so remove this line from its {} hook by hand if you added it: {}",
+                        one_line(&path),
+                        hook.name(),
+                        hook.line()
+                    ));
+                }
+            }
             for hook in selection.hooks() {
                 uninstall(&dir, hook).await?;
             }

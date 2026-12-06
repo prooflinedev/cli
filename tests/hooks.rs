@@ -371,6 +371,34 @@ async fn install_writes_only_its_own_scripts_and_uninstall_removes_only_them() {
 }
 
 #[tokio::test]
+async fn uninstall_keeps_hooks_path_owned_by_another_tool() {
+    let checkout = Checkout::new().await;
+    let unused = "http://127.0.0.1:9";
+    let install = checkout.proofline(unused, &["hooks", "install"], "").await;
+    assert!(install.status.success(), "{}", stderr(&install));
+
+    let shared = checkout.root().join(".husky");
+    tokio::fs::create_dir_all(&shared).await.unwrap();
+    let copied_script = read(&checkout.hook("pre-commit")).unwrap();
+    tokio::fs::write(shared.join("pre-commit"), &copied_script)
+        .await
+        .unwrap();
+    checkout.git(&["config", "core.hooksPath", ".husky"]).await;
+
+    let uninstall = checkout
+        .proofline(unused, &["hooks", "uninstall"], "")
+        .await;
+    assert!(uninstall.status.success(), "{}", stderr(&uninstall));
+    assert_eq!(read(&checkout.hook("pre-commit")), None);
+    assert_eq!(read(&checkout.hook("pre-push")), None);
+    assert_eq!(
+        read(&shared.join("pre-commit")).as_deref(),
+        Some(copied_script.as_str())
+    );
+    assert!(stderr(&uninstall).contains("remove this line from its pre-commit hook by hand"));
+}
+
+#[tokio::test]
 async fn the_exit_policy_blocks_only_on_request_and_never_reads_a_gap_as_clean() {
     let checkout = Checkout::new().await;
     let uploads = Uploads::default();

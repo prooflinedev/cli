@@ -538,15 +538,16 @@ pub async fn config(dir: &Path, key: &str) -> Result<Option<String>, GitError> {
     }
 }
 
-/// The directory Git runs this repository's hooks from. Linked worktrees
-/// share it.
+/// This repository's own hooks directory, where `hooks install` writes scripts.
+/// Linked worktrees share the common Git directory. Unlike `--git-path hooks`,
+/// this does not follow `core.hooksPath` into another tool's directory.
 pub async fn hooks_dir(dir: &Path) -> Result<PathBuf, GitError> {
     line_in(
         dir,
-        &["rev-parse", "--path-format=absolute", "--git-path", "hooks"],
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )
     .await
-    .map(PathBuf::from)
+    .map(|common_dir| PathBuf::from(common_dir).join("hooks"))
 }
 
 /// The full repository path of the remote.
