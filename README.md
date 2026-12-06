@@ -13,7 +13,7 @@ curl -fsSL https://proofline.sh/cli | sh
 proofline init
 ```
 
-`curl -fsSL https://proofline.sh/cli | sh -s -- --setup` also registers the MCP server with Claude Code, Cursor and Codex, then runs `proofline init`. When `proofline agent install` refuses one of those agents, for example because `CLAUDE_CONFIG_DIR` or a non-default `CODEX_HOME` is set, the installer prints the reason and the `proofline agent install CLIENT --print` command, skips that agent and continues; its last line names each skipped agent. A download or checksum failure still stops the installer.
+`curl -fsSL https://proofline.sh/cli | sh -s -- --setup` also registers the MCP server with Claude Code, Cursor and Codex, then runs `proofline init`. When `proofline agent install` refuses one of those agents, for example because a non-default `CODEX_HOME` is set, the installer prints the reason and the `proofline agent install CLIENT --print` command, skips that agent and continues; its last line names each skipped agent. A download or checksum failure still stops the installer.
 
 If you started on the signup page, use the `proofline init` command it gives you. Its organization options select the team shown on that page. Approve sign-in if prompted and install the GitHub App if it is missing. Once Proofline records the installation, the CLI prints the setup brief. Run `proofline setup status` to see the current gaps.
 
@@ -44,7 +44,7 @@ set as `PROOFLINE_TOKEN`. A token that works in one organization needs no
 
 ### MCP agent registration
 
-To register MCP without a prompt, run `proofline agent install CLIENT --yes`. Supported clients include `claude-code` (or `claude`), `cursor`, `codex`, `gemini`, and `kiro`. Without `--yes`, the command previews the entry and asks for confirmation, while `--print` previews without writing. Existing Proofline entries remain unchanged. New entries use this executable's absolute path and store no credentials. Claude Code uses the top-level `mcpServers` in `~/.claude.json`; a custom `CLAUDE_CONFIG_DIR` requires manual configuration with `--print`.
+To register MCP without a prompt, run `proofline agent install CLIENT --yes`. Supported clients include `claude-code` (or `claude`), `cursor`, `codex`, `gemini`, and `kiro`. Without `--yes`, the command previews the entry and asks for confirmation, while `--print` previews without writing. Existing Proofline entries remain unchanged. New entries use this executable's absolute path and store no credentials. Claude Code uses the top-level `mcpServers` in `~/.claude.json`, or in `.claude.json` inside the directory an absolute `CLAUDE_CONFIG_DIR` names; a relative `CLAUDE_CONFIG_DIR` requires manual configuration with `--print`.
 
 For Codex's default configuration, add the entry to `~/.codex/config.toml` with this command.
 

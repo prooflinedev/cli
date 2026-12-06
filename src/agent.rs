@@ -81,9 +81,9 @@ enum InstallError {
     #[error("the running Proofline executable path is not UTF-8")]
     ExecutableEncoding,
     #[error(
-        "CLAUDE_CONFIG_DIR selects custom configuration; use --print and configure Claude Code manually"
+        "CLAUDE_CONFIG_DIR is a relative path, which Claude Code resolves from the directory it starts in; use --print and configure Claude Code manually"
     )]
-    CustomClaudeHome,
+    RelativeClaudeHome,
     #[error("could not find an absolute user home directory")]
     Home,
     #[error(
@@ -161,13 +161,17 @@ enum Outcome {
 pub(crate) async fn run(args: AgentArgs, origin: Origin) -> anyhow::Result<()> {
     tokio::task::spawn_blocking(move || {
         let AgentCommand::Install(args) = args.command;
-        let home = std::env::home_dir().ok_or(InstallError::Home)?;
+        let mut home = std::env::home_dir().ok_or(InstallError::Home)?;
         let codex_home = std::env::var_os("CODEX_HOME");
         if args.client == Client::ClaudeCode
             && !args.print
-            && std::env::var_os("CLAUDE_CONFIG_DIR").is_some()
+            && let Some(selected) =
+                std::env::var_os("CLAUDE_CONFIG_DIR").filter(|selected| !selected.is_empty())
         {
-            return Err(InstallError::CustomClaudeHome);
+            home = PathBuf::from(selected);
+            if !home.is_absolute() {
+                return Err(InstallError::RelativeClaudeHome);
+            }
         }
         let stdin = io::stdin();
         let stdout = io::stdout();

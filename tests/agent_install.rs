@@ -146,15 +146,20 @@ fn unattended_confirmation_keeps_refusals_and_manual_preview() {
     fs::remove_file(&path).unwrap();
     let custom = home.path().join("custom");
     let refused = command(binary, home.path())
-        .env("CLAUDE_CONFIG_DIR", &custom)
+        .current_dir(home.path())
+        .env("CLAUDE_CONFIG_DIR", "custom")
         .args(["agent", "install", "claude-code", "--yes"])
         .output()
         .unwrap();
     assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("CLAUDE_CONFIG_DIR is a relative path")
+    );
     assert!(!path.exists());
     assert!(!custom.exists());
     let preview = command(binary, home.path())
-        .env("CLAUDE_CONFIG_DIR", &custom)
+        .current_dir(home.path())
+        .env("CLAUDE_CONFIG_DIR", "custom")
         .args(["agent", "install", "claude-code", "--print"])
         .output()
         .unwrap();
@@ -162,6 +167,48 @@ fn unattended_confirmation_keeps_refusals_and_manual_preview() {
     assert!(serde_json::from_slice::<Value>(&preview.stdout).is_ok());
     assert!(!path.exists());
     assert!(!custom.exists());
+}
+
+#[test]
+fn claude_config_dir_selects_the_file_claude_code_reads() {
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("home");
+    let custom = root.path().join("work profile");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&custom).unwrap();
+    let binary = Path::new(env!("CARGO_BIN_EXE_proofline"));
+    let original = json!({"projects": {"private-project": {"hasTrustDialogAccepted": false}}});
+    fs::write(custom.join(".claude.json"), original.to_string()).unwrap();
+    let install = |selected: &Path| {
+        let output = command(binary, &home)
+            .env("CLAUDE_CONFIG_DIR", selected)
+            .args(["agent", "install", "claude-code", "--yes"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    install(&custom);
+    let mut config: Value =
+        serde_json::from_str(&fs::read_to_string(custom.join(".claude.json")).unwrap()).unwrap();
+    let servers = config
+        .as_object_mut()
+        .unwrap()
+        .remove("mcpServers")
+        .unwrap();
+    assert_eq!(config, original);
+    assert_eq!(
+        servers["proofline"]["args"],
+        json!(["--base-url", "https://proofline.sh", "mcp"])
+    );
+    assert!(!home.join(".claude.json").exists());
+
+    install(Path::new(""));
+    assert!(home.join(".claude.json").exists());
 }
 
 #[cfg(unix)]
