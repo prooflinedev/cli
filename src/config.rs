@@ -967,12 +967,23 @@ pub(crate) async fn call(
         result => result?,
     };
     let refused = value.get("isError").and_then(Value::as_bool) == Some(true);
-    if value
+    match value
         .pointer("/structuredContent/error/code")
         .and_then(Value::as_str)
-        == Some("NOT_AUTHORIZED")
     {
-        eprintln!("If a required scope is missing, run `{LOGIN}`.");
+        Some("NOT_AUTHORIZED") => eprintln!("If a required scope is missing, run `{LOGIN}`."),
+        // The browser sign-in that approved the setup grants ended; a plain
+        // `proofline login` would drop them (#58112).
+        Some("NOT_AUTHENTICATED") => {
+            if let Some(message) = value
+                .pointer("/structuredContent/error/message")
+                .and_then(Value::as_str)
+            {
+                eprintln!("{}", crate::text::one_line(message));
+            }
+            eprintln!("{LOGIN}");
+        }
+        _ => {}
     }
     let held = name == "apply_change"
         && value

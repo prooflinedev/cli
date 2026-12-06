@@ -23,6 +23,7 @@ use uuid::Uuid;
 const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
 const OTHER_ORG: &str = "0190f3a0-0000-7000-8000-000000000002";
 const TOKEN: &str = "pld_secretsecretsecret";
+const SETUP_LOGIN: &str = "proofline login --scope reviews:read --scope findings:read --scope guidance:read --scope reviews:request --scope setup:write --scope org:configure";
 const REPOSITORY: &str = "0190f3a0-0000-7000-8000-000000000022";
 const SELECTED_REVIEW: &str = "0190f3a0-0000-7000-8000-000000000033";
 
@@ -3647,9 +3648,6 @@ async fn status_distinguishes_unavailable_setup_gaps_from_an_empty_set() {
 #[cfg(unix)]
 #[tokio::test]
 async fn status_keeps_review_and_scan_only_sign_ins_out_of_setup() {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
     let setup_reads = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&setup_reads);
     let routes = status_routes()
@@ -3669,44 +3667,8 @@ async fn status_keeps_review_and_scan_only_sign_ins_out_of_setup() {
             },
         ));
     let server = ConfigServer::with_routes(configuration_result(json!({"gaps":[]})), routes).await;
-    let directory = tempfile::tempdir().unwrap();
-    let config = directory.path().join("proofline");
-    std::fs::create_dir_all(&config).unwrap();
-    let path = config.join("credentials.json");
     for (scope, accepted) in [("reviews:read", "reviews"), ("scans:request", "scans")] {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-            .unwrap();
-        write!(
-            file,
-            "{}",
-            json!({
-                (&server.origin): {"token":TOKEN, "organization_id":ORG, "scope":scope}
-            })
-        )
-        .unwrap();
-        let output = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
-                .args(["--base-url", &server.origin, "--org", ORG, "status"])
-                .env_remove("PROOFLINE_TOKEN")
-                .env("XDG_CONFIG_HOME", directory.path())
-                .env(
-                    "DBUS_SESSION_BUS_ADDRESS",
-                    "unix:path=/proofline-test-unavailable-bus",
-                )
-                .env("PROOFLINE_NO_UPDATE_CHECK", "1")
-                .current_dir(directory.path())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let output = status_with_stored_sign_in(&server.origin, scope, None).await;
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{output:?}");
         assert!(
@@ -3718,6 +3680,86 @@ async fn status_keeps_review_and_scan_only_sign_ins_out_of_setup() {
     }
     assert_eq!(setup_reads.load(Ordering::SeqCst), 0);
     assert_eq!(server.frames.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn status_names_the_setup_sign_in_in_both_renewal_lines() {
+    let routes = Router::new().route(
+        &format!("/api/v1/organizations/{ORG}/reviews"),
+        get(|headers: HeaderMap| async move {
+            assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {TOKEN}"));
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"title":"Access refused", "status":401})),
+            )
+        }),
+    );
+    let server = ConfigServer::with_routes(configuration_result(json!({})), routes).await;
+    for (scope, login) in [
+        ("reviews:read setup:write", SETUP_LOGIN),
+        ("reviews:read org:configure", SETUP_LOGIN),
+        ("reviews:read", "proofline login"),
+    ] {
+        let output = status_with_stored_sign_in(&server.origin, scope, Some(1)).await;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for line in [
+            format!("expires: expired; run `{login}`"),
+            format!("server: the token is expired, revoked or malformed; run `{login}`"),
+        ] {
+            assert!(stdout.lines().any(|actual| actual == line), "{stdout}");
+        }
+        assert!(!stdout.contains(TOKEN), "{stdout}");
+        assert!(!stderr.contains(TOKEN), "{stderr}");
+    }
+}
+
+#[cfg(unix)]
+async fn status_with_stored_sign_in(
+    origin: &str,
+    scope: &str,
+    expires_at: Option<u64>,
+) -> std::process::Output {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("proofline");
+    std::fs::create_dir_all(&config).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(config.join("credentials.json"))
+        .unwrap();
+    write!(
+        file,
+        "{}",
+        json!({
+            origin: {"token":TOKEN, "organization_id":ORG, "scope":scope, "expires_at":expires_at}
+        })
+    )
+    .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+            .args(["--base-url", origin, "--org", ORG, "status"])
+            .env_remove("PROOFLINE_TOKEN")
+            .env("XDG_CONFIG_HOME", directory.path())
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/proofline-test-unavailable-bus",
+            )
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .current_dir(directory.path())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
 }
 
 #[tokio::test]
@@ -3929,12 +3971,13 @@ async fn config_apply_prints_the_route_result_or_sensitive_approval_and_exits_wh
 async fn config_refusals_keep_server_reasons_and_do_not_retry_or_apply() {
     for (args, code, message) in [
         (
-            vec!["get"],
+            vec!["config", "get"],
             "NOT_AUTHORIZED",
             "This agent's sign-in lacks the setup:write permission; reconnect the agent and approve setup:write as an organization administrator.",
         ),
         (
             vec![
+                "config",
                 "describe",
                 "repository.wiki_settings.update",
                 "--param",
@@ -3944,37 +3987,55 @@ async fn config_refusals_keep_server_reasons_and_do_not_retry_or_apply() {
             "This agent's sign-in lacks the org:configure permission; reconnect the agent and approve org:configure as an organization administrator.",
         ),
         (
-            vec!["apply", SELECTED_REVIEW],
+            vec!["config", "get"],
+            "NOT_AUTHENTICATED",
+            "The browser sign-in that approved this agent has ended; sign in to Proofline in the browser, then reconnect the agent and approve setup:write again.",
+        ),
+        (
+            vec!["setup", "status"],
+            "NOT_AUTHENTICATED",
+            "The browser sign-in that approved this agent has ended; sign in to Proofline in the browser, then reconnect the agent and approve setup:write again.",
+        ),
+        (
+            vec!["config", "apply", SELECTED_REVIEW],
             "INVALID_INPUT",
             "The revision changed; current revision is bbbbbbbb.",
         ),
         (
-            vec!["get", "--environment", REPOSITORY],
+            vec!["config", "get", "--environment", REPOSITORY],
             "RESOURCE_NOT_FOUND",
             "Environment not found",
         ),
         (
-            vec!["get", "--repo", "another/repository"],
+            vec!["config", "get", "--repo", "another/repository"],
             "RESOURCE_NOT_FOUND",
             "Repository not found",
         ),
         (
-            vec!["apply", SELECTED_REVIEW],
+            vec!["config", "apply", SELECTED_REVIEW],
             "RESOURCE_NOT_FOUND",
             "Configuration change not found",
         ),
         (
-            vec!["operations", "--area", "NEW_SERVER_AREA"],
+            vec!["config", "operations", "--area", "NEW_SERVER_AREA"],
             "INVALID_INPUT",
             "Unknown configuration area",
         ),
         (
-            vec!["get", "--environment", REPOSITORY, "--repo", "owner/name"],
+            vec![
+                "config",
+                "get",
+                "--environment",
+                REPOSITORY,
+                "--repo",
+                "owner/name",
+            ],
             "INVALID_INPUT",
             "Choose an environment or repository, not both",
         ),
         (
             vec![
+                "config",
                 "describe",
                 "new.catalog.operation",
                 "--param",
@@ -3988,20 +4049,24 @@ async fn config_refusals_keep_server_reasons_and_do_not_retry_or_apply() {
         let result = json!({"isError":true,"structuredContent":body,
             "content":[{"type":"text","text":body.to_string()}]});
         let server = ConfigServer::start(result.clone()).await;
-        let mut command = vec!["config"];
-        command.extend(args);
-        let output = cli(&server.origin, &command).await;
+        let output = cli(&server.origin, &args).await;
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(
             serde_json::from_slice::<Value>(&output.stdout).unwrap(),
             result
         );
-        if code == "NOT_AUTHORIZED" {
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .contains("proofline login --scope reviews:read --scope findings:read --scope guidance:read --scope reviews:request --scope setup:write --scope org:configure")
-            );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(TOKEN));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        match code {
+            "NOT_AUTHORIZED" => assert!(stderr.contains(SETUP_LOGIN), "{stderr}"),
+            // The server's reason, then the setup sign-in on its own line.
+            "NOT_AUTHENTICATED" => assert!(
+                stderr.contains(&format!("{message}\n{SETUP_LOGIN}\n")),
+                "{stderr}"
+            ),
+            _ => assert!(!stderr.contains(SETUP_LOGIN), "{stderr}"),
         }
+        assert!(!stderr.contains(TOKEN), "{stderr}");
         assert_eq!(server.requests().len(), 1);
         assert_eq!(server.frames.load(Ordering::SeqCst), 3);
     }

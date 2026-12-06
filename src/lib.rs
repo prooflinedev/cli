@@ -151,6 +151,10 @@ enum Command {
     /// Rerun the original immutable review subject.
     Rerun(tools::RerunArgs),
     /// Scan the whole repository at one ref or commit, within a credit budget.
+    ///
+    /// Whole-repository scans are in private beta. An organization
+    /// administrator asks for access on the Private beta page of the
+    /// organization's settings in the Proofline console.
     Scan(scan::ScanArgs),
     /// List the recorded runs of a pull request.
     History(tools::HistoryArgs),
@@ -1014,9 +1018,7 @@ async fn clerk_login(
         )
         .await?;
         drop(signed);
-        let kept = credentials::store(http.origin(), &credential).await?;
-        // An earlier unscoped sign-in must not leave its full-access token.
-        credentials::remove_clerk_sign_ins(http.origin()).await?;
+        let kept = credentials::store_scoped(http.origin(), &credential).await?;
         say(&format!(
             "Signed in to {} for organization {}{}.",
             http.origin(),
@@ -1064,11 +1066,17 @@ async fn status(http: Http, token: Option<SecretString>, org: Option<Uuid>) -> a
         ..
     } = credential;
     // A stored sign-in names its scopes; an environment token may hold any.
-    let delegates = scope.as_deref().is_none_or(|scope| {
+    let has_setup_grant = scope.as_deref().is_some_and(|scope| {
         scope
             .split_whitespace()
             .any(|scope| matches!(scope, "setup:write" | "org:configure"))
     });
+    let delegates = scope.is_none() || has_setup_grant;
+    let login = if has_setup_grant {
+        config::LOGIN
+    } else {
+        "proofline login"
+    };
     let origin = http.origin();
     let mut lines = vec![
         format!("console: {origin}"),
@@ -1088,7 +1096,7 @@ async fn status(http: Http, token: Option<SecretString>, org: Option<Uuid>) -> a
     if let Some(expires_at) = expires_at {
         let left = expires_at.saturating_sub(device::now());
         lines.push(if left == 0 {
-            "expires: expired; run `proofline login`".to_owned()
+            format!("expires: expired; run `{login}`")
         } else {
             format!("expires: in {} hours", left.div_ceil(3600))
         });
@@ -1118,7 +1126,7 @@ async fn status(http: Http, token: Option<SecretString>, org: Option<Uuid>) -> a
             let renew = if from_clerk {
                 format!("proofline login --org {organization_id}")
             } else {
-                "proofline login".to_owned()
+                login.to_owned()
             };
             format!("server: the token is expired, revoked or malformed; run `{renew}`")
         }

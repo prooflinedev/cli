@@ -1454,6 +1454,14 @@
         ],
         "type": "object"
       },
+      "ConfigurationStatus": {
+        "enum": [
+          "ABSENT",
+          "VALID",
+          "INVALID"
+        ],
+        "type": "string"
+      },
       "CountedCause": {
         "anyOf": [
           {
@@ -5097,6 +5105,33 @@
           }
         ]
       },
+      "InvalidFileValidationRequest": {
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "status": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "const": "urn:proofline:api:v2:invalid_request",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "status",
+          "title",
+          "detail"
+        ],
+        "type": "object"
+      },
       "KianFindingSource": {
         "description": "What published a supported Kian finding.",
         "oneOf": [
@@ -7225,6 +7260,88 @@
         ],
         "type": "object"
       },
+      "RepositoryFileDiagnostic": {
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "line": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "RepositoryFileValidation": {
+        "properties": {
+          "notices": {
+            "items": {
+              "$ref": "#/components/schemas/RepositoryFileDiagnostic"
+            },
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ConfigurationStatus"
+          }
+        },
+        "required": [
+          "status",
+          "notices"
+        ],
+        "type": "object"
+      },
+      "RepositoryFileValidationProblem": {
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "errors": {
+            "items": {
+              "$ref": "#/components/schemas/RepositoryFileDiagnostic"
+            },
+            "type": "array"
+          },
+          "notices": {
+            "items": {
+              "$ref": "#/components/schemas/RepositoryFileDiagnostic"
+            },
+            "type": "array"
+          },
+          "status": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "const": "urn:proofline:api:v2:invalid_configuration",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "status",
+          "title",
+          "detail",
+          "errors",
+          "notices"
+        ],
+        "type": "object"
+      },
       "RepositoryGuidance": {
         "properties": {
           "additional_prompt": {
@@ -7332,6 +7449,30 @@
         ],
         "type": "object"
       },
+      "RepositoryOverrideFileSource": {
+        "description": "The pinned `.proofline.yaml` line that declares a file override.",
+        "properties": {
+          "commit_sha": {
+            "description": "The default-branch commit whose recorded file the read used.",
+            "type": "string"
+          },
+          "line": {
+            "description": "One-based line of the setting in the file at that commit.",
+            "format": "uint",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "commit_sha",
+          "line"
+        ],
+        "type": "object"
+      },
       "RepositoryOverrideGroup": {
         "properties": {
           "count": {
@@ -7360,6 +7501,17 @@
       },
       "RepositoryOverrideItem": {
         "properties": {
+          "file_source": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RepositoryOverrideFileSource"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Present only when source is file."
+          },
           "full_name": {
             "type": "string"
           },
@@ -9545,6 +9697,18 @@
         "required": [
           "name",
           "content"
+        ],
+        "type": "object"
+      },
+      "ValidateRepositoryConfiguration": {
+        "additionalProperties": false,
+        "properties": {
+          "yaml": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "yaml"
         ],
         "type": "object"
       },
@@ -14018,6 +14182,93 @@
         ],
         "summary": "Preview a change to repository configuration",
         "x-proofline-token-scope": "org:configure"
+      }
+    },
+    "/v2/orgs/{org_id}/repos/{repo_id}/config:validate": {
+      "post": {
+        "description": "Checks submitted .proofline.yaml against the repository settings and organization rules. Requires GitHub write access to this repository. Returns notices for a valid file or a 422 invalid_configuration Problem with located errors. Saves nothing.",
+        "operationId": "validate_repo_config",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidateRepositoryConfiguration"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryFileValidation"
+                }
+              }
+            },
+            "description": ""
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidFileValidationRequest"
+                }
+              }
+            },
+            "description": ""
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryFileValidationProblem"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Validate a repository configuration file",
+        "x-proofline-token-scope": "org:read"
       }
     },
     "/v2/orgs/{org_id}/rules": {

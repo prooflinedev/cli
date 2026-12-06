@@ -2,7 +2,7 @@
 //! console origin. On Linux and macOS, when the keychain cannot be reached at
 //! all, as in a container or CI runner without a Secret Service bus, the token
 //! goes to an owner-only credential file instead (see [`file`]). The keychain
-//! stays first whenever it answers, and a locked or refusing keychain is an
+//! first clears any sign-ins superseded by an offline scoped login. A locked or refusing keychain is an
 //! error, not a reason to write the file. `PROOFLINE_TOKEN` takes precedence
 //! and is never stored.
 //!
@@ -71,6 +71,17 @@ struct Stored {
     organization_id: Uuid,
     scope: Option<String>,
     expires_at: Option<u64>,
+}
+
+impl From<&Credential> for Stored {
+    fn from(credential: &Credential) -> Self {
+        Self {
+            token: credential.token.expose_secret().to_owned(),
+            organization_id: credential.organization_id,
+            scope: credential.scope.clone(),
+            expires_at: credential.expires_at,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -171,15 +182,39 @@ impl Stores {
         }
     }
 
-    /// Runs `call` on the keychain entry filed under `key`.
-    async fn keychain<T: Send + 'static>(
+    /// Reconcile an offline scoped login before touching this origin's keychain.
+    async fn with_keychain<T: Send + 'static>(
         &self,
-        key: &str,
-        call: impl FnOnce(&Entry) -> keyring_core::Result<T> + Send + 'static,
+        origin: &Origin,
+        call: impl FnOnce(&CredentialStore) -> keyring_core::Result<T> + Send + 'static,
     ) -> keyring_core::Result<T> {
         let open = Arc::clone(&self.keychain);
-        let key = key.to_owned();
-        blocking(move || call(&open()?.build(SERVICE, &key, None)?)).await
+        #[cfg(unix)]
+        let recovery = (self.file)().ok().map(|file| (file, origin.clone()));
+        #[cfg(not(unix))]
+        let _ = origin;
+        blocking(move || {
+            let store = open()?;
+            #[cfg(unix)]
+            if let Some((file, origin)) = recovery {
+                file.recover(&origin, store.as_ref())?;
+            }
+            call(store.as_ref())
+        })
+        .await
+    }
+
+    async fn keychain<T: Send + 'static>(
+        &self,
+        origin: &Origin,
+        slot: Slot,
+        call: impl FnOnce(&Entry) -> keyring_core::Result<T> + Send + 'static,
+    ) -> keyring_core::Result<T> {
+        let key = slot.key(origin);
+        self.with_keychain(origin, move |store| {
+            call(&store.build(SERVICE, &key, None)?)
+        })
+        .await
     }
 }
 
@@ -193,6 +228,12 @@ enum Slot {
 }
 
 impl Slot {
+    const ALL: [Self; 3] = [
+        Self::Device,
+        Self::Clerk(Resource::Api),
+        Self::Clerk(Resource::Mcp),
+    ];
+
     /// A serialized origin holds no `#`, so a Clerk key matches no origin.
     fn key(self, origin: &Origin) -> String {
         match self {
@@ -203,13 +244,7 @@ impl Slot {
 
     /// Every record `origin` can hold, which `logout` clears.
     fn keys(origin: &Origin) -> Vec<String> {
-        [
-            Self::Device,
-            Self::Clerk(Resource::Api),
-            Self::Clerk(Resource::Mcp),
-        ]
-        .map(|slot| slot.key(origin))
-        .to_vec()
+        Self::ALL.map(|slot| slot.key(origin)).to_vec()
     }
 }
 
@@ -313,7 +348,7 @@ async fn stored_mcp(origin: &Origin, org: Option<Uuid>) -> anyhow::Result<Creden
         Err(CredentialError::Missing(_)) => {
             // A Clerk API sign-in selects the Clerk path even before a separate
             // MCP sign-in exists. Only a standalone Proofline sign-in can serve MCP.
-            if read(&stores, &Slot::Clerk(Resource::Api).key(origin))
+            if read(&stores, origin, Slot::Clerk(Resource::Api))
                 .await?
                 .is_none()
             {
@@ -417,7 +452,7 @@ async fn stored_for(
     slot: Slot,
     organization: Option<Uuid>,
 ) -> Result<(Stored, Source), CredentialError> {
-    let (stored, source) = read(stores, &slot.key(origin))
+    let (stored, source) = read(stores, origin, slot)
         .await?
         .ok_or_else(|| CredentialError::Missing(origin.to_string()))?;
     if let Slot::Clerk(resource) = slot
@@ -464,10 +499,14 @@ async fn sole_organization(origin: &Origin, token: &SecretString) -> Result<Uuid
         .ok_or(CredentialError::OrganizationRequired)
 }
 
-/// The record filed under `key` and where it was found: the keychain first,
+/// The record in this slot and where it was found: the keychain first,
 /// then the credential file, which also serves a host whose keychain came back.
-async fn read(stores: &Stores, key: &str) -> Result<Option<(Stored, Source)>, CredentialError> {
-    let keychain = match stores.keychain(key, Entry::get_password).await {
+async fn read(
+    stores: &Stores,
+    origin: &Origin,
+    slot: Slot,
+) -> Result<Option<(Stored, Source)>, CredentialError> {
+    let keychain = match stores.keychain(origin, slot, Entry::get_password).await {
         Ok(raw) => {
             return serde_json::from_str(&raw)
                 .map(|stored| Some((stored, Source::Keychain)))
@@ -479,7 +518,7 @@ async fn read(stores: &Stores, key: &str) -> Result<Option<(Stored, Source)>, Cr
             KeychainFailure::Other(error) => return Err(error),
         },
     };
-    let stored = fallback::read(stores, key, keychain)?;
+    let stored = fallback::read(stores, &slot.key(origin), keychain)?;
     Ok(stored.map(|stored| (stored, Source::File)))
 }
 
@@ -487,8 +526,10 @@ async fn read(stores: &Stores, key: &str) -> Result<Option<(Stored, Source)>, Cr
 /// person approves a token the CLI could not keep.
 pub async fn probe(origin: &Origin) -> Result<(), CredentialError> {
     let stores = Stores::platform();
-    let key = Slot::Device.key(origin);
-    match stores.keychain(&key, Entry::get_password).await {
+    match stores
+        .keychain(origin, Slot::Device, Entry::get_password)
+        .await
+    {
         Ok(_) | Err(Error::NoEntry) => Ok(()),
         Err(error) => match KeychainFailure::from(error) {
             KeychainFailure::Unreachable(detail) => fallback::prepare(&stores, detail),
@@ -526,16 +567,11 @@ async fn store_slot(
     slot: Slot,
     credential: &Credential,
 ) -> Result<Source, CredentialError> {
-    let stored = Stored {
-        token: credential.token.expose_secret().to_owned(),
-        organization_id: credential.organization_id,
-        scope: credential.scope.clone(),
-        expires_at: credential.expires_at,
-    };
+    let stored = Stored::from(credential);
     let raw = serde_json::to_string(&stored).map_err(|_| CredentialError::Corrupt)?;
     let key = slot.key(origin);
     match stores
-        .keychain(&key, move |entry| entry.set_password(&raw))
+        .keychain(origin, slot, move |entry| entry.set_password(&raw))
         .await
     {
         Ok(()) => Ok(Source::Keychain),
@@ -559,34 +595,81 @@ pub async fn remove(origin: &Origin) -> Result<bool, CredentialError> {
 /// a sign-in that exchanged its Clerk token for a scoped one must not keep.
 pub async fn remove_clerk(origin: &Origin, resource: Resource) -> Result<bool, CredentialError> {
     let keys = vec![Slot::Clerk(resource).key(origin)];
-    remove_keys(&Stores::platform(), keys).await
+    remove_keys(&Stores::platform(), origin, keys).await
 }
 
-pub(crate) async fn remove_clerk_sign_ins(origin: &Origin) -> Result<bool, CredentialError> {
-    let keys = [Resource::Api, Resource::Mcp].map(|r| Slot::Clerk(r).key(origin));
-    remove_keys(&Stores::platform(), keys.into()).await
+/// Replaces every previous sign-in for this origin with the exchanged token.
+pub(crate) async fn store_scoped(
+    origin: &Origin,
+    credential: &Credential,
+) -> Result<Source, CredentialError> {
+    replace_with_scoped(&Stores::platform(), origin, credential).await
+}
+
+async fn replace_with_scoped(
+    stores: &Stores,
+    origin: &Origin,
+    credential: &Credential,
+) -> Result<Source, CredentialError> {
+    let stored = Stored::from(credential);
+    let raw = serde_json::to_string(&stored).map_err(|_| CredentialError::Corrupt)?;
+    let clerk_keys = [Resource::Api, Resource::Mcp].map(|r| Slot::Clerk(r).key(origin));
+    let device_key = Slot::Device.key(origin);
+    let result = stores
+        .with_keychain(origin, move |store| {
+            store
+                .build(SERVICE, &device_key, None)?
+                .set_password(&raw)?;
+            delete_keys(store, &clerk_keys).map(drop)
+        })
+        .await;
+    match result {
+        Ok(()) => {
+            fallback::remove(stores, &Slot::keys(origin), None)?;
+            Ok(Source::Keychain)
+        }
+        Err(error) => match KeychainFailure::from(error) {
+            KeychainFailure::Unreachable(detail) => {
+                #[cfg(unix)]
+                {
+                    (stores.file)()?
+                        .write_scoped(origin, stored)
+                        .map_err(|error| fallback::unusable(&detail, &error))?;
+                    Ok(Source::File)
+                }
+                #[cfg(not(unix))]
+                Err(CredentialError::Keychain(detail))
+            }
+            KeychainFailure::Other(error) => Err(error),
+        },
+    }
 }
 
 async fn remove_in(stores: &Stores, origin: &Origin) -> Result<bool, CredentialError> {
-    remove_keys(stores, Slot::keys(origin)).await
+    remove_keys(stores, origin, Slot::keys(origin)).await
 }
 
-async fn remove_keys(stores: &Stores, keys: Vec<String>) -> Result<bool, CredentialError> {
-    let open = Arc::clone(&stores.keychain);
-    let lookup = keys.clone();
-    let keychain = blocking(move || {
-        let store = open()?;
-        let mut existed = false;
-        for key in &lookup {
-            match store.build(SERVICE, key, None)?.delete_credential() {
-                Ok(()) => existed = true,
-                Err(Error::NoEntry) => {}
-                Err(error) => return Err(error),
-            }
+fn delete_keys(store: &CredentialStore, keys: &[String]) -> keyring_core::Result<bool> {
+    let mut existed = false;
+    for key in keys {
+        match store.build(SERVICE, key, None)?.delete_credential() {
+            Ok(()) => existed = true,
+            Err(Error::NoEntry) => {}
+            Err(error) => return Err(error),
         }
-        Ok(existed)
-    })
-    .await;
+    }
+    Ok(existed)
+}
+
+async fn remove_keys(
+    stores: &Stores,
+    origin: &Origin,
+    keys: Vec<String>,
+) -> Result<bool, CredentialError> {
+    let lookup = keys.clone();
+    let keychain = stores
+        .with_keychain(origin, move |store| delete_keys(store, &lookup))
+        .await;
     match keychain {
         Ok(existed) => Ok(fallback::remove(stores, &keys, None)? || existed),
         Err(error) => match KeychainFailure::from(error) {
@@ -646,7 +729,7 @@ mod fallback {
     }
 
     /// Neither store can keep a sign-in: name both failures.
-    fn unusable(keychain: &str, file: &CredentialError) -> CredentialError {
+    pub(super) fn unusable(keychain: &str, file: &CredentialError) -> CredentialError {
         CredentialError::Keychain(format!("{keychain}; {file}"))
     }
 }
@@ -993,12 +1076,107 @@ mod resource_tests {
     }
 
     #[tokio::test]
+    async fn recovered_keychain_clears_superseded_sign_ins_before_serving_the_origin() {
+        let fixture = Fixture::new();
+        let recovered = fixture.stores(Keychain::Answers);
+        let offline = fixture.stores(Keychain::Unreachable);
+        let (here, elsewhere) = (origin("a.example"), origin("b.example"));
+        let previous = credential("previous", "", device::now() + 3600);
+        for origin in [&here, &elsewhere] {
+            for slot in Slot::ALL {
+                store_slot(&recovered, origin, slot, &previous)
+                    .await
+                    .unwrap();
+            }
+        }
+        // The server judges a Proofline token's expiry. Even an expired one
+        // must never let a command retry with an earlier full-access bearer.
+        let scoped = credential("scoped", "reviews:read", 1);
+        assert_eq!(
+            replace_with_scoped(&offline, &here, &scoped).await.unwrap(),
+            Source::File
+        );
+        for resource in [Resource::Api, Resource::Mcp] {
+            assert!(matches!(
+                clerk(&recovered, &here, resource, None).await,
+                Err(CredentialError::Missing(_))
+            ));
+            assert_eq!(
+                clerk(&recovered, &elsewhere, resource, None)
+                    .await
+                    .unwrap()
+                    .token
+                    .expose_secret(),
+                "previous"
+            );
+        }
+        assert_eq!(
+            device(&recovered, &here)
+                .await
+                .unwrap()
+                .token
+                .expose_secret(),
+            "scoped"
+        );
+        let fresh = credential("fresh", "", device::now() + 3600);
+        store_slot(&recovered, &here, Slot::Clerk(Resource::Api), &fresh)
+            .await
+            .unwrap();
+        assert_eq!(
+            clerk(&recovered, &here, Resource::Api, None)
+                .await
+                .unwrap()
+                .token
+                .expose_secret(),
+            "fresh"
+        );
+        assert!(matches!(
+            clerk(&recovered, &here, Resource::Mcp, None).await,
+            Err(CredentialError::Missing(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn recovery_cannot_restore_an_old_credential_when_the_scoped_file_is_unusable() {
+        for missing in [false, true] {
+            let fixture = Fixture::new();
+            let origin = origin("a.example");
+            let recovered = fixture.stores(Keychain::Answers);
+            let previous = credential("previous", "", device::now() + 3600);
+            for slot in Slot::ALL {
+                store_slot(&recovered, &origin, slot, &previous)
+                    .await
+                    .unwrap();
+            }
+            replace_with_scoped(
+                &fixture.stores(Keychain::Unreachable),
+                &origin,
+                &credential("scoped", "reviews:read", 1),
+            )
+            .await
+            .unwrap();
+            let path = fixture.file().path();
+            if missing {
+                std::fs::remove_file(path).unwrap();
+            } else {
+                std::fs::write(path, b"{").unwrap();
+            }
+            for slot in Slot::ALL {
+                assert!(matches!(
+                    load_slot(&recovered, &origin, slot, None, None).await,
+                    Err(CredentialError::Corrupt | CredentialError::Missing(_))
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_legacy_device_sign_in_still_reads_and_clears() {
         let fixture = Fixture::new();
         let stores = fixture.stores(Keychain::Answers);
         let origin = origin("a.example");
         stores
-            .keychain(&origin.as_key(), |entry| entry.set_password(LEGACY))
+            .keychain(&origin, Slot::Device, |entry| entry.set_password(LEGACY))
             .await
             .unwrap();
 

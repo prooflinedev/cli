@@ -15,7 +15,7 @@
 set -eu
 
 PROOFLINE_CLI=https://proofline.sh/cli
-PROOFLINE_INSTALLER_VERSION=0.22.0
+PROOFLINE_INSTALLER_VERSION=0.22.1
 
 say() {
   printf 'proofline install: %s\n' "$*" >&2
@@ -196,9 +196,14 @@ main() {
     say "  export PATH=$(shell_word "$directory"):\"\$PATH\""
   fi
   if [ "$setup" = true ]; then
+    # Setup from the shell needs no MCP entry, so an agent whose configuration
+    # proofline will not write is skipped rather than stopping sign-in.
+    skipped=
     for client in claude-code cursor codex; do
-      "$directory/proofline" agent install "$client" --yes ||
-        refuse "could not configure $client; earlier steps remain installed; fix the reported problem and rerun this command"
+      if ! "$directory/proofline" agent install "$client" --yes; then
+        skipped="$skipped $client"
+        say "skipped $client; to add its MCP entry yourself, run '$binary agent install $client --print' and follow what it prints"
+      fi
     done
     # init signs in, prints the GitHub App install address and waits for the
     # installation, then prints the setup brief. On a host with no OS keychain
@@ -223,6 +228,9 @@ main() {
       4) say "Proofline could not be reached; the CLI and MCP entries remain installed; run '$retry' to continue setup" ;;
       *) say "proofline init failed; the CLI and MCP entries remain installed; fix the reported problem and run '$retry'" ;;
     esac
+    # The skipped agents are named last on every outcome, so nothing buries them.
+    [ -z "$skipped" ] ||
+      say "no MCP entry was written for:$skipped; see the reason above for each"
     return "$status"
   elif [ "$binary" = proofline ]; then
     say "run '$binary init' to sign in and start setup; '$binary login' only signs in"
