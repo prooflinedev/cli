@@ -399,6 +399,35 @@ async fn uninstall_keeps_hooks_path_owned_by_another_tool() {
 }
 
 #[tokio::test]
+async fn uninstall_from_linked_worktree_removes_shared_git_hooks() {
+    let checkout = Checkout::new().await;
+    let install = checkout
+        .proofline("http://127.0.0.1:9", &["hooks", "install"], "")
+        .await;
+    assert!(install.status.success(), "{}", stderr(&install));
+
+    let linked = checkout.temporary.path().join("linked");
+    checkout
+        .git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            linked.to_str().unwrap(),
+        ])
+        .await;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command.args(["hooks", "uninstall"]);
+    checkout.environment(&mut command);
+    let uninstall = command.current_dir(&linked).output().await.unwrap();
+
+    assert!(uninstall.status.success(), "{}", stderr(&uninstall));
+    assert_eq!(read(&checkout.hook("pre-commit")), None);
+    assert_eq!(read(&checkout.hook("pre-push")), None);
+}
+
+#[tokio::test]
 async fn the_exit_policy_blocks_only_on_request_and_never_reads_a_gap_as_clean() {
     let checkout = Checkout::new().await;
     let uploads = Uploads::default();
