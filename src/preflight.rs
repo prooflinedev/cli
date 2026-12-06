@@ -185,27 +185,36 @@ fn base32(byte: u8) -> bool {
     byte.is_ascii_uppercase() || matches!(byte, b'2'..=b'7')
 }
 
-fn has_token(text: &str, prefixes: &[&str], minimum: usize, body: fn(u8) -> bool) -> bool {
-    prefixes.iter().any(|prefix| {
+/// The RFC 4648 base64 alphabet, with padding.
+fn base64(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
+}
+
+fn has_token(text: &str, shape: &TokenShape) -> bool {
+    shape.prefixes.iter().any(|prefix| {
         text.match_indices(*prefix).any(|(start, prefix)| {
             text.get(start + prefix.len()..).is_some_and(|suffix| {
-                suffix
-                    .bytes()
-                    .take(minimum)
-                    .take_while(|byte| body(*byte))
-                    .count()
-                    == minimum
+                !shape.public.iter().any(|public| suffix.starts_with(public))
+                    && suffix
+                        .bytes()
+                        .take(shape.minimum)
+                        .take_while(|byte| (shape.body)(*byte))
+                        .count()
+                        == shape.minimum
             })
         })
     })
 }
 
 /// A credential prefix followed by at least `minimum` bytes of `body`.
+/// A body that starts with a `public` value is a published example, not a
+/// credential.
 struct TokenShape {
     kind: &'static str,
     prefixes: &'static [&'static str],
     minimum: usize,
     body: fn(u8) -> bool,
+    public: &'static [&'static str],
 }
 
 /// Distinctive credential prefixes. When two rows match, the first names
@@ -216,24 +225,28 @@ const TOKEN_SHAPES: &[TokenShape] = &[
         prefixes: &["AKIA", "ASIA"],
         minimum: 16,
         body: upper_or_digit,
+        public: &[],
     },
     TokenShape {
         kind: "a GitHub token",
         prefixes: &["ghp_", "gho_", "ghu_", "ghs_", "ghr_"],
         minimum: 36,
         body: alphanumeric,
+        public: &[],
     },
     TokenShape {
         kind: "a GitHub token",
         prefixes: &["github_pat_"],
         minimum: 82,
         body: token_byte,
+        public: &[],
     },
     TokenShape {
         kind: "a GitHub token",
         prefixes: &["ghs_"],
         minimum: 36,
         body: token_byte,
+        public: &[],
     },
     TokenShape {
         kind: "a Slack token",
@@ -242,36 +255,80 @@ const TOKEN_SHAPES: &[TokenShape] = &[
         ],
         minimum: 8,
         body: token_byte,
+        public: &[],
     },
     TokenShape {
         kind: "a Google API key",
         prefixes: &["AIza"],
         minimum: 35,
         body: token_byte,
+        public: &[],
     },
     TokenShape {
         kind: "a Stripe live key",
         prefixes: &["sk_live_", "rk_live_"],
         minimum: 24,
         body: alphanumeric,
+        public: &[],
     },
     TokenShape {
         kind: "a model-provider key",
         prefixes: &["sk-"],
         minimum: 48,
         body: alphanumeric,
+        public: &[],
     },
     TokenShape {
         kind: "a model-provider key",
         prefixes: &["sk-proj-", "sk-svcacct-", "sk-admin-", "sk-ant-"],
         minimum: 40,
         body: token_byte,
+        public: &[],
     },
     TokenShape {
         kind: "a Proofline token",
         prefixes: &["plp_", "plo_", "pld_"],
         minimum: 52,
         body: base32,
+        public: &[],
+    },
+    TokenShape {
+        kind: "an Azure Storage account key",
+        prefixes: &["AccountKey="],
+        minimum: 88,
+        body: base64,
+        // Azurite's documented development key for `devstoreaccount1`.
+        public: &[
+            "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==",
+        ],
+    },
+    TokenShape {
+        kind: "a GitLab token",
+        prefixes: &["glpat-", "gldt-", "glrt-"],
+        minimum: 20,
+        body: token_byte,
+        public: &[],
+    },
+    TokenShape {
+        kind: "an npm token",
+        prefixes: &["npm_"],
+        minimum: 36,
+        body: alphanumeric,
+        public: &[],
+    },
+    TokenShape {
+        kind: "a Hugging Face token",
+        prefixes: &["hf_"],
+        minimum: 34,
+        body: alphanumeric,
+        public: &[],
+    },
+    TokenShape {
+        kind: "a PyPI token",
+        prefixes: &["pypi-AgEIcHlwaS5vcmc"],
+        minimum: 50,
+        body: token_byte,
+        public: &[],
     },
 ];
 
@@ -285,7 +342,7 @@ fn secret_shape(text: &str) -> Option<&'static str> {
     }
     TOKEN_SHAPES
         .iter()
-        .find(|shape| has_token(text, shape.prefixes, shape.minimum, shape.body))
+        .find(|shape| has_token(text, shape))
         .map(|shape| shape.kind)
 }
 
@@ -344,6 +401,29 @@ mod tests {
                 '8',
                 "a Proofline token",
             ),
+            (
+                &["AccountKey="][..],
+                88,
+                "Az09+/=",
+                ';',
+                "an Azure Storage account key",
+            ),
+            (
+                &["glpat-", "gldt-", "glrt-"][..],
+                20,
+                "Az09_.-",
+                '!',
+                "a GitLab token",
+            ),
+            (&["npm_"][..], 36, "Az09", '_', "an npm token"),
+            (&["hf_"][..], 34, "Az09", '_', "a Hugging Face token"),
+            (
+                &["pypi-AgEIcHlwaS5vcmc"][..],
+                50,
+                "Az09_-",
+                '!',
+                "a PyPI token",
+            ),
         ];
         for (prefixes, minimum, alphabet, invalid, label) in cases {
             let body: String = alphabet.chars().cycle().take(minimum).collect();
@@ -379,6 +459,33 @@ mod tests {
             }
         }
         assert_eq!(secret_shape("-----BEGIN CERTIFICATE-----"), None);
+    }
+
+    #[test]
+    fn azure_connection_strings_refuse_account_keys_but_accept_placeholders() {
+        let key = format!("{}==", "Ab0+/".repeat(18).get(..86).unwrap());
+        let connection = format!(
+            "DefaultEndpointsProtocol=https;AccountName=demo;AccountKey={key};EndpointSuffix=core.windows.net"
+        );
+        assert_eq!(
+            secret_shape(&connection),
+            Some("an Azure Storage account key")
+        );
+        for placeholder in [
+            "DefaultEndpointsProtocol=https;AccountName=demo;AccountKey=<account-key>",
+            "DefaultEndpointsProtocol=https;AccountName=demo;AccountKey=${AZURE_STORAGE_KEY}",
+            "AccountKey=;EndpointSuffix=core.windows.net",
+        ] {
+            assert_eq!(secret_shape(placeholder), None, "{placeholder}");
+        }
+    }
+
+    #[test]
+    fn azurite_development_key_is_not_a_credential() {
+        let azurite = "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;";
+        assert_eq!(secret_shape(azurite), None);
+        let real = azurite.replacen("Eby8", "Fby8", 1);
+        assert_eq!(secret_shape(&real), Some("an Azure Storage account key"));
     }
 
     #[test]
