@@ -430,25 +430,29 @@ async fn uninstall_from_linked_worktree_removes_shared_git_hooks() {
 #[cfg(unix)]
 #[tokio::test]
 async fn uninstall_does_not_follow_symlinked_git_hooks_directory() {
-    let checkout = Checkout::new().await;
-    let install = checkout
-        .proofline("http://127.0.0.1:9", &["hooks", "install"], "")
-        .await;
-    assert!(install.status.success(), "{}", stderr(&install));
+    for custom_path in [false, true] {
+        let checkout = Checkout::new().await;
+        let install = checkout
+            .proofline("http://127.0.0.1:9", &["hooks", "install"], "")
+            .await;
+        assert!(install.status.success(), "{}", stderr(&install));
 
-    let shared = checkout.temporary.path().join("shared-hooks");
-    let hooks = checkout.root().join(".git/hooks");
-    tokio::fs::rename(&hooks, &shared).await.unwrap();
-    std::os::unix::fs::symlink(&shared, &hooks).unwrap();
-    checkout.git(&["config", "core.hooksPath", ".husky"]).await;
+        let shared = checkout.temporary.path().join("shared-hooks");
+        let hooks = checkout.root().join(".git/hooks");
+        tokio::fs::rename(&hooks, &shared).await.unwrap();
+        std::os::unix::fs::symlink(&shared, &hooks).unwrap();
+        if custom_path {
+            checkout.git(&["config", "core.hooksPath", ".husky"]).await;
+        }
 
-    let uninstall = checkout
-        .proofline("http://127.0.0.1:9", &["hooks", "uninstall"], "")
-        .await;
-    assert!(uninstall.status.success(), "{}", stderr(&uninstall));
-    assert!(read(&shared.join("pre-commit")).is_some());
-    assert!(read(&shared.join("pre-push")).is_some());
-    assert!(stderr(&uninstall).contains("resolves outside this repository's Git directory"));
+        let uninstall = checkout
+            .proofline("http://127.0.0.1:9", &["hooks", "uninstall"], "")
+            .await;
+        assert!(uninstall.status.success(), "{}", stderr(&uninstall));
+        assert!(read(&shared.join("pre-commit")).is_some());
+        assert!(read(&shared.join("pre-push")).is_some());
+        assert!(stderr(&uninstall).contains("resolves outside this repository's Git directory"));
+    }
 }
 
 #[tokio::test]
