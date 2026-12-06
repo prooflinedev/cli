@@ -183,6 +183,20 @@ pub(crate) async fn manage(args: HooksArgs) -> anyhow::Result<()> {
                     ));
                 }
             }
+            let common_dir = dir.parent().context("Git hooks directory has no parent")?;
+            let common_dir = tokio::fs::canonicalize(common_dir).await?;
+            match tokio::fs::canonicalize(&dir).await {
+                Ok(resolved) if !resolved.starts_with(&common_dir) => {
+                    say(&format!(
+                        "{} resolves outside this repository's Git directory, so its hooks were left unchanged. Remove Proofline hooks there by hand if you own that directory.",
+                        dir.display()
+                    ));
+                    return Ok(());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+                _ => {}
+            }
             for hook in selection.hooks() {
                 uninstall(&dir, hook).await?;
             }
