@@ -10,15 +10,19 @@ use reqwest::header;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use url::Url;
 use uuid::Uuid;
 
 use crate::{
     Verdict,
-    api::{ApiError, Http, McpHttpError},
+    api::{Api, ApiError, Http, McpHttpError},
     credentials, mcp,
     origin::Origin,
     tools,
 };
+
+mod overrides;
+mod repos;
 
 /// The one sign-in that the installer, the skills and the documentation name.
 /// `/mcp` admits only a token holding `reviews:read`, so the configuration
@@ -100,6 +104,10 @@ pub(crate) enum Command {
         #[arg(long, value_enum, default_value_t = PlanMethod::Patch)]
         method: PlanMethod,
     },
+    /// List one page of repositories overriding organization settings as JSON.
+    Overrides(overrides::OverridesArgs),
+    /// List one page of repositories and their review settings as JSON.
+    Repos(repos::ReposArgs),
 }
 
 /// How the input changes the selected configuration document.
@@ -353,6 +361,8 @@ pub(crate) async fn run(
                 organization_config(origin, token, org, repo.as_deref(), Some(body)).await
             };
         }
+        Command::Overrides(args) => return overrides::run(origin, token, org, &args).await,
+        Command::Repos(args) => return repos::run(origin, token, org, &args).await,
     };
     let (name, arguments) = command.request().await?;
     let (result, verdict, _) = call(origin, token, org, name, arguments).await?;
@@ -1150,6 +1160,81 @@ async fn organization_operation(
     Ok((credential.organization_id, answer))
 }
 
+/// Send one `org:read` GET to a `build.rs`-generated organization route and
+/// return the HTTP client and raw JSON document.
+async fn organization_get(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    route: impl FnOnce(&Api) -> Url,
+    query: &[(&str, &str)],
+) -> anyhow::Result<(Http, Value)> {
+    if token.is_some() && org.is_none() {
+        bail!(
+            "`{command}` with PROOFLINE_TOKEN needs the organization: pass --org ORGANIZATION_ID or set PROOFLINE_ORGANIZATION_ID"
+        );
+    }
+    let what = format!("`{command}` on the organization");
+    let credential = credentials::load_api(&origin, token, org)
+        .await
+        .with_context(|| format!("sign in for {what} with `{APPROVAL_LOGIN}`"))?
+        .credential;
+    let http = Http::new(origin)?;
+    let api = Api::new(
+        http.clone(),
+        credential.token.clone(),
+        credential.organization_id,
+    );
+    let answer = send_url(
+        &http,
+        &credential.token,
+        route(&api),
+        query,
+        JsonRequest::Get,
+    )
+    .await;
+    let raw = answer.map_err(|error| {
+        organization_refusal(error, &what, "organization", "org:read", APPROVAL_LOGIN)
+    })?;
+    Ok((http, raw))
+}
+
+/// Known values of OpenAPI `RepositoryOverrideSource`.
+const KNOWN_OVERRIDE_SOURCES: [&str; 2] = ["api", "file"];
+
+/// Trim edge whitespace and reject empty or control-character query inputs.
+fn query_value<'a>(value: &'a str, message: &str) -> anyhow::Result<&'a str> {
+    let trimmed = value.trim();
+    anyhow::ensure!(
+        !trimmed.is_empty() && !trimmed.chars().any(char::is_control),
+        "{message}"
+    );
+    Ok(trimmed)
+}
+
+/// Collect distinct unrecognized override source values in first-seen order.
+fn unknown_override_sources<'a>(sources: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut unknown = Vec::new();
+    for source in sources {
+        if !KNOWN_OVERRIDE_SOURCES.contains(&source) && !unknown.contains(&source) {
+            unknown.push(source);
+        }
+    }
+    unknown
+}
+
+/// Print one sanitized `stderr` warning per unrecognized override source while
+/// keeping `stdout` JSON intact for forward compatibility.
+fn warn_unknown_override_sources<'a>(sources: impl IntoIterator<Item = &'a str>) {
+    for source in unknown_override_sources(sources) {
+        eprintln!(
+            "proofline: warning: unrecognized override source `{}`; upgrade proofline if newer fields are missing",
+            crate::text::one_line(source)
+        );
+    }
+}
+
 /// Send one request and return the JSON document of its answer.
 async fn send(
     http: &Http,
@@ -1158,7 +1243,18 @@ async fn send(
     query: &[(&str, &str)],
     request: JsonRequest,
 ) -> Result<Value, ApiError> {
-    let mut url = http.origin().join(segments.iter().map(String::as_str));
+    let url = http.origin().join(segments.iter().map(String::as_str));
+    send_url(http, token, url, query, request).await
+}
+
+/// Send one request to `url` and return the JSON document of its answer.
+async fn send_url(
+    http: &Http,
+    token: &SecretString,
+    mut url: Url,
+    query: &[(&str, &str)],
+    request: JsonRequest,
+) -> Result<Value, ApiError> {
     if !query.is_empty() {
         url.query_pairs_mut().extend_pairs(query.iter().copied());
     }
