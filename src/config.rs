@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::{
     Verdict,
-    api::{Api, ApiError, Http, McpHttpError},
+    api::{ApiError, Http, McpHttpError},
     credentials, mcp,
     origin::Origin,
     tools,
@@ -365,7 +365,8 @@ struct ApprovalWait {
     interval: Duration,
 }
 
-/// Read an organization's approval with its existing sign-in.
+/// Read an organization's approval with its existing sign-in and the bound
+/// route, one GET per read.
 async fn approval(
     origin: Origin,
     token: Option<SecretString>,
@@ -380,10 +381,28 @@ async fn approval(
             "`config approval` with PROOFLINE_TOKEN needs its organization: name it with --org or PROOFLINE_ORGANIZATION_ID"
         );
     }
-    let api = crate::connect(Http::new(origin)?, token, org)
+    let binding = binding("config approval", "organization")?;
+    if binding.method != "GET" {
+        bail!("`config approval` must be a GET, not {}", binding.method);
+    }
+    let credential = credentials::load_api(&origin, token, org)
         .await
-        .with_context(|| format!("sign in for the approval read with `{APPROVAL_LOGIN}`"))?;
-    read_approval(wait, async || approval_receipt(&api, approval_id).await).await
+        .with_context(|| format!("sign in for the approval read with `{APPROVAL_LOGIN}`"))?
+        .credential;
+    let segments = route(
+        &binding.path,
+        &[
+            ("org_id", &credential.organization_id.to_string()),
+            ("approval_id", &approval_id.to_string()),
+        ],
+    )?;
+    let http = Http::new(origin)?;
+    read_approval(wait, async || {
+        send(&http, &credential.token, &segments, &[], None)
+            .await
+            .map_err(approval_refusal)
+    })
+    .await
 }
 
 /// Read an enterprise's approval with the explicit grant and bound route.
@@ -471,26 +490,21 @@ async fn read_approval(
     })
 }
 
-/// One read of the approval's status receipt, with a refusal explained.
-async fn approval_receipt(api: &Api, approval_id: Uuid) -> anyhow::Result<Value> {
-    match api.configuration_approval(approval_id).await {
-        Err(
-            error @ ApiError::Problem {
-                status: 401 | 403, ..
-            },
-        ) => Err(anyhow::Error::new(error).context(format!(
-            "the approval read needs the org:read scope: run `{APPROVAL_LOGIN}`"
-        ))),
-        Err(error) => {
-            let refusal = error
-                .problem_type()
-                .map(|kind| format!("the approval read was refused ({kind})"));
-            Err(match refusal {
-                Some(refusal) => anyhow::Error::new(error).context(refusal),
-                None => error.into(),
-            })
+/// The approval read's refusal, with the sign-in to run when it lacks the scope.
+fn approval_refusal(error: ApiError) -> anyhow::Error {
+    let needs_scope = matches!(
+        error,
+        ApiError::Problem {
+            status: 401 | 403,
+            ..
         }
-        Ok(receipt) => Ok(receipt),
+    );
+    if needs_scope {
+        anyhow::Error::new(error).context(format!(
+            "the approval read needs the org:read scope: run `{APPROVAL_LOGIN}`"
+        ))
+    } else {
+        refused(error, "the approval read")
     }
 }
 
@@ -518,6 +532,20 @@ fn binding(command: &str, target: &str) -> anyhow::Result<Binding> {
         .flatten()
         .find(|binding| binding.target.as_deref() == Some(target))
         .with_context(|| format!("no generated API v2 binding for `{command}` on an {target}"))
+}
+
+/// The path segments of the POST that `command` sends for `target`, from the
+/// generated bindings, with its path parameters filled in.
+pub(crate) fn post_route(
+    command: &str,
+    target: &str,
+    parameters: &[(&str, &str)],
+) -> anyhow::Result<Vec<String>> {
+    let binding = binding(command, target)?;
+    if binding.method != "POST" {
+        bail!("`{command}` must be a POST, not {}", binding.method);
+    }
+    route(&binding.path, parameters)
 }
 
 /// The binding's path with its path parameters filled in, one value each.
@@ -632,10 +660,29 @@ pub(crate) enum LearningsCommand {
         /// Learnings to return, from 1 to 100. The service defaults to 50.
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..=100))]
         limit: Option<u16>,
+        /// List only learnings with this status: `proposed` lists those
+        /// waiting for a decision. Keep it when continuing with a cursor.
+        #[arg(long, value_enum)]
+        status: Option<LearningStatus>,
         /// The preceding page's `next_cursor`.
         #[arg(long)]
         cursor: Option<String>,
     },
+}
+
+/// The learning statuses the list can filter by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum LearningStatus {
+    /// Learnings that wait for a decision.
+    Proposed,
+}
+
+impl LearningStatus {
+    const fn wire(self) -> &'static str {
+        match self {
+            Self::Proposed => "proposed",
+        }
+    }
 }
 
 pub(crate) async fn read_learnings(
@@ -647,6 +694,7 @@ pub(crate) async fn read_learnings(
     let LearningsCommand::List {
         repository,
         limit,
+        status,
         cursor,
     } = command;
     let repository = repository.map(|id| id.to_string());
@@ -654,6 +702,7 @@ pub(crate) async fn read_learnings(
     let query: Vec<(&str, &str)> = [
         ("repository_id", repository.as_deref()),
         ("limit", limit.as_deref()),
+        ("status", status.map(LearningStatus::wire)),
         ("cursor", cursor.as_deref()),
     ]
     .into_iter()

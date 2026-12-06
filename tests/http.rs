@@ -4527,6 +4527,36 @@ async fn config_approval_reports_a_typed_refusal_without_retrying() {
     );
 }
 
+#[tokio::test]
+async fn config_approval_sends_one_read_when_throttled_or_unavailable() {
+    for (status, kind) in [
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "urn:proofline:api:v2:rate_limited",
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "urn:proofline:api:v2:unavailable",
+        ),
+    ] {
+        let problem = json!({"type": kind, "title": "Try later", "status": status.as_u16()});
+        let (origin, seen) = approval_server(status, problem.clone()).await;
+        let output = cli(&origin.to_string(), &["config", "approval", APPROVAL]).await;
+        assert_eq!(output.status.code(), Some(1), "{status}: {output:?}");
+        assert!(output.stdout.is_empty(), "{status}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(kind), "{status}: {stderr}");
+        assert_eq!(*seen.lock().unwrap(), approval_reads(1), "{status}");
+
+        // While waiting, only a pending receipt schedules another read.
+        let (code, printed, stderr, seen) = approval_wait(vec![(status, problem)], None).await;
+        assert_eq!(code, Some(1), "{status}: {stderr}");
+        assert_eq!(printed, None, "{status}");
+        assert!(stderr.contains(kind), "{status}: {stderr}");
+        assert_eq!(seen, approval_reads(1), "{status}");
+    }
+}
+
 /// `config approval --wait` against `replies`: the exit code, the printed
 /// receipt if any, the diagnostics and the requests it sent.
 async fn approval_wait(

@@ -1,6 +1,7 @@
 //! `proofline doctor`: checks the checkout's `.proofline.yaml` through the
-//! repository's configuration validation route before it is pushed, and with
-//! `--status` lists the organization's setup gaps from the API v2 status read.
+//! repository's API v2 configuration validation route before it is pushed, and
+//! with `--status` lists the organization's setup gaps from the API v2 status
+//! read.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,6 @@ use std::path::{Path, PathBuf};
 use anyhow::Context as _;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use tokio::io::AsyncReadExt as _;
 use uuid::Uuid;
 
@@ -26,8 +26,8 @@ const MAX_FILE_BYTES: usize = 64 * 1024;
 const NOT_REGULAR: &str = "configuration entry must be a regular file";
 const TOO_LARGE: &str = "configuration exceeds the 64 KiB file limit";
 
-/// The sign-in that adds `guidance:read` to the CLI's default scopes.
-const LOGIN: &str = "proofline login --scope reviews:read --scope findings:read --scope reviews:request --scope guidance:read";
+/// The sign-in that adds `org:read` to the CLI's default scopes.
+const LOGIN: &str = "proofline login --scope reviews:read --scope findings:read --scope reviews:request --scope org:read";
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct DoctorArgs {
@@ -44,14 +44,18 @@ pub(crate) struct DoctorArgs {
 /// One error or notice as the validate route returns it.
 #[derive(Debug, Deserialize)]
 struct Located {
-    path: String,
-    message: String,
+    key: String,
+    reason: String,
     line: Option<u64>,
 }
 
+/// The route's answer: a valid file's status and notices, or the
+/// `invalid_configuration` problem, which lists errors and whose `status` is
+/// its HTTP status, not a file status.
 #[derive(Debug, Deserialize)]
 struct Validation {
-    status: String,
+    status: Option<serde_json::Value>,
+    #[serde(default)]
     errors: Vec<Located>,
     #[serde(default)]
     notices: Vec<Located>,
@@ -173,8 +177,8 @@ fn diagnostics(file: &str, located: Vec<Located>) -> Vec<Diagnostic> {
         .map(|item| Diagnostic {
             file: file.to_owned(),
             line: item.line,
-            key: item.path,
-            message: item.message,
+            key: item.key,
+            message: item.reason,
         })
         .collect()
 }
@@ -182,7 +186,12 @@ fn diagnostics(file: &str, located: Vec<Located>) -> Vec<Diagnostic> {
 fn report(file: &str, validation: Validation) -> Report {
     Report {
         file: Some(file.to_owned()),
-        status: validation.status,
+        status: validation
+            .status
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("INVALID")
+            .to_owned(),
         errors: diagnostics(file, validation.errors),
         notices: diagnostics(file, validation.notices),
     }
@@ -267,9 +276,25 @@ pub(crate) async fn run(
         Found::One(file, yaml) => (file, yaml),
     };
     let api = crate::connect(http, token, org).await?;
-    let (name, repository) = connected_repository(&api, &args.repository).await?;
-    let url = api.url_validate_repository_configuration(&repository.to_string());
-    let validation = match api.tool_post(url, &json!({ "yaml": yaml })).await {
+    // A repository ID needs no lookup, so the validation is the only request.
+    let id = args
+        .repository
+        .repo
+        .as_deref()
+        .and_then(|repo| Uuid::parse_str(repo).ok());
+    let (name, repository) = match id {
+        Some(id) => (id.to_string(), id),
+        None => connected_repository(&api, &args.repository).await?,
+    };
+    let segments = crate::config::post_route(
+        "doctor",
+        "repository",
+        &[
+            ("org_id", &api.organization_id().to_string()),
+            ("repo_id", &repository.to_string()),
+        ],
+    )?;
+    let validation = match api.validate_repository_file(&segments, &yaml).await {
         Ok(raw) => serde_json::from_value::<Validation>(raw)
             .context("Proofline sent a validation this CLI cannot read")?,
         Err(ApiError::Problem {
@@ -277,7 +302,7 @@ pub(crate) async fn run(
             detail,
             ..
         }) => anyhow::bail!(
-            "Proofline refused to validate {name}'s configuration (HTTP {status}): {detail}. `proofline doctor` needs the guidance:read scope and GitHub write access to the repository; to add the scope, run `{LOGIN}`"
+            "Proofline refused to validate {name}'s configuration (HTTP {status}): {detail}. `proofline doctor` needs the org:read scope and GitHub write access to the repository; to add the scope, run `{LOGIN}`"
         ),
         Err(error) => return Err(error.into()),
     };
@@ -323,10 +348,10 @@ async fn status(api: &crate::api::Api, json: bool) -> anyhow::Result<Verdict> {
 mod tests {
     use super::*;
 
-    fn located(path: &str, line: Option<u64>, message: &str) -> Located {
+    fn located(key: &str, line: Option<u64>, reason: &str) -> Located {
         Located {
-            path: path.to_owned(),
-            message: message.to_owned(),
+            key: key.to_owned(),
+            reason: reason.to_owned(),
             line,
         }
     }
@@ -336,7 +361,7 @@ mod tests {
         let report = report(
             ".proofline.yaml",
             Validation {
-                status: "INVALID".to_owned(),
+                status: None,
                 errors: vec![
                     located("review.depth", Some(3), "unknown variant `deepest`"),
                     located("", None, "the file is not a mapping"),
@@ -344,6 +369,7 @@ mod tests {
                 notices: vec![located("legacy", Some(9), "does nothing")],
             },
         );
+        assert_eq!(report.status, "INVALID");
         let lines: Vec<String> = report.errors.iter().map(|e| line(e, "")).collect();
         assert_eq!(
             lines,

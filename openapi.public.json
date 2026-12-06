@@ -5575,6 +5575,46 @@
         ],
         "type": "object"
       },
+      "NotificationChannel": {
+        "description": "Where a notice reaches a person.",
+        "oneOf": [
+          {
+            "const": "INBOX",
+            "description": "The console's notification list.",
+            "type": "string"
+          },
+          {
+            "const": "EMAIL",
+            "description": "Email to the person's verified address, where the deployment\n configures an email client.",
+            "type": "string"
+          }
+        ]
+      },
+      "NotificationChoiceChange": {
+        "additionalProperties": false,
+        "description": "A change to one kind's choice on one channel.",
+        "properties": {
+          "channel": {
+            "$ref": "#/components/schemas/NotificationChannel"
+          },
+          "enabled": {
+            "description": "The person's explicit choice, or null to drop it, so the kind and\n channel use its default again. Email defaults off.\n Required: a body that leaves it out is refused rather than read as a\n drop, which could undo an unsubscribe.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NotificationKind"
+          }
+        },
+        "required": [
+          "kind",
+          "channel",
+          "enabled"
+        ],
+        "type": "object"
+      },
       "NotificationDefault": {
         "description": "One kind's inbox default for members who made no choice of their own.",
         "properties": {
@@ -6494,6 +6534,151 @@
         "required": [
           "finding_id",
           "iteration"
+        ],
+        "type": "object"
+      },
+      "PersonalNotificationChannels": {
+        "properties": {
+          "EMAIL": {
+            "$ref": "#/components/schemas/PersonalNotificationChoice"
+          },
+          "INBOX": {
+            "$ref": "#/components/schemas/PersonalNotificationChoice"
+          }
+        },
+        "required": [
+          "INBOX",
+          "EMAIL"
+        ],
+        "type": "object"
+      },
+      "PersonalNotificationChoice": {
+        "properties": {
+          "available": {
+            "description": "Whether this person can choose to enable this kind on this channel now.",
+            "type": "boolean"
+          },
+          "default": {
+            "description": "The choice inherited when this person has no override.",
+            "type": "boolean"
+          },
+          "enabled": {
+            "description": "The resolved personal choice. A saved email opt-in stays visible for withdrawal.",
+            "type": "boolean"
+          },
+          "override": {
+            "description": "The person's explicit choice, or null when the default applies.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "enabled",
+          "default",
+          "available",
+          "override"
+        ],
+        "type": "object"
+      },
+      "PersonalNotificationEmail": {
+        "properties": {
+          "address": {
+            "description": "The verified address selected under the organization's current policy.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "addresses": {
+            "description": "This person's verified addresses allowed by the organization's domain policy.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "routed": {
+            "description": "Whether the person has chosen an explicit route for this organization.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "address",
+          "addresses",
+          "routed"
+        ],
+        "type": "object"
+      },
+      "PersonalNotificationEmailPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "email": {
+            "description": "The mailbox verified for this organization, or null to remove the route.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "email"
+        ],
+        "type": "object"
+      },
+      "PersonalNotificationPatch": {
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "change": {
+                "$ref": "#/components/schemas/NotificationChoiceChange"
+              }
+            },
+            "required": [
+              "change"
+            ],
+            "type": "object"
+          },
+          {
+            "$ref": "#/components/schemas/PersonalNotificationEmailPatch"
+          }
+        ],
+        "description": "Edit one notification choice or the address used for this organization."
+      },
+      "PersonalNotificationRevision": {
+        "description": "The revision of your settings when this edit committed.",
+        "properties": {
+          "revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "type": "object"
+      },
+      "PersonalNotificationSettings": {
+        "description": "Your notification choices, email route and current revision for this organization.",
+        "properties": {
+          "choices": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PersonalNotificationChannels"
+            },
+            "description": "Effective delivery choices keyed by notification kind.",
+            "type": "object"
+          },
+          "email": {
+            "$ref": "#/components/schemas/PersonalNotificationEmail"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "choices",
+          "email"
         ],
         "type": "object"
       },
@@ -9959,7 +10144,7 @@
   },
   "info": {
     "title": "Proofline Review API",
-    "version": "11.11.0"
+    "version": "11.12.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -12678,6 +12863,202 @@
           }
         ],
         "summary": "Change your product news choice"
+      }
+    },
+    "/v2/me/orgs/{org_id}/notifications": {
+      "get": {
+        "description": "Returns your effective inbox and email choices, inherited defaults, channel availability and eligible verified addresses in this organization. Use an unrestricted personal or CLI sign-in token. The strong ETag identifies this read.",
+        "operationId": "get_personal_organization_notifications",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalNotificationSettings"
+                }
+              }
+            },
+            "description": "Your notification choices, email route and current revision for this organization.",
+            "headers": {
+              "ETag": {
+                "description": "Strong validator for this person's settings in this organization.",
+                "required": true,
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "title": "string",
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read your notification settings",
+        "x-proofline-token-scope": "org:read"
+      },
+      "patch": {
+        "description": "Change one event and channel, or select an eligible verified email address for this organization. A null value restores the default. A CLI sign-in token needs its approving browser session. Send the quoted ETag in If-Match and a request UUID in Idempotency-Key. A stale revision returns 412. A retry returns the saved revision. Reusing the key with different input or precondition returns 409.",
+        "operationId": "update_personal_organization_notifications",
+        "parameters": [
+          {
+            "description": "The exact quoted ETag from the settings read.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "A request UUID. Reuse it only for the same edit and precondition.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PersonalNotificationPatch"
+              }
+            }
+          },
+          "description": "Edit one notification choice or the address used for this organization.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalNotificationRevision"
+                }
+              }
+            },
+            "description": "The revision of your settings when this edit committed.",
+            "headers": {
+              "ETag": {
+                "description": "Strong validator for this person's settings in this organization.",
+                "required": true,
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "title": "string",
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Invalid edit or address. Malformed write headers return urn:proofline:api:v2:invalid_request."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestIdConflictProblem"
+                }
+              }
+            },
+            "description": "This request UUID already identifies a different edit."
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:revision_mismatch. Read the current settings before editing again."
+          },
+          "428": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:precondition_required. Supply the If-Match header."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Change one personal notification setting",
+        "x-proofline-token-scope": "org:configure"
       }
     },
     "/v2/me/orgs/{org_id}/subscriptions": {

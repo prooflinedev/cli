@@ -224,6 +224,7 @@ token with that scope and select its organization with `--org` or
 ```sh
 proofline learnings list --org ORGANIZATION_ID
 proofline learnings list --org ORGANIZATION_ID --repository REPOSITORY_ID
+proofline learnings list --org ORGANIZATION_ID --status proposed
 proofline learnings list --org ORGANIZATION_ID --limit 20 --cursor NEXT_CURSOR
 ```
 
@@ -231,8 +232,9 @@ The list prints one JSON page: organization learnings first, then repository
 learnings by repository ID. Each learning has its sentence, scope, `status`
 (`proposed`, `approved`, `declined` or `retired`), `last_confirmed_at`
 and up to 50 evidence references, each with its `kind` and `source_id`.
-`--repository` lists one repository's learnings; keep the same filter when you
-pass `next_cursor` on the next call, until the value is null. A token limited
+`--repository` lists one repository's learnings, and `--status proposed` lists
+only those waiting for a decision; keep the same filters when you pass
+`next_cursor` on the next call, until the value is null. A token limited
 to some repositories sees only theirs. The command sends one request. A
 refusal prints the API error, including its problem type when present, and
 exits nonzero. If repository access checks cannot complete a page, narrow

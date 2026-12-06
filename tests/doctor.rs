@@ -1,6 +1,7 @@
-//! `proofline doctor` against a loopback stand-in for the validate route:
-//! invalid keys, a valid file, no file and a refused credential; and its
-//! `--status` mode against a loopback API v2 status route.
+//! `proofline doctor` against a loopback stand-in for the API v2 validate
+//! route: invalid keys, a valid file, no file, a repository ID that needs no
+//! lookup and a refused credential; and its `--status` mode against a loopback
+//! API v2 status route.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -56,9 +57,7 @@ async fn serve(reply: Reply) -> (String, Fake) {
             }),
         )
         .route(
-            &format!(
-                "/api/v1/organizations/{ORG}/repositories/{REPOSITORY}/configuration:validate"
-            ),
+            &format!("/v2/orgs/{ORG}/repos/{REPOSITORY}/config:validate"),
             post(validate),
         )
         .layer(axum::middleware::from_fn(
@@ -84,20 +83,16 @@ async fn doctor(origin: &str, yaml: Option<&str>, args: &[&str]) -> std::process
 }
 
 async fn doctor_in(origin: &str, root: &Path, args: &[&str]) -> std::process::Output {
+    doctor_for(origin, root, "acme/web", args).await
+}
+
+async fn doctor_for(origin: &str, root: &Path, repo: &str, args: &[&str]) -> std::process::Output {
     std::fs::create_dir_all(root.join(".git")).unwrap();
     let nested = root.join("src");
     std::fs::create_dir_all(&nested).unwrap();
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
     command
-        .args([
-            "--base-url",
-            origin,
-            "--org",
-            ORG,
-            "doctor",
-            "--repo",
-            "acme/web",
-        ])
+        .args(["--base-url", origin, "--org", ORG, "doctor", "--repo", repo])
         .args(args)
         .env("PROOFLINE_TOKEN", TOKEN)
         .env(
@@ -120,34 +115,50 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn invalid() -> Value {
-    json!({
-        "status": "INVALID",
-        "effective": null,
-        "errors": [
-            {"path": "review.depth", "line": 3, "message": "unknown variant `deepest`"},
-            {"path": "review.mode", "line": null, "message": "an organization rule locks this key"},
-        ],
-        "notices": [],
+/// The route's 422 for an invalid file.
+fn invalid() -> Reply {
+    Arc::new(|| {
+        let mut response = (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "type": "urn:proofline:api:v2:invalid_configuration",
+                "title": "Unprocessable Entity",
+                "status": 422,
+                "detail": "Correct the listed errors in the configuration file.",
+                "errors": [
+                    {"key": "review.depth", "line": 3, "reason": "unknown variant `deepest`"},
+                    {"key": "review.mode", "line": null, "reason": "an organization rule locks this key"},
+                ],
+                "notices": [],
+            })),
+        )
+            .into_response();
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            "application/problem+json".parse().unwrap(),
+        );
+        response
     })
 }
 
 #[tokio::test]
 async fn doctor_prints_each_invalid_key_and_exits_nonzero() {
-    let (origin, fake) = serve(answer(invalid())).await;
+    let (origin, fake) = serve(invalid()).await;
     let output = doctor(&origin, Some(YAML), &[]).await;
     assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
     assert_eq!(*fake.bodies.lock().unwrap(), [json!({"yaml": YAML})]);
     assert_eq!(
         text(&output.stdout),
         ".proofline.yaml:3: review.depth: unknown variant `deepest`\n\
-         .proofline.yaml: review.mode: an organization rule locks this key\n"
+         .proofline.yaml: review.mode: an organization rule locks this key\n",
+        "{}",
+        text(&output.stderr)
     );
 }
 
 #[tokio::test]
 async fn doctor_json_lists_the_same_diagnostics() {
-    let (origin, _) = serve(answer(invalid())).await;
+    let (origin, _) = serve(invalid()).await;
     let output = doctor(&origin, Some(YAML), &["--json"]).await;
     assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
     let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -167,10 +178,7 @@ async fn doctor_json_lists_the_same_diagnostics() {
 
 #[tokio::test]
 async fn doctor_accepts_a_valid_file() {
-    let (origin, fake) = serve(answer(
-        json!({"status": "VALID", "effective": null, "errors": [], "notices": []}),
-    ))
-    .await;
+    let (origin, fake) = serve(answer(json!({"status": "VALID", "notices": []}))).await;
     let mut yaml = "version: 3\n#".to_owned();
     yaml.push_str(&"x".repeat(64 * 1024 - yaml.len()));
     let output = doctor(&origin, Some(&yaml), &[]).await;
@@ -182,9 +190,30 @@ async fn doctor_accepts_a_valid_file() {
     );
 }
 
+/// With a repository ID in `--repo`, the API v2 validation is the only request.
+#[tokio::test]
+async fn doctor_with_a_repository_id_sends_only_the_validation() {
+    let (origin, fake) = serve(answer(json!({
+        "status": "VALID",
+        "notices": [{"key": "legacy", "line": 2, "reason": "does nothing"}],
+    })))
+    .await;
+    let checkout = tempfile::tempdir().unwrap();
+    std::fs::write(checkout.path().join(".proofline.yaml"), YAML).unwrap();
+    let output = doctor_for(&origin, checkout.path(), REPOSITORY, &[]).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        ".proofline.yaml:2: notice: legacy: does nothing\n\
+         .proofline.yaml has no invalid keys.\n"
+    );
+    assert_eq!(*fake.bodies.lock().unwrap(), [json!({"yaml": YAML})]);
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 1);
+}
+
 #[tokio::test]
 async fn doctor_without_a_file_names_the_stored_settings_and_sends_nothing() {
-    let (origin, fake) = serve(answer(invalid())).await;
+    let (origin, fake) = serve(invalid()).await;
     let output = doctor(&origin, None, &[]).await;
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert!(text(&output.stdout).contains("uses its stored settings"));
@@ -197,7 +226,7 @@ async fn doctor_without_a_file_names_the_stored_settings_and_sends_nothing() {
 }
 
 async fn assert_local_refusal(checkout: &Path, filename: &str, reason: &str) {
-    let (origin, fake) = serve(answer(invalid())).await;
+    let (origin, fake) = serve(invalid()).await;
     let output = doctor_in(&origin, checkout, &["--json"]).await;
     assert_eq!(fake.requests.load(Ordering::Relaxed), 0);
     assert_eq!(output.status.code(), Some(1));
@@ -216,7 +245,7 @@ async fn assert_local_refusal(checkout: &Path, filename: &str, reason: &str) {
 
 #[tokio::test]
 async fn doctor_reports_invalid_utf8_before_connecting() {
-    let (origin, fake) = serve(answer(invalid())).await;
+    let (origin, fake) = serve(invalid()).await;
     for filename in [".proofline.yaml", ".proofline.yml"] {
         let checkout = tempfile::tempdir().unwrap();
         std::fs::write(checkout.path().join(filename), b"\xff\xfev\0").unwrap();
@@ -289,7 +318,7 @@ async fn doctor_names_the_permission_a_refused_credential_lacks() {
             Json(json!({
                 "title": "forbidden",
                 "status": 403,
-                "detail": "this API token needs the guidance:read scope",
+                "detail": "this API token needs the org:read scope",
             })),
         )
             .into_response()
@@ -300,10 +329,10 @@ async fn doctor_names_the_permission_a_refused_credential_lacks() {
     assert!(output.stdout.is_empty());
     let stderr = text(&output.stderr);
     assert!(
-        stderr.contains("this API token needs the guidance:read scope"),
+        stderr.contains("this API token needs the org:read scope"),
         "{stderr}"
     );
-    assert!(stderr.contains("--scope guidance:read"), "{stderr}");
+    assert!(stderr.contains("--scope org:read"), "{stderr}");
 }
 
 /// A loopback v2 status route that counts its reads.

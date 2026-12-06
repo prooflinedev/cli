@@ -196,6 +196,7 @@ struct Problem {
 }
 
 const PROBLEM_TYPE_PREFIX: &str = "urn:proofline:api:v2:";
+const INVALID_CONFIGURATION: &str = "urn:proofline:api:v2:invalid_configuration";
 
 /// The typed recovery members of an API v2 configuration refusal, as the
 /// public contract's problem types define them. Every string is
@@ -662,6 +663,34 @@ impl Api {
         self.decode(&reply.body)
     }
 
+    /// Validate a draft repository configuration file at the generated API v2
+    /// route `segments`. A valid file answers 200 with its status and notices;
+    /// an invalid one answers a 422 `invalid_configuration` problem that
+    /// carries the located errors, which is the command's result, not its
+    /// failure.
+    pub(crate) async fn validate_repository_file(
+        &self,
+        segments: &[String],
+        yaml: &str,
+    ) -> Result<serde_json::Value, ApiError> {
+        let url = self.http.origin.join(segments.iter().map(String::as_str));
+        let body = serde_json::json!({ "yaml": yaml });
+        let (reply, _) = self
+            .http
+            .send(self.request(Method::POST, url).await?.json(&body))
+            .await?;
+        if reply.status.is_success() {
+            return self.decode(&reply.body);
+        }
+        let problem = self.http.problem(&reply);
+        if reply.status == StatusCode::UNPROCESSABLE_ENTITY
+            && problem.problem_type() == Some(INVALID_CONFIGURATION)
+        {
+            return self.decode(&reply.body);
+        }
+        Err(problem)
+    }
+
     pub(crate) async fn list_page(
         &self,
         repository: Option<Uuid>,
@@ -762,15 +791,6 @@ impl Api {
 
     /// Stores a secret value. The request body is the only place the value
     /// goes: the server answers with the name alone, and a refusal names no value.
-    /// The status receipt of one configuration approval, as the server sent it.
-    pub(crate) async fn configuration_approval(
-        &self,
-        approval: Uuid,
-    ) -> Result<serde_json::Value, ApiError> {
-        self.get(self.url_get_configuration_approval(&approval.to_string()))
-            .await
-    }
-
     pub(crate) async fn put_secret(
         &self,
         name: &str,
@@ -896,12 +916,6 @@ impl Api {
     }
 
     /// The token's browser-delegated grants and whether they still work. The
-    /// The repository's configuration validation route, in the first-party
-    /// CLI contract. Its `:validate` segment is outside the generated builders.
-    pub(crate) fn url_validate_repository_configuration(&self, repo_id: &str) -> Url {
-        self.url(&["repositories", repo_id, "configuration:validate"])
-    }
-
     /// route belongs to the first-party CLI contract, not the public one.
     pub(crate) async fn agent_delegation(&self) -> Result<AgentDelegation, ApiError> {
         let raw = self.get(self.url(&["agent-delegation"])).await?;

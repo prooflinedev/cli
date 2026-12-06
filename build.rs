@@ -17,7 +17,6 @@ const OPERATIONS: &[(&str, &str, &[&str])] = &[
         "get_commit_deploy_verifications",
         &["repo_id", "commit_sha"],
     ),
-    ("get", "get_configuration_approval", &["approval_id"]),
     ("get", "get_finding_fix_prompt", &["finding_id"]),
     (
         "get",

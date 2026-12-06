@@ -37,6 +37,43 @@
         ],
         "target": "enterprise",
         "token_scope": "org:read"
+      },
+      {
+        "method": "GET",
+        "operation_id": "get_configuration_approval",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "approval_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/approvals/{approval_id}",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
       }
     ],
     "config get": [
@@ -415,6 +452,52 @@
         "token_scope": "org:read"
       }
     ],
+    "doctor": [
+      {
+        "method": "POST",
+        "operation_id": "validate_repo_config",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/repos/{repo_id}/config:validate",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidateRepositoryConfiguration"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "repository",
+        "token_scope": "org:read"
+      }
+    ],
     "learnings list": [
       {
         "method": "GET",
@@ -754,6 +837,18 @@
           "PATCH"
         ],
         "type": "string"
+      },
+      "ValidateRepositoryConfiguration": {
+        "additionalProperties": false,
+        "properties": {
+          "yaml": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "yaml"
+        ],
+        "type": "object"
       },
       "VerificationProvider": {
         "enum": [
