@@ -534,6 +534,13 @@ pub enum Verdict {
 }
 
 impl Cli {
+    /// Secret writes contact only the selected organization on the API.
+    pub fn check_for_updates(&self) {
+        if !matches!(self.command, Command::Secret(_)) {
+            update::on_invocation();
+        }
+    }
+
     /// Parses the process's command line as `try_parse` does, and records
     /// whether `login` was given `--scope` or took its default scopes.
     pub fn try_parse_command_line() -> Result<Self, clap::Error> {
@@ -622,6 +629,11 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         Command::Config(command) => config::run(origin, token, cli.org, command).await,
         Command::Secret(secret::Command::Set(args)) => {
             let value = secret::value(&args)?;
+            if token.is_some() && cli.org.is_none() {
+                bail!(
+                    "`secret set` with PROOFLINE_TOKEN needs the organization: pass --org ORGANIZATION_ID or set PROOFLINE_ORGANIZATION_ID"
+                );
+            }
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             secret::set(&api, &args, &value).await
         }

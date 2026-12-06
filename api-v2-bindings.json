@@ -498,6 +498,35 @@
         "token_scope": "org:read"
       }
     ],
+    "doctor --status": [
+      {
+        "method": "GET",
+        "operation_id": "read_organization_status",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/status",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
     "learnings list": [
       {
         "method": "GET",
@@ -712,6 +741,62 @@
           }
         ],
         "target": "enterprise",
+        "token_scope": "org:read"
+      },
+      {
+        "method": "GET",
+        "operation_id": "list_inherited_enterprise_rules",
+        "parameters": [
+          {
+            "description": "The previous page's `next_cursor`.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "The previous page's `next_cursor`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Rules per page, from 1 to 100. Defaults to 50.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Rules per page, from 1 to 100. Defaults to 50.",
+              "format": "uint16",
+              "maximum": 100,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/enterprise-rules",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "inherited_enterprise",
         "token_scope": "org:read"
       },
       {

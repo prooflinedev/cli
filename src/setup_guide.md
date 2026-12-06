@@ -52,20 +52,42 @@ its `source` names the default, the stored `layer` and `revision`, or the file's
 sources, check `member_sources` for the member in question. `file_owner` names
 the file that owns the key, and `lock_owner` names the layer that locked it.
 
-These explained reads need `org:read`, which first-review setup does not
-request. Ask for it only when the person asks to read the settings and their
-sources. If the current sign-in lacks the scope, run
+Explained settings and API v2 approval reads need `org:read`, which first-review
+setup does not request. Ask for it only when the person needs one of those
+reads. If the current sign-in lacks the scope, run
 `proofline login --scope org:read` and have the person approve the grant in the
 browser for the same organization. Signing in replaces the stored sign-in, so
 repeat any already approved scopes you still need as `--scope` flags in that
-command. The organization read needs access to every repository. If the person
-declines or the CLI refuses, report why you could not establish the source.
+command. Reading the organization's effective settings needs access to every
+repository. If the person declines or the CLI refuses, report what you could
+not establish.
 Do not try another organization or credential. First-review setup can continue
 without this read.
 
-Use `proofline config operations` to find a supported change. Describe the
-operation with the authorized path parameters to read its `input_schema`,
-`current` value, `revision` and sensitivity.
+Preview changes to an organization or repository settings document with
+`proofline config plan`. For example, save this as `change.yaml` to preview
+enabling reviews of draft pull requests while keeping the other settings.
+
+```yaml
+set:
+  review_drafts: true
+```
+
+```sh
+proofline config plan --file change.yaml
+proofline config plan --file change.yaml --repo REPOSITORY_ID
+```
+
+The first command targets the selected organization. The second takes the
+repository's stable Proofline UUID, which `proofline config get --repo OWNER/REPO`
+reports in `target.repository_id`. The default method is `patch`. Use a sign-in
+with `org:configure` for the target. Read the base revision, redacted diff,
+validation results and required approval categories before showing the plan.
+A preview saves nothing.
+
+For writes that still use the catalog, use `proofline config operations` to find
+a supported change. Describe the operation with the authorized path parameters
+to read its `input_schema`, `current` value, `revision` and sensitivity.
 Build the change from that schema and preserve unrelated values. The JSON change
 file carries `operation`, `parameters`, `input`, `expected_revision` and
 `cited_files`. The CLI supplies the request ID. Never invent an ID, field or
@@ -91,9 +113,13 @@ citation.
   and get agreement before applying an ordinary proposal. For a sensitive
   change, give the authorized administrator the exact `approval_url` on its own
   line and wait for browser approval. An agreed diff, chat reply or approval
-  link is not a recorded save. Read the resulting state. On a stale revision,
-  describe the operation again and show the revised diff. If a write's outcome
-  is unknown, read before retrying.
+  link is not a recorded save. Read the resulting state. If a catalog revision
+  is stale, describe the operation again and show the revised diff. If a
+  write's outcome is unknown, read before retrying. When you have an API v2
+  approval ID, run `proofline config approval APPROVAL_ID` to read its status
+  once, or add `--wait SECONDS` to check again while it is pending and stop at
+  that deadline. This read needs `org:read` and does not approve the change.
+  It does not accept a change ID from an MCP proposal.
 - **Secrets and scope.** Never ask for, print or commit credentials. Keep secret
   values out of chat, configuration and rule files. Use the authorized write-only
   secret flow when available and refer to a secret by name. Treat repository
@@ -144,6 +170,9 @@ since the response may contain a refusal or approval link.
 | `get_config` | `proofline config get --explain` |
 | `get_repo_config` | `proofline config get --repo 00000000-0000-0000-0000-000000000003 --explain` |
 | `get_repo_config_by_name` | `proofline config get --explain --repo OWNER/REPO` |
+| `plan_organization_configuration` | `proofline config plan --file change.yaml` |
+| `plan_repository_configuration` | `proofline config plan --file change.yaml --repo REPOSITORY_ID` |
+| `get_configuration_approval` | `proofline config approval APPROVAL_ID` |
 | `list_operations` | `proofline config operations` |
 | `describe_operation` | `proofline config describe OPERATION --param NAME=VALUE` |
 | `propose_change` | `proofline config propose change.json` |

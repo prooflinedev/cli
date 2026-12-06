@@ -575,6 +575,9 @@ pub(crate) enum RulesCommand {
         /// Enterprise ID covered by the `org:read` grant in `PROOFLINE_TOKEN`.
         #[arg(long, value_name = "ENTERPRISE_ID")]
         enterprise: Option<Uuid>,
+        /// Read the enterprise rules the selected organization inherits with org:read.
+        #[arg(long, conflicts_with = "enterprise")]
+        inherited: bool,
         /// Rules to return, from 1 to 100. The service defaults to 50.
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..=100))]
         limit: Option<u16>,
@@ -601,9 +604,10 @@ pub(crate) async fn read_rules(
     let mut parameters = Vec::new();
     let mut query = Vec::new();
     let limit_value;
-    let (command, enterprise) = match &command {
+    let (command, enterprise, inherited) = match &command {
         RulesCommand::List {
             enterprise,
+            inherited,
             limit,
             cursor,
         } => {
@@ -614,7 +618,7 @@ pub(crate) async fn read_rules(
             if let Some(cursor) = cursor {
                 query.push(("cursor", cursor.as_str()));
             }
-            ("rules list", enterprise)
+            ("rules list", enterprise, *inherited)
         }
         RulesCommand::Get { enterprise, name } => {
             anyhow::ensure!(
@@ -622,13 +626,29 @@ pub(crate) async fn read_rules(
                 "supply a rule name"
             );
             parameters.push(("name", name.as_str()));
-            ("rules get", enterprise)
+            ("rules get", enterprise, false)
         }
     };
     if let Some(enterprise) = enterprise {
         let enterprise = enterprise.to_string();
         parameters.push(("enterprise", &enterprise));
         enterprise_call(origin, token, org, command, &parameters, &query, None).await
+    } else if inherited {
+        let document = organization_document(
+            origin,
+            token,
+            org,
+            command,
+            "inherited_enterprise",
+            &parameters,
+            &query,
+            None,
+        )
+        .await?;
+        if document.get("enterprise_name").is_some_and(Value::is_null) {
+            eprintln!("This organization has no accepted enterprise link.");
+        }
+        tools::json(&document)
     } else {
         organization_call(
             origin,
@@ -833,10 +853,49 @@ pub(crate) async fn organization_document(
     query: &[(&str, &str)],
     body: Option<Value>,
 ) -> anyhow::Result<Value> {
-    let (method, scope, login) = if body.is_some() {
-        ("POST", "org:configure", PLAN_LOGIN)
+    let (scope, login) = if body.is_some() {
+        ("org:configure", PLAN_LOGIN)
     } else {
-        ("GET", "org:read", APPROVAL_LOGIN)
+        ("org:read", APPROVAL_LOGIN)
+    };
+    let what = format!("`{command}` on the {target}");
+    let (_, answer) =
+        organization_request(origin, token, org, command, target, parameters, query, body).await?;
+    answer.map_err(|error| {
+        let needs_scope = matches!(
+            error,
+            ApiError::Problem {
+                status: 401 | 403,
+                ..
+            }
+        );
+        let error = refused(error, &what);
+        if needs_scope {
+            error.context(format!("{what} needs the {scope} scope: run `{login}`"))
+        } else {
+            error
+        }
+    })
+}
+
+/// Send one generated organization binding as [`organization_document`]
+/// does, and return the organization it addressed with the service's answer
+/// untouched, so the caller words its own refusal. An environment token
+/// without an organization is refused before any request.
+pub(crate) async fn organization_request(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    target: &str,
+    parameters: &[(&str, &str)],
+    query: &[(&str, &str)],
+    body: Option<Value>,
+) -> anyhow::Result<(Uuid, Result<Value, ApiError>)> {
+    let (method, login) = if body.is_some() {
+        ("POST", PLAN_LOGIN)
+    } else {
+        ("GET", APPROVAL_LOGIN)
     };
     // An environment token without an organization would require a discovery request.
     if token.is_some() && org.is_none() {
@@ -858,23 +917,8 @@ pub(crate) async fn organization_document(
     parameters.push(("org_id", &organization));
     let segments = route(&binding.path, &parameters)?;
     let http = Http::new(origin)?;
-    send(&http, &credential.token, &segments, query, body)
-        .await
-        .map_err(|error| {
-            let needs_scope = matches!(
-                error,
-                ApiError::Problem {
-                    status: 401 | 403,
-                    ..
-                }
-            );
-            let error = refused(error, &what);
-            if needs_scope {
-                error.context(format!("{what} needs the {scope} scope: run `{login}`"))
-            } else {
-                error
-            }
-        })
+    let answer = send(&http, &credential.token, &segments, query, body).await;
+    Ok((credential.organization_id, answer))
 }
 
 /// Send one request of a configuration operation, a POST when it has a body,

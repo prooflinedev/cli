@@ -5048,6 +5048,12 @@
         ],
         "type": "string"
       },
+      "HandoffStatus": {
+        "enum": [
+          "BROWSER_CONFIRMATION_REQUIRED"
+        ],
+        "type": "string"
+      },
       "IncompleteCause": {
         "description": "Why an assessment of the review ended incomplete, as the assessment\n recorded it (`incompleteness_kind`), or `UNKNOWN` when none did.",
         "oneOf": [
@@ -5151,6 +5157,63 @@
             "type": "string"
           }
         ]
+      },
+      "LearningDecisionAction": {
+        "enum": [
+          "APPROVE",
+          "DECLINE"
+        ],
+        "type": "string"
+      },
+      "LearningDecisionHandoff": {
+        "properties": {
+          "confirmation_url": {
+            "description": "Open this URL to review the sentence and explicitly submit the requested decision.",
+            "type": "string"
+          },
+          "decision": {
+            "$ref": "#/components/schemas/LearningDecisionAction"
+          },
+          "learning_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "repository_full_name": {
+            "type": "string"
+          },
+          "repository_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "sentence": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/HandoffStatus"
+          }
+        },
+        "required": [
+          "status",
+          "confirmation_url",
+          "learning_id",
+          "repository_id",
+          "repository_full_name",
+          "sentence",
+          "decision"
+        ],
+        "type": "object"
+      },
+      "LearningDecisionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "decision": {
+            "$ref": "#/components/schemas/LearningDecisionAction"
+          }
+        },
+        "required": [
+          "decision"
+        ],
+        "type": "object"
       },
       "LearningEvidence": {
         "properties": {
@@ -11279,7 +11342,7 @@
     },
     "/api/v1/organizations/{org_id}/repositories/{repo_id}/scans": {
       "post": {
-        "description": "Scans the whole repository at one commit, resolved once from `ref` or named by `commit_sha`, and records that resolution. Requires live GitHub write access, and `budget_credits` at most the organization's on-demand scan limit; a limit of 0 turns on-demand scans off. Sending the same `request_id` again returns the first resolution. Results remain in Proofline and are never posted to GitHub.",
+        "description": "Scans the whole repository at one commit, resolved once from `ref` or named by `commit_sha`, and records that resolution. Whole-repository scans are in private beta: an organization that is not admitted gets 403 with the problem code `private_beta_required`. Requires live GitHub write access, and `budget_credits` at most the organization's on-demand scan limit; a limit of 0 turns on-demand scans off. Sending the same `request_id` again returns the first resolution. Results remain in Proofline and are never posted to GitHub.",
         "operationId": "request_scan",
         "parameters": [
           {
@@ -13926,6 +13989,75 @@
           }
         ],
         "summary": "List evidence-backed learnings",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/learnings/{learning_id}/decision-handoff": {
+      "post": {
+        "description": "Returns a confirmation URL, repository, sentence and requested decision after checking current repository read access. Only a repository writer can approve or decline in the browser. Requesting the link records no decision and opens no pull request.",
+        "operationId": "request_learning_decision_handoff",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "learning_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LearningDecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LearningDecisionHandoff"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Request browser confirmation for a repository learning",
         "x-proofline-token-scope": "org:read"
       }
     },

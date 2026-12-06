@@ -16,6 +16,7 @@ use crate::{
     RepositoryArgs, Verdict,
     api::{ApiError, Http},
     connected_repository,
+    origin::Origin,
 };
 
 /// The file names the server reads, in its order.
@@ -246,7 +247,7 @@ pub(crate) async fn run(
     args: &DoctorArgs,
 ) -> anyhow::Result<Verdict> {
     if args.status {
-        return status(&crate::connect(http, token, org).await?, args.json).await;
+        return status(http.origin().clone(), token, org, args.json).await;
     }
     let root = checkout_root(&std::env::current_dir()?)?;
     let (file, yaml) = match find(&root).await? {
@@ -310,10 +311,27 @@ pub(crate) async fn run(
 }
 
 /// Print the setup gaps `GET /v2/orgs/{org_id}/status` returns, or with
-/// `json` the response as the server sent it.
-async fn status(api: &crate::api::Api, json: bool) -> anyhow::Result<Verdict> {
-    let org = api.organization_id();
-    let status = match api.get(api.url_read_organization_status()).await {
+/// `json` the response as the server sent it. The read is the one API v2
+/// request its generated binding names, sent once, so a refusal or an outage
+/// is reported as it came back.
+async fn status(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    json: bool,
+) -> anyhow::Result<Verdict> {
+    let (org, answer) = crate::config::organization_request(
+        origin,
+        token,
+        org,
+        "doctor --status",
+        "organization",
+        &[],
+        &[],
+        None,
+    )
+    .await?;
+    let status = match answer {
         Ok(status) => status,
         Err(ApiError::Problem {
             status: status @ (401 | 403),
@@ -339,6 +357,13 @@ async fn status(api: &crate::api::Api, json: bool) -> anyhow::Result<Verdict> {
     } else {
         for line in crate::setup::gap_list_lines(gaps, org)? {
             writeln!(stdout, "{line}")?;
+        }
+        if let Some(url) = status["github_repository_access_url"].as_str() {
+            writeln!(
+                stdout,
+                "Manage GitHub access at {}",
+                crate::text::one_line(url)
+            )?;
         }
     }
     Ok(Verdict::Done)

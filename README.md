@@ -76,6 +76,8 @@ Repository commands use the checkout’s `origin` by default. Use `--remote NAME
 
 In GitHub Actions, `proofline ci review --annotations` prints unresolved findings as workflow annotations at verified cited lines. Findings without a verified head location appear on the job. The review link contains the full result.
 
+Deploy verification is in private beta. An organization administrator asks for access on the Private beta page of the organization's settings in the Proofline console. Until then, Proofline records no checks for the organization's deploys, and `proofline ci deploy` prints that advice when it finds no checked deploy.
+
 For a CodePipeline execution or Amplify job, run `proofline ci deploy --commit SHA --aws-run ID` in a later pipeline. Add `--environment-id UUID` to select its Proofline environment. The output names the AWS provider and run ID. Proofline records successful CodePipeline executions and failed, stopped or cancelled ones it ties to the ECS rollout that served the commit. A reader inside a still-running execution finds no matching deploy, waits until its timeout and exits 2. On a GitHub `workflow_run` event, an explicit `--aws-run` disables the default Actions run and attempt filters.
 
 Outside a `workflow_run` event, name the deploy with `--environment`, `--environment-id`, `--aws-run`, `--deployment` or `--run`. When Proofline records one GitHub deploy in several Proofline environments, add `--environment-id` to select the intended copy.
@@ -246,6 +248,8 @@ the read with `--repository`.
 proofline secret set NAME --from-env VAR
 proofline secret set NAME --from-file PATH
 ```
+
+When you use `PROOFLINE_TOKEN`, pass `--org ORGANIZATION_ID` or set `PROOFLINE_ORGANIZATION_ID`. A stored sign-in uses the organization you approved at login.
 
 `secret set` stores a value under a name, replacing any earlier value of that name. Configuration refers to the secret by name, and no command reads the value back. The value comes from an environment variable or a file, never from an argument, so it stays out of shell history and the process list. A file must be UTF-8 text; one trailing line ending is dropped. A name starts with a letter and continues with letters, digits, `_` or `-`, up to 64 characters. The value is 1 to 32,768 bytes. On success, the command prints only the name. It needs `org:configure`.
 

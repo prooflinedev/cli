@@ -124,7 +124,12 @@ async fn an_installed_organization_gets_the_brief_and_exit_zero() {
     let (origin, calls) = serve(vec![installed()]).await;
     let output = init(&origin, &[]).await;
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert_eq!(String::from_utf8_lossy(&output.stdout), GUIDE);
+    let brief = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(brief, GUIDE);
+    assert!(brief.contains("proofline config plan --file change.yaml --repo REPOSITORY_ID"));
+    assert!(brief.contains("proofline config approval APPROVAL_ID"));
+    assert!(brief.contains("`--wait SECONDS`"));
+    assert!(brief.contains("proofline config propose change.json"));
     assert!(!stderr(&output).contains(INSTALL));
     assert_eq!(
         *calls.lock().unwrap(),

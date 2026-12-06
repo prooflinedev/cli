@@ -10,10 +10,10 @@ fn main() -> ExitCode {
         eprintln!("proofline: could not connect to the user session bus: {error}");
         return ExitCode::FAILURE;
     }
-    proofline_cli::update::on_invocation();
     let cli = match Cli::try_parse_command_line() {
         Ok(cli) => cli,
         Err(error) => {
+            proofline_cli::update::on_invocation();
             if error.print().is_err() {
                 // A closed stream leaves nothing to report the failure to.
             }
@@ -27,6 +27,7 @@ fn main() -> ExitCode {
             };
         }
     };
+    cli.check_for_updates();
     // Read here rather than through clap, so the value never appears in help.
     let token = std::env::var("PROOFLINE_TOKEN")
         .ok()

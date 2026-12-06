@@ -335,35 +335,52 @@ async fn doctor_names_the_permission_a_refused_credential_lacks() {
     assert!(stderr.contains("--scope org:read"), "{stderr}");
 }
 
-/// A loopback v2 status route that counts its reads.
+/// A loopback v2 status route. The count covers every request the stand-in
+/// receives, so an MCP discovery or a retry shows up in it.
 async fn serve_status(reply: Reply) -> (String, Arc<Mutex<usize>>) {
     let reads = Arc::new(Mutex::new(0));
     let counted = Arc::clone(&reads);
-    let app = Router::new().route(
-        &format!("/v2/orgs/{ORG}/status"),
-        get(move |headers: HeaderMap| {
-            let (reply, counted) = (Arc::clone(&reply), Arc::clone(&counted));
-            async move {
-                assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {TOKEN}"));
+    let app = Router::new()
+        .route(
+            &format!("/v2/orgs/{ORG}/status"),
+            get(move |headers: HeaderMap| {
+                let reply = Arc::clone(&reply);
+                async move {
+                    assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {TOKEN}"));
+                    reply()
+                }
+            }),
+        )
+        .layer(axum::middleware::from_fn(
+            move |request, next: axum::middleware::Next| {
                 *counted.lock().unwrap() += 1;
-                reply()
-            }
-        }),
-    );
+                async move { next.run(request).await }
+            },
+        ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (format!("http://{address}"), reads)
 }
 
-/// Runs `doctor --status` outside any checkout.
+/// Runs `doctor --status` outside any checkout with an environment token for
+/// `ORG`.
 async fn doctor_status(origin: &str, args: &[&str]) -> std::process::Output {
+    doctor_status_as(origin, &["--org", ORG], args).await
+}
+
+/// Runs `doctor --status` outside any checkout with an environment token and
+/// the `global` options before the command.
+async fn doctor_status_as(origin: &str, global: &[&str], args: &[&str]) -> std::process::Output {
     let directory = tempfile::tempdir().unwrap();
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
     command
-        .args(["--base-url", origin, "--org", ORG, "doctor", "--status"])
+        .args(["--base-url", origin])
+        .args(global)
+        .args(["doctor", "--status"])
         .args(args)
         .env("PROOFLINE_TOKEN", TOKEN)
+        .env_remove("PROOFLINE_ORGANIZATION_ID")
         .env("PROOFLINE_NO_UPDATE_CHECK", "1")
         .env("PATH", "")
         .current_dir(directory.path());
@@ -385,6 +402,20 @@ async fn doctor_status_prints_the_v2_setup_gaps_without_a_checkout() {
          "scope": {"kind": "repository", "repository_id": REPOSITORY, "full_name": "acme/web\u{1b}[2J"},
          "sentence": "Enable code reviews.", "command": "proofline config get --repo OWNER/REPO"},
     ]});
+    let owner_gaps = json!({"gaps": [
+        {"code": "GITHUB_APP_SUSPENDED", "scope": {"kind": "organization"},
+         "sentence": "Restore the GitHub App.", "command": "proofline setup status --json"},
+        {"code": "GITHUB_PERMISSIONS_PENDING", "scope": {"kind": "organization"},
+         "sentence": "Accept the new permissions.", "command": "proofline setup status --json"}
+    ]});
+    let access_url = "https://github.com/organizations/acme/settings/installations/12345";
+    let mut linked = owner_gaps.clone();
+    linked["github_repository_access_url"] = json!(access_url);
+    let owner_lines = format!(
+        "Organization  Restore the GitHub App.  proofline --org {ORG} setup status --json\n\
+         Organization  Accept the new permissions.  proofline --org {ORG} setup status --json\n"
+    );
+    let linked_lines = format!("{owner_lines}Manage GitHub access at {access_url}\n");
     let no_gaps = format!(
         "No setup gaps were reported. This view does not show waits such as the GitHub repository import. Run `proofline setup status --org {ORG}` for details.\n"
     );
@@ -394,6 +425,8 @@ async fn doctor_status_prints_the_v2_setup_gaps_without_a_checkout() {
     );
     for (body, expected) in [
         (status.clone(), expected_gaps.as_str()),
+        (owner_gaps, owner_lines.as_str()),
+        (linked, linked_lines.as_str()),
         // The v2 gap list is empty while the repository import runs.
         (json!({"gaps": []}), no_gaps.as_str()),
     ] {
@@ -420,7 +453,7 @@ async fn doctor_status_prints_the_v2_setup_gaps_without_a_checkout() {
 
 #[tokio::test]
 async fn doctor_status_names_the_scope_a_refused_credential_lacks() {
-    let (origin, _) = serve_status(Arc::new(|| {
+    let (origin, reads) = serve_status(Arc::new(|| {
         (
             StatusCode::FORBIDDEN,
             [(header::CONTENT_TYPE, "application/problem+json")],
@@ -443,4 +476,44 @@ async fn doctor_status_names_the_scope_a_refused_credential_lacks() {
         "{stderr}"
     );
     assert!(!stderr.contains("proofline login"), "{stderr}");
+    // One read: no MCP discovery and no retry after the refusal.
+    assert_eq!(*reads.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn doctor_status_reports_an_unavailable_service_after_one_read() {
+    let (origin, reads) = serve_status(Arc::new(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_TYPE, "application/problem+json")],
+            Json(json!({
+                "title": "Service Unavailable",
+                "status": 503,
+                "detail": "the status read is unavailable",
+            })),
+        )
+            .into_response()
+    }))
+    .await;
+    let output = doctor_status(&origin, &[]).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("the status read is unavailable"),
+        "{stderr}"
+    );
+    assert_eq!(*reads.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn doctor_status_refuses_an_environment_token_without_an_organization() {
+    let (origin, reads) = serve_status(answer(json!({"gaps": []}))).await;
+    let output = doctor_status_as(&origin, &[], &[]).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("--org ORGANIZATION_ID"), "{stderr}");
+    assert!(stderr.contains("PROOFLINE_ORGANIZATION_ID"), "{stderr}");
+    assert_eq!(*reads.lock().unwrap(), 0);
 }

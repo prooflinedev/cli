@@ -240,8 +240,12 @@ mod tests {
             let (tool, example) = row.split_once("` | `").unwrap();
             let example = example.strip_suffix("` |").unwrap();
             assert!(example.starts_with("proofline "), "{example}");
-            let cli = Cli::try_parse_from(example.split_ascii_whitespace())
-                .unwrap_or_else(|error| panic!("{example}: {error}"));
+            let args = example.split_ascii_whitespace().map(|arg| match arg {
+                "REPOSITORY_ID" | "APPROVAL_ID" => "00000000-0000-0000-0000-000000000003",
+                other => other,
+            });
+            let cli =
+                Cli::try_parse_from(args).unwrap_or_else(|error| panic!("{example}: {error}"));
             if let crate::Command::Setup {
                 command: Some(setup),
                 ..
