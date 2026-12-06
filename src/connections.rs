@@ -1,17 +1,22 @@
-//! The organization's provider connections, read through the public API, and
-//! the verification proposal for a recorded cloud connection.
+//! Read provider connections and propose verification or removal through the public API.
 
 use std::io::Write as _;
 
-use anyhow::Context as _;
-use clap::{Subcommand, ValueEnum};
+use anyhow::{Context as _, bail};
+use clap::{Args, Subcommand, ValueEnum};
 use secrecy::SecretString;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::api::{ApiError, ConfigurationProblem};
-use crate::{Verdict, config, origin::Origin, text::one_line, tools};
+use crate::{
+    Verdict,
+    api::{ApiError, ConfigurationProblem},
+    config,
+    origin::Origin,
+    text::one_line,
+    tools,
+};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
@@ -25,6 +30,110 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct DisconnectArgs {
+    /// Connection ID from the organization, or the shared Slack installation ID.
+    connection_id: Uuid,
+    /// Provider of the recorded connection.
+    #[arg(long, value_enum)]
+    provider: DisconnectProvider,
+    /// Resource name shown in the AWS removal preview. Required for AWS.
+    #[arg(long)]
+    confirmation: Option<String>,
+    /// Acknowledge that you remove the AWS role. Required for AWS.
+    #[arg(long)]
+    provider_cleanup_acknowledged: bool,
+    /// Reuse a previous request's UUID with the same connection and inputs.
+    #[arg(long)]
+    idempotency_key: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum DisconnectProvider {
+    Aws,
+    Gcp,
+    Azure,
+    Slack,
+    Sentry,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "SCREAMING_SNAKE_CASE")]
+enum DisconnectReceipt {
+    Disconnected {
+        connection_id: Uuid,
+        provider: DisconnectProvider,
+    },
+}
+
+impl DisconnectArgs {
+    fn body(&self) -> anyhow::Result<Value> {
+        let provider = self.provider;
+        if provider == DisconnectProvider::Aws {
+            let confirmation = self
+                .confirmation
+                .as_deref()
+                .filter(|confirmation| !confirmation.trim().is_empty())
+                .context("AWS disconnect requires --confirmation with the resource name from the removal preview")?;
+            if !self.provider_cleanup_acknowledged {
+                bail!("AWS disconnect requires --provider-cleanup-acknowledged");
+            }
+            return Ok(json!({
+                "provider": provider,
+                "confirmation": confirmation,
+                "provider_cleanup_acknowledged": true,
+            }));
+        }
+        if self.confirmation.is_some() || self.provider_cleanup_acknowledged {
+            bail!("--confirmation and --provider-cleanup-acknowledged apply only to AWS");
+        }
+        Ok(json!({ "provider": provider }))
+    }
+}
+
+pub(crate) async fn disconnect(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    args: DisconnectArgs,
+) -> anyhow::Result<Verdict> {
+    let body = args.body()?;
+    let key = args.idempotency_key.unwrap_or_else(Uuid::now_v7);
+    match config::disconnect_request(origin, token, org, args.connection_id, key, body).await? {
+        Ok(document) => {
+            let DisconnectReceipt::Disconnected {
+                connection_id,
+                provider,
+            } = serde_json::from_value(document.clone())
+                .context("the service did not return a disconnect receipt")?;
+            if connection_id != args.connection_id || provider != args.provider {
+                bail!("the disconnect receipt names a different connection or provider");
+            }
+            tools::json(&document)
+        }
+        Err(error) => {
+            let Some(ConfigurationProblem::ApprovalRequired {
+                approval_url,
+                approval_categories,
+                ..
+            }) = error.configuration()
+            else {
+                return Err(config::refused(error, "disconnect"));
+            };
+            let mut out = std::io::stdout().lock();
+            writeln!(
+                out,
+                "Approval required ({})",
+                approval_categories.join(", ")
+            )?;
+            writeln!(out, "Review the proposal at {approval_url}")?;
+            writeln!(out, "Idempotency key {key}")?;
+            Ok(Verdict::NotComplete)
+        }
+    }
 }
 
 /// One connection in the service's list. Unknown fields stay in `--json`.

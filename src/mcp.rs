@@ -8,7 +8,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Stdin, Stdo
 use uuid::Uuid;
 
 use crate::api::{Http, McpHttpError};
-use crate::credentials::Credential;
+use crate::credentials::{Credential, McpSignIn};
 
 const FRAME_LIMIT: usize = 8192;
 const PROTOCOL: &str = "2025-11-25";
@@ -331,9 +331,17 @@ async fn write(output: &mut Stdout, response: &Value) -> Result<(), McpError> {
     output.flush().await.map_err(|_| McpError::Output)
 }
 
-/// Runs the stdio bridge. `renew` is the message that answers a request
-/// Proofline refuses with HTTP 401, naming how to replace this credential.
-pub(crate) async fn run(http: &Http, token: &SecretString, renew: &str) -> Result<(), McpError> {
+/// Runs the stdio bridge with `sign_in`, whose `renew` message answers a
+/// request Proofline refuses with HTTP 401. Once a Clerk sign-in's expiry has
+/// passed, the bridge takes a new one from `select` before it sends the next
+/// message, so the expired token is never sent and a refused request is never
+/// repeated. When none can be had, that message gets the reason and the
+/// bridge stops.
+pub(crate) async fn run(
+    http: &Http,
+    mut sign_in: McpSignIn,
+    select: impl AsyncFn() -> anyhow::Result<McpSignIn>,
+) -> Result<(), McpError> {
     let mut input = BufReader::with_capacity(FRAME_LIMIT, tokio::io::stdin());
     let mut output = tokio::io::stdout();
     let mut session = Session::New;
@@ -355,14 +363,32 @@ pub(crate) async fn run(http: &Http, token: &SecretString, renew: &str) -> Resul
                 return Err(error);
             }
         };
-        match relay(http, token, &mut session, &message, frame).await {
+        if sign_in
+            .clerk_expires_at
+            .is_some_and(|expires_at| expires_at <= crate::device::now())
+        {
+            match select().await {
+                Ok(renewed) => sign_in = renewed,
+                Err(error) => {
+                    let error =
+                        McpError::SignIn(format!("{error:#}, then restart the agent's MCP server"));
+                    if let Some(id) = &message.id {
+                        write(&mut output, &error.response(Some(id))).await?;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        match relay(http, &sign_in.token, &mut session, &message, frame).await {
             Ok(Some(response)) => write(&mut output, &response).await?,
             Ok(None) => {}
             Err(error) => {
                 // An expired or revoked sign-in is the common 401. Name its
                 // remedy here, where `proofline status` is out of the agent's sight.
                 let error = match error {
-                    McpError::Http(McpHttpError::Http(401)) => McpError::SignIn(renew.to_owned()),
+                    McpError::Http(McpHttpError::Http(401)) => {
+                        McpError::SignIn(sign_in.renew.clone())
+                    }
                     error => error,
                 };
                 if let Some(id) = &message.id {

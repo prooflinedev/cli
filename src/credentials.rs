@@ -8,7 +8,9 @@
 //!
 //! A Clerk access token names one resource, so an origin also holds one Clerk
 //! credential for each [`Resource`], filed beside the device sign-in under its
-//! own key. Each is stored and chosen alone.
+//! own key. Each is stored and chosen alone. An unscoped Clerk sign-in also
+//! keeps the refresh token Clerk issued with it, and an expired one is renewed
+//! from its own record before any request uses it (see [`stored_for`]).
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -66,12 +68,41 @@ pub enum Source {
     File,
 }
 
-#[derive(Serialize, Deserialize)]
+/// What renews a Clerk credential once it expires: the refresh token Clerk
+/// issued with it, and the issuer and public client that issued both.
+#[derive(Debug)]
+pub struct Renewal {
+    pub refresh_token: SecretString,
+    pub issuer: Origin,
+    pub client_id: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct Stored {
     token: String,
     organization_id: Uuid,
     scope: Option<String>,
     expires_at: Option<u64>,
+    /// Only a Clerk record without `--scope` has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renewal: Option<StoredRenewal>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredRenewal {
+    refresh_token: String,
+    issuer: String,
+    client_id: String,
+}
+
+impl From<&Renewal> for StoredRenewal {
+    fn from(renewal: &Renewal) -> Self {
+        Self {
+            refresh_token: renewal.refresh_token.expose_secret().to_owned(),
+            issuer: renewal.issuer.as_key(),
+            client_id: renewal.client_id.clone(),
+        }
+    }
 }
 
 impl From<&Credential> for Stored {
@@ -81,6 +112,7 @@ impl From<&Credential> for Stored {
             organization_id: credential.organization_id,
             scope: credential.scope.clone(),
             expires_at: credential.expires_at,
+            renewal: None,
         }
     }
 }
@@ -103,6 +135,14 @@ pub enum CredentialError {
     OtherOrganization(Uuid),
     #[error("the sign-in to {origin} has expired; run `{renew}` again")]
     Expired { origin: String, renew: String },
+    #[error(
+        "the sign-in to {origin} has expired and could not be renewed ({reason}); run `{renew}` again"
+    )]
+    NotRenewed {
+        origin: String,
+        reason: String,
+        renew: String,
+    },
     #[error(
         "the operating system keychain is unavailable ({0}); set PROOFLINE_TOKEN to a personal token instead"
     )]
@@ -323,13 +363,16 @@ pub(crate) async fn mcp_credential(
     if token.is_some() || clerk_sign_in::Config::from_environment()?.is_none() {
         return Ok(load(origin, token, org).await?);
     }
-    stored_mcp(origin, org).await
+    Ok(stored_mcp(origin, org).await?.0)
 }
 
 /// The bridge's token and the message that answers its HTTP 401.
 pub(crate) struct McpSignIn {
     pub(crate) token: SecretString,
     pub(crate) renew: String,
+    /// When a Clerk MCP sign-in expires. The bridge selects its sign-in again
+    /// before it would send the token after that, which renews it.
+    pub(crate) clerk_expires_at: Option<u64>,
 }
 
 /// The stdio bridge passes an explicit token through without organization discovery.
@@ -345,10 +388,15 @@ pub(crate) async fn mcp_token(
             renew: format!(
                 "Proofline refused PROOFLINE_TOKEN with HTTP 401 because it is expired, revoked or malformed; replace PROOFLINE_TOKEN in the agent's environment, {RESTART}"
             ),
+            clerk_expires_at: None,
         });
     }
     let clerk = clerk_sign_in::Config::from_environment()?.is_some();
-    let credential = mcp_credential(origin, None, org).await?;
+    let (credential, from_clerk) = if clerk {
+        stored_mcp(origin, org).await?
+    } else {
+        (load(origin, None, org).await?, false)
+    };
     // With Clerk configured, a plain `proofline login` stores an API sign-in,
     // which the bridge does not use, so the MCP sign-in is the one to renew.
     let command = if clerk {
@@ -375,14 +423,16 @@ pub(crate) async fn mcp_token(
         renew: format!(
             "Proofline refused the sign-in for {origin} with HTTP 401 because it expired or was revoked; run `{command}`, {RESTART}"
         ),
+        clerk_expires_at: credential.expires_at.filter(|_| from_clerk),
     })
 }
 
-async fn stored_mcp(origin: &Origin, org: Option<Uuid>) -> anyhow::Result<Credential> {
+/// The MCP sign-in with Clerk enabled, and whether it is the Clerk record.
+async fn stored_mcp(origin: &Origin, org: Option<Uuid>) -> anyhow::Result<(Credential, bool)> {
     let stores = Stores::platform();
     let command = "proofline login --mcp --org ORGANIZATION_ID";
     match load_slot(&stores, origin, Slot::Clerk(Resource::Mcp), None, org).await {
-        Ok(credential) => Ok(credential),
+        Ok(credential) => Ok((credential, true)),
         Err(CredentialError::OtherOrganization(id)) => anyhow::bail!(
             "MCP sign-in to {origin} is for organization {id}; run `{command}` for the intended organization"
         ),
@@ -395,7 +445,7 @@ async fn stored_mcp(origin: &Origin, org: Option<Uuid>) -> anyhow::Result<Creden
             {
                 match load_slot(&stores, origin, Slot::Device, None, org).await {
                     Err(CredentialError::Missing(_)) => {}
-                    result => return Ok(result?),
+                    result => return Ok((result?, false)),
                 }
             }
             anyhow::bail!("no MCP sign-in for {origin}; run `{command}`");
@@ -486,7 +536,9 @@ async fn load_slot_token(
 /// The record in `slot` for `origin`, refused when `organization` names
 /// another. A Clerk credential past its expiry is refused here, because the
 /// CLI chooses it by resource; the server alone judges a device sign-in's
-/// expiry, as before.
+/// expiry, as before. An expired Clerk credential that kept a refresh token
+/// is renewed first, so the expired token never reaches the resource and no
+/// request that was already sent is repeated.
 async fn stored_for(
     stores: &Stores,
     origin: &Origin,
@@ -506,18 +558,99 @@ async fn stored_for(
                 organization.unwrap_or(stored.organization_id)
             ),
         };
-        return Err(CredentialError::Expired {
+        let expired = CredentialError::Expired {
             origin: origin.to_string(),
-            renew,
-        });
+            renew: renew.clone(),
+        };
+        if stored.renewal.is_none() || organization.is_some_and(|id| id != stored.organization_id) {
+            return Err(expired);
+        }
+        return match renewed(stores, origin, resource, stored).await {
+            Ok(renewed) => Ok(renewed),
+            Err(Unrenewed::Refused) => Err(expired),
+            Err(Unrenewed::Store(error)) => Err(error),
+            Err(Unrenewed::Failed(reason)) => Err(CredentialError::NotRenewed {
+                origin: origin.to_string(),
+                reason,
+                renew,
+            }),
+        };
     }
     Ok((for_organization(stored, organization)?, source))
 }
 
+enum Unrenewed {
+    /// Clerk refused the refresh token, or this run's settings name another
+    /// issuer or client: only a new sign-in helps.
+    Refused,
+    Store(CredentialError),
+    Failed(String),
+}
+
+/// Exchanges the refresh token of the expired `stored` record once, and keeps
+/// the new access token, its expiry and any rotated refresh token in the same
+/// record. After a refusal, a record another process renewed meanwhile is
+/// used as it stands; nothing else is tried.
+async fn renewed(
+    stores: &Stores,
+    origin: &Origin,
+    resource: Resource,
+    stored: Stored,
+) -> Result<(Stored, Source), Unrenewed> {
+    let slot = Slot::Clerk(resource);
+    let kept = stored.renewal.as_ref().ok_or(Unrenewed::Refused)?;
+    let renewal = Renewal {
+        refresh_token: SecretString::from(kept.refresh_token.clone()),
+        issuer: Origin::parse(&kept.issuer)
+            .map_err(|_| Unrenewed::Store(CredentialError::Corrupt))?,
+        client_id: kept.client_id.clone(),
+    };
+    let tokens = match clerk_sign_in::renew(origin, resource, &renewal).await {
+        Ok(tokens) => tokens,
+        Err(clerk_sign_in::RenewalError::Refused | clerk_sign_in::RenewalError::OtherClient) => {
+            return match read(stores, origin, slot).await {
+                Ok(Some((current, source)))
+                    if current.token != stored.token && !expired(&current, device::now()) =>
+                {
+                    for_organization(current, Some(stored.organization_id))
+                        .map(|current| (current, source))
+                        .map_err(Unrenewed::Store)
+                }
+                Ok(_) => Err(Unrenewed::Refused),
+                Err(error) => Err(Unrenewed::Store(error)),
+            };
+        }
+        Err(clerk_sign_in::RenewalError::Failed(error)) => {
+            return Err(Unrenewed::Failed(format!("{error:#}")));
+        }
+    };
+    if expired_at(tokens.expires_at, device::now()) {
+        return Err(Unrenewed::Failed(
+            "Clerk issued an access token that has already expired".to_owned(),
+        ));
+    }
+    let next = Stored {
+        token: tokens.access_token.expose_secret().to_owned(),
+        organization_id: stored.organization_id,
+        scope: stored.scope,
+        expires_at: tokens.expires_at,
+        renewal: Some(StoredRenewal::from(&Renewal {
+            refresh_token: tokens.refresh_token.unwrap_or(renewal.refresh_token),
+            ..renewal
+        })),
+    };
+    let source = store_stored(stores, origin, slot, &next)
+        .await
+        .map_err(Unrenewed::Store)?;
+    Ok((next, source))
+}
+
 fn expired(stored: &Stored, now: u64) -> bool {
-    stored
-        .expires_at
-        .is_some_and(|expires_at| expires_at <= now)
+    expired_at(stored.expires_at, now)
+}
+
+fn expired_at(expires_at: Option<u64>, now: u64) -> bool {
+    expires_at.is_some_and(|expires_at| expires_at <= now)
 }
 
 fn for_organization(stored: Stored, organization: Option<Uuid>) -> Result<Stored, CredentialError> {
@@ -587,19 +720,19 @@ pub async fn store(origin: &Origin, credential: &Credential) -> Result<Source, C
 }
 
 /// Keeps a Clerk credential for exactly `resource` at `origin`, where [`store`]
-/// would keep a sign-in. It replaces only that resource's credential.
+/// would keep a sign-in, with what renews it. It replaces only that
+/// resource's credential.
 pub async fn store_clerk(
     origin: &Origin,
     resource: Resource,
     credential: &Credential,
+    renewal: Option<&Renewal>,
 ) -> Result<Source, CredentialError> {
-    store_slot(
-        &Stores::platform(),
-        origin,
-        Slot::Clerk(resource),
-        credential,
-    )
-    .await
+    let stored = Stored {
+        renewal: renewal.map(StoredRenewal::from),
+        ..Stored::from(credential)
+    };
+    store_stored(&Stores::platform(), origin, Slot::Clerk(resource), &stored).await
 }
 
 async fn store_slot(
@@ -608,8 +741,16 @@ async fn store_slot(
     slot: Slot,
     credential: &Credential,
 ) -> Result<Source, CredentialError> {
-    let stored = Stored::from(credential);
-    let raw = serde_json::to_string(&stored).map_err(|_| CredentialError::Corrupt)?;
+    store_stored(stores, origin, slot, &Stored::from(credential)).await
+}
+
+async fn store_stored(
+    stores: &Stores,
+    origin: &Origin,
+    slot: Slot,
+    stored: &Stored,
+) -> Result<Source, CredentialError> {
+    let raw = serde_json::to_string(stored).map_err(|_| CredentialError::Corrupt)?;
     let key = slot.key(origin);
     match stores
         .keychain(origin, slot, move |entry| entry.set_password(&raw))
@@ -618,7 +759,7 @@ async fn store_slot(
         Ok(()) => Ok(Source::Keychain),
         Err(error) => match KeychainFailure::from(error) {
             KeychainFailure::Unreachable(detail) => {
-                fallback::write(stores, &key, stored, detail).map(|()| Source::File)
+                fallback::write(stores, &key, stored.clone(), detail).map(|()| Source::File)
             }
             KeychainFailure::Other(error) => Err(error),
         },
@@ -924,6 +1065,7 @@ mod organization_tests {
             organization_id,
             scope: None,
             expires_at: None,
+            renewal: None,
         }
     }
 
@@ -1209,6 +1351,44 @@ mod resource_tests {
                 ));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn only_an_unscoped_clerk_record_keeps_a_refresh_token() {
+        let fixture = Fixture::new();
+        let stores = fixture.stores(Keychain::Unreachable);
+        let origin = origin("a.example");
+        let renewal = StoredRenewal {
+            refresh_token: "fixture-refresh-token".to_owned(),
+            // No issuer answers here, so an attempted renewal would fail.
+            issuer: "https://clerk.invalid".to_owned(),
+            client_id: "cli".to_owned(),
+        };
+        let renewable = Stored {
+            renewal: Some(renewal.clone()),
+            ..Stored::from(&credential("clerk", "", device::now() + 3600))
+        };
+        store_stored(&stores, &origin, Slot::Clerk(Resource::Api), &renewable)
+            .await
+            .unwrap();
+        // The device slot never renews, even a record that names a renewal.
+        let device_record = Stored {
+            renewal: Some(renewal),
+            ..Stored::from(&credential("device", "reviews:read", 1))
+        };
+        store_stored(&stores, &origin, Slot::Device, &device_record)
+            .await
+            .unwrap();
+        let read = device(&stores, &origin).await.unwrap();
+        assert_eq!(read.token.expose_secret(), "device");
+
+        // A scoped sign-in drops every Clerk record and keeps no refresh token.
+        replace_with_scoped(&stores, &origin, &credential("scoped", "reviews:read", 1))
+            .await
+            .unwrap();
+        let file = std::fs::read_to_string(fixture.file().path()).unwrap();
+        assert!(!file.contains("fixture-refresh-token"), "{file}");
+        assert!(!file.contains("renewal"), "{file}");
     }
 
     #[tokio::test]

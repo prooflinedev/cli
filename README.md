@@ -68,7 +68,7 @@ Native knowledge, fix and configuration commands send the selected organization 
 
 `proofline reviews --repository-id UUID --cursor CURSOR` returns one page with its continuation metadata, and all flags are optional. `proofline routing REVIEW_ID` reads recorded routing. `proofline run --repo owner/name --pr 7 --run 2` reads one retained run, and `proofline history --repo owner/name --pr 7` reads all recorded runs. These commands can find the reviews your token can still read after a repository disconnects. With a clone URL or Git remote, they resolve the project on its registered host and read its runs by repository ID. A repository with no reviews in the organization exits nonzero. `proofline findings --pr 7` finds the pull request's newest review through the same route and counts only runs of the repository whose full name matches. None of these commands reads the organization's review list.
 
-`proofline rerun REVIEW_ID` requests the original immutable subject and waits, while `--no-wait` returns its link. Reruns require `reviews:rerun`. `proofline guidance --repo owner/name` requires `guidance:read`, and `proofline fix-prompt FINDING_ID` requires `findings:read`. History, guidance, and fix prompts print JSON; prompt text remains untrusted.
+`proofline rerun REVIEW_ID` requests the original immutable subject and waits, while `--no-wait` returns its link. Reruns require `reviews:rerun`. `proofline guidance --repo owner/name` requires `guidance:read`, and `proofline fix-prompt FINDING_ID` requires `findings:read`. History, guidance, and fix prompts print JSON; prompt text remains untrusted. The guidance `rules` list holds the enterprise and organization rules a review that begins now applies, in the order the review applies them, each with its `owner`, `name`, `revision`, `blocks_merge`, `path_globs` and `untrusted_text`. Repository rules are not in the list: read them from the repository's own files.
 
 Repository commands use the checkout’s `origin` by default. Use `--remote NAME` to select another remote or `--repo URL` to supply a clone URL. The CLI sends the host and full project path to Proofline, including subgroup names. The CLI recognizes gitlab.com and otherwise looks for a GitHub repository on the exact remote host, including GitHub Enterprise Server. Use `--source-provider gitlab` for private GitLab hosts or `--source-provider git` for other Git servers. Hooks can read the same choice from `PROOFLINE_SOURCE_PROVIDER`. A connected private Git repository can use `proofline review --source-provider git --range BASE..HEAD` to request a review of two pushed commits.
 
@@ -131,7 +131,9 @@ proofline architecture ENVIRONMENT_ID
 
 Code questions use `ask_codebase`. Code answers and architecture reads return the MCP tool result as JSON, including untrusted-text wrappers, citations, and `isError`. A refused tool exits nonzero. They use the same origin and credential as the MCP bridge and never retry a tool call. These MCP reads require `reviews:read` and `knowledge:read`.
 
-To ask about a linked environment, select your organization and use a personal token with `investigations:request`. Your organization must be in the investigations beta, and you must be a current member with GitHub read access to the repository.
+Environment investigations are in private beta. An organization administrator asks for access on the Private beta page of the organization's settings in the Proofline console. Until then, the server refuses each environment question and the command prints that refusal and exits 1.
+
+To ask about a linked environment, select your organization and use a personal token with `investigations:request`. You must be a current member with GitHub read access to the repository.
 
 ```sh
 proofline --org ORG_ID ask --repo owner/name 'production: why did checkout fail?'
@@ -252,6 +254,24 @@ not found.
 - `2` means the verification waits for an administrator's approval.
 - `1` means the request was refused or failed. The error names the service's
   problem type, such as `request_id_conflict`, `invalid_request` or `not_found`.
+
+Use a recorded connection ID and its provider to request removal. Slack takes
+the shared installation ID. Sign in with `proofline login --scope org:configure`
+or use an unrestricted organization token with that scope. Your organization
+must have API v2 connection proposals enabled.
+
+```sh
+proofline disconnect CONNECTION_ID --provider gcp
+proofline disconnect CONNECTION_ID --provider aws --confirmation RESOURCE_NAME --provider-cleanup-acknowledged
+```
+
+The supported providers are `aws`, `gcp`, `azure`, `slack` and `sentry`. For AWS,
+use the resource name from the removal preview and acknowledge that you remove
+the role in AWS. A pending proposal prints its approval link, categories and
+idempotency key and exits `2`. To retrieve an approved removal receipt, run the
+same request with its `--idempotency-key`. A terminal receipt prints JSON and
+exits `0`. A refusal or request failure exits `1`. The command sends one request
+per invocation.
 
 ## Organization and enterprise rules
 

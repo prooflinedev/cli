@@ -41,10 +41,12 @@ pub struct BrowserUnavailable;
 #[error("Clerk sign-in was cancelled or refused")]
 pub(crate) struct AuthorizationRefused;
 
-/// The access token Clerk issued. Its refresh token is never kept.
+/// The tokens Clerk issued. The caller keeps the refresh token only for an
+/// unscoped sign-in, and drops it with the access token after an exchange.
 #[derive(Debug)]
 pub struct SignIn {
     pub access_token: SecretString,
+    pub refresh_token: Option<SecretString>,
     /// Seconds since the Unix epoch, when Clerk gave a lifetime.
     pub expires_at: Option<u64>,
 }
@@ -52,6 +54,7 @@ pub struct SignIn {
 #[derive(Deserialize)]
 struct Token {
     access_token: SecretString,
+    refresh_token: Option<SecretString>,
     token_type: String,
     expires_in: Option<u64>,
 }
@@ -209,6 +212,9 @@ impl PublicClient {
         );
         Ok(SignIn {
             access_token: token.access_token,
+            refresh_token: token
+                .refresh_token
+                .filter(|token| !token.expose_secret().trim().is_empty()),
             expires_at: token
                 .expires_in
                 .map(|seconds| crate::device::now().saturating_add(seconds)),

@@ -516,6 +516,10 @@ impl Http {
         self.client.post(url)
     }
 
+    pub(crate) fn delete(&self, url: Url) -> reqwest::RequestBuilder {
+        self.client.delete(url)
+    }
+
     pub fn get(&self, url: Url) -> reqwest::RequestBuilder {
         self.client.get(url)
     }

@@ -111,6 +111,8 @@ enum Command {
     /// Propose verifying a recorded cloud connection with an org:configure grant.
     #[command(subcommand)]
     Connect(connections::ConnectCommand),
+    /// Ask an administrator to approve removal of a recorded connection.
+    Disconnect(connections::DisconnectArgs),
     /// Read fix context and verify fixes at an explicitly pushed commit.
     #[command(subcommand)]
     Fix(fixes::FixCommand),
@@ -130,6 +132,10 @@ enum Command {
     #[command(subcommand, hide = true)]
     Wiki(knowledge::WikiCommand),
     /// Ask about code or investigate a question about a linked environment.
+    ///
+    /// Environment investigations are in private beta. An organization
+    /// administrator asks for access on the Private beta page of the
+    /// organization's settings in the Proofline console.
     Ask(knowledge::AskArgs),
     /// Read an environment's published architecture document.
     Architecture { environment_id: Uuid },
@@ -164,6 +170,11 @@ enum Command {
     /// List the recorded runs of a pull request.
     History(tools::HistoryArgs),
     /// Read the repository review guidance as JSON.
+    ///
+    /// `rules` lists the enterprise and organization rules a review that
+    /// begins now applies, in the order the review applies them. Each rule's
+    /// text is untrusted. Repository rules are not listed: read them from the
+    /// repository's own files.
     Guidance(RepositoryArgs),
     /// Name each invalid key in the checkout's `.proofline.yaml` before it is pushed.
     Doctor(doctor::DoctorArgs),
@@ -244,6 +255,12 @@ enum CiCommand {
     Review(CiReviewArgs),
     /// Wait for Proofline to record a check of the deploys of the commit
     /// under test and exit by what the checks recorded.
+    ///
+    /// Deploy verification is in private beta. An organization administrator
+    /// asks for access on the Private beta page of the organization's
+    /// settings in the Proofline console. Until then, Proofline records no
+    /// checks for the organization's deploys: they read UNVERIFIED and the
+    /// command exits 2.
     ///
     /// It reads the deploys of the commit in the repository, keeps those that
     /// `--environment`, `--environment-id`, `--aws-run`, `--task`,
@@ -539,9 +556,9 @@ pub enum Verdict {
 }
 
 impl Cli {
-    /// Secret writes contact only the selected organization on the API.
+    /// Secret writes and disconnect proposals contact only the organization API.
     pub fn check_for_updates(&self) {
-        if !matches!(self.command, Command::Secret(_)) {
+        if !matches!(self.command, Command::Secret(_) | Command::Disconnect(_)) {
             update::on_invocation();
         }
     }
@@ -630,6 +647,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         Command::Learnings(command) => config::learnings(origin, token, cli.org, command).await,
         Command::Connections(command) => connections::run(origin, token, cli.org, command).await,
         Command::Connect(command) => connections::verify(origin, token, cli.org, command).await,
+        Command::Disconnect(args) => connections::disconnect(origin, token, cli.org, args).await,
         Command::Config(command) => config::run(origin, token, cli.org, command).await,
         Command::Secret(secret::Command::Set(args)) => {
             let value = secret::value(&args)?;
@@ -757,7 +775,8 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         Command::Mcp => {
             let http = Http::new(origin)?;
             let sign_in = credentials::mcp_token(http.origin(), token, cli.org).await?;
-            mcp::run(&http, &sign_in.token, &sign_in.renew).await?;
+            let select = async || credentials::mcp_token(http.origin(), None, cli.org).await;
+            mcp::run(&http, sign_in, select).await?;
             Ok(Verdict::Done)
         }
         Command::Ci(CiCommand::Review(args)) => {
@@ -1006,6 +1025,11 @@ async fn clerk_login(
         )
     };
     let (credential, kept) = if let Some(organization_id) = kept_for {
+        // Only an unscoped sign-in keeps Clerk's refresh token, filed with the
+        // issuer and client that renew it.
+        let renewal = signed
+            .refresh_token
+            .map(|refresh_token| clerk.renewal(refresh_token));
         let credential = Credential {
             token: signed.access_token,
             organization_id,
@@ -1013,7 +1037,8 @@ async fn clerk_login(
             expires_at: signed.expires_at,
             source: Source::Keychain,
         };
-        let kept = credentials::store_clerk(http.origin(), resource, &credential).await?;
+        let kept = credentials::store_clerk(http.origin(), resource, &credential, renewal.as_ref())
+            .await?;
         say(&format!(
             "Signed in to {} through Clerk for organization {organization_id} with your full access{}.",
             http.origin(),

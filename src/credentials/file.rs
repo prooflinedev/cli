@@ -284,6 +284,7 @@ mod tests {
             organization_id: Uuid::from_u128(organization),
             scope: Some("reviews:read".to_owned()),
             expires_at: Some(1),
+            renewal: None,
         }
     }
 

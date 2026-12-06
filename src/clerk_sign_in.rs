@@ -5,7 +5,8 @@
 //! or on Proofline's device page when no browser can open here. Both ask for a
 //! token for Proofline's API resource and no scopes: a Clerk token carries the
 //! person's full access, and a narrower sign-in exchanges it for a scoped
-//! Proofline token with [`exchange`].
+//! Proofline token with [`exchange`]. An unscoped sign-in keeps Clerk's
+//! refresh token, and [`renew`] replaces its access token once it expires.
 
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use uuid::Uuid;
 use crate::api::Http;
 pub use crate::clerk_pkce::SignIn;
 use crate::clerk_pkce::{BrowserUnavailable, PublicClient};
-use crate::credentials::Credential;
+use crate::credentials::{Credential, Renewal, Resource};
 use crate::device::{self, DeviceError, clerk};
 use crate::origin::Origin;
 
@@ -121,9 +122,81 @@ impl Settings {
     }
 }
 
+impl Settings {
+    /// What renews a sign-in these settings issued with `refresh_token`.
+    pub(crate) fn renewal(&self, refresh_token: SecretString) -> Renewal {
+        Renewal {
+            refresh_token,
+            issuer: self.issuer.clone(),
+            client_id: self.client_id.clone(),
+        }
+    }
+}
+
 /// The Proofline API resource a CLI token names as its audience.
 fn api_resource(proofline: &Origin) -> Url {
-    proofline.join(["api"])
+    resource_url(proofline, Resource::Api)
+}
+
+fn resource_url(proofline: &Origin, resource: Resource) -> Url {
+    match resource {
+        Resource::Api => proofline.join(["api"]),
+        Resource::Mcp => proofline.join(["mcp"]),
+    }
+}
+
+/// Why a kept Clerk sign-in was not renewed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RenewalError {
+    /// This run is not configured for the issuer and client that issued the
+    /// sign-in, so its refresh token goes nowhere.
+    #[error("this run's Clerk settings name another issuer or client")]
+    OtherClient,
+    /// Clerk refused the refresh token, which expired or was revoked.
+    #[error("Clerk refused the refresh token")]
+    Refused,
+    #[error(transparent)]
+    Failed(anyhow::Error),
+}
+
+/// Renews an expired sign-in for exactly `resource` at `proofline` with the
+/// refresh token it kept. The refresh token goes only to the token endpoint
+/// of the issuer that issued it, for the same public client, and only when
+/// this run's Clerk settings still name both. One request, never repeated.
+pub(crate) async fn renew(
+    proofline: &Origin,
+    resource: Resource,
+    renewal: &Renewal,
+) -> Result<clerk::Tokens, RenewalError> {
+    let config = Config::from_environment()
+        .map_err(RenewalError::Failed)?
+        .ok_or(RenewalError::OtherClient)?;
+    let settings = config
+        .resolve(&Http::new(proofline.clone()).map_err(|error| RenewalError::Failed(error.into()))?)
+        .await
+        .map_err(RenewalError::Failed)?;
+    if settings.issuer.as_key() != renewal.issuer.as_key()
+        || settings.client_id != renewal.client_id
+    {
+        return Err(RenewalError::OtherClient);
+    }
+    let failed = |error: DeviceError| match error {
+        DeviceError::Refused(_) => RenewalError::Refused,
+        error => RenewalError::Failed(error.into()),
+    };
+    let issuer = Http::new(settings.issuer).map_err(|error| RenewalError::Failed(error.into()))?;
+    let document = clerk::document(&issuer).await.map_err(failed)?;
+    let token_endpoint = clerk::token_metadata(&issuer, &document).map_err(failed)?;
+    let resource = resource_url(proofline, resource);
+    clerk::refresh(
+        &issuer,
+        &token_endpoint,
+        &settings.client_id,
+        &renewal.refresh_token,
+        &resource,
+    )
+    .await
+    .map_err(failed)
 }
 
 /// Proofline's own device page with the code filled in, shown in place of
@@ -176,6 +249,7 @@ pub async fn sign_in(
         clerk::finish(&issuer, &metadata, &config.client_id, &challenge, &resource).await?;
     Ok(SignIn {
         access_token: tokens.access_token,
+        refresh_token: tokens.refresh_token,
         expires_at: tokens.expires_at,
     })
 }
@@ -188,7 +262,8 @@ pub(crate) async fn sign_in_mcp(
 ) -> anyhow::Result<SignIn> {
     let issuer = Http::new(config.issuer.clone())?;
     let document = clerk::document(&issuer).await?;
-    let client = browser_client(config, &issuer, &document, proofline.join(["mcp"]))?;
+    let resource = resource_url(proofline, Resource::Mcp);
+    let client = browser_client(config, &issuer, &document, resource)?;
     say("Finish signing in for MCP in the browser window that opens. Waiting...");
     match client.authorize_sign_in(&[], BROWSER_TIMEOUT).await {
         Err(error) if error.is::<BrowserUnavailable>() => anyhow::bail!(

@@ -157,6 +157,14 @@ pub fn device_metadata(http: &Http, document: &[u8]) -> Result<Metadata, DeviceE
     Metadata::read(http.origin(), document).map_err(|error| metadata_error(http, error))
 }
 
+/// Reads the token endpoint from a document [`document`] fetched, which must
+/// be on the issuer's origin.
+pub fn token_metadata(http: &Http, document: &[u8]) -> Result<Url, DeviceError> {
+    body(http.origin(), document)
+        .and_then(|body| endpoint(http.origin(), body.token_endpoint))
+        .map_err(|error| metadata_error(http, error))
+}
+
 /// Reads the browser endpoints from a document [`document`] fetched.
 pub fn browser_metadata(http: &Http, document: &[u8]) -> Result<(Url, Url), DeviceError> {
     browser_endpoints(http.origin(), document).map_err(|error| metadata_error(http, error))
@@ -228,15 +236,7 @@ pub async fn finish(
         )
         .await?;
         if reply.status.is_success() {
-            let token: TokenBody = serde_json::from_slice(&reply.body)
-                .map_err(|_| http.protocol("the token response is malformed"))?;
-            return Ok(Attempt::Done(Tokens {
-                access_token: SecretString::from(token.access_token),
-                refresh_token: token.refresh_token.map(SecretString::from),
-                id_token: token.id_token.map(SecretString::from),
-                expires_at: token.expires_in.map(|seconds| now() + seconds),
-                scope: token.scope,
-            }));
+            return Ok(Attempt::Done(tokens(http, &reply)?));
         }
         match oauth_error(&reply).as_deref() {
             Some("authorization_pending") => Ok(Attempt::Pending),
@@ -250,6 +250,48 @@ pub async fn finish(
     })
     .await?
     .ok_or(DeviceError::Expired)
+}
+
+/// Exchanges `refresh_token` at the token endpoint for a new access token
+/// for the public client `client_id` and `resource`. It sends one request
+/// and never repeats it: Clerk may rotate the refresh token on each use.
+pub async fn refresh(
+    http: &Http,
+    token_endpoint: &Url,
+    client_id: &str,
+    refresh_token: &SecretString,
+    resource: &Url,
+) -> Result<Tokens, DeviceError> {
+    let form = SecretString::from(
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "refresh_token")
+            .append_pair("refresh_token", refresh_token.expose_secret())
+            .append_pair("client_id", client_id)
+            .append_pair("resource", resource.as_str())
+            .finish(),
+    );
+    let reply = post(http, token_endpoint, form.expose_secret().to_owned()).await?;
+    if !reply.status.is_success() {
+        return Err(refusal(http, &reply));
+    }
+    tokens(http, &reply)
+}
+
+fn tokens(http: &Http, reply: &Reply) -> Result<Tokens, DeviceError> {
+    let token: TokenBody = serde_json::from_slice(&reply.body)
+        .map_err(|_| http.protocol("the token response is malformed"))?;
+    Ok(Tokens {
+        access_token: SecretString::from(token.access_token),
+        refresh_token: token
+            .refresh_token
+            .filter(|token| !token.trim().is_empty())
+            .map(SecretString::from),
+        id_token: token.id_token.map(SecretString::from),
+        expires_at: token
+            .expires_in
+            .map(|seconds| now().saturating_add(seconds)),
+        scope: token.scope,
+    })
 }
 
 async fn post(http: &Http, url: &Url, form: String) -> Result<Reply, DeviceError> {

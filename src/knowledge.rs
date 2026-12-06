@@ -1,7 +1,7 @@
 //! Native knowledge commands over the existing MCP authorization boundary.
 use crate::{
     Verdict,
-    api::{Api, Http},
+    api::{Api, ApiError, Http},
     credentials, git, mcp,
     origin::Origin,
     tools,
@@ -118,7 +118,7 @@ pub(crate) async fn ask(
                 tools::json(&outcome)?;
                 return Ok(Verdict::Blocked);
             }
-            Err(denial) if denial.status() == Some(403) => {
+            Err(denial) if denial.status() == Some(403) && !private_beta(&denial) => {
                 // A code-only personal credential can still ask through MCP.
                 let Ok(value) = mcp::call(&http, &credential, name, arguments).await else {
                     return Err(denial.into());
@@ -137,6 +137,17 @@ pub(crate) async fn ask(
     }
     let value = mcp::call(&http, &credential, name, arguments).await?;
     print(&value)
+}
+
+/// Whether the environment-question refusal says the organization is
+/// outside the investigations beta. MCP would only point back to the same
+/// routes, so the CLI prints this refusal alone.
+fn private_beta(denial: &ApiError) -> bool {
+    // A server that predates the `private_beta_required` code on this route
+    // sends the refusal without one; only this detail tells it apart.
+    const LEGACY_PRIVATE_BETA_REASON: &str = "Investigations are in private beta for this organization. An organization administrator can request access in the console.";
+    denial.code() == Some("private_beta_required")
+        || matches!(denial, ApiError::Problem { detail, .. } if detail == LEGACY_PRIVATE_BETA_REASON)
 }
 
 fn print(value: &Value) -> anyhow::Result<Verdict> {
@@ -185,4 +196,44 @@ pub(crate) async fn run(
     let credential = credentials::mcp_credential(&origin, token, org).await?;
     let value = mcp::call(&Http::new(origin)?, &credential, name, arguments).await?;
     print(&value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refusal(detail: &str, code: Option<&str>) -> ApiError {
+        ApiError::Problem {
+            origin: "https://proofline.example".to_owned(),
+            status: 403,
+            detail: detail.to_owned(),
+            code: code.map(str::to_owned),
+            problem_type: None,
+            configuration: None,
+        }
+    }
+
+    #[test]
+    fn a_private_beta_refusal_skips_the_mcp_fallback() {
+        assert!(private_beta(&refusal(
+            "Investigations are in private beta.",
+            Some("private_beta_required")
+        )));
+        assert!(private_beta(&refusal(
+            "Investigations are in private beta for this organization. An organization administrator can request access in the console.",
+            None
+        )));
+    }
+
+    #[test]
+    fn other_refusals_keep_the_mcp_fallback() {
+        assert!(!private_beta(&refusal(
+            "This token does not hold investigations:request.",
+            Some("scope_required")
+        )));
+        assert!(!private_beta(&refusal(
+            "Ask an environment question with your own personal token.",
+            None
+        )));
+    }
 }

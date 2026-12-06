@@ -399,7 +399,7 @@ async fn approval(
     )?;
     let http = Http::new(origin)?;
     read_approval(wait, async || {
-        send(&http, &credential.token, &segments, &[], None, None)
+        send(&http, &credential.token, &segments, &[], JsonRequest::Get)
             .await
             .map_err(approval_refusal)
     })
@@ -427,7 +427,7 @@ async fn enterprise_approval(
     )?;
     let http = Http::new(origin)?;
     read_approval(wait, async || {
-        send(&http, &token, &segments, &[], None, None)
+        send(&http, &token, &segments, &[], JsonRequest::Get)
             .await
             .map_err(|error| refused(error, "`config approval --enterprise`"))
     })
@@ -791,9 +791,15 @@ async fn enterprise_call(
     let expected = if body.is_some() { "POST" } else { "GET" };
     let (token, segments) = enterprise_request(token, org, command, parameters, expected)?;
     let http = Http::new(origin)?;
-    let document = send(&http, &token, &segments, query, body, None)
-        .await
-        .map_err(|error| refused(error, &format!("`{command} --enterprise`")))?;
+    let document = send(
+        &http,
+        &token,
+        &segments,
+        query,
+        JsonRequest::read_or_post(body, None),
+    )
+    .await
+    .map_err(|error| refused(error, &format!("`{command} --enterprise`")))?;
     tools::json(&document)
 }
 
@@ -1037,7 +1043,84 @@ pub(crate) async fn organization_request(
     body: Option<Value>,
     idempotency_key: Option<Uuid>,
 ) -> anyhow::Result<(Uuid, Result<Value, ApiError>)> {
-    let method = if body.is_some() { "POST" } else { "GET" };
+    organization_operation(
+        origin,
+        token,
+        org,
+        command,
+        target,
+        parameters,
+        query,
+        JsonRequest::read_or_post(body, idempotency_key),
+    )
+    .await
+}
+
+pub(crate) async fn disconnect_request(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    connection_id: Uuid,
+    idempotency_key: Uuid,
+    body: Value,
+) -> anyhow::Result<Result<Value, ApiError>> {
+    let (_, answer) = organization_operation(
+        origin,
+        token,
+        org,
+        "connections disconnect",
+        "organization",
+        &[("connection_id", &connection_id.to_string())],
+        &[],
+        JsonRequest::Delete {
+            body,
+            idempotency_key,
+        },
+    )
+    .await?;
+    Ok(answer)
+}
+
+enum JsonRequest {
+    Get,
+    Post {
+        body: Value,
+        idempotency_key: Option<Uuid>,
+    },
+    Delete {
+        body: Value,
+        idempotency_key: Uuid,
+    },
+}
+
+impl JsonRequest {
+    fn read_or_post(body: Option<Value>, idempotency_key: Option<Uuid>) -> Self {
+        body.map_or(Self::Get, |body| Self::Post {
+            body,
+            idempotency_key,
+        })
+    }
+
+    const fn method(&self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post { .. } => "POST",
+            Self::Delete { .. } => "DELETE",
+        }
+    }
+}
+
+async fn organization_operation(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    target: &str,
+    parameters: &[(&str, &str)],
+    query: &[(&str, &str)],
+    request: JsonRequest,
+) -> anyhow::Result<(Uuid, Result<Value, ApiError>)> {
+    let method = request.method();
     // An environment token without an organization would require a discovery request.
     if token.is_some() && org.is_none() {
         bail!(
@@ -1063,35 +1146,32 @@ pub(crate) async fn organization_request(
     parameters.push(("org_id", &organization));
     let segments = route(&binding.path, &parameters)?;
     let http = Http::new(origin)?;
-    let answer = send(
-        &http,
-        &credential.token,
-        &segments,
-        query,
-        body,
-        idempotency_key,
-    )
-    .await;
+    let answer = send(&http, &credential.token, &segments, query, request).await;
     Ok((credential.organization_id, answer))
 }
 
-/// Send one request of a configuration operation, a POST when it has a body,
-/// and return the JSON document of its answer.
+/// Send one request and return the JSON document of its answer.
 async fn send(
     http: &Http,
     token: &SecretString,
     segments: &[String],
     query: &[(&str, &str)],
-    body: Option<Value>,
-    idempotency_key: Option<Uuid>,
+    request: JsonRequest,
 ) -> Result<Value, ApiError> {
     let mut url = http.origin().join(segments.iter().map(String::as_str));
     if !query.is_empty() {
         url.query_pairs_mut().extend_pairs(query.iter().copied());
     }
-    let mut request = match body {
-        Some(body) => http.post(url).json(&body),
-        None => http.get(url),
+    let (mut request, idempotency_key) = match request {
+        JsonRequest::Get => (http.get(url), None),
+        JsonRequest::Post {
+            body,
+            idempotency_key,
+        } => (http.post(url).json(&body), idempotency_key),
+        JsonRequest::Delete {
+            body,
+            idempotency_key,
+        } => (http.delete(url).json(&body), Some(idempotency_key)),
     };
     if let Some(key) = idempotency_key {
         request = request.header("Idempotency-Key", key.to_string());
@@ -1110,7 +1190,7 @@ async fn send(
 }
 
 /// The command's error for a refusal, naming the server's problem type.
-fn refused(error: ApiError, what: &str) -> anyhow::Error {
+pub(crate) fn refused(error: ApiError, what: &str) -> anyhow::Error {
     let refusal = error
         .problem_type()
         .map(|kind| format!("{what} was refused ({kind})"));
