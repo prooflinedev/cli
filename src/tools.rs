@@ -5,7 +5,11 @@ use anyhow::{Context as _, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use uuid::Uuid;
 
-use crate::{OutputArgs, OutputFormat, RepositoryArgs, Verdict, api::Api, say, show};
+use crate::severity::Severity;
+use crate::{
+    OutputArgs, OutputFormat, RepositoryArgs, Subject, Verdict, api::Api, outcome, say,
+    show_subject,
+};
 
 #[derive(Debug, Args)]
 pub(crate) struct RerunArgs {
@@ -13,6 +17,11 @@ pub(crate) struct RerunArgs {
     /// Return the new review acknowledgment without polling.
     #[arg(long)]
     no_wait: bool,
+    /// Exit 3 when the completed rerun has an open finding at or above this
+    /// severity, as `review --fail-on` does. The rerun is measured only when
+    /// it is of the original review's pull request head and repository.
+    #[arg(long, value_enum, value_name = "SEVERITY", conflicts_with = "no_wait")]
+    fail_on: Option<Severity>,
     #[command(flatten)]
     output: OutputArgs,
 }
@@ -95,6 +104,12 @@ pub(crate) fn json(value: &serde_json::Value) -> anyhow::Result<Verdict> {
 }
 
 pub(crate) async fn rerun(api: &Api, args: &RerunArgs) -> anyhow::Result<Verdict> {
+    // Read before the rerun is requested, so a subject that cannot be
+    // measured costs no run.
+    let subject = match args.fail_on {
+        Some(_) => Some(rerun_subject(api, args.review_id).await?),
+        None => None,
+    };
     let reply = api.rerun(args.review_id).await?;
     let id: Uuid = reply
         .get("review_id")
@@ -108,15 +123,40 @@ pub(crate) async fn rerun(api: &Api, args: &RerunArgs) -> anyhow::Result<Verdict
         writeln!(std::io::stdout().lock(), "{}", api.review_url(id))?;
         return Ok(Verdict::Done);
     }
-    show(
+    show_subject(
         api,
         id,
         true,
         &args.output,
         OutputFormat::from_json(args.output.json),
-        None,
+        args.fail_on,
+        subject.as_ref(),
     )
     .await
+}
+
+/// The pull-request head and repository of the review `rerun --fail-on`
+/// reruns. A rerun repeats this subject, and its result is measured only
+/// when the server's account of the new run agrees.
+async fn rerun_subject(api: &Api, review_id: Uuid) -> anyhow::Result<Subject> {
+    let (_, original) = api.review(review_id).await?;
+    outcome::same_review(&original, review_id)?;
+    if original.kind != "PULL_REQUEST" {
+        bail!(
+            "--fail-on measures a rerun of a pull-request review, but review {review_id} is a {} review",
+            crate::text::one_line(&original.kind)
+        );
+    }
+    let (Some(commit), Some(repository_id)) = (original.head_commit_sha, original.repository_id)
+    else {
+        bail!(
+            "review {review_id} names no head commit or repository, so --fail-on could not measure its rerun"
+        );
+    };
+    Ok(Subject {
+        commit,
+        repository_id,
+    })
 }
 
 pub(crate) async fn export(api: &Api, args: &ExportArgs) -> anyhow::Result<Verdict> {
