@@ -74,6 +74,8 @@ Repository commands use the checkout’s `origin` by default. Use `--remote NAME
 
 `proofline review --range BASE..HEAD --fail-on serious` exits 3 when a complete review has an unresolved finding at or above the threshold. PR reviews use the server’s effective open-item counts; other reviews count unresolved findings, including those a partial code assessment recorded. Incomplete and unavailable results retain their nonzero exits. `--fail-on` cannot be combined with `--no-wait`.
 
+`proofline findings --pr 7 --fail-on serious` applies the same threshold to the review that `findings` reads, without requesting one, so a merge or release script can gate on the pull request's existing review with a read-only sign-in that lacks `reviews:request`. With no selector it measures the latest review of the checkout's `HEAD`. A review that has not finished exits 2; add `--wait` to wait for its result first. `--fail-on` also works with `--json` and `--sarif`, and changes only the exit code.
+
 In GitHub Actions, `proofline ci review --annotations` prints unresolved findings as workflow annotations at verified cited lines. Findings without a verified head location appear on the job. The review link contains the full result.
 
 Deploy verification is in private beta. An organization administrator asks for access on the Private beta page of the organization's settings in the Proofline console. Until then, Proofline records no checks for the organization's deploys, and `proofline ci deploy` prints that advice when it finds no checked deploy.
