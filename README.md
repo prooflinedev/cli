@@ -355,7 +355,8 @@ proofline learnings decline LEARNING_ID --org ORGANIZATION_ID
 Each command prints the returned URL after one request. The repository writer
 opens it, checks the repository, proposed sentence and action, and submits the
 decision in the browser. Confirming approval requests a pull request against
-`REVIEW.md`. Confirming a decline records the decision. If the API refuses
+`REVIEW.md`, and the page then shows a link to that pull request once it opens,
+or the reason it could not open. Confirming a decline records the decision. If the API refuses
 the handoff, the CLI prints the problem type and exits nonzero.
 
 ## Secrets
