@@ -16,6 +16,7 @@ pub mod device;
 mod doctor;
 pub mod git;
 mod github_actions;
+mod gitlab_ci;
 mod hooks;
 mod init;
 mod mcp;
@@ -315,12 +316,19 @@ enum CiCommand {
 #[derive(Debug, Args)]
 struct CiReviewArgs {
     /// Full commit SHA under test. Defaults to `COMMIT_SHA`, then the pull
-    /// request's head on a GitHub Actions pull-request event, then `GITHUB_SHA`.
+    /// request's head on a GitHub Actions pull-request event or `GITHUB_SHA`,
+    /// then `CI_MERGE_REQUEST_SOURCE_BRANCH_SHA` or `CI_COMMIT_SHA` in GitLab CI.
     #[arg(long, value_name = "SHA")]
     commit: Option<String>,
     /// Also write the review as SARIF 2.1.0 to this file.
     #[arg(long, value_name = "FILE")]
     sarif: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "Also write open findings with verified head locations as a GitLab Code Quality JSON report to this file."
+    )]
+    gitlab_code_quality: Option<PathBuf>,
     /// Also print each finding that is not resolved as a GitHub Actions
     /// annotation on stderr, so it shows on the pull request's diff. Unlike
     /// uploading `--sarif` to code scanning, this works on every GitHub plan.
@@ -1887,8 +1895,12 @@ fn ci_commit(flag: Option<&str>) -> anyhow::Result<String> {
     let raw = match (flag, cloud_build) {
         (Some(raw), _) => raw.to_owned(),
         (None, Some(raw)) => raw,
-        (None, None) => github_actions::commit_under_test()?
-            .context("name the commit under test with --commit, COMMIT_SHA or GITHUB_SHA")?,
+        (None, None) => match github_actions::commit_under_test()? {
+            Some(sha) => sha,
+            None => gitlab_ci::commit_under_test()?.context(
+                "name the commit under test with --commit, COMMIT_SHA, GITHUB_SHA or CI_COMMIT_SHA",
+            )?,
+        },
     };
     Ok(git::commit_sha(&raw)?)
 }
@@ -2026,6 +2038,9 @@ async fn ci_review(
     if let Some(path) = sarif_path {
         write_sarif(api, review_id, &detail, path).await?;
     }
+    if let Some(path) = args.gitlab_code_quality.as_deref() {
+        write_gitlab_code_quality(api, review_id, &detail, path).await?;
+    }
     if args.annotations {
         annotations::write(&detail, &mut std::io::stderr().lock())?;
     }
@@ -2137,6 +2152,31 @@ async fn write_sarif(
     tokio::fs::write(path, serde_json::to_vec_pretty(&document)?)
         .await
         .with_context(|| format!("could not write SARIF to {}", path.display()))
+}
+
+async fn write_gitlab_code_quality(
+    api: &Api,
+    review_id: Uuid,
+    detail: &ReviewDetail,
+    path: &std::path::Path,
+) -> anyhow::Result<()> {
+    let report = gitlab_ci::code_quality(detail);
+    tokio::fs::write(path, serde_json::to_vec_pretty(&report.issues)?)
+        .await
+        .with_context(|| {
+            format!(
+                "could not write GitLab Code Quality report to {}",
+                path.display()
+            )
+        })?;
+    if report.omitted_unlocated > 0 {
+        say(&format!(
+            "GitLab Code Quality report omitted {} open finding(s) without a verified head file location; see {}",
+            report.omitted_unlocated,
+            api.review_url(review_id)
+        ));
+    }
+    Ok(())
 }
 
 /// The line `ci review` ends with: where a running review continues, why a
@@ -2562,6 +2602,7 @@ mod tests {
             let args = CiReviewArgs {
                 commit: None,
                 sarif: None,
+                gitlab_code_quality: None,
                 annotations: false,
                 json: false,
                 timeout: 3,
@@ -2634,6 +2675,7 @@ mod tests {
         let args = CiReviewArgs {
             commit: None,
             sarif: None,
+            gitlab_code_quality: None,
             annotations: false,
             json: false,
             timeout: 3,
