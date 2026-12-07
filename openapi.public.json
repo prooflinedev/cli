@@ -6682,6 +6682,17 @@
             "format": "uuid",
             "type": "string"
           },
+          "returned": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LearningReturn"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why this proposed learning is offered again: its latest REVIEW.md pull request closed without merging or could not be opened. Absent otherwise."
+          },
           "sentence": {
             "type": "string"
           },
