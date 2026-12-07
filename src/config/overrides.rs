@@ -2,7 +2,6 @@
 
 use clap::Args;
 use secrecy::SecretString;
-use serde::Deserialize as _;
 use uuid::Uuid;
 
 use crate::{
@@ -34,11 +33,7 @@ fn validate(args: &OverridesArgs) -> anyhow::Result<(Option<&str>, Option<&str>)
         .as_deref()
         .map(|key| super::query_value(key, "supply a setting key for --key"))
         .transpose()?;
-    let cursor = args
-        .cursor
-        .as_deref()
-        .map(|cursor| super::query_value(cursor, "supply a continuation cursor for --cursor"))
-        .transpose()?;
+    let cursor = super::page_cursor(args.cursor.as_deref())?;
     Ok((key, cursor))
 }
 
@@ -58,7 +53,7 @@ pub(crate) async fn run(
     .into_iter()
     .filter_map(|(name, value)| Some((name, value?)))
     .collect();
-    let (http, raw) = super::organization_get(
+    let (http, raw, typed) = super::organization_get::<RepositoryConfigurationOverrides>(
         origin,
         token,
         org,
@@ -67,8 +62,6 @@ pub(crate) async fn run(
         &query,
     )
     .await?;
-    let typed = RepositoryConfigurationOverrides::deserialize(&raw)
-        .map_err(|error| http.protocol(error.to_string()))?;
     if !typed.items.matches_mode(key.is_some()) {
         return Err(http
             .protocol("the override list does not match the requested mode")

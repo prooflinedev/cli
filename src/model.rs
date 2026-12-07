@@ -572,6 +572,9 @@ pub struct RepositoryOverrideGroup {
     pub repositories: Vec<RepositoryOverrideItem>,
 }
 
+/// Known values of OpenAPI `RepositoryOverrideSource`.
+pub const KNOWN_OVERRIDE_SOURCES: &[&str] = &["api", "file"];
+
 /// One repository overriding an organization setting.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RepositoryOverrideItem {

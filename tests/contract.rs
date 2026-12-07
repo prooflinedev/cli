@@ -6,9 +6,9 @@ use proofline_cli::model::{
     Assessment, Check, Checks, CodeAssessment, CommitDeploy, CommitDeployVerifications,
     CommitReviewRequest, CommitReviewResponse, CoverageUploadRequest, CoverageUploadResponse,
     DeployCheckpoint, EvidenceRef, FileReviewRequest, FileReviewResponse, FileScope, FilterChoice,
-    Finding, OpenItems, PatchReviewRequest, PatchReviewResponse, RepositoryConfigurationOverrides,
-    RepositoryListItem, RepositoryListPage, RepositoryName, RepositoryNames,
-    RepositoryOverrideFileSource, RepositoryOverrideGroup, RepositoryOverrideItem,
+    Finding, KNOWN_OVERRIDE_SOURCES, OpenItems, PatchReviewRequest, PatchReviewResponse,
+    RepositoryConfigurationOverrides, RepositoryListItem, RepositoryListPage, RepositoryName,
+    RepositoryNames, RepositoryOverrideFileSource, RepositoryOverrideGroup, RepositoryOverrideItem,
     RepositoryOverrideItems, ReviewDetail, ReviewFilters, ReviewPage, ReviewSubject, ReviewSummary,
     RunNowMode, RunNowRequest, RunNowResponse, StopResponse, UploadedReport,
 };
@@ -188,7 +188,7 @@ fn types_match_the_public_contract() {
     let document = contract();
     assert_eq!(
         schema(&document, "RepositoryOverrideSource")["enum"],
-        json!(["api", "file"])
+        json!(KNOWN_OVERRIDE_SOURCES)
     );
     for full in [false, true] {
         let repo_items = instance(

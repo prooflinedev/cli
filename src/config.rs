@@ -8,7 +8,7 @@ use anyhow::{Context as _, bail};
 use clap::{Subcommand, ValueEnum};
 use reqwest::header;
 use secrecy::{ExposeSecret as _, SecretString};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use url::Url;
 use uuid::Uuid;
@@ -17,6 +17,7 @@ use crate::{
     Verdict,
     api::{Api, ApiError, Http, McpHttpError},
     credentials, mcp,
+    model::KNOWN_OVERRIDE_SOURCES,
     origin::Origin,
     tools,
 };
@@ -1120,6 +1121,30 @@ impl JsonRequest {
     }
 }
 
+/// Load an organization-scoped API credential and HTTP client, refusing a bare
+/// `PROOFLINE_TOKEN` before any network discovery call.
+async fn organization_credential(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    what: &str,
+    login_hint: &str,
+) -> anyhow::Result<(Http, credentials::Credential)> {
+    // An environment token without an organization would require a discovery request.
+    if token.is_some() && org.is_none() {
+        bail!(
+            "`{command}` with PROOFLINE_TOKEN needs the organization: pass --org ORGANIZATION_ID or set PROOFLINE_ORGANIZATION_ID"
+        );
+    }
+    let credential = credentials::load_api(&origin, token, org)
+        .await
+        .with_context(|| format!("sign in for {what} with `{login_hint}`"))?
+        .credential;
+    let http = Http::new(origin)?;
+    Ok((http, credential))
+}
+
 async fn organization_operation(
     origin: Origin,
     token: Option<SecretString>,
@@ -1131,56 +1156,36 @@ async fn organization_operation(
     request: JsonRequest,
 ) -> anyhow::Result<(Uuid, Result<Value, ApiError>)> {
     let method = request.method();
-    // An environment token without an organization would require a discovery request.
-    if token.is_some() && org.is_none() {
-        bail!(
-            "`{command}` with PROOFLINE_TOKEN needs the organization: pass --org ORGANIZATION_ID or set PROOFLINE_ORGANIZATION_ID"
-        );
-    }
     let binding = binding(command, target)?;
     let what = format!("`{command}` on the {target}");
     if binding.method != method {
         bail!("{what} must be a {method}, not {}", binding.method);
     }
-    let credential = credentials::load_api(&origin, token, org)
-        .await
-        .with_context(|| {
-            format!(
-                "sign in for {what} with `proofline login --scope {}`",
-                binding.token_scope
-            )
-        })?
-        .credential;
+    let login = format!("proofline login --scope {}", binding.token_scope);
+    let (http, credential) =
+        organization_credential(origin, token, org, command, &what, &login).await?;
     let organization = credential.organization_id.to_string();
     let mut parameters = parameters.to_vec();
     parameters.push(("org_id", &organization));
     let segments = route(&binding.path, &parameters)?;
-    let http = Http::new(origin)?;
     let answer = send(&http, &credential.token, &segments, query, request).await;
     Ok((credential.organization_id, answer))
 }
 
-/// Send one `org:read` GET to a `build.rs`-generated organization route and
-/// return the HTTP client and raw JSON document.
-async fn organization_get(
+/// Send one `org:read` GET to a `build.rs`-generated organization route,
+/// verify its JSON body against `T`, and return the client, raw JSON, and
+/// decoded model.
+async fn organization_get<T: DeserializeOwned>(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
     command: &str,
     route: impl FnOnce(&Api) -> Url,
     query: &[(&str, &str)],
-) -> anyhow::Result<(Http, Value)> {
-    if token.is_some() && org.is_none() {
-        bail!(
-            "`{command}` with PROOFLINE_TOKEN needs the organization: pass --org ORGANIZATION_ID or set PROOFLINE_ORGANIZATION_ID"
-        );
-    }
+) -> anyhow::Result<(Http, Value, T)> {
     let what = format!("`{command}` on the organization");
-    let credential = credentials::load_api(&origin, token, org)
-        .await
-        .with_context(|| format!("sign in for {what} with `{APPROVAL_LOGIN}`"))?
-        .credential;
-    let http = Http::new(origin)?;
+    let (http, credential) =
+        organization_credential(origin, token, org, command, &what, APPROVAL_LOGIN).await?;
     let api = Api::new(
         http.clone(),
         credential.token.clone(),
@@ -1197,11 +1202,9 @@ async fn organization_get(
     let raw = answer.map_err(|error| {
         organization_refusal(error, &what, "organization", "org:read", APPROVAL_LOGIN)
     })?;
-    Ok((http, raw))
+    let typed = T::deserialize(&raw).map_err(|error| http.protocol(error.to_string()))?;
+    Ok((http, raw, typed))
 }
-
-/// Known values of OpenAPI `RepositoryOverrideSource`.
-const KNOWN_OVERRIDE_SOURCES: [&str; 2] = ["api", "file"];
 
 /// Trim edge whitespace and reject empty or control-character query inputs.
 fn query_value<'a>(value: &'a str, message: &str) -> anyhow::Result<&'a str> {
@@ -1211,6 +1214,13 @@ fn query_value<'a>(value: &'a str, message: &str) -> anyhow::Result<&'a str> {
         "{message}"
     );
     Ok(trimmed)
+}
+
+/// Validate an optional pagination `--cursor` query parameter.
+fn page_cursor(cursor: Option<&str>) -> anyhow::Result<Option<&str>> {
+    cursor
+        .map(|value| query_value(value, "supply a continuation cursor for --cursor"))
+        .transpose()
 }
 
 /// Collect distinct unrecognized override source values in first-seen order.

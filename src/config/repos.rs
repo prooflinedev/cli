@@ -2,7 +2,6 @@
 
 use clap::Args;
 use secrecy::SecretString;
-use serde::Deserialize as _;
 use uuid::Uuid;
 
 use crate::{Verdict, api::Api, model::RepositoryListPage, origin::Origin, tools};
@@ -29,11 +28,7 @@ fn validate(args: &ReposArgs) -> anyhow::Result<(Option<&str>, Option<&str>)> {
         .as_deref()
         .map(|search| super::query_value(search, "supply search text for --search"))
         .transpose()?;
-    let cursor = args
-        .cursor
-        .as_deref()
-        .map(|cursor| super::query_value(cursor, "supply a continuation cursor for --cursor"))
-        .transpose()?;
+    let cursor = super::page_cursor(args.cursor.as_deref())?;
     Ok((search, cursor))
 }
 
@@ -57,7 +52,7 @@ pub(crate) async fn run(
     .into_iter()
     .filter_map(|(name, value)| Some((name, value?)))
     .collect();
-    let (http, raw) = super::organization_get(
+    let (_, raw, page) = super::organization_get::<RepositoryListPage>(
         origin,
         token,
         org,
@@ -66,8 +61,6 @@ pub(crate) async fn run(
         &query,
     )
     .await?;
-    let page =
-        RepositoryListPage::deserialize(&raw).map_err(|error| http.protocol(error.to_string()))?;
     super::warn_unknown_override_sources(
         page.items
             .iter()
