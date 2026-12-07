@@ -16876,7 +16876,7 @@
     },
     "/v2/orgs/{org_id}/repos/{repo_id}/scan-ticket-authorization": {
       "get": {
-        "description": "Returns the repository's current standing authorization to file scan tickets, or null in the authorization field when it has none. Repository restrictions apply.",
+        "description": "Returns the repository's current standing authorization to file scan tickets, or null in the authorization field when it has none. Proofline files no scan tickets today, so an authorization has no effect. Repository restrictions apply.",
         "operationId": "get_scan_ticket_authorization",
         "parameters": [
           {
