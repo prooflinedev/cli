@@ -6753,6 +6753,33 @@
         ],
         "type": "object"
       },
+      "OrganizationBilling": {
+        "properties": {
+          "monthly_credit_limit": {
+            "description": "The organization's monthly limit in credits, or null when it has\n none. Repository and team limits are not reported here.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "period_start": {
+            "description": "The first instant of the calendar month in progress, UTC. Spend counts\n the charges made since then.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "used_microcredits": {
+            "description": "Credits charged to the organization this month, in millionths of a\n credit, as the organization's monthly limit counts them.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period_start",
+          "used_microcredits"
+        ],
+        "type": "object"
+      },
       "OrganizationConnectionGroup": {
         "enum": [
           "code",
@@ -14937,6 +14964,55 @@
           }
         ],
         "summary": "Get a configuration approval",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/billing": {
+      "get": {
+        "description": "Returns the credits the organization has used since the start of the current UTC calendar month, in microcredits, and its own `monthly_credit_limit` in credits, which is null when it has none. Spend counts every charge to the organization, as its monthly limit does. Repository and team limits are not reported. A token restricted to some repositories is refused.",
+        "operationId": "get_organization_billing",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationBilling"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get the organization's spending this month",
         "x-proofline-token-scope": "org:read"
       }
     },
