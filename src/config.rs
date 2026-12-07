@@ -913,11 +913,18 @@ pub(crate) async fn organization_document(
         ("org:read", APPROVAL_LOGIN)
     };
     let what = format!("`{command}` on the {target}");
-    let (_, answer) = organization_request(
-        origin, token, org, command, target, parameters, query, body, None,
+    let (_, source, answer) = organization_operation(
+        origin,
+        token,
+        org,
+        command,
+        target,
+        parameters,
+        query,
+        JsonRequest::read_or_post(body, None),
     )
     .await?;
-    answer.map_err(|error| organization_refusal(error, &what, target, scope, login))
+    answer.map_err(|error| organization_refusal(error, &what, target, scope, login, source))
 }
 
 /// The cause of an HTTP 401 or 403 refusal on an organization endpoint,
@@ -1011,11 +1018,16 @@ pub(crate) fn organization_refusal(
     target: &str,
     scope: &str,
     login: &str,
+    source: credentials::Source,
 ) -> anyhow::Error {
     let classification = classify_auth_refusal(&error, scope);
     let error = refused(error, what);
     let organization_wide = !matches!(target, "repository" | "repository_name");
+    let from_environment = source == credentials::Source::Environment;
     match classification {
+        Some(AuthRefusal::Unauthenticated) if from_environment => error.context(format!(
+            "{what} needs a valid credential with the {scope} scope: replace PROOFLINE_TOKEN with one that has {scope}, or unset it and run `{login}`"
+        )),
         Some(AuthRefusal::Unauthenticated) => error.context(format!(
             "{what} needs a valid sign-in with the {scope} scope: run `{login}`"
         )),
@@ -1025,11 +1037,22 @@ pub(crate) fn organization_refusal(
         Some(AuthRefusal::RepositoryRestriction) => error.context(format!(
             "{what} requires a sign-in or token with access to the selected repository instead of a credential restricted to other repositories"
         )),
+        Some(AuthRefusal::MissingScope) if from_environment => error.context(format!(
+            "{what} needs the {scope} scope: replace PROOFLINE_TOKEN with one that has {scope}, or unset it and run `{login}`"
+        )),
         Some(AuthRefusal::MissingScope) => {
             error.context(format!("{what} needs the {scope} scope: run `{login}`"))
         }
+        Some(AuthRefusal::AmbiguousForbidden) if organization_wide && from_environment => {
+            error.context(format!(
+                "if PROOFLINE_TOKEN lacks the {scope} scope, replace it with one that has {scope}, or unset it and run `{login}`; if it is restricted to specific repositories, use a credential with access to every repository"
+            ))
+        }
         Some(AuthRefusal::AmbiguousForbidden) if organization_wide => error.context(format!(
             "if your credential lacks the {scope} scope, run `{login}`; if it is restricted to specific repositories, use a credential with access to every repository"
+        )),
+        Some(AuthRefusal::AmbiguousForbidden) if from_environment => error.context(format!(
+            "if PROOFLINE_TOKEN lacks the {scope} scope, replace it with one that has {scope}, or unset it and run `{login}`"
         )),
         Some(AuthRefusal::AmbiguousForbidden) => error.context(format!(
             "if your credential lacks the {scope} scope, run `{login}`"
@@ -1054,7 +1077,7 @@ pub(crate) async fn organization_request(
     body: Option<Value>,
     idempotency_key: Option<Uuid>,
 ) -> anyhow::Result<(Uuid, Result<Value, ApiError>)> {
-    organization_operation(
+    let (organization_id, _, answer) = organization_operation(
         origin,
         token,
         org,
@@ -1064,7 +1087,8 @@ pub(crate) async fn organization_request(
         query,
         JsonRequest::read_or_post(body, idempotency_key),
     )
-    .await
+    .await?;
+    Ok((organization_id, answer))
 }
 
 pub(crate) async fn disconnect_request(
@@ -1075,7 +1099,7 @@ pub(crate) async fn disconnect_request(
     idempotency_key: Uuid,
     body: Value,
 ) -> anyhow::Result<Result<Value, ApiError>> {
-    let (_, answer) = organization_operation(
+    let (_, _, answer) = organization_operation(
         origin,
         token,
         org,
@@ -1154,7 +1178,7 @@ async fn organization_operation(
     parameters: &[(&str, &str)],
     query: &[(&str, &str)],
     request: JsonRequest,
-) -> anyhow::Result<(Uuid, Result<Value, ApiError>)> {
+) -> anyhow::Result<(Uuid, credentials::Source, Result<Value, ApiError>)> {
     let method = request.method();
     let binding = binding(command, target)?;
     let what = format!("`{command}` on the {target}");
@@ -1169,11 +1193,11 @@ async fn organization_operation(
     parameters.push(("org_id", &organization));
     let segments = route(&binding.path, &parameters)?;
     let answer = send(&http, &credential.token, &segments, query, request).await;
-    Ok((credential.organization_id, answer))
+    Ok((credential.organization_id, credential.source, answer))
 }
 
 /// Send one `org:read` GET to a `build.rs`-generated organization route,
-/// verify its JSON body against `T`, and return the client, raw JSON, and
+/// verify its JSON object body against `T`, and return the raw JSON and
 /// decoded model.
 async fn organization_get<T: DeserializeOwned>(
     origin: Origin,
@@ -1182,7 +1206,7 @@ async fn organization_get<T: DeserializeOwned>(
     command: &str,
     route: impl FnOnce(&Api) -> Url,
     query: &[(&str, &str)],
-) -> anyhow::Result<(Http, Value, T)> {
+) -> anyhow::Result<(Value, T)> {
     let what = format!("`{command}` on the organization");
     let (http, credential) =
         organization_credential(origin, token, org, command, &what, APPROVAL_LOGIN).await?;
@@ -1200,10 +1224,20 @@ async fn organization_get<T: DeserializeOwned>(
     )
     .await;
     let raw = answer.map_err(|error| {
-        organization_refusal(error, &what, "organization", "org:read", APPROVAL_LOGIN)
+        organization_refusal(
+            error,
+            &what,
+            "organization",
+            "org:read",
+            APPROVAL_LOGIN,
+            credential.source,
+        )
     })?;
+    if !raw.is_object() {
+        return Err(http.protocol("expected a JSON object").into());
+    }
     let typed = T::deserialize(&raw).map_err(|error| http.protocol(error.to_string()))?;
-    Ok((http, raw, typed))
+    Ok((raw, typed))
 }
 
 /// Trim edge whitespace and reject empty or control-character query inputs.
@@ -1216,10 +1250,17 @@ fn query_value<'a>(value: &'a str, message: &str) -> anyhow::Result<&'a str> {
     Ok(trimmed)
 }
 
-/// Validate an optional pagination `--cursor` query parameter.
+/// Reject a blank pagination `--cursor` while forwarding opaque non-blank
+/// cursors verbatim.
 fn page_cursor(cursor: Option<&str>) -> anyhow::Result<Option<&str>> {
     cursor
-        .map(|value| query_value(value, "supply a continuation cursor for --cursor"))
+        .map(|value| {
+            anyhow::ensure!(
+                !value.trim().is_empty(),
+                "supply a continuation cursor for --cursor"
+            );
+            Ok(value)
+        })
         .transpose()
 }
 
@@ -1619,6 +1660,7 @@ mod tests {
     #[test]
     fn organization_refusal_distinguishes_missing_scope_repository_restriction_and_ambiguous_403() {
         use crate::api::ApiError;
+        use crate::credentials::Source;
 
         let problem = |status: u16, detail: &str| ApiError::Problem {
             origin: "https://api.example".to_owned(),
@@ -1648,6 +1690,7 @@ mod tests {
                     "organization",
                     "org:read",
                     super::APPROVAL_LOGIN,
+                    Source::Keychain,
                 )
             );
             assert!(
@@ -1676,6 +1719,7 @@ mod tests {
                     "organization",
                     "org:read",
                     super::APPROVAL_LOGIN,
+                    Source::Keychain,
                 )
             );
             assert!(rendered.contains(detail), "{rendered}");
@@ -1700,6 +1744,7 @@ mod tests {
                 "organization",
                 "org:read",
                 super::APPROVAL_LOGIN,
+                Source::Keychain,
             )
         );
         assert!(org_rendered.contains("Access refused."), "{org_rendered}");
@@ -1724,6 +1769,7 @@ mod tests {
                 "repository",
                 "org:read",
                 super::APPROVAL_LOGIN,
+                Source::Keychain,
             )
         );
         assert!(
@@ -1748,6 +1794,7 @@ mod tests {
                 "organization",
                 "org:configure",
                 super::PLAN_LOGIN,
+                Source::Keychain,
             )
         );
         assert!(
@@ -1757,6 +1804,60 @@ mod tests {
         assert!(
             unauth_rendered.contains("authentication required"),
             "{unauth_rendered}"
+        );
+
+        let env_unauth = format!(
+            "{:#}",
+            super::organization_refusal(
+                problem(401, "authentication required"),
+                "`config repos` on the organization",
+                "organization",
+                "org:read",
+                super::APPROVAL_LOGIN,
+                Source::Environment,
+            )
+        );
+        assert!(
+            env_unauth.contains(
+                "replace PROOFLINE_TOKEN with one that has org:read, or unset it and run `proofline login --scope org:read`"
+            ),
+            "{env_unauth}"
+        );
+
+        let env_scope = format!(
+            "{:#}",
+            super::organization_refusal(
+                problem(403, "this API token needs the org:read scope"),
+                "`config repos` on the organization",
+                "organization",
+                "org:read",
+                super::APPROVAL_LOGIN,
+                Source::Environment,
+            )
+        );
+        assert!(
+            env_scope.contains(
+                "needs the org:read scope: replace PROOFLINE_TOKEN with one that has org:read, or unset it and run `proofline login --scope org:read`"
+            ),
+            "{env_scope}"
+        );
+
+        let env_ambiguous = format!(
+            "{:#}",
+            super::organization_refusal(
+                problem(403, "Access refused."),
+                "`config repos` on the organization",
+                "organization",
+                "org:read",
+                super::APPROVAL_LOGIN,
+                Source::Environment,
+            )
+        );
+        assert!(
+            env_ambiguous.contains(
+                "if PROOFLINE_TOKEN lacks the org:read scope, replace it with one that has org:read, or unset it and run `proofline login --scope org:read`"
+            ),
+            "{env_ambiguous}"
         );
 
         assert_eq!(

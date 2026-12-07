@@ -52,7 +52,7 @@ pub(crate) async fn run(
     .into_iter()
     .filter_map(|(name, value)| Some((name, value?)))
     .collect();
-    let (_, raw, page) = super::organization_get::<RepositoryListPage>(
+    let (raw, page) = super::organization_get::<RepositoryListPage>(
         origin,
         token,
         org,
@@ -134,16 +134,16 @@ mod tests {
     }
 
     #[test]
-    fn local_validation_trims_and_rejects_blank_or_control_inputs() {
+    fn local_validation_trims_search_preserves_cursor_and_rejects_blank_inputs() {
         assert_eq!(
             validate(&ReposArgs {
                 reviewed: Some(false),
                 search: Some(" web ".to_owned()),
                 limit: Some(50),
-                cursor: Some(" c1\n".to_owned()),
+                cursor: Some(" c1 ".to_owned()),
             })
             .unwrap(),
-            (Some("web"), Some("c1"))
+            (Some("web"), Some(" c1 "))
         );
         for search in ["", "   ", "\t\n", "ac\nme", "ac\0me"] {
             let err = validate(&ReposArgs {
@@ -158,7 +158,7 @@ mod tests {
                 "{search:?}: {err}"
             );
         }
-        for cursor in ["", "   ", "\t\n", "c1\n2", "c1\0"] {
+        for cursor in ["", "   ", "\t\n"] {
             let err = validate(&ReposArgs {
                 reviewed: None,
                 search: None,

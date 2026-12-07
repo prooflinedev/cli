@@ -165,7 +165,10 @@ async fn config_overrides_forwards_filters_preserves_unknown_fields_and_follows_
             {
                 "repository_id": REPO_B,
                 "full_name": "acme/web",
-                "source": "api"
+                "source": "api",
+                "key": "extra_additive_field",
+                "count": 1,
+                "repositories": []
             }
         ],
         "next_cursor": "c2"
@@ -216,7 +219,7 @@ async fn config_overrides_forwards_filters_preserves_unknown_fields_and_follows_
         "--limit",
         "10",
         "--cursor",
-        " c1 ",
+        "c1",
     ]);
     let second_out = run_cli(second).await;
     assert!(second_out.status.success(), "{second_out:?}");
@@ -310,7 +313,7 @@ async fn config_repos_forwards_reviewed_search_limit_and_cursor() {
         "--limit",
         "25",
         "--cursor",
-        " c1 ",
+        "c1",
     ]);
     let filtered_out = run_cli(filtered).await;
     assert!(filtered_out.status.success(), "{filtered_out:?}");
@@ -379,9 +382,14 @@ async fn config_overrides_and_repos_reject_malformed_or_wrong_mode_payloads() {
             json!({"next_cursor": null}),
         ),
         (
+            &["--org", ORG, "config", "overrides"][..],
+            json!([[], null]),
+        ),
+        (
             &["--org", ORG, "config", "repos"][..],
             json!({"repositories": []}),
         ),
+        (&["--org", ORG, "config", "repos"][..], json!([[], null])),
     ] {
         let (origin, received) = serve_ok(payload).await;
         let mut cmd = cli(&origin, directory.path());
@@ -433,17 +441,6 @@ async fn config_overrides_and_repos_stop_before_http_on_invalid_local_inputs() {
             "supply a continuation cursor for --cursor",
         ),
         (
-            &[
-                "--org",
-                ORG,
-                "config",
-                "overrides",
-                "--cursor",
-                "bad\ncursor",
-            ][..],
-            "supply a continuation cursor for --cursor",
-        ),
-        (
             &["--org", ORG, "config", "repos", "--search", ""][..],
             "supply search text for --search",
         ),
@@ -461,10 +458,6 @@ async fn config_overrides_and_repos_stop_before_http_on_invalid_local_inputs() {
         ),
         (
             &["--org", ORG, "config", "repos", "--cursor", "   "][..],
-            "supply a continuation cursor for --cursor",
-        ),
-        (
-            &["--org", ORG, "config", "repos", "--cursor", "bad\ncursor"][..],
             "supply a continuation cursor for --cursor",
         ),
     ] {
@@ -544,7 +537,9 @@ async fn config_overrides_and_repos_send_one_read_and_classify_refusals() {
         assert!(out_401.stdout.is_empty());
         let stderr_401 = String::from_utf8_lossy(&out_401.stderr);
         assert!(
-            stderr_401.contains("proofline login --scope org:read"),
+            stderr_401.contains(
+                "replace PROOFLINE_TOKEN with one that has org:read, or unset it and run `proofline login --scope org:read`"
+            ),
             "{subcommand}: {stderr_401}"
         );
         assert_eq!(received_401.lock().unwrap().len(), 1);
@@ -571,8 +566,9 @@ async fn config_overrides_and_repos_send_one_read_and_classify_refusals() {
         assert!(out_scope.stdout.is_empty());
         let stderr_scope = String::from_utf8_lossy(&out_scope.stderr);
         assert!(
-            stderr_scope
-                .contains("needs the org:read scope: run `proofline login --scope org:read`"),
+            stderr_scope.contains(
+                "needs the org:read scope: replace PROOFLINE_TOKEN with one that has org:read, or unset it and run `proofline login --scope org:read`"
+            ),
             "{subcommand}: {stderr_scope}"
         );
         assert_eq!(received_scope.lock().unwrap().len(), 1);
@@ -755,5 +751,76 @@ async fn stored_sign_in_reads_once_for_its_organization_and_refuses_another_org(
         let requests = received.lock().unwrap();
         assert_eq!(requests.len(), 1, "{subcommand}");
         assert_auth_get(&requests[0], &expected_uri);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stored_sign_in_refusals_advise_login_without_mentioning_env_token() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for subcommand in ["overrides", "repos"] {
+        for (status, body, expected) in [
+            (
+                StatusCode::UNAUTHORIZED,
+                json!({
+                    "type": "urn:proofline:api:v2:unauthorized",
+                    "title": "Unauthorized",
+                    "status": 401,
+                    "detail": "authentication required"
+                }),
+                "needs a valid sign-in with the org:read scope: run `proofline login --scope org:read`",
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                json!({
+                    "type": "urn:proofline:api:v2:forbidden",
+                    "title": "Forbidden",
+                    "status": 403,
+                    "detail": "this API token needs the org:read scope"
+                }),
+                "needs the org:read scope: run `proofline login --scope org:read`",
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let (origin, received) = serve_sequence(vec![StubReply {
+                status,
+                retry_after: None,
+                body,
+            }])
+            .await;
+            let config = directory.path().join("proofline");
+            std::fs::create_dir_all(&config).unwrap();
+            let file = config.join("credentials.json");
+            std::fs::write(
+                &file,
+                json!({(&origin): {
+                    "token": TOKEN,
+                    "organization_id": ORG,
+                    "scope": "org:read"
+                }})
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            let mut cmd = cli(&origin, directory.path());
+            cmd.env_remove("PROOFLINE_TOKEN")
+                .args(["config", subcommand]);
+            let output = run_cli(cmd).await;
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{subcommand} {status}: {output:?}"
+            );
+            assert!(output.stdout.is_empty(), "{subcommand} {status}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(expected), "{subcommand} {status}: {stderr}");
+            assert!(
+                !stderr.contains("PROOFLINE_TOKEN"),
+                "{subcommand} {status}: {stderr}"
+            );
+            assert_eq!(received.lock().unwrap().len(), 1);
+        }
     }
 }

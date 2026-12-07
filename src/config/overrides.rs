@@ -2,15 +2,25 @@
 
 use clap::Args;
 use secrecy::SecretString;
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
     Verdict,
     api::Api,
-    model::{RepositoryConfigurationOverrides, RepositoryOverrideItems},
+    model::{RepositoryOverrideGroup, RepositoryOverrideItem},
     origin::Origin,
     tools,
 };
+
+/// Mode-specific view of `RepositoryConfigurationOverrides` so additive fields
+/// on repository items cannot be misclassified as summary groups.
+#[derive(Debug, Deserialize)]
+struct OverridesPage<I> {
+    items: Vec<I>,
+    #[serde(default)]
+    next_cursor: Option<String>,
+}
 
 #[derive(Debug, Args)]
 pub(crate) struct OverridesArgs {
@@ -53,33 +63,38 @@ pub(crate) async fn run(
     .into_iter()
     .filter_map(|(name, value)| Some((name, value?)))
     .collect();
-    let (http, raw, typed) = super::organization_get::<RepositoryConfigurationOverrides>(
-        origin,
-        token,
-        org,
-        "config overrides",
-        Api::url_list_repository_configuration_overrides,
-        &query,
-    )
-    .await?;
-    if !typed.items.matches_mode(key.is_some()) {
-        return Err(http
-            .protocol("the override list does not match the requested mode")
-            .into());
-    }
-    match &typed.items {
-        RepositoryOverrideItems::Groups(groups) => super::warn_unknown_override_sources(
-            groups
+    let raw = if key.is_some() {
+        let (raw, page) = super::organization_get::<OverridesPage<RepositoryOverrideItem>>(
+            origin,
+            token,
+            org,
+            "config overrides",
+            Api::url_list_repository_configuration_overrides,
+            &query,
+        )
+        .await?;
+        let _ = page.next_cursor.as_deref();
+        super::warn_unknown_override_sources(page.items.iter().map(|item| item.source.as_str()));
+        raw
+    } else {
+        let (raw, page) = super::organization_get::<OverridesPage<RepositoryOverrideGroup>>(
+            origin,
+            token,
+            org,
+            "config overrides",
+            Api::url_list_repository_configuration_overrides,
+            &query,
+        )
+        .await?;
+        let _ = page.next_cursor.as_deref();
+        super::warn_unknown_override_sources(
+            page.items
                 .iter()
                 .flat_map(|group| &group.repositories)
                 .map(|item| item.source.as_str()),
-        ),
-        RepositoryOverrideItems::Repositories(repositories) => {
-            super::warn_unknown_override_sources(
-                repositories.iter().map(|item| item.source.as_str()),
-            );
-        }
-    }
+        );
+        raw
+    };
     tools::json(&raw)
 }
 
@@ -89,12 +104,9 @@ mod tests {
     use serde_json::json;
     use uuid::Uuid;
 
-    use super::{OverridesArgs, validate};
+    use super::{OverridesArgs, OverridesPage, validate};
     use crate::config::Command;
-    use crate::model::{
-        RepositoryConfigurationOverrides, RepositoryOverrideGroup, RepositoryOverrideItem,
-        RepositoryOverrideItems,
-    };
+    use crate::model::{RepositoryOverrideGroup, RepositoryOverrideItem};
 
     #[derive(Debug, Parser)]
     struct Config {
@@ -129,15 +141,15 @@ mod tests {
     }
 
     #[test]
-    fn local_validation_trims_and_rejects_blank_or_control_inputs() {
+    fn local_validation_trims_key_preserves_cursor_and_rejects_blank_inputs() {
         assert_eq!(
             validate(&OverridesArgs {
                 key: Some(" strictness ".to_owned()),
                 limit: Some(10),
-                cursor: Some(" c1\n".to_owned()),
+                cursor: Some(" c1 ".to_owned()),
             })
             .unwrap(),
-            (Some("strictness"), Some("c1"))
+            (Some("strictness"), Some(" c1 "))
         );
         for key in ["", "   ", "\t", "strict\nness", "strict\0ness"] {
             let err = validate(&OverridesArgs {
@@ -151,7 +163,7 @@ mod tests {
                 "{key:?}: {err}"
             );
         }
-        for cursor in ["", "   ", "\t\n", "c1\n2", "c1\0"] {
+        for cursor in ["", "   ", "\t\n"] {
             let err = validate(&OverridesArgs {
                 key: None,
                 limit: None,
@@ -182,33 +194,74 @@ mod tests {
     }
 
     #[test]
-    fn matches_mode_accepts_matching_shapes_and_empty_pages_only() {
-        let item = RepositoryOverrideItem {
-            repository_id: Uuid::nil(),
-            full_name: "acme/api".to_owned(),
-            source: "api".to_owned(),
-            file_source: None,
-        };
-        let groups = RepositoryOverrideItems::Groups(vec![RepositoryOverrideGroup {
-            key: "strictness".to_owned(),
-            count: 1,
-            repositories: vec![item.clone()],
-        }]);
-        assert!(groups.matches_mode(false));
-        assert!(!groups.matches_mode(true));
+    fn mode_specific_decoding_allows_additive_fields_and_rejects_wrong_mode() {
+        let repo_with_additive_group_fields = json!({
+            "items": [
+                {
+                    "repository_id": Uuid::nil(),
+                    "full_name": "acme/api",
+                    "source": "api",
+                    "key": "extra",
+                    "count": 1,
+                    "repositories": []
+                }
+            ],
+            "next_cursor": "c2"
+        });
+        let decoded_repos: OverridesPage<RepositoryOverrideItem> =
+            serde_json::from_value(repo_with_additive_group_fields).unwrap();
+        assert_eq!(decoded_repos.items.len(), 1);
+        assert_eq!(decoded_repos.next_cursor.as_deref(), Some("c2"));
 
-        let repositories = RepositoryOverrideItems::Repositories(vec![item]);
-        assert!(repositories.matches_mode(true));
-        assert!(!repositories.matches_mode(false));
+        let group_page = json!({
+            "items": [
+                {
+                    "key": "strictness",
+                    "count": 1,
+                    "repositories": [
+                        {
+                            "repository_id": Uuid::nil(),
+                            "full_name": "acme/api",
+                            "source": "api"
+                        }
+                    ]
+                }
+            ],
+            "next_cursor": null
+        });
+        assert!(
+            serde_json::from_value::<OverridesPage<RepositoryOverrideGroup>>(group_page.clone())
+                .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<OverridesPage<RepositoryOverrideItem>>(group_page).is_err()
+        );
 
-        let empty: RepositoryConfigurationOverrides =
-            serde_json::from_value(json!({"items": [], "next_cursor": "c2"})).unwrap();
-        assert_eq!(empty.items, RepositoryOverrideItems::Groups(Vec::new()));
-        assert!(empty.items.matches_mode(false));
-        assert!(empty.items.matches_mode(true));
+        let repo_page = json!({
+            "items": [
+                {
+                    "repository_id": Uuid::nil(),
+                    "full_name": "acme/api",
+                    "source": "api"
+                }
+            ]
+        });
+        assert!(
+            serde_json::from_value::<OverridesPage<RepositoryOverrideGroup>>(repo_page).is_err()
+        );
 
-        let empty_repositories = RepositoryOverrideItems::Repositories(Vec::new());
-        assert!(empty_repositories.matches_mode(false));
-        assert!(empty_repositories.matches_mode(true));
+        let empty = json!({"items": [], "next_cursor": "c3"});
+        assert!(
+            serde_json::from_value::<OverridesPage<RepositoryOverrideGroup>>(empty.clone())
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        assert!(
+            serde_json::from_value::<OverridesPage<RepositoryOverrideItem>>(empty)
+                .unwrap()
+                .items
+                .is_empty()
+        );
     }
 }

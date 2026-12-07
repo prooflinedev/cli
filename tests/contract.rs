@@ -203,8 +203,6 @@ fn types_match_the_public_contract() {
             decoded_items,
             RepositoryOverrideItems::Repositories(_)
         ));
-        assert!(decoded_items.matches_mode(true));
-        assert!(!decoded_items.matches_mode(false));
         assert_eq!(serde_json::to_value(&decoded_items).unwrap(), repo_items);
 
         let mut key_page = instance(
@@ -216,7 +214,6 @@ fn types_match_the_public_contract() {
         key_page["items"] = repo_items;
         let decoded_page: RepositoryConfigurationOverrides =
             serde_json::from_value(key_page.clone()).unwrap();
-        assert!(decoded_page.items.matches_mode(true));
         assert_eq!(serde_json::to_value(&decoded_page).unwrap(), key_page);
 
         let override_source = instance(

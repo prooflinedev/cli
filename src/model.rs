@@ -550,20 +550,6 @@ pub enum RepositoryOverrideItems {
     Repositories(Vec<RepositoryOverrideItem>),
 }
 
-impl RepositoryOverrideItems {
-    /// Whether `items` matches the expected shape (`key_selected == false` ->
-    /// groups; `key_selected == true` -> repositories). An empty JSON array
-    /// `[]` deserializes into `Groups(vec![])` under `#[serde(untagged)]` and
-    /// is valid in both modes.
-    #[must_use]
-    pub fn matches_mode(&self, key_selected: bool) -> bool {
-        match self {
-            Self::Groups(groups) => !key_selected || groups.is_empty(),
-            Self::Repositories(repositories) => key_selected || repositories.is_empty(),
-        }
-    }
-}
-
 /// One overridden organization key's page-local count and up to five examples.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RepositoryOverrideGroup {
