@@ -587,7 +587,7 @@ async fn serve(fake: Fake) -> Origin {
             }),
         )
         .route(
-            "/api/v1/organizations/{org}/repositories/{repo}/pull-requests/{n}/review",
+            "/v2/orgs/{org}/repos/{repo}/pulls/{n}/reviews",
             post(|| async {
                 (
                     StatusCode::BAD_REQUEST,
@@ -1157,9 +1157,7 @@ async fn serve_review_request(fixture: ReviewRequestFixture) -> Origin {
             get(selected_review),
         )
         .route(
-            &format!(
-                "/api/v1/organizations/{ORG}/repositories/{{repository}}/pull-requests/{{number}}/review"
-            ),
+            &format!("/v2/orgs/{ORG}/repos/{{repository}}/pulls/{{number}}/reviews"),
             post(requested_review),
         )
         .with_state(fixture);
@@ -1340,9 +1338,7 @@ async fn unreviewed(requested: Arc<AtomicUsize>) -> Origin {
             }),
         )
         .route(
-            &format!(
-                "/api/v1/organizations/{ORG}/repositories/{FIRST_REPOSITORY}/pull-requests/7/review"
-            ),
+            &format!("/v2/orgs/{ORG}/repos/{FIRST_REPOSITORY}/pulls/7/reviews"),
             post(move || async move {
                 requested.fetch_add(1, Ordering::SeqCst);
                 Json(json!({
@@ -1683,7 +1679,7 @@ async fn ci_console(
         )
         .route(
             &format!(
-                "/api/v1/organizations/{ORG}/repositories/{CI_REPOSITORY}/pull-requests/12/review"
+                "/v2/orgs/{ORG}/repos/{CI_REPOSITORY}/pulls/12/reviews"
             ),
             post(|| async {
                 Json(json!({

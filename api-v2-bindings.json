@@ -945,6 +945,62 @@
         "token_scope": "org:read"
       }
     ],
+    "review": [
+      {
+        "method": "POST",
+        "operation_id": "request_pull_review",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "number",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/repos/{repo_id}/pulls/{number}/reviews",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunNowRequest"
+              }
+            }
+          },
+          "description": "An empty body keeps the run-now behavior existing clients request."
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "repository",
+        "token_scope": "reviews:request"
+      }
+    ],
     "rules get": [
       {
         "method": "GET",
@@ -1445,6 +1501,29 @@
           "operation",
           "request_id"
         ],
+        "type": "object"
+      },
+      "RunNowMode": {
+        "description": "Whether an explicit request may reuse a settled review of the live head.",
+        "enum": [
+          "EXISTING_OR_NEW",
+          "FULL"
+        ],
+        "type": "string"
+      },
+      "RunNowRequest": {
+        "additionalProperties": false,
+        "description": "An empty body keeps the run-now behavior existing clients request.",
+        "properties": {
+          "mode": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/RunNowMode"
+              }
+            ],
+            "description": "`EXISTING_OR_NEW`, the default, returns any review that already owns the live head.\n `FULL` returns a pending or running review of that head or starts a new one."
+          }
+        },
         "type": "object"
       },
       "ValidateRepositoryConfiguration": {

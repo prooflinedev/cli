@@ -1011,7 +1011,7 @@ impl Api {
     ) -> Result<RunNowResponse, ApiError> {
         let repository = repository_id.to_string();
         let number = number.to_string();
-        let url = self.url_request_review(&repository, &number);
+        let url = self.url_request_pull_review(&repository, &number);
         let request = self.request(Method::POST, url).await?;
         let request = match mode {
             Some(mode) => request.json(&RunNowRequest { mode }),
