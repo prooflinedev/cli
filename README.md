@@ -76,7 +76,7 @@ Repository commands use the checkout’s `origin` by default. Use `--remote NAME
 
 In GitHub Actions, `proofline ci review --annotations` prints unresolved findings as workflow annotations at verified cited lines. Findings without a verified head location appear on the job. The review link contains the full result.
 
-Deploy verification is in private beta. An organization administrator asks for access on the Private beta page of the organization's settings in the Proofline console. Until then, Proofline records no checks for the organization's deploys, and `proofline ci deploy` prints that advice when it finds no checked deploy.
+Verify is in private beta. An organization administrator asks for access on the Private beta page of the organization's settings in the Proofline console. Until then, Proofline records no checks for the organization's deploys, and `proofline ci deploy` prints that advice when it finds no checked deploy.
 
 For a CodePipeline execution or Amplify job, run `proofline ci deploy --commit SHA --aws-run ID` in a later pipeline. Add `--environment-id UUID` to select its Proofline environment. The output names the AWS provider and run ID. Proofline records successful CodePipeline executions and failed, stopped or cancelled ones it ties to the ECS rollout that served the commit. A reader inside a still-running execution finds no matching deploy, waits until its timeout and exits 2. On a GitHub `workflow_run` event, an explicit `--aws-run` disables the default Actions run and attempt filters.
 
@@ -308,6 +308,39 @@ idempotency key and exits `2`. To retrieve an approved removal receipt, run the
 same request with its `--idempotency-key`. A terminal receipt prints JSON and
 exits `0`. A refusal or request failure exits `1`. The command sends one request
 per invocation.
+
+## Notifications and follows
+
+```sh
+proofline notifications get [--json]
+proofline notifications set --revision REVISION --kind KIND --channel inbox|email --enabled on|off|default [--idempotency-key UUID] [--json]
+proofline notifications set --revision REVISION --email ADDRESS | --no-email [--idempotency-key UUID] [--json]
+proofline follows list [--limit N] [--cursor NEXT_CURSOR] [--json]
+proofline follows set SUBJECT --level participating|all-activity|ignore --revision REVISION | --new [--json]
+```
+
+These commands read and change only your own settings in the selected
+organization. `notifications get` and `follows list` need `org:read`;
+`notifications set` and `follows set` need `org:configure`. Each command sends
+one API v2 request with the stored sign-in, or with `PROOFLINE_TOKEN` and
+`--org` or `PROOFLINE_ORGANIZATION_ID`.
+
+`notifications get` prints your email route, your verified addresses, each
+notification kind's inbox and email choice and the settings' revision. A
+choice marked `set` is your own; `default` in `--enabled` drops it so the
+kind follows its default again. `notifications set` changes one choice, or
+routes or removes this organization's email address, under the revision you
+read. It sends a new request ID unless you pass `--idempotency-key`.
+
+`follows list` prints one page of the repositories and environments you
+follow, with each subject's level and revision. Every subject it does not
+list is followed at `PARTICIPATING`. `follows set` takes a subject from the
+list with its `--revision`, or `--new` for a subject the list does not return,
+such as `repository:ID` or `environment:ID`.
+
+Proofline validates every edit. A refusal exits `1` and names the service's
+problem type and code, such as `invalid_request` or `revision_mismatch`. After
+a `revision_mismatch`, read again and repeat the edit with the new revision.
 
 ## Organization and enterprise rules
 

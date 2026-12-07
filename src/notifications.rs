@@ -1,0 +1,884 @@
+//! Read and change the signed-in person's own notification choices and
+//! follows in one organization through the public API. Each command sends one
+//! API v2 operation; the service validates every edit.
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+
+use anyhow::Context as _;
+use clap::{ArgGroup, Subcommand, ValueEnum};
+use secrecy::SecretString;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    Verdict,
+    api::ApiError,
+    config::{self, ConditionalWrite},
+    origin::Origin,
+    text::one_line,
+    tools,
+};
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum NotificationsCommand {
+    /// Read your notification choices and email route with an org:read grant.
+    ///
+    /// Prints each notification kind's inbox and email choice, the email
+    /// address used for this organization and the revision that
+    /// `notifications set` takes. Select the organization with --org or the
+    /// stored sign-in.
+    Get {
+        /// Print the service's JSON document instead of the summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change one notification choice or your email route with an
+    /// org:configure grant.
+    ///
+    /// Pass the revision `notifications get` printed. Give --kind, --channel
+    /// and --enabled to change one choice, or --email or --no-email to change
+    /// the address. A revision that changed since your read is refused: read
+    /// again and repeat the edit.
+    #[command(group(ArgGroup::new("edit").required(true).multiple(false)))]
+    Set {
+        /// The revision `notifications get` printed. Sent quoted as If-Match.
+        #[arg(long)]
+        revision: String,
+        /// Notification kind to change, such as `REVIEW_PUBLISHED`.
+        #[arg(long, group = "edit", requires_all = ["channel", "enabled"])]
+        kind: Option<String>,
+        /// Channel of the choice.
+        #[arg(long, value_enum, requires = "kind")]
+        channel: Option<Channel>,
+        /// Turn the choice on or off, or return it to its default.
+        #[arg(long, value_enum, requires = "kind")]
+        enabled: Option<Choice>,
+        /// Send this organization's email to this verified address.
+        #[arg(long, group = "edit", value_name = "ADDRESS")]
+        email: Option<String>,
+        /// Remove the email route for this organization.
+        #[arg(long, group = "edit")]
+        no_email: bool,
+        /// Reuse a previous request's UUID to repeat the same edit.
+        #[arg(long)]
+        idempotency_key: Option<Uuid>,
+        /// Print the service's JSON document instead of the summary.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum FollowsCommand {
+    /// List one page of the repositories and environments you follow with an
+    /// org:read grant.
+    ///
+    /// Each row names the subject, how closely you follow it and its revision.
+    /// Every subject not listed is followed at PARTICIPATING. A page that has
+    /// more after it ends with the cursor to pass to --cursor.
+    List {
+        /// Subscriptions examined per page, from 1 to 100. The service
+        /// defaults to 50.
+        #[arg(long)]
+        limit: Option<u16>,
+        /// The cursor the preceding page ended with.
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Print the service's JSON page instead of the table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set how closely you follow one repository or environment with an
+    /// org:configure grant.
+    ///
+    /// Pass the subject's revision from `follows list`, or --new for a subject
+    /// the list does not return.
+    #[command(group(ArgGroup::new("precondition").required(true).multiple(false)))]
+    Set {
+        /// The subject: `repository:ID` or `environment:ID`.
+        subject: String,
+        /// How closely to follow the subject.
+        #[arg(long, value_enum)]
+        level: Level,
+        /// The subject's revision from `follows list`. Sent quoted as If-Match.
+        #[arg(long, group = "precondition")]
+        revision: Option<String>,
+        /// Follow a subject the list does not return (If-None-Match: *).
+        #[arg(long, group = "precondition")]
+        new: bool,
+        /// Print the service's JSON document instead of the summary.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Channel {
+    Inbox,
+    Email,
+}
+
+impl Channel {
+    const fn wire(self) -> &'static str {
+        match self {
+            Self::Inbox => "INBOX",
+            Self::Email => "EMAIL",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Choice {
+    On,
+    Off,
+    Default,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Level {
+    Participating,
+    AllActivity,
+    Ignore,
+}
+
+impl Level {
+    const fn wire(self) -> &'static str {
+        match self {
+            Self::Participating => "PARTICIPATING",
+            Self::AllActivity => "ALL_ACTIVITY",
+            Self::Ignore => "IGNORE",
+        }
+    }
+}
+
+const READ_LOGIN: &str = "proofline login --scope org:read";
+const WRITE_LOGIN: &str = "proofline login --scope org:configure";
+
+/// The one operation a command sends: its binding, path parameters, query
+/// and, for a write, the body and headers its operation documents.
+#[derive(Debug, PartialEq, Eq)]
+struct Request {
+    command: &'static str,
+    parameters: Vec<(&'static str, String)>,
+    query: Vec<(&'static str, String)>,
+    write: Option<ConditionalWrite>,
+}
+
+/// An opaque revision as the quoted entity tag the service compares.
+fn quoted(revision: &str) -> String {
+    if revision.len() >= 2 && revision.starts_with('"') && revision.ends_with('"') {
+        revision.to_owned()
+    } else {
+        format!("\"{revision}\"")
+    }
+}
+
+impl NotificationsCommand {
+    fn request(&self) -> Request {
+        match self {
+            Self::Get { .. } => Request {
+                command: "notifications get",
+                parameters: Vec::new(),
+                query: Vec::new(),
+                write: None,
+            },
+            Self::Set {
+                revision,
+                kind,
+                channel,
+                enabled,
+                email,
+                idempotency_key,
+                ..
+            } => {
+                let body = match (kind, channel, enabled) {
+                    (Some(kind), Some(channel), Some(enabled)) => json!({
+                        "change": {
+                            "kind": kind,
+                            "channel": channel.wire(),
+                            "enabled": match enabled {
+                                Choice::On => Value::Bool(true),
+                                Choice::Off => Value::Bool(false),
+                                Choice::Default => Value::Null,
+                            },
+                        }
+                    }),
+                    // clap admits a kind only with its channel and choice, so
+                    // the remaining edits set or remove the email route.
+                    _ => json!({ "email": email }),
+                };
+                let key = idempotency_key.unwrap_or_else(Uuid::now_v7);
+                Request {
+                    command: "notifications set",
+                    parameters: Vec::new(),
+                    query: Vec::new(),
+                    write: Some(ConditionalWrite {
+                        method: "PATCH",
+                        body,
+                        headers: vec![
+                            ("If-Match", quoted(revision)),
+                            ("Idempotency-Key", key.to_string()),
+                        ],
+                    }),
+                }
+            }
+        }
+    }
+}
+
+impl FollowsCommand {
+    fn request(&self) -> Request {
+        match self {
+            Self::List { limit, cursor, .. } => {
+                let mut query = Vec::new();
+                if let Some(limit) = limit {
+                    query.push(("limit", limit.to_string()));
+                }
+                if let Some(cursor) = cursor {
+                    query.push(("cursor", cursor.clone()));
+                }
+                Request {
+                    command: "follows list",
+                    parameters: Vec::new(),
+                    query,
+                    write: None,
+                }
+            }
+            Self::Set {
+                subject,
+                level,
+                revision,
+                ..
+            } => {
+                let precondition = revision.as_deref().map_or_else(
+                    || ("If-None-Match", "*".to_owned()),
+                    |revision| ("If-Match", quoted(revision)),
+                );
+                Request {
+                    command: "follows set",
+                    parameters: vec![("subject", subject.clone())],
+                    query: Vec::new(),
+                    write: Some(ConditionalWrite {
+                        method: "PUT",
+                        body: json!({ "level": level.wire() }),
+                        headers: vec![precondition],
+                    }),
+                }
+            }
+        }
+    }
+}
+
+/// Send the request and return the service's document, or the command's
+/// refusal naming the problem type and code.
+async fn send(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    request: Request,
+    reread: &str,
+) -> anyhow::Result<Value> {
+    let Request {
+        command,
+        parameters,
+        query,
+        write,
+    } = request;
+    let parameters: Vec<(&str, &str)> = parameters
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    let query: Vec<(&str, &str)> = query
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    let (scope, answer) = match write {
+        None => {
+            let (_, answer) = config::organization_request(
+                origin,
+                token,
+                org,
+                command,
+                "organization",
+                &parameters,
+                &query,
+                None,
+                None,
+            )
+            .await?;
+            ("org:read", answer)
+        }
+        Some(write) => {
+            let answer =
+                config::conditional_request(origin, token, org, command, &parameters, write)
+                    .await?;
+            ("org:configure", answer)
+        }
+    };
+    answer.map_err(|error| refusal(error, command, scope, reread))
+}
+
+/// The command's error for a refusal: the problem type, its `code` when the
+/// service sends one, sign-in guidance and, for a changed revision, the read
+/// to repeat.
+fn refusal(error: ApiError, command: &str, scope: &str, reread: &str) -> anyhow::Error {
+    let what = format!("`{command}`");
+    let code = error
+        .code()
+        .filter(|_| !error.is_private_beta_required())
+        .map(one_line);
+    let changed = error
+        .problem_type()
+        .is_some_and(|kind| kind.ends_with(":revision_mismatch"));
+    let login = if scope == "org:read" {
+        READ_LOGIN
+    } else {
+        WRITE_LOGIN
+    };
+    let mut error = config::organization_refusal(error, &what, "organization", scope, login);
+    if let Some(code) = code {
+        error = error.context(format!("{what} was refused with code {code}"));
+    }
+    if changed {
+        error = error.context(format!(
+            "the revision changed since your read: run `{reread}` and repeat the edit"
+        ));
+    }
+    error
+}
+
+pub(crate) async fn notifications(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: NotificationsCommand,
+) -> anyhow::Result<Verdict> {
+    let json = match &command {
+        NotificationsCommand::Get { json } | NotificationsCommand::Set { json, .. } => *json,
+    };
+    let document = send(
+        origin,
+        token,
+        org,
+        command.request(),
+        "proofline notifications get",
+    )
+    .await?;
+    if json {
+        return tools::json(&document);
+    }
+    let lines = match command {
+        NotificationsCommand::Get { .. } => settings(document)?,
+        NotificationsCommand::Set { .. } => vec![saved(document)?],
+    };
+    print(&lines)
+}
+
+pub(crate) async fn follows(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: FollowsCommand,
+) -> anyhow::Result<Verdict> {
+    let json = match &command {
+        FollowsCommand::List { json, .. } | FollowsCommand::Set { json, .. } => *json,
+    };
+    let document = send(
+        origin,
+        token,
+        org,
+        command.request(),
+        "proofline follows list",
+    )
+    .await?;
+    if json {
+        return tools::json(&document);
+    }
+    let lines = match command {
+        FollowsCommand::List { .. } => page(document)?,
+        FollowsCommand::Set { .. } => vec![followed(document)?],
+    };
+    print(&lines)
+}
+
+fn print(lines: &[String]) -> anyhow::Result<Verdict> {
+    let mut out = std::io::stdout().lock();
+    for line in lines {
+        writeln!(out, "{line}")?;
+    }
+    Ok(Verdict::Done)
+}
+
+/// Your settings in the service's document. Unknown fields stay in `--json`.
+#[derive(Debug, Deserialize)]
+struct Settings {
+    revision: String,
+    choices: BTreeMap<String, Channels>,
+    email: Email,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+struct Channels {
+    inbox: ChannelChoice,
+    email: ChannelChoice,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChannelChoice {
+    enabled: bool,
+    available: bool,
+    #[serde(rename = "override")]
+    chosen: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Email {
+    address: Option<String>,
+    addresses: Vec<String>,
+    routed: bool,
+}
+
+impl ChannelChoice {
+    /// `on` or `off`, marked `set` when it is your own choice and
+    /// `unavailable` when you cannot turn it on now.
+    fn cell(&self) -> String {
+        let mut cell = if self.enabled { "on" } else { "off" }.to_owned();
+        if self.chosen.is_some() {
+            cell.push_str(" (set)");
+        }
+        if !self.available && !self.enabled {
+            cell.push_str(" (unavailable)");
+        }
+        cell
+    }
+}
+
+/// The email route, the choices as aligned columns, and the revision to edit.
+fn settings(document: Value) -> anyhow::Result<Vec<String>> {
+    let settings: Settings = serde_json::from_value(document)
+        .context("the service's notification settings are not the published document")?;
+    let route = if settings.email.routed {
+        "chosen"
+    } else {
+        "default"
+    };
+    let address = settings
+        .email
+        .address
+        .as_deref()
+        .map_or_else(|| "none".to_owned(), one_line);
+    let mut out = vec![format!("Email: {address} ({route})")];
+    if !settings.email.addresses.is_empty() {
+        let addresses: Vec<String> = settings
+            .email
+            .addresses
+            .iter()
+            .map(|address| one_line(address))
+            .collect();
+        out.push(format!("Verified addresses: {}", addresses.join(", ")));
+    }
+    let rows: Vec<[String; 3]> = settings
+        .choices
+        .iter()
+        .map(|(kind, channels)| [one_line(kind), channels.inbox.cell(), channels.email.cell()])
+        .collect();
+    let kind_width = rows
+        .iter()
+        .map(|row| row[0].chars().count())
+        .chain(["KIND".len()])
+        .max()
+        .unwrap_or_default();
+    let inbox_width = rows
+        .iter()
+        .map(|row| row[1].chars().count())
+        .chain(["INBOX".len()])
+        .max()
+        .unwrap_or_default();
+    out.push(format!(
+        "{:<kind_width$}  {:<inbox_width$}  EMAIL",
+        "KIND", "INBOX"
+    ));
+    for [kind, inbox, email] in rows {
+        out.push(format!(
+            "{kind:<kind_width$}  {inbox:<inbox_width$}  {email}"
+        ));
+    }
+    out.push(format!("Revision: {}", one_line(&settings.revision)));
+    Ok(out)
+}
+
+#[derive(Debug, Deserialize)]
+struct Revision {
+    revision: String,
+}
+
+fn saved(document: Value) -> anyhow::Result<String> {
+    let saved: Revision = serde_json::from_value(document)
+        .context("the service's answer is not the published settings revision")?;
+    Ok(format!("Saved. Revision: {}", one_line(&saved.revision)))
+}
+
+/// One subscription in the service's page. Unknown fields stay in `--json`.
+#[derive(Debug, Deserialize)]
+struct Subscription {
+    subject: String,
+    level: String,
+    kinds: Vec<String>,
+    revision: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Page {
+    items: Vec<Subscription>,
+    next_cursor: Option<String>,
+}
+
+/// The page as aligned columns under a header, then the cursor of the next
+/// page when there is one. A page can be empty and still continue.
+fn page(document: Value) -> anyhow::Result<Vec<String>> {
+    let page: Page = serde_json::from_value(document)
+        .context("the service's subscription list is not the published document")?;
+    let mut out = Vec::new();
+    if page.items.is_empty() {
+        out.push(if page.next_cursor.is_some() {
+            "No subscription on this page.".to_owned()
+        } else {
+            "You follow every subject at PARTICIPATING.".to_owned()
+        });
+    } else {
+        let rows: Vec<[String; 3]> = page
+            .items
+            .iter()
+            .map(|item| {
+                [
+                    one_line(&item.subject),
+                    one_line(&item.level),
+                    one_line(&item.revision),
+                ]
+            })
+            .collect();
+        let widths: [usize; 2] = std::array::from_fn(|column| {
+            rows.iter()
+                .map(|row| row[column].chars().count())
+                .chain([["SUBJECT", "LEVEL"][column].len()])
+                .max()
+                .unwrap_or_default()
+        });
+        let [subject_width, level_width] = widths;
+        out.push(format!(
+            "{:<subject_width$}  {:<level_width$}  REVISION",
+            "SUBJECT", "LEVEL"
+        ));
+        for (item, [subject, level, revision]) in page.items.iter().zip(rows) {
+            out.push(format!(
+                "{subject:<subject_width$}  {level:<level_width$}  {revision}"
+            ));
+            if !item.kinds.is_empty() {
+                let kinds: Vec<String> = item.kinds.iter().map(|kind| one_line(kind)).collect();
+                out.push(format!("  kinds: {}", kinds.join(", ")));
+            }
+        }
+    }
+    if let Some(cursor) = &page.next_cursor {
+        out.push(format!("More: --cursor {}", one_line(cursor)));
+    }
+    Ok(out)
+}
+
+fn followed(document: Value) -> anyhow::Result<String> {
+    let saved: Subscription = serde_json::from_value(document)
+        .context("the service's answer is not the published subscription")?;
+    Ok(format!(
+        "Following {} at {}. Revision: {}",
+        one_line(&saved.subject),
+        one_line(&saved.level),
+        one_line(&saved.revision)
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::*;
+
+    #[derive(Debug, clap::Parser)]
+    struct Notifications {
+        #[command(subcommand)]
+        command: NotificationsCommand,
+    }
+
+    #[derive(Debug, clap::Parser)]
+    struct Follows {
+        #[command(subcommand)]
+        command: FollowsCommand,
+    }
+
+    fn notifications(args: &[&str]) -> Request {
+        Notifications::try_parse_from(["notifications"].iter().chain(args))
+            .expect("the arguments parse")
+            .command
+            .request()
+    }
+
+    fn follows(args: &[&str]) -> Request {
+        Follows::try_parse_from(["follows"].iter().chain(args))
+            .expect("the arguments parse")
+            .command
+            .request()
+    }
+
+    fn route(request: &Request) -> String {
+        let method = request.write.as_ref().map_or("GET", |write| write.method);
+        let parameters: Vec<(&str, &str)> = request
+            .parameters
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .chain([("org_id", "ORG")])
+            .collect();
+        let segments = config::bound_route(request.command, "organization", method, &parameters)
+            .expect("the command is bound");
+        format!("{method} /{}", segments.join("/"))
+    }
+
+    #[test]
+    fn notifications_get_reads_your_settings() {
+        let request = notifications(&["get"]);
+        assert_eq!(route(&request), "GET /v2/me/orgs/ORG/notifications");
+        assert!(request.query.is_empty() && request.write.is_none());
+        assert_eq!(
+            config::bound_scope("notifications get", "organization").unwrap(),
+            "org:read"
+        );
+    }
+
+    #[test]
+    fn notifications_set_patches_one_choice_under_the_read_revision() {
+        let key = "0190f2c4-7b8a-7cde-8f00-000000000001";
+        let request = notifications(&[
+            "set",
+            "--revision",
+            "r7",
+            "--kind",
+            "REVIEW_PUBLISHED",
+            "--channel",
+            "email",
+            "--enabled",
+            "default",
+            "--idempotency-key",
+            key,
+        ]);
+        assert_eq!(route(&request), "PATCH /v2/me/orgs/ORG/notifications");
+        assert_eq!(
+            request.write,
+            Some(ConditionalWrite {
+                method: "PATCH",
+                body: json!({"change": {"kind": "REVIEW_PUBLISHED", "channel": "EMAIL", "enabled": null}}),
+                headers: vec![
+                    ("If-Match", "\"r7\"".to_owned()),
+                    ("Idempotency-Key", key.to_owned()),
+                ],
+            })
+        );
+        assert_eq!(
+            config::bound_scope("notifications set", "organization").unwrap(),
+            "org:configure"
+        );
+    }
+
+    #[test]
+    fn notifications_set_routes_or_removes_the_email() {
+        let routed = notifications(&["set", "--revision", "\"r7\"", "--email", "me@example.com"]);
+        let write = routed.write.expect("a write");
+        assert_eq!(write.body, json!({"email": "me@example.com"}));
+        assert_eq!(write.headers[0], ("If-Match", "\"r7\"".to_owned()));
+        assert_eq!(write.headers[1].0, "Idempotency-Key");
+        let removed = notifications(&["set", "--revision", "r7", "--no-email"]);
+        assert_eq!(removed.write.expect("a write").body, json!({"email": null}));
+    }
+
+    #[test]
+    fn notifications_set_takes_exactly_one_edit() {
+        for args in [
+            &["notifications", "set", "--revision", "r7"][..],
+            &[
+                "notifications",
+                "set",
+                "--revision",
+                "r7",
+                "--no-email",
+                "--email",
+                "a@b.c",
+            ],
+            &[
+                "notifications",
+                "set",
+                "--revision",
+                "r7",
+                "--kind",
+                "REVIEW_PUBLISHED",
+            ],
+        ] {
+            assert!(Notifications::try_parse_from(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn follows_list_pages_your_subscriptions() {
+        let request = follows(&["list", "--limit", "10", "--cursor", "next"]);
+        assert_eq!(route(&request), "GET /v2/me/orgs/ORG/subscriptions");
+        assert_eq!(
+            request.query,
+            [("limit", "10".to_owned()), ("cursor", "next".to_owned())]
+        );
+        assert_eq!(
+            config::bound_scope("follows list", "organization").unwrap(),
+            "org:read"
+        );
+    }
+
+    #[test]
+    fn follows_set_puts_a_level_with_its_precondition() {
+        let subject = "repository:0190f2c4-7b8a-7cde-8f00-000000000002";
+        let edit = follows(&[
+            "set",
+            subject,
+            "--level",
+            "all-activity",
+            "--revision",
+            "s3",
+        ]);
+        assert_eq!(
+            route(&edit),
+            format!("PUT /v2/me/orgs/ORG/subscriptions/{subject}")
+        );
+        assert_eq!(
+            edit.write,
+            Some(ConditionalWrite {
+                method: "PUT",
+                body: json!({"level": "ALL_ACTIVITY"}),
+                headers: vec![("If-Match", "\"s3\"".to_owned())],
+            })
+        );
+        let new = follows(&["set", subject, "--level", "ignore", "--new"]);
+        assert_eq!(
+            new.write.expect("a write").headers,
+            [("If-None-Match", "*".to_owned())]
+        );
+        assert_eq!(
+            config::bound_scope("follows set", "organization").unwrap(),
+            "org:configure"
+        );
+        assert!(Follows::try_parse_from(["follows", "set", subject, "--level", "ignore"]).is_err());
+    }
+
+    #[test]
+    fn settings_print_the_route_the_choices_and_the_revision() {
+        let document = json!({
+            "revision": "r7",
+            "email": {"address": "me@example.com", "addresses": ["me@example.com", "me@work.example"], "routed": true},
+            "choices": {
+                "REVIEW_PUBLISHED": {
+                    "INBOX": {"enabled": true, "default": true, "available": true, "override": null},
+                    "EMAIL": {"enabled": true, "default": false, "available": true, "override": true}
+                },
+                "CREDITS_LOW": {
+                    "INBOX": {"enabled": false, "default": true, "available": true, "override": false},
+                    "EMAIL": {"enabled": false, "default": false, "available": false, "override": null}
+                }
+            }
+        });
+        assert_eq!(
+            settings(document).unwrap(),
+            [
+                "Email: me@example.com (chosen)",
+                "Verified addresses: me@example.com, me@work.example",
+                "KIND              INBOX      EMAIL",
+                "CREDITS_LOW       off (set)  off (unavailable)",
+                "REVIEW_PUBLISHED  on         on (set)",
+                "Revision: r7",
+            ]
+        );
+        assert_eq!(
+            saved(json!({"revision": "r8"})).unwrap(),
+            "Saved. Revision: r8"
+        );
+    }
+
+    #[test]
+    fn a_page_lists_subjects_and_its_cursor() {
+        let document = json!({
+            "items": [
+                {"subject": "repository:a", "subject_kind": "REPOSITORY", "subject_id": "0190f2c4-7b8a-7cde-8f00-000000000002", "level": "CUSTOM", "kinds": ["DEPLOY_REGRESSION"], "revision": "s1"},
+                {"subject": "environment:b", "subject_kind": "ENVIRONMENT", "subject_id": "0190f2c4-7b8a-7cde-8f00-000000000003", "level": "IGNORE", "kinds": [], "revision": "s2"}
+            ],
+            "next_cursor": "next"
+        });
+        assert_eq!(
+            page(document).unwrap(),
+            [
+                "SUBJECT        LEVEL   REVISION",
+                "repository:a   CUSTOM  s1",
+                "  kinds: DEPLOY_REGRESSION",
+                "environment:b  IGNORE  s2",
+                "More: --cursor next",
+            ]
+        );
+        assert_eq!(
+            page(json!({"items": [], "next_cursor": null})).unwrap(),
+            ["You follow every subject at PARTICIPATING."]
+        );
+    }
+
+    fn problem(status: u16, kind: &str, code: Option<&str>) -> ApiError {
+        ApiError::Problem {
+            origin: "https://proofline.example".to_owned(),
+            status,
+            detail: "Read the current settings before editing again.".to_owned(),
+            code: code.map(str::to_owned),
+            problem_type: Some(kind.to_owned()),
+            configuration: None,
+        }
+    }
+
+    #[test]
+    fn a_changed_revision_names_its_type_and_the_read_to_repeat() {
+        let error = refusal(
+            problem(412, "urn:proofline:api:v2:revision_mismatch", None),
+            "notifications set",
+            "org:configure",
+            "proofline notifications get",
+        );
+        assert_eq!(
+            format!("{error:#}"),
+            "the revision changed since your read: run `proofline notifications get` and repeat the edit: \
+             `notifications set` was refused (urn:proofline:api:v2:revision_mismatch): \
+             https://proofline.example returned HTTP 412: Read the current settings before editing again."
+        );
+    }
+
+    #[test]
+    fn a_validation_problem_names_its_code() {
+        let error = refusal(
+            problem(
+                400,
+                "urn:proofline:api:v2:invalid_request",
+                Some("unverified_email"),
+            ),
+            "notifications set",
+            "org:configure",
+            "proofline notifications get",
+        );
+        let text = format!("{error:#}");
+        assert!(
+            text.starts_with(
+                "`notifications set` was refused with code unverified_email: \
+                 `notifications set` was refused (urn:proofline:api:v2:invalid_request)"
+            ),
+            "{text}"
+        );
+    }
+}

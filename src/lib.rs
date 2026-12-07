@@ -20,6 +20,7 @@ mod hooks;
 mod init;
 mod mcp;
 pub mod model;
+mod notifications;
 pub mod origin;
 pub mod outcome;
 mod preflight;
@@ -117,6 +118,12 @@ enum Command {
     Connect(connections::ConnectCommand),
     /// Ask an administrator to approve removal of a recorded connection.
     Disconnect(connections::DisconnectArgs),
+    /// Read and change your own notification choices in the organization.
+    #[command(subcommand)]
+    Notifications(notifications::NotificationsCommand),
+    /// List and change how closely you follow repositories and environments.
+    #[command(subcommand)]
+    Follows(notifications::FollowsCommand),
     /// Read fix context and verify fixes at an explicitly pushed commit.
     ///
     /// Fixes (`fix context`, `fix verify` and `fix status`) are in private
@@ -286,7 +293,7 @@ enum CiCommand {
     /// Wait for Proofline to record a check of the deploys of the commit
     /// under test and exit by what the checks recorded.
     ///
-    /// Deploy verification is in private beta. An organization administrator
+    /// Verify is in private beta. An organization administrator
     /// asks for access on the Private beta page of the organization's
     /// settings in the Proofline console. Until then, Proofline records no
     /// checks for the organization's deploys: they read UNVERIFIED and the
@@ -680,6 +687,10 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         Command::Repos(command) => repositories::run(origin, token, cli.org, command).await,
         Command::Connect(command) => connections::verify(origin, token, cli.org, command).await,
         Command::Disconnect(args) => connections::disconnect(origin, token, cli.org, args).await,
+        Command::Notifications(command) => {
+            notifications::notifications(origin, token, cli.org, command).await
+        }
+        Command::Follows(command) => notifications::follows(origin, token, cli.org, command).await,
         Command::Config(command) => config::run(origin, token, cli.org, command).await,
         Command::Secret(secret::Command::Set(args)) => {
             let value = secret::value(&args)?;

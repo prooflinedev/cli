@@ -39,7 +39,12 @@ merge by key, and named entries such as environments merge by name. Use the
 recorded source of an effective value to find where it can change. Respect
 enterprise and organization locks. If a key belongs to `.proofline.yaml`, change
 the file by pull request instead of proposing an API write for that key.
-The settings schema says which layers and files may set a key.
+
+For the keys `.proofline.yaml` accepts, read the
+[version 3 file schema](https://proofline.sh/api/schemas/repository-config-v3.json).
+It describes the file only. To learn which layer or file controls a key, read
+the `source`, `file_owner` and `lock_owner` fields that
+`proofline config get --explain` returns, as described below.
 
 To answer where a repository setting comes from, run
 `proofline config get --explain --repo OWNER/REPO` with the full repository name.

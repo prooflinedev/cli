@@ -1166,8 +1166,42 @@ pub(crate) async fn disconnect_request(
     Ok(answer)
 }
 
+/// Send a generated organization binding's conditional write, a PATCH or a
+/// PUT, with its request headers, and return the service's answer untouched.
+pub(crate) async fn conditional_request(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    parameters: &[(&str, &str)],
+    write: ConditionalWrite,
+) -> anyhow::Result<Result<Value, ApiError>> {
+    let (_, answer) = organization_operation(
+        origin,
+        token,
+        org,
+        command,
+        "organization",
+        parameters,
+        &[],
+        JsonRequest::Conditional(write),
+    )
+    .await?;
+    Ok(answer)
+}
+
+/// A PATCH or PUT with the JSON body and the conditional and idempotency
+/// headers its operation documents.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ConditionalWrite {
+    pub method: &'static str,
+    pub body: Value,
+    pub headers: Vec<(&'static str, String)>,
+}
+
 enum JsonRequest {
     Get,
+    Conditional(ConditionalWrite),
     Post {
         body: Value,
         idempotency_key: Option<Uuid>,
@@ -1191,6 +1225,7 @@ impl JsonRequest {
             Self::Get => "GET",
             Self::Post { .. } => "POST",
             Self::Delete { .. } => "DELETE",
+            Self::Conditional(write) => write.method,
         }
     }
 }
@@ -1257,6 +1292,15 @@ async fn send(
             body,
             idempotency_key,
         } => (http.delete(url).json(&body), Some(idempotency_key)),
+        JsonRequest::Conditional(write) => {
+            let method = reqwest::Method::from_bytes(write.method.as_bytes())
+                .map_err(|error| http.protocol(error.to_string()))?;
+            let mut request = http.request(method, url).json(&write.body);
+            for (name, value) in write.headers {
+                request = request.header(name, value);
+            }
+            (request, None)
+        }
     };
     if let Some(key) = idempotency_key {
         request = request.header("Idempotency-Key", key.to_string());

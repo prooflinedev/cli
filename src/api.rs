@@ -633,6 +633,10 @@ impl Http {
         self.client.delete(url)
     }
 
+    pub(crate) fn request(&self, method: Method, url: Url) -> reqwest::RequestBuilder {
+        self.client.request(method, url)
+    }
+
     pub fn get(&self, url: Url) -> reqwest::RequestBuilder {
         self.client.get(url)
     }
@@ -1365,10 +1369,10 @@ mod tests {
         );
         assert_eq!(
             format_private_beta_message(
-                "Deploy verification is in private beta, and this organization has not joined it. An organization administrator can request access on the Private beta page of the organization's settings."
+                "Verify is in private beta, and this organization has not joined it. An organization administrator can request access on the Private beta page of the organization's settings."
             ),
             format!(
-                "Deploy verification is in private beta, and this organization has not joined it. {PRIVATE_BETA_GUIDANCE}"
+                "Verify is in private beta, and this organization has not joined it. {PRIVATE_BETA_GUIDANCE}"
             )
         );
         for bare in ["", "   ", "Forbidden", "forbidden"] {

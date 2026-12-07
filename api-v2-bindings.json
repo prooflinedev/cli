@@ -760,6 +760,133 @@
         "token_scope": "org:read"
       }
     ],
+    "follows list": [
+      {
+        "method": "GET",
+        "operation_id": "list_my_subscriptions",
+        "parameters": [
+          {
+            "description": "The previous page's `next_cursor`.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "The previous page's `next_cursor`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Stored subscriptions examined per page, from 1 to 100. Defaults to 50.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Stored subscriptions examined per page, from 1 to 100. Defaults to 50.",
+              "format": "uint16",
+              "maximum": 100,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/me/orgs/{org_id}/subscriptions",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "follows set": [
+      {
+        "method": "PUT",
+        "operation_id": "put_my_subscription",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The followed subject: `repository:{id}` or `environment:{id}`.",
+            "in": "path",
+            "name": "subject",
+            "required": true,
+            "schema": {
+              "description": "The followed subject: `repository:{id}` or `environment:{id}`.",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The quoted `revision` of the subscription the list returned for this subject. Exactly one of `If-Match` and `If-None-Match` is required.",
+            "in": "header",
+            "name": "If-Match",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "`*`, for a subject the list does not return.",
+            "in": "header",
+            "name": "If-None-Match",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/me/orgs/{org_id}/subscriptions/{subject}",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PersonalSubscriptionUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:configure"
+      }
+    ],
     "learnings approve": [
       {
         "method": "POST",
@@ -943,6 +1070,99 @@
         ],
         "target": "organization",
         "token_scope": "org:read"
+      }
+    ],
+    "notifications get": [
+      {
+        "method": "GET",
+        "operation_id": "get_personal_organization_notifications",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/me/orgs/{org_id}/notifications",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "notifications set": [
+      {
+        "method": "PATCH",
+        "operation_id": "update_personal_organization_notifications",
+        "parameters": [
+          {
+            "description": "The exact quoted ETag from the settings read.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "A request UUID. Reuse it only for the same edit and precondition.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/me/orgs/{org_id}/notifications",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PersonalNotificationPatch"
+              }
+            }
+          },
+          "description": "Edit one notification choice or the address used for this organization.",
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:configure"
       }
     ],
     "recheck": [
@@ -1685,6 +1905,201 @@
             "type": "string"
           }
         ]
+      },
+      "NotificationChannel": {
+        "description": "Where a notice reaches a person.",
+        "oneOf": [
+          {
+            "const": "INBOX",
+            "description": "The console's notification list.",
+            "type": "string"
+          },
+          {
+            "const": "EMAIL",
+            "description": "Email to the person's verified address, where the deployment\n configures an email client.",
+            "type": "string"
+          }
+        ]
+      },
+      "NotificationChoiceChange": {
+        "additionalProperties": false,
+        "description": "A change to one kind's choice on one channel.",
+        "properties": {
+          "channel": {
+            "$ref": "#/components/schemas/NotificationChannel"
+          },
+          "enabled": {
+            "description": "The person's explicit choice, or null to drop it, so the kind and\n channel use its default again. Email defaults off.\n Required: a body that leaves it out is refused rather than read as a\n drop, which could undo an unsubscribe.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NotificationKind"
+          }
+        },
+        "required": [
+          "kind",
+          "channel",
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "NotificationKind": {
+        "description": "The kind of a notice. `TERRAFORM_REQUEST`, `TERRAFORM_OUTCOME` and\n `TERRAFORM_RETRY` are kept only for recorded Terraform requests.",
+        "oneOf": [
+          {
+            "enum": [
+              "REVIEW_PUBLISHED",
+              "REVIEW_UPDATED",
+              "TERRAFORM_REQUEST",
+              "TERRAFORM_OUTCOME",
+              "TERRAFORM_RETRY",
+              "DEPLOYMENT_GATE",
+              "DEPLOYMENT_OUTCOME"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "DEPLOY_REGRESSION",
+            "description": "A deploy that regressed after it landed, or after it failed\n once its rollout began. Its source is the deploy\n verification.",
+            "type": "string"
+          },
+          {
+            "const": "INVESTIGATION_RESULT",
+            "description": "An alert investigation that found a likely cause or ranked leads.\n Its source is the investigation, which spans its\n environment's repositories, so the notice names no repository.",
+            "type": "string"
+          },
+          {
+            "const": "EVIDENCE_RECHECK",
+            "description": "A re-check of a watched assessment that found a requirement no longer\n holds on the revision that runs. Its source is the re-check,\n and its repository the watched assessment's.",
+            "type": "string"
+          },
+          {
+            "const": "SETUP_TASK_OPENED",
+            "description": "A blocker the organization's own people clear opened. Its\n source is the blocker's open interval, and the\n notice names no repository.",
+            "type": "string"
+          },
+          {
+            "const": "INTEGRATION_BROKEN",
+            "description": "An integration stopped working while nothing else of it was broken.\n Its source is the Slack refusal condition that opened, and\n the notice names no repository.",
+            "type": "string"
+          },
+          {
+            "const": "CREDITS_LOW",
+            "description": "A charge left the shared credit balance low, or spent it.\n Its source is the ledger entry of that charge. This and the three\n kinds below name no repository.",
+            "type": "string"
+          },
+          {
+            "const": "SPEND_LIMIT_REACHED",
+            "description": "A charge took a month's spend to a monthly limit. Its source is the\n limit's crossing at 100 percent.",
+            "type": "string"
+          },
+          {
+            "const": "TOPUP_FAILED",
+            "description": "An automatic top-up could not charge its card, which turned automatic\n top-up off. Its source is the organization, and its transition names\n the top-up's generation.",
+            "type": "string"
+          },
+          {
+            "const": "TRIAL_ENDING",
+            "description": "A free review month funded a review in its last seven days. Its\n source is the organization, which has one free review month.",
+            "type": "string"
+          },
+          {
+            "const": "ANSWER_READY",
+            "description": "Proofline replied to a question someone asked on a pull request, in\n Slack or in the console. Its source is the question, its\n requester the person who asked and its repository the question's.",
+            "type": "string"
+          },
+          {
+            "const": "LATENT_RISK_FOUND",
+            "description": "A latent-risk scan recorded problems no earlier scan of the\n environment reported. Its source is the scan, which examines\n an environment and no change, so the notice names no repository.",
+            "type": "string"
+          },
+          {
+            "const": "FIX_OFFERED",
+            "description": "Proofline marked a fix pull request ready for review after Kian's\n re-check of its commit found no counterexample. Its source\n is that re-check, and its repository the fix's.",
+            "type": "string"
+          },
+          {
+            "const": "FIX_RECHECK_FAILED",
+            "description": "Kian's re-check of a fix pull request's commit found that the problem\n remains. Its source is that re-check.",
+            "type": "string"
+          },
+          {
+            "const": "WEEKLY_SUMMARY",
+            "description": "The organization's weekly digest, for each administrator who chose its\n delivery. Its source is the organization's digest of the week, and its\n requester the administrator, so the notice names no repository.",
+            "type": "string"
+          }
+        ]
+      },
+      "PersonalNotificationEmailPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "email": {
+            "description": "The mailbox verified for this organization, or null to remove the route.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "email"
+        ],
+        "type": "object"
+      },
+      "PersonalNotificationPatch": {
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "change": {
+                "$ref": "#/components/schemas/NotificationChoiceChange"
+              }
+            },
+            "required": [
+              "change"
+            ],
+            "type": "object"
+          },
+          {
+            "$ref": "#/components/schemas/PersonalNotificationEmailPatch"
+          }
+        ],
+        "description": "Edit one notification choice or the address used for this organization."
+      },
+      "PersonalSubscriptionLevel": {
+        "description": "The levels this API sets.",
+        "oneOf": [
+          {
+            "const": "PARTICIPATING",
+            "description": "Notices the person takes part in.",
+            "type": "string"
+          },
+          {
+            "const": "ALL_ACTIVITY",
+            "description": "Every notice the person is eligible for.",
+            "type": "string"
+          },
+          {
+            "const": "IGNORE",
+            "description": "No notice.",
+            "type": "string"
+          }
+        ]
+      },
+      "PersonalSubscriptionUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "level": {
+            "$ref": "#/components/schemas/PersonalSubscriptionLevel"
+          }
+        },
+        "required": [
+          "level"
+        ],
+        "type": "object"
       },
       "PlanMethod": {
         "enum": [

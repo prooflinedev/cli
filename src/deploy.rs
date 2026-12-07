@@ -24,7 +24,7 @@ pub(crate) const READ_REFUSAL_HELP: &str = "https://proofline.sh/help/ci-deploy-
 const SAME_RUN: &str = "Proofline records the landing of a run's deploy only after the run completes. Read it from a separate workflow";
 /// Printed with a reading that has no deploy checks. The response does not say
 /// why it has none, so the line names the private beta as one cause.
-const PRIVATE_BETA: &str = "Deploy verification is in private beta. If this organization has not joined it, an organization administrator can request access on the Private beta page of the organization's settings.";
+const PRIVATE_BETA: &str = "Verify is in private beta. If this organization has not joined it, an organization administrator can request access on the Private beta page of the organization's settings.";
 const SELECT_DEPLOY: &str = "Proofline recorded deploys of this commit in more than one Proofline environment. Select the intended deploy with --github-environment, --environment-id, --aws-run, --deployment or --run";
 
 /// How many reads in a row may fail in transport, time out or get a 5xx

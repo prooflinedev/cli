@@ -1475,7 +1475,7 @@ dependencies = [
 
 [[package]]
 name = "proofline-cli"
-version = "0.27.4"
+version = "0.27.5"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",

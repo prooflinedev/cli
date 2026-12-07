@@ -4384,7 +4384,7 @@ async fn ci_deploy_selector_mismatch_omits_private_beta_note_when_another_target
             "{name}: {stdout}"
         );
         assert_eq!(
-            stderr.contains("Deploy verification is in private beta."),
+            stderr.contains("Verify is in private beta."),
             expects_beta_note,
             "{name}: {stderr}"
         );
