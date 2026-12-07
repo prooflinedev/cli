@@ -10,6 +10,7 @@ use serde_json::Value;
 // Argument order belongs to the caller. Segment order comes from OpenAPI.
 const OPERATIONS: &[(&str, &str, &[&str])] = &[
     ("get", "export_reviews", &["dataset"]),
+    ("get", "find_repository_reviews", &["repo_id"]),
     ("get", "get_agent_session", &["session_id"]),
     ("get", "get_agent_session_prompt", &["finding_id"]),
     (
@@ -26,18 +27,17 @@ const OPERATIONS: &[(&str, &str, &[&str])] = &[
     ("get", "get_review", &["review_id"]),
     ("get", "get_review_guidance", &["repo_id"]),
     ("get", "get_review_routing", &["review_id"]),
+    ("get", "get_review_rules_applied", &["review_id"]),
     (
         "get",
         "list_pull_request_reviews",
         &["repository", "pull_request_number"],
     ),
-    ("get", "list_rechecks", &[]),
     ("get", "list_repositories", &[]),
     ("get", "list_reviews", &[]),
     ("post", "request_commit_review", &["repo_id"]),
     ("post", "request_file_review", &["repo_id"]),
     ("post", "request_patch_review", &["repo_id"]),
-    ("post", "request_recheck", &[]),
     ("post", "request_pull_review", &["repo_id", "number"]),
     ("post", "request_scan", &["repo_id"]),
     ("post", "rerun_review", &["review_id"]),

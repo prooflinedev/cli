@@ -72,7 +72,7 @@ fn scan_refused(error: ApiError) -> anyhow::Error {
     // A server that predates `private_beta_required` sends this refusal
     // without a code, and only this detail tells it from a scope failure.
     const LEGACY_PRIVATE_BETA_REASON: &str = "Scans and audits are in private beta. An organization administrator can request access in Settings → Private beta.";
-    if error.code() == Some("private_beta_required")
+    if error.is_private_beta_required()
         || matches!(&error, ApiError::Problem { detail, .. } if detail == LEGACY_PRIVATE_BETA_REASON)
     {
         return anyhow::anyhow!(
@@ -98,7 +98,9 @@ pub(crate) async fn run(
     let (name, repository_id) =
         match crate::resolve_repository(api, &args.repository, crate::RepositoryRead::Scan).await {
             Err(error)
-                if error.downcast_ref::<ApiError>().and_then(ApiError::status) == Some(403) =>
+                if error.downcast_ref::<ApiError>().is_some_and(|error| {
+                    error.status() == Some(403) && !error.is_private_beta_required()
+                }) =>
             {
                 return Err(error.context(SCAN_SIGN_IN));
             }

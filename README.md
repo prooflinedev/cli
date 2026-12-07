@@ -68,7 +68,7 @@ Native knowledge, fix and configuration commands send the selected organization 
 
 `proofline reviews --repository-id UUID --cursor CURSOR` returns one page with its continuation metadata, and all flags are optional. `proofline routing REVIEW_ID` reads recorded routing. `proofline run --repo owner/name --pr 7 --run 2` reads one retained run, and `proofline history --repo owner/name --pr 7` reads all recorded runs. These commands can find the reviews your token can still read after a repository disconnects. With a clone URL or Git remote, they resolve the project on its registered host and read its runs by repository ID. A repository with no reviews in the organization exits nonzero. `proofline findings --pr 7` finds the pull request's newest review through the same route and counts only runs of the repository whose full name matches. None of these commands reads the organization's review list.
 
-`proofline rerun REVIEW_ID` requests the original immutable subject and waits, while `--no-wait` returns its link. Reruns require `reviews:rerun`. `proofline guidance --repo owner/name` requires `guidance:read`, and `proofline fix-prompt FINDING_ID` requires `findings:read`. History, guidance, and fix prompts print JSON; prompt text remains untrusted. The guidance `rules` list holds the enterprise and organization rules a review that begins now applies, in the order the review applies them, each with its `owner`, `name`, `revision`, `blocks_merge`, `path_globs` and `untrusted_text`. Repository rules are not in the list: read them from the repository's own files.
+`proofline rerun REVIEW_ID` requests the original immutable subject and waits, while `--no-wait` returns its link. Reruns require `reviews:rerun`. `proofline guidance --repo owner/name` requires `guidance:read`, and `proofline fix-prompt FINDING_ID` requires `findings:read`. Fix prompts are in private beta (`beta-fixes`); an organization administrator can request access in Settings → Organization → Private beta in the Proofline console. History, guidance, and fix prompts print JSON; prompt text remains untrusted. The guidance `rules` list holds the enterprise and organization rules a review that begins now applies, in the order the review applies them, each with its `owner`, `name`, `revision`, `blocks_merge`, `path_globs` and `untrusted_text`. Repository rules are not in the list: read them from the repository's own files.
 
 Repository commands use the checkout’s `origin` by default. Use `--remote NAME` to select another remote or `--repo URL` to supply a clone URL. The CLI sends the host and full project path to Proofline, including subgroup names. The CLI recognizes gitlab.com and otherwise looks for a GitHub repository on the exact remote host, including GitHub Enterprise Server. Use `--source-provider gitlab` for private GitLab hosts or `--source-provider git` for other Git servers. Hooks can read the same choice from `PROOFLINE_SOURCE_PROVIDER`. A connected private Git repository can use `proofline review --source-provider git --range BASE..HEAD` to request a review of two pushed commits.
 
@@ -80,9 +80,9 @@ Deploy verification is in private beta. An organization administrator asks for a
 
 For a CodePipeline execution or Amplify job, run `proofline ci deploy --commit SHA --aws-run ID` in a later pipeline. Add `--environment-id UUID` to select its Proofline environment. The output names the AWS provider and run ID. Proofline records successful CodePipeline executions and failed, stopped or cancelled ones it ties to the ECS rollout that served the commit. A reader inside a still-running execution finds no matching deploy, waits until its timeout and exits 2. On a GitHub `workflow_run` event, an explicit `--aws-run` disables the default Actions run and attempt filters.
 
-Outside a `workflow_run` event, name the deploy with `--environment`, `--environment-id`, `--aws-run`, `--deployment` or `--run`. When Proofline records one GitHub deploy in several Proofline environments, add `--environment-id` to select the intended copy.
+Outside a `workflow_run` event, name the deploy with `--github-environment`, `--environment-id`, `--aws-run`, `--deployment` or `--run`. When Proofline records one GitHub deploy in several Proofline environments, add `--environment-id` to select the intended copy.
 
-`proofline ci deploy --environment production --until 1h` waits until Proofline has recorded the selected deploys' checks through the hour check, then exits 0 when each recorded `HEALTHY` with no gap, 3 when a deploy failed or regressed, and 2 when the result is not established, including when a deploy reads a state this CLI version does not know. After a read that answered, the wait keeps reading through a read that fails in transport, times out or gets a 5xx answer, and exits 4 after five such failures in a row, naming the last error; the first read and a refusal end it at once. The default deadline for `--until landing`, `--until 20m` and `--until 1h` starts at 30 minutes and extends to the latest due time among selected deploys whose check can still be recorded. `--until 1d` requires `--timeout`. `--environment-id` (the Proofline environment's UUID, the `environment_id` that `--json` prints for each deploy), `--environment` (the GitHub Environment name), `--task`, `--deployment` (the ID of the GitHub deployment a pipeline created), `--run` and `--attempt` select the deploy, and on a `workflow_run` event the commit, `--run` and `--attempt` default to the completed run's. When `--run` defaults to a completed run that did not succeed, the command waits at most 5 minutes for a deploy from that run, then exits 2 with a last line that names the run's conclusion and says it recorded no deploy; a deploy the run did record gets the usual wait for its check. `--json` prints the response. Each deploy prints one line per check. A deploy that rolled the environment back to an earlier commit first prints a `rollback` line with the page of the deploy it restores, when Proofline recorded one, and the pages of the deploys it rolled back. A deploy whose newest check found its service serving an earlier deploy again first prints a `rolled back` line, and stops printing it once a later check finds none; with `--json` the response carries it as `rolled_back`. A regressed deploy that a later rollback deploy of the same task rolled back within 30 days first prints a `rolled back by the deploy of <page or landing>` line naming that rollback deploy's page, or its landing time when no page opens in that environment; with `--json` the response carries it as `rolled_back_by`. Any of these lines can appear together for one deploy. A rollback's exit code comes from its checks like any other deploy's; none of these lines changes it or means the rollback fixed anything. A deploy whose deploy checks ended without recording the `--until` check ends the wait at once with exit 2, and the last line names the check and the deploy's page; a check that is overdue while the checks still run keeps the wait going until the timeout.
+`proofline ci deploy --github-environment production --until 1h` waits until Proofline has recorded the selected deploys' checks through the hour check, then exits 0 when each recorded `HEALTHY` with no gap, 3 when a deploy failed or regressed, and 2 when the result is not established, including when a deploy reads a state this CLI version does not know. After a read that answered, the wait keeps reading through a read that fails in transport, times out or gets a 5xx answer, and exits 4 after five such failures in a row, naming the last error; the first read and a refusal end it at once. The default deadline for `--until landing`, `--until 20m` and `--until 1h` starts at 30 minutes and extends to the latest due time among selected deploys whose check can still be recorded. `--until 1d` requires `--timeout`. `--environment-id` (the Proofline environment's UUID, the `environment_id` that `--json` prints for each deploy), `--github-environment` (the GitHub Environment name), `--task`, `--deployment` (the ID of the GitHub deployment a pipeline created), `--run` and `--attempt` select the deploy, and on a `workflow_run` event the commit, `--run` and `--attempt` default to the completed run's. When `--run` defaults to a completed run that did not succeed, the command waits at most 5 minutes for a deploy from that run, then exits 2 with a last line that names the run's conclusion and says it recorded no deploy; a deploy the run did record gets the usual wait for its check. `--json` prints the response. Each deploy prints one line per check. A deploy that rolled the environment back to an earlier commit first prints a `rollback` line with the page of the deploy it restores, when Proofline recorded one, and the pages of the deploys it rolled back. A deploy whose newest check found its service serving an earlier deploy again first prints a `rolled back` line, and stops printing it once a later check finds none; with `--json` the response carries it as `rolled_back`. A regressed deploy that a later rollback deploy of the same task rolled back within 30 days first prints a `rolled back by the deploy of <page or landing>` line naming that rollback deploy's page, or its landing time when no page opens in that environment; with `--json` the response carries it as `rolled_back_by`. Any of these lines can appear together for one deploy. A rollback's exit code comes from its checks like any other deploy's; none of these lines changes it or means the rollback fixed anything. A deploy whose deploy checks ended without recording the `--until` check ends the wait at once with exit 2, and the last line names the check and the deploy's page; a check that is overdue while the checks still run keeps the wait going until the timeout.
 
 ## Scans
 
@@ -99,6 +99,8 @@ When the server refuses the scan request, the command prints the server's reason
 The CLI prints the request ID before it sends anything and never repeats the request. When the outcome is unknown (the connection failed, the server failed, or its answer was unreadable) the command exits 4; repeat it with `--request-id ID` to read the first resolution instead of paying for a second scan. If GitHub cannot resolve the ref, nothing starts and nothing is spent, but repeating that ID returns the same answer, so omit `--request-id` to ask again; with `--json` the resolution is still printed. Other exit codes match `proofline review`: 0 for a complete result, 2 for an incomplete or unfinished one and 1 for a refusal or error.
 
 ## Fix verification and agent sessions
+
+Fixes (`fix context`, `fix verify`, `fix status`, `fix-prompt`, and vendor `session` commands) are in private beta (`beta-fixes`). An organization administrator can request access in Settings → Organization → Private beta in the Proofline console. Until the organization is admitted, the server refuses those requests and the CLI prints that guidance and exits 1.
 
 If your organization has re-checks enabled, use `proofline recheck finding FINDING_ID --commit FULL_PUSHED_SHA`
 or `proofline recheck fix FIX_APPLICATION_ID` to request a re-check and see its recorded result.
@@ -181,7 +183,7 @@ The change file is a JSON object with `operation`, `parameters` and `input`, plu
 
 `get --explain` reads organization configuration over API v2 instead of MCP. Add `--repo REPOSITORY_ID` or `--repo owner/name` to read one repository through the same API. The repository ID is the stable Proofline UUID that `describe` takes as `repo_id`; it survives a rename. Reuse the combined sign-in above. For read-only use, sign in with `proofline login --scope org:read`, or set `PROOFLINE_TOKEN` together with `--org` or `PROOFLINE_ORGANIZATION_ID`: with a token and no organization the command refuses before any request. It sends one request, prints the API document as JSON and never retries; a refusal prints the server's problem type and exits nonzero without falling back to MCP. A repository name selects one match within the credential's repository grant. An unknown, ambiguous or unreadable name returns `not_found`.
 
-`get --enterprise` reads one enterprise's configuration with the public API v2 operation `read_enterprise_config` instead of MCP. It prints the API document as JSON: the settings saved in the enterprise document (`overrides`), the enterprise settings after those overrides apply to Proofline defaults (`effective`) and the body `revision`. With `--explain`, the document adds each value with its source and the owner of any lock. It reads with an enterprise read grant, a `ple_` secret that an enterprise administrator issues on the enterprise's Administrators page in the console; set it as `PROOFLINE_TOKEN`. A stored sign-in belongs to one organization and cannot read an enterprise. The command takes no organization, repository or environment: `--org`, `PROOFLINE_ORGANIZATION_ID`, `--repo`, `--environment` and `--gcp-installer` are refused before any request. It sends one request and never retries it. A refusal, such as an enterprise the grant does not cover, an expired or revoked grant, or an unavailable service, prints the server's problem type and exits nonzero.
+`get --enterprise` reads one enterprise's configuration with the public API v2 operation `read_enterprise_config` instead of MCP. Enterprise configuration requires the Enterprise IAM private beta (`beta-enterprise-iam`); an organization administrator can request access in Settings → Organization → Private beta in the Proofline console. It prints the API document as JSON: the settings saved in the enterprise document (`overrides`), the enterprise settings after those overrides apply to Proofline defaults (`effective`) and the body `revision`. With `--explain`, the document adds each value with its source and the owner of any lock. It reads with an enterprise read grant, a `ple_` secret that an enterprise administrator issues on the enterprise's Administrators page in the console; set it as `PROOFLINE_TOKEN`. A stored sign-in belongs to one organization and cannot read an enterprise. The command takes no organization, repository or environment: `--org`, `PROOFLINE_ORGANIZATION_ID`, `--repo`, `--environment` and `--gcp-installer` are refused before any request. It sends one request and never retries it. A refusal, such as an enterprise the grant does not cover, an expired or revoked grant, or an unavailable service, prints the server's problem type and exits nonzero.
 
 `plan --file PATH` previews changes to the selected organization's settings. Add `--repo REPOSITORY_ID` for one repository. It sends one request and prints the server's plan as JSON. Use a stored sign-in with `org:configure`, or supply `PROOFLINE_TOKEN` and its organization with `--org` or `PROOFLINE_ORGANIZATION_ID`.
 
@@ -228,6 +230,21 @@ the outcome.
 The organization API reports `pending` or `expired`. The enterprise API can
 also report `applied` or `rejected`.
 
+### Repositories
+
+```sh
+proofline repos list [--search TEXT] [--reviewed true|false] [--limit N] [--cursor NEXT_CURSOR] [--json]
+```
+
+`repos list` needs `org:read`. It prints one page of the linked repositories
+the caller can read, in repository ID order: each repository's full name,
+whether reviews are enabled and its repository ID. `--search` matches a
+substring of the full name, ignoring case, and `--reviewed` keeps the
+repositories whose reviews are enabled or disabled. A page with more after it
+ends with the cursor: pass it to `--cursor` with the same filters, also after
+a short or empty page. Use `--json` to print the API response, which adds each
+repository's overridden settings.
+
 ### Connections
 
 ```sh
@@ -268,7 +285,7 @@ proofline disconnect CONNECTION_ID --provider gcp
 proofline disconnect CONNECTION_ID --provider aws --confirmation RESOURCE_NAME --provider-cleanup-acknowledged
 ```
 
-The supported providers are `aws`, `gcp`, `azure`, `slack` and `sentry`. For AWS,
+The supported providers are `aws`, `gcp`, `azure`, `slack` and `sentry`. Slack is in private beta (`beta-slack`) and Sentry is part of the Investigations private beta (`beta-investigations`); an unadmitted organization receives a refusal directing an organization administrator to Settings → Organization → Private beta in the Proofline console. For AWS,
 use the resource name from the removal preview and acknowledge that you remove
 the role in AWS. A pending proposal prints its approval link, categories and
 idempotency key and exits `2`. To retrieve an approved removal receipt, run the
@@ -317,8 +334,12 @@ API problem type and exits nonzero.
 
 ## Learnings
 
-Proofline proposes learnings from review replies, dismissals, reactions and
-confirmed incident causes. To read the queue, sign in with
+Proofline drafts learnings from replies to its findings and dismissed
+findings, from similar findings your team decided the same way, from comments
+repeated in the repository's review history and from investigations that
+confirm which commit caused an incident. A thumbs-up or thumbs-down from a
+repository writer can support a learning drafted from a reply or a dismissed
+finding, but a reaction alone does not draft one. To read the queue, sign in with
 `proofline login --scope org:read`, or set `PROOFLINE_TOKEN` to an organization
 token with that scope and select its organization with `--org` or
 `PROOFLINE_ORGANIZATION_ID`.
@@ -344,8 +365,10 @@ the read with `--repository`.
 
 For a repository learning, request the confirmation link for the action you
 want the writer to take. These commands are available to organizations in
-the repository learning decisions beta. The caller needs the `org:read` grant
-for `request_learning_decision_handoff` and access to the repository.
+the repository learning decisions private beta; an organization administrator
+can request access in Settings → Organization → Private beta in the Proofline
+console. The caller needs the `org:read` grant for
+`request_learning_decision_handoff` and access to the repository.
 
 ```sh
 proofline learnings approve LEARNING_ID --org ORGANIZATION_ID
@@ -356,8 +379,10 @@ Each command prints the returned URL after one request. The repository writer
 opens it, checks the repository, proposed sentence and action, and submits the
 decision in the browser. Confirming approval requests a pull request against
 `REVIEW.md`, and the page then shows a link to that pull request once it opens,
-or the reason it could not open. Confirming a decline records the decision. If the API refuses
-the handoff, the CLI prints the problem type and exits nonzero.
+or the reason it could not open. Confirming a decline records the decision. When
+the API refuses because the organization is not admitted
+(`private_beta_required`), the CLI prints that guidance and exits nonzero; for
+other refusals it prints the problem type and exits nonzero.
 
 ## Secrets
 
@@ -371,6 +396,8 @@ When you use `PROOFLINE_TOKEN`, pass `--org ORGANIZATION_ID` or set `PROOFLINE_O
 `secret set` stores a value under a name, replacing any earlier value of that name. Configuration refers to the secret by name, and no command reads the value back. The value comes from an environment variable or a file, never from an argument, so it stays out of shell history and the process list. A file must be UTF-8 text; one trailing line ending is dropped. A name starts with a letter and continues with letters, digits, `_` or `-`, up to 64 characters. The value is 1 to 32,768 bytes. On success, the command prints only the name. It needs `org:configure`.
 
 ## Coverage uploads and analytics exports
+
+Coverage uploads and analytics exports are in private beta (`beta-pr-automation`). An organization administrator can request access in Settings → Organization → Private beta in the Proofline console. Until the organization is admitted, the server refuses those requests (`private_beta_required`) and the CLI prints that guidance and exits 1.
 
 Upload reports your CI produced for an exact commit:
 

@@ -25,7 +25,7 @@ const SAME_RUN: &str = "Proofline records the landing of a run's deploy only aft
 /// Printed with a reading that has no deploy checks. The response does not say
 /// why it has none, so the line names the private beta as one cause.
 const PRIVATE_BETA: &str = "Deploy verification is in private beta. If this organization has not joined it, an organization administrator can request access on the Private beta page of the organization's settings.";
-const SELECT_DEPLOY: &str = "Proofline recorded deploys of this commit in more than one Proofline environment. Select the intended deploy with --environment, --environment-id, --aws-run, --deployment or --run";
+const SELECT_DEPLOY: &str = "Proofline recorded deploys of this commit in more than one Proofline environment. Select the intended deploy with --github-environment, --environment-id, --aws-run, --deployment or --run";
 
 /// How many reads in a row may fail in transport, time out or get a 5xx
 /// answer before a wait ends with exit 4. A wait for the day check makes
@@ -75,12 +75,13 @@ pub(crate) struct CiDeployArgs {
     /// `GITHUB_SHA`.
     #[arg(long, value_name = "SHA")]
     pub(crate) commit: Option<String>,
-    /// Only deploys to this GitHub Environment.
-    #[arg(long, value_name = "NAME")]
-    environment: Option<String>,
+    /// Only deploys to this GitHub Environment, by the name GitHub gives it.
+    // `--environment` is the hidden earlier spelling, kept for existing
+    // pipelines.
+    #[arg(long, value_name = "NAME", alias = "environment")]
+    github_environment: Option<String>,
     /// Only deploys recorded in this Proofline environment: a deploy's
-    /// `environment_id` in `--json`, not the GitHub Environment name that
-    /// `--environment` matches. A GitHub deployment recorded in two
+    /// `environment_id` in `--json`, not a GitHub Environment name. A GitHub deployment recorded in two
     /// Proofline environments is a deploy in each, and this tells them apart.
     #[arg(long, value_name = "UUID")]
     environment_id: Option<Uuid>,
@@ -230,7 +231,7 @@ impl CiDeployArgs {
 
     /// A task can run in several environments. It is not a target selector.
     fn has_target_selector(&self) -> bool {
-        self.environment.is_some()
+        self.github_environment.is_some()
             || self.environment_id.is_some()
             || self.aws_run.is_some()
             || self.deployment.is_some()
@@ -245,7 +246,7 @@ impl CiDeployArgs {
             .is_none_or(|id| deploy.environment_id == id)
             && matches(self.aws_run.as_deref(), deploy.aws_run_id.as_deref())
             && matches(
-                self.environment.as_deref(),
+                self.github_environment.as_deref(),
                 deploy.github_environment.as_deref(),
             )
             && matches(self.task.as_deref(), deploy.deployment_task.as_deref())
@@ -628,7 +629,7 @@ fn label(deploy: &CommitDeploy) -> String {
         deploy
             .github_environment
             .as_deref()
-            .map_or_else(|| "(no environment)".to_owned(), text::one_line),
+            .map_or_else(|| "(no GitHub Environment)".to_owned(), text::one_line),
     ];
     if let Some(task) = &deploy.deployment_task {
         label.push(text::one_line(task));
@@ -808,7 +809,7 @@ fn ending(
             causes(judged)
         ),
         _ if readings.is_empty() && recorded > 0 => format!(
-            "Proofline recorded {} of {name} at {commit}, and none matches --environment-id, --aws-run, --environment, --task, --deployment, --run or --attempt after {minutes} minutes. The result is not established.",
+            "Proofline recorded {} of {name} at {commit}, and none matches --environment-id, --aws-run, --github-environment, --task, --deployment, --run or --attempt after {minutes} minutes. The result is not established.",
             count(recorded)
         ),
         _ if readings.is_empty() => format!(
@@ -1304,7 +1305,7 @@ mod tests {
         .await;
         let error = verdict.unwrap_err().to_string();
         for expected in [
-            "--environment",
+            "--github-environment",
             "--environment-id",
             "--aws-run",
             "--deployment",
@@ -1335,6 +1336,30 @@ mod tests {
         .await;
         assert_eq!(verdict.unwrap(), Verdict::Done);
         assert_eq!(reads, 1);
+    }
+
+    /// `--environment` still selects by GitHub Environment, so pipelines
+    /// written before `--github-environment` keep their deploy.
+    #[tokio::test(start_paused = true)]
+    async fn both_github_environment_spellings_select_the_same_deploy() {
+        let [mut staging, production] = healthy_staging_and_production();
+        staging["checkpoints"][0]["result"] = json!("REGRESSED");
+        let deploys = [staging, production];
+        let mut outputs = Vec::new();
+        for flag in ["--github-environment", "--environment"] {
+            let (verdict, reads, _, out) = run_args_with_delay(
+                None,
+                &args(&[flag, "production"]),
+                vec![recorded(&deploys)],
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(verdict.unwrap(), Verdict::Done, "{flag}");
+            assert_eq!(reads, 1, "{flag}");
+            outputs.push(String::from_utf8(out).unwrap());
+        }
+        assert!(outputs[0].starts_with("production "), "{}", outputs[0]);
+        assert_eq!(outputs[0], outputs[1]);
     }
 
     /// A commit read without verification evidence gets the private beta line,
@@ -2354,7 +2379,7 @@ mod tests {
             ),
             (
                 "A failed, B healthy",
-                &["--deployment", "102", "--environment", "production"][..],
+                &["--deployment", "102", "--github-environment", "production"][..],
                 vec![recorded(&[a_failed.clone(), standalone(102, &["HEALTHY"])])],
                 Verdict::Done,
             ),

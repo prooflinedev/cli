@@ -155,13 +155,36 @@ pub(crate) async fn rerun(api: &Api, args: &RerunArgs) -> anyhow::Result<Verdict
     .await
 }
 
+impl RecheckArgs {
+    /// The command and method of this form's generated API v2 binding.
+    const fn binding(&self) -> (&'static str, &'static str) {
+        if self.list {
+            ("recheck --list", "GET")
+        } else {
+            ("recheck", "POST")
+        }
+    }
+
+    /// The token scope this form's binding declares.
+    pub(crate) fn scope(&self) -> anyhow::Result<String> {
+        crate::config::bound_scope(self.binding().0, "organization")
+    }
+}
+
 /// Prints the re-check's one result, or the subject's re-checks, as JSON.
 pub(crate) async fn recheck(api: &Api, args: &RecheckArgs) -> anyhow::Result<Verdict> {
     let subject = args.subject.name();
+    let (command, method) = args.binding();
+    let route = crate::config::bound_route(
+        command,
+        "organization",
+        method,
+        &[("org_id", &api.organization_id().to_string())],
+    )?;
     let reply = if args.list {
-        api.rechecks(subject, args.id).await
+        api.rechecks(&route, subject, args.id).await
     } else {
-        api.recheck(subject, args.id, args.commit_sha.as_deref())
+        api.recheck(&route, subject, args.id, args.commit_sha.as_deref())
             .await
     };
     json(&reply.map_err(|error| recheck_error(error, subject, args.id))?)
@@ -252,6 +275,14 @@ pub(crate) struct ListArgs {
     /// filters.
     #[arg(long)]
     pub cursor: Option<String>,
+    /// Only runs of this pull request in `--repository-id`: at most the 20
+    /// newest, each with its console link, and `truncated` when more match.
+    #[arg(long, requires = "repository_id", conflicts_with_all = ["search", "cursor"])]
+    pub pr: Option<u64>,
+    /// Only reviews of this full commit SHA in `--repository-id`, bounded as
+    /// `--pr` is.
+    #[arg(long, requires = "repository_id", conflicts_with_all = ["search", "cursor"])]
+    pub head_sha: Option<String>,
 }
 
 #[derive(Debug, Args)]

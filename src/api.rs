@@ -20,7 +20,7 @@ use crate::model::{
     RunNowRequest, RunNowResponse, ScanRequest, ScanResponse, StopResponse,
 };
 use crate::origin::Origin;
-use crate::text::terminal_safe;
+use crate::text::{one_line, terminal_safe};
 
 pub const USER_AGENT: &str = concat!("proofline-cli/", env!("CARGO_PKG_VERSION"));
 const MAX_BODY: usize = 8 * 1024 * 1024;
@@ -44,9 +44,74 @@ fn mcp_request_timeout() -> Duration {
     MCP_REQUEST_TIMEOUT
 }
 
-#[derive(Debug, thiserror::Error)]
+/// Actionable guidance appended to a `private_beta_required` refusal when the
+/// server's detail does not already direct an administrator to Private beta settings.
+pub(crate) const PRIVATE_BETA_GUIDANCE: &str =
+    "An organization administrator can request access in Settings → Organization → Private beta.";
+
+/// Formats a `private_beta_required` refusal so it always tells an organization
+/// administrator where to request access, without duplicating guidance the
+/// server already supplied.
+pub(crate) fn format_private_beta_message(detail: &str) -> String {
+    let cleaned = one_line(detail);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("forbidden") {
+        return format!(
+            "This feature is in private beta for this organization. {PRIVATE_BETA_GUIDANCE}"
+        );
+    }
+    if trimmed.contains("Settings → Organization → Private beta")
+        || trimmed.contains("Settings -> Organization -> Private beta")
+    {
+        return trimmed.to_owned();
+    }
+    for legacy_suffix in [
+        "An organization administrator can request access in Settings → Private beta.",
+        "An organization administrator can request access in Settings -> Private beta.",
+        "An organization administrator can request access in the console.",
+        "An organization administrator can request access on the Private beta page of the organization's settings.",
+        "An organization administrator can request access on the Private beta page of the organization's settings in the Proofline console.",
+        "An organization administrator can ask for them on the Private beta page of the organization's settings in the Proofline console.",
+    ] {
+        if let Some(prefix) = trimmed.strip_suffix(legacy_suffix) {
+            let prefix = prefix.trim_end();
+            return if prefix.is_empty() {
+                PRIVATE_BETA_GUIDANCE.to_owned()
+            } else {
+                format!("{prefix} {PRIVATE_BETA_GUIDANCE}")
+            };
+        }
+    }
+    if trimmed.ends_with(['.', '!', '?']) {
+        format!("{trimmed} {PRIVATE_BETA_GUIDANCE}")
+    } else {
+        format!("{trimmed}. {PRIVATE_BETA_GUIDANCE}")
+    }
+}
+
+/// Returns the actionable refusal line for an MCP tool result whose structured
+/// error code is `PRIVATE_BETA_REQUIRED`.
+pub(crate) fn private_beta_tool_refusal(value: &serde_json::Value) -> Option<String> {
+    let is_error = value.get("isError").and_then(serde_json::Value::as_bool) == Some(true);
+    if !is_error {
+        return None;
+    }
+    if value
+        .pointer("/structuredContent/error/code")
+        .and_then(serde_json::Value::as_str)
+        != Some("PRIVATE_BETA_REQUIRED")
+    {
+        return None;
+    }
+    let detail = value
+        .pointer("/structuredContent/error/message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    Some(format_private_beta_message(detail))
+}
+
+#[derive(Debug)]
 pub enum ApiError {
-    #[error("{origin} returned HTTP {status}: {detail}")]
     Problem {
         origin: String,
         status: u16,
@@ -61,15 +126,51 @@ pub enum ApiError {
         /// missing or malformed.
         configuration: Option<Box<ConfigurationProblem>>,
     },
-    #[error("could not reach {origin}: {reason}")]
-    Transport { origin: String, reason: String },
-    #[error("{origin} sent a response this CLI cannot read: {reason}")]
-    Protocol { origin: String, reason: String },
+    Transport {
+        origin: String,
+        reason: String,
+    },
+    Protocol {
+        origin: String,
+        reason: String,
+    },
     /// A CI job's credential could not be renewed before a request: the
     /// runner issued no identity, or the exchange named another organization.
-    #[error("could not renew this job's credential: {reason}")]
-    Renewal { reason: String, transient: bool },
+    Renewal {
+        reason: String,
+        transient: bool,
+    },
 }
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Problem {
+                status: 403,
+                detail,
+                code: Some(code),
+                ..
+            } if code == "private_beta_required" => {
+                write!(f, "{}", format_private_beta_message(detail))
+            }
+            Self::Problem {
+                origin,
+                status,
+                detail,
+                ..
+            } => write!(f, "{origin} returned HTTP {status}: {detail}"),
+            Self::Transport { origin, reason } => write!(f, "could not reach {origin}: {reason}"),
+            Self::Protocol { origin, reason } => {
+                write!(f, "{origin} sent a response this CLI cannot read: {reason}")
+            }
+            Self::Renewal { reason, .. } => {
+                write!(f, "could not renew this job's credential: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ApiError {}
 
 impl ApiError {
     /// Whether another read could succeed: the request did not reach
@@ -167,6 +268,18 @@ impl ApiError {
             Self::Problem { code, .. } => code.as_deref(),
             Self::Transport { .. } | Self::Protocol { .. } | Self::Renewal { .. } => None,
         }
+    }
+
+    /// Whether the server refused the request with `403` and problem code `private_beta_required`.
+    pub fn is_private_beta_required(&self) -> bool {
+        matches!(
+            self,
+            Self::Problem {
+                status: 403,
+                code: Some(code),
+                ..
+            } if code == "private_beta_required"
+        )
     }
 
     /// The problem's RFC 9457 `type`. Branch on this, not on the detail.
@@ -695,6 +808,26 @@ impl Api {
         Err(problem)
     }
 
+    /// One repository's newest reviews that match the filters, at most 20.
+    pub(crate) async fn find_repository_reviews(
+        &self,
+        repository: Uuid,
+        pull_request_number: Option<u64>,
+        head_sha: Option<&str>,
+    ) -> Result<serde_json::Value, ApiError> {
+        let mut url = self.url_find_repository_reviews(&repository.to_string());
+        {
+            let mut query = url.query_pairs_mut();
+            if let Some(number) = pull_request_number {
+                query.append_pair("pull_request_number", &number.to_string());
+            }
+            if let Some(head_sha) = head_sha {
+                query.append_pair("head_sha", head_sha);
+            }
+        }
+        self.get(url).await
+    }
+
     pub(crate) async fn list_page(
         &self,
         repository: Option<Uuid>,
@@ -797,6 +930,7 @@ impl Api {
     /// recorded for the same input.
     pub(crate) async fn recheck(
         &self,
+        route: &[String],
         subject: &str,
         id: Uuid,
         commit_sha: Option<&str>,
@@ -808,9 +942,12 @@ impl Api {
         let (reply, _) = self
             .http
             .send(
-                self.request(Method::POST, self.url_request_recheck())
-                    .await?
-                    .json(&body),
+                self.request(
+                    Method::POST,
+                    self.http.origin.join(route.iter().map(String::as_str)),
+                )
+                .await?
+                .json(&body),
             )
             .await?;
         if !reply.status.is_success() {
@@ -821,10 +958,11 @@ impl Api {
 
     pub(crate) async fn rechecks(
         &self,
+        route: &[String],
         subject: &str,
         id: Uuid,
     ) -> Result<serde_json::Value, ApiError> {
-        let mut url = self.url_list_rechecks();
+        let mut url = self.http.origin.join(route.iter().map(String::as_str));
         url.query_pairs_mut()
             .append_pair("subject", subject)
             .append_pair("id", &id.to_string());
@@ -1171,5 +1309,153 @@ impl Api {
         self.http
             .origin
             .join(["orgs", "by-id", &organization, "reviews", &review])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{
+        ApiError, PRIVATE_BETA_GUIDANCE, format_private_beta_message, private_beta_tool_refusal,
+    };
+
+    fn problem(status: u16, detail: &str, code: Option<&str>) -> ApiError {
+        ApiError::Problem {
+            origin: "https://proofline.example".to_owned(),
+            status,
+            detail: detail.to_owned(),
+            code: code.map(str::to_owned),
+            problem_type: None,
+            configuration: None,
+        }
+    }
+
+    #[test]
+    fn private_beta_message_appends_settings_path_without_duplicating_existing_guidance() {
+        assert_eq!(
+            format_private_beta_message(
+                "Repository learning decision handoffs are in private beta."
+            ),
+            format!(
+                "Repository learning decision handoffs are in private beta. {PRIVATE_BETA_GUIDANCE}"
+            )
+        );
+        assert_eq!(
+            format_private_beta_message("Fixes require private beta admission"),
+            format!("Fixes require private beta admission. {PRIVATE_BETA_GUIDANCE}")
+        );
+        let already_guided = "Slack is in private beta. An organization administrator can request access in Settings → Organization → Private beta.";
+        assert_eq!(format_private_beta_message(already_guided), already_guided);
+        let ascii_guided = "Fixes are in private beta. An organization administrator can request access in Settings -> Organization -> Private beta.";
+        assert_eq!(format_private_beta_message(ascii_guided), ascii_guided);
+        assert_eq!(
+            format_private_beta_message(
+                "Investigations are in private beta for this organization. An organization administrator can request access in the console."
+            ),
+            format!(
+                "Investigations are in private beta for this organization. {PRIVATE_BETA_GUIDANCE}"
+            )
+        );
+        assert_eq!(
+            format_private_beta_message(
+                "Scans and audits are in private beta. An organization administrator can request access in Settings → Private beta."
+            ),
+            format!("Scans and audits are in private beta. {PRIVATE_BETA_GUIDANCE}")
+        );
+        assert_eq!(
+            format_private_beta_message(
+                "Deploy verification is in private beta, and this organization has not joined it. An organization administrator can request access on the Private beta page of the organization's settings."
+            ),
+            format!(
+                "Deploy verification is in private beta, and this organization has not joined it. {PRIVATE_BETA_GUIDANCE}"
+            )
+        );
+        for bare in ["", "   ", "Forbidden", "forbidden"] {
+            assert_eq!(
+                format_private_beta_message(bare),
+                format!(
+                    "This feature is in private beta for this organization. {PRIVATE_BETA_GUIDANCE}"
+                )
+            );
+        }
+        assert_eq!(
+            format_private_beta_message("Fixes\u{1b}[2J\nare in private beta."),
+            format!("Fixes\u{FFFD}[2J are in private beta. {PRIVATE_BETA_GUIDANCE}")
+        );
+    }
+
+    #[test]
+    fn api_error_display_formats_coded_private_beta_refusals_cleanly() {
+        let beta = problem(
+            403,
+            "Repository learning decision handoffs are in private beta.",
+            Some("private_beta_required"),
+        );
+        assert!(beta.is_private_beta_required());
+        assert_eq!(
+            beta.to_string(),
+            format!(
+                "Repository learning decision handoffs are in private beta. {PRIVATE_BETA_GUIDANCE}"
+            )
+        );
+
+        let other_403 = problem(403, "missing scope", Some("scope_required"));
+        assert!(!other_403.is_private_beta_required());
+        assert_eq!(
+            other_403.to_string(),
+            "https://proofline.example returned HTTP 403: missing scope"
+        );
+
+        let wrong_status = problem(404, "not found", Some("private_beta_required"));
+        assert!(!wrong_status.is_private_beta_required());
+        assert_eq!(
+            wrong_status.to_string(),
+            "https://proofline.example returned HTTP 404: not found"
+        );
+    }
+
+    #[test]
+    fn mcp_private_beta_refusal_formats_only_private_beta_tool_errors() {
+        let refused = json!({
+            "isError": true,
+            "structuredContent": {
+                "ok": false,
+                "error": {
+                    "code": "PRIVATE_BETA_REQUIRED",
+                    "message": "Fixes are in private beta.",
+                    "retryable": false
+                }
+            }
+        });
+        assert_eq!(
+            private_beta_tool_refusal(&refused),
+            Some(format!(
+                "Fixes are in private beta. {PRIVATE_BETA_GUIDANCE}"
+            ))
+        );
+
+        let non_error = json!({
+            "isError": false,
+            "structuredContent": {
+                "error": {
+                    "code": "PRIVATE_BETA_REQUIRED",
+                    "message": "Fixes are in private beta."
+                }
+            }
+        });
+        assert_eq!(private_beta_tool_refusal(&non_error), None);
+
+        let auth_error = json!({
+            "isError": true,
+            "structuredContent": {
+                "ok": false,
+                "error": {
+                    "code": "NOT_AUTHORIZED",
+                    "message": "Missing scope."
+                }
+            }
+        });
+        assert_eq!(private_beta_tool_refusal(&auth_error), None);
     }
 }

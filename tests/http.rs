@@ -3884,6 +3884,11 @@ async fn config_refusals_keep_server_reasons_and_do_not_retry_or_apply() {
         ),
         (
             vec!["config", "apply", SELECTED_REVIEW],
+            "PRIVATE_BETA_REQUIRED",
+            "Slack is in private beta.",
+        ),
+        (
+            vec!["config", "apply", SELECTED_REVIEW],
             "INVALID_INPUT",
             "The revision changed; current revision is bbbbbbbb.",
         ),
@@ -3928,6 +3933,15 @@ async fn config_refusals_keep_server_reasons_and_do_not_retry_or_apply() {
         assert!(!String::from_utf8_lossy(&output.stdout).contains(TOKEN));
         let stderr = String::from_utf8_lossy(&output.stderr);
         match code {
+            "PRIVATE_BETA_REQUIRED" => {
+                assert!(
+                    stderr.contains(&format!(
+                        "{message} An organization administrator can request access in Settings → Organization → Private beta."
+                    )),
+                    "{stderr}"
+                );
+                assert!(!stderr.contains(SETUP_LOGIN), "{stderr}");
+            }
             "NOT_AUTHORIZED" => assert!(stderr.contains(SETUP_LOGIN), "{stderr}"),
             // The server's reason, then the setup sign-in on its own line.
             "NOT_AUTHENTICATED" => assert!(
@@ -4265,7 +4279,7 @@ async fn ci_deploy_selector_mismatch_omits_private_beta_note_when_another_target
         "https://console.proofline.example/deploys/2",
     );
     let selector_ending = format!(
-        "Proofline recorded 1 deploy of acme/app at {CI_HEAD}, and none matches --environment-id, --aws-run, --environment, --task, --deployment, --run or --attempt after 0 minutes. The result is not established."
+        "Proofline recorded 1 deploy of acme/app at {CI_HEAD}, and none matches --environment-id, --aws-run, --github-environment, --task, --deployment, --run or --attempt after 0 minutes. The result is not established."
     );
     let unverified_ending = format!(
         "Proofline has no deploy checks of the deploy of acme/app at {CI_HEAD}, as when deploy checks were off at its landing: https://console.proofline.example/deploys/2. The result is not established."
@@ -4916,4 +4930,121 @@ async fn ask_routes_code_questions_to_mcp_and_preserves_a_private_start_refusal(
             assert!(output.status.success(), "{output:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn fix_and_session_private_beta_refusals_direct_admin_to_settings() {
+    let expected = "Fixes are in private beta. An organization administrator can request access in Settings → Organization → Private beta.";
+
+    let body = json!({
+        "ok": false,
+        "error": {
+            "code": "PRIVATE_BETA_REQUIRED",
+            "message": "Fixes are in private beta.",
+            "retryable": false
+        }
+    });
+    let mcp_result = json!({
+        "isError": true,
+        "structuredContent": body,
+        "content": [{"type": "text", "text": body.to_string()}]
+    });
+    let server = ConfigServer::start(mcp_result.clone()).await;
+    for args in [
+        vec!["fix", "context", SELECTED_REVIEW],
+        vec![
+            "fix",
+            "verify",
+            "--review",
+            SELECTED_REVIEW,
+            "--findings",
+            SELECTED_REVIEW,
+            "--commit",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ],
+        vec!["fix", "status", SELECTED_REVIEW],
+    ] {
+        let output = cli(&server.origin, &args).await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            mcp_result
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        assert!(!stderr.contains(TOKEN), "{stderr}");
+    }
+
+    let app = Router::new().fallback(|| async {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "title": "forbidden",
+                "status": 403,
+                "detail": "Fixes are in private beta.",
+                "code": "private_beta_required"
+            })),
+        )
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let rest_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for args in [
+        vec!["fix-prompt", SELECTED_REVIEW],
+        vec!["session", "prompt", SELECTED_REVIEW],
+    ] {
+        let output = cli(&origin, &args).await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        assert!(!stderr.contains("proofline login"), "{args:?}: {stderr}");
+        assert!(!stderr.contains(TOKEN), "{stderr}");
+    }
+    rest_server.abort();
+}
+
+#[tokio::test]
+async fn ask_coded_private_beta_refusal_skips_mcp_and_directs_admin_to_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let routes = Router::new().route(
+        &format!("/api/v1/organizations/{ORG}/investigations/questions"),
+        post(|| async {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "title": "forbidden",
+                    "status": 403,
+                    "detail": "Investigations are in private beta for this organization. An organization administrator can request access in the console.",
+                    "code": "private_beta_required"
+                })),
+            )
+        }),
+    );
+    let server = ConfigServer::with_token(
+        configuration_result(json!({"status": "ANSWERED"})),
+        routes,
+        PERSONAL_ASK_TOKEN,
+    )
+    .await;
+    let output = cli_with_token(
+        &server.origin,
+        &["ask", "--repo", "acme/api", "why did checkout fail?"],
+        directory.path(),
+        ORG,
+        false,
+        PERSONAL_ASK_TOKEN,
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(server.requests().is_empty(), "should not fall back to MCP");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "Investigations are in private beta for this organization. An organization administrator can request access in Settings → Organization → Private beta."
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("in the console."), "{stderr}");
 }

@@ -24,6 +24,7 @@ pub mod origin;
 pub mod outcome;
 mod preflight;
 pub mod render;
+mod repositories;
 mod result;
 mod sarif;
 mod scan;
@@ -108,12 +109,19 @@ enum Command {
     /// Read the organization's provider connections with an org:read grant.
     #[command(subcommand)]
     Connections(connections::Command),
+    /// List the organization's linked repositories with an org:read grant.
+    #[command(subcommand)]
+    Repos(repositories::Command),
     /// Propose verifying a recorded cloud connection with an org:configure grant.
     #[command(subcommand)]
     Connect(connections::ConnectCommand),
     /// Ask an administrator to approve removal of a recorded connection.
     Disconnect(connections::DisconnectArgs),
     /// Read fix context and verify fixes at an explicitly pushed commit.
+    ///
+    /// Fixes (`fix context`, `fix verify` and `fix status`) are in private
+    /// beta (`beta-fixes`). An organization administrator can request access
+    /// in Settings → Organization → Private beta in the Proofline console.
     #[command(subcommand)]
     Fix(fixes::FixCommand),
     /// Store secrets that configuration refers to by name.
@@ -123,9 +131,15 @@ enum Command {
     Reviews(tools::ListArgs),
     /// Read the routing decisions of a review as JSON.
     Routing { review_id: Uuid },
+    /// Read every rule and guideline file a review used or skipped as JSON.
+    RulesApplied { review_id: Uuid },
     /// Read a specific recorded pull-request run.
     Run(tools::RunArgs),
     /// Preview, start or inspect a vendor coding-agent session.
+    ///
+    /// Vendor fix sessions are in private beta (`beta-fixes`). An organization
+    /// administrator can request access in Settings → Organization → Private
+    /// beta in the Proofline console.
     #[command(subcommand)]
     Session(tools::SessionCommand),
     /// Read published wiki pages.
@@ -183,8 +197,16 @@ enum Command {
     /// Name each invalid key in the checkout's `.proofline.yaml` before it is pushed.
     Doctor(doctor::DoctorArgs),
     /// Read a bounded, untrusted finding fix prompt as JSON.
+    ///
+    /// Fix prompts are in private beta (`beta-fixes`). An organization
+    /// administrator can request access in Settings → Organization → Private
+    /// beta in the Proofline console.
     FixPrompt { finding_id: Uuid },
     /// Export one page of analytics as CSV or NDJSON.
+    ///
+    /// Analytics exports are in private beta (`beta-pr-automation`). An
+    /// organization administrator can request access in Settings →
+    /// Organization → Private beta in the Proofline console.
     Export(tools::ExportArgs),
     /// Print a shell completion script to standard output.
     ///
@@ -239,6 +261,10 @@ enum Command {
     #[command(subcommand)]
     Ci(CiCommand),
     /// Upload coverage reports produced by your CI.
+    ///
+    /// Coverage uploads are in private beta (`beta-pr-automation`). An
+    /// organization administrator can request access in Settings →
+    /// Organization → Private beta in the Proofline console.
     #[command(subcommand)]
     Coverage(coverage::Command),
     /// Install or remove Git hooks that review each commit and push.
@@ -267,7 +293,7 @@ enum CiCommand {
     /// command exits 2.
     ///
     /// It reads the deploys of the commit in the repository, keeps those that
-    /// `--environment`, `--environment-id`, `--aws-run`, `--task`,
+    /// `--github-environment`, `--environment-id`, `--aws-run`, `--task`,
     /// `--deployment`, `--run` and `--attempt` select, and waits until each
     /// has recorded the `--until` check. It then prints one line for each
     /// deploy and check through `--until`, and for each later check that
@@ -284,10 +310,11 @@ enum CiCommand {
     /// Authentication is as for `ci review`, so a GitHub Actions job granted
     /// `id-token: write` needs no stored secret.
     ///
-    /// Outside a `workflow_run` event, name the deploy with `--environment`,
-    /// `--environment-id`, `--aws-run`, `--deployment` or `--run`. A read
-    /// without one exits 1 if it finds deploys in more than one Proofline
-    /// environment, unless a failure or regression already gives exit 3.
+    /// Outside a `workflow_run` event, name the deploy with
+    /// `--github-environment`, `--environment-id`, `--aws-run`, `--deployment`
+    /// or `--run`. A read without one exits 1 if it finds deploys in more
+    /// than one Proofline environment, unless a failure or regression already
+    /// gives exit 3.
     /// On `workflow_run`, the run and attempt default to the completed run's
     /// when `--run`, `--deployment` and `--aws-run` are omitted.
     ///
@@ -650,6 +677,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         Command::Rules(command) => config::read_rules(origin, token, cli.org, command).await,
         Command::Learnings(command) => config::learnings(origin, token, cli.org, command).await,
         Command::Connections(command) => connections::run(origin, token, cli.org, command).await,
+        Command::Repos(command) => repositories::run(origin, token, cli.org, command).await,
         Command::Connect(command) => connections::verify(origin, token, cli.org, command).await,
         Command::Disconnect(args) => connections::disconnect(origin, token, cli.org, args).await,
         Command::Config(command) => config::run(origin, token, cli.org, command).await,
@@ -681,19 +709,31 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         Command::Plan(command) => knowledge::run(origin, token, cli.org, command.request()).await,
         Command::Reviews(args) => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
-            tools::json(
-                &api.list_page(
-                    args.repository_id,
-                    args.search.as_deref(),
-                    args.cursor.as_deref(),
-                )
-                .await?,
-            )
+            // The filters name one repository's bounded lookup, the read
+            // the setup chat's `find_reviews` makes.
+            let found = match args.repository_id {
+                Some(repository) if args.pr.is_some() || args.head_sha.is_some() => {
+                    api.find_repository_reviews(repository, args.pr, args.head_sha.as_deref())
+                        .await?
+                }
+                repository => {
+                    api.list_page(repository, args.search.as_deref(), args.cursor.as_deref())
+                        .await?
+                }
+            };
+            tools::json(&found)
         }
         Command::Routing { review_id } => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             tools::json(
                 &api.get(api.url_get_review_routing(&review_id.to_string()))
+                    .await?,
+            )
+        }
+        Command::RulesApplied { review_id } => {
+            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            tools::json(
+                &api.get(api.url_get_review_rules_applied(&review_id.to_string()))
                     .await?,
             )
         }
@@ -739,7 +779,14 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             tools::rerun(&api, &args).await
         }
         Command::Recheck(args) => {
-            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            let scope = args.scope()?;
+            let api = connect(Http::new(origin)?, token, cli.org)
+                .await
+                .with_context(|| {
+                    format!(
+                        "sign in for `proofline recheck` with `proofline login --scope {scope}`"
+                    )
+                })?;
             tools::recheck(&api, &args).await
         }
         Command::Scan(args) => {
@@ -1496,7 +1543,7 @@ async fn review(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
     };
     let requested = match request {
         Ok(requested) => requested,
-        Err(error) if error.status() == Some(403) => {
+        Err(error) if error.status() == Some(403) && !error.is_private_beta_required() => {
             return Err(anyhow::Error::new(error).context(
                 "this sign-in cannot request reviews; run `proofline login` and keep the reviews:request permission",
             ));

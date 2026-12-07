@@ -30,6 +30,9 @@ pub(crate) const LOGIN: &str = "proofline login --scope reviews:read --scope fin
 /// [`LOGIN`] does not ask for.
 const APPROVAL_LOGIN: &str = "proofline login --scope org:read";
 pub(crate) const PLAN_LOGIN: &str = "proofline login --scope org:configure";
+/// `config describe` takes `org:read`, and its current value needs a sign-in
+/// a person approved with `org:configure`.
+const DESCRIBE_LOGIN: &str = "proofline login --scope org:read --scope org:configure";
 
 /// The CLI's API v2 bindings, generated from the public contract by
 /// `python3 -m tools.ci.generate_api_v2_bindings`.
@@ -537,6 +540,9 @@ async fn read_approval(
 
 /// The approval read's refusal, with the sign-in to run when it lacks the scope.
 fn approval_refusal(error: ApiError) -> anyhow::Error {
+    if error.is_private_beta_required() {
+        return error.into();
+    }
     let needs_scope = matches!(
         error,
         ApiError::Problem {
@@ -580,18 +586,24 @@ fn binding(command: &str, target: &str) -> anyhow::Result<Binding> {
         .with_context(|| format!("no generated API v2 binding for `{command}` on an {target}"))
 }
 
-/// The path segments of the POST that `command` sends for `target`, from the
-/// generated bindings, with its path parameters filled in.
-pub(crate) fn post_route(
+/// The path segments of the `method` request that `command` sends for
+/// `target`, from the generated bindings, with its path parameters filled in.
+pub(crate) fn bound_route(
     command: &str,
     target: &str,
+    method: &str,
     parameters: &[(&str, &str)],
 ) -> anyhow::Result<Vec<String>> {
     let binding = binding(command, target)?;
-    if binding.method != "POST" {
-        bail!("`{command}` must be a POST, not {}", binding.method);
+    if binding.method != method {
+        bail!("`{command}` must be a {method}, not {}", binding.method);
     }
     route(&binding.path, parameters)
+}
+
+/// The token scope the generated binding of `command` for `target` declares.
+pub(crate) fn bound_scope(command: &str, target: &str) -> anyhow::Result<String> {
+    Ok(binding(command, target)?.token_scope)
 }
 
 /// The binding's path with its path parameters filled in, one value each.
@@ -717,12 +729,20 @@ pub(crate) enum LearningsCommand {
     /// The `request_learning_decision_handoff` operation requires org:read and
     /// access to the repository. Open the link to review the proposed sentence.
     /// Confirming approval requests a pull request that adds it to REVIEW.md.
+    ///
+    /// Repository learning decision handoffs are in private beta. An
+    /// organization administrator can request access in Settings →
+    /// Organization → Private beta in the Proofline console.
     Approve { learning_id: Uuid },
     /// Print the browser link for a repository writer to confirm a decline.
     ///
     /// The `request_learning_decision_handoff` operation requires org:read and
     /// access to the repository. Open the link to review the proposed sentence
     /// and confirm the decline.
+    ///
+    /// Repository learning decision handoffs are in private beta. An
+    /// organization administrator can request access in Settings →
+    /// Organization → Private beta in the Proofline console.
     Decline { learning_id: Uuid },
     /// List one page of the organization's learnings with an org:read grant.
     ///
@@ -940,10 +960,10 @@ pub(crate) async fn organization_document(
     query: &[(&str, &str)],
     body: Option<Value>,
 ) -> anyhow::Result<Value> {
-    let (scope, login) = if body.is_some() {
-        ("org:configure", PLAN_LOGIN)
-    } else {
-        ("org:read", APPROVAL_LOGIN)
+    let (scope, login) = match (command, &body) {
+        ("config describe", _) => ("org:configure", DESCRIBE_LOGIN),
+        (_, Some(_)) => ("org:configure", PLAN_LOGIN),
+        (_, None) => ("org:read", APPROVAL_LOGIN),
     };
     let what = format!("`{command}` on the {target}");
     let (_, answer) = organization_request(
@@ -963,22 +983,33 @@ enum AuthRefusal {
     RepositoryRestriction,
     /// HTTP 403 whose problem detail establishes a missing scope.
     MissingScope,
+    /// HTTP 403 whose problem detail names the missing scope and asks for it
+    /// on every repository, as the configuration delegation refusal does.
+    MissingScopeForEveryRepository,
     /// HTTP 403 without enough detail to distinguish a missing scope from a
     /// repository restriction or another refusal.
     AmbiguousForbidden,
 }
 
 fn classify_auth_refusal(error: &ApiError, scope: &str) -> Option<AuthRefusal> {
+    if error.is_private_beta_required() {
+        return None;
+    }
     let ApiError::Problem { status, detail, .. } = error else {
         return None;
     };
     match *status {
         401 => Some(AuthRefusal::Unauthenticated),
         403 => {
-            if is_repository_restriction(detail) {
+            let restricted = is_repository_restriction(detail);
+            if is_missing_scope(detail, scope) {
+                Some(if restricted {
+                    AuthRefusal::MissingScopeForEveryRepository
+                } else {
+                    AuthRefusal::MissingScope
+                })
+            } else if restricted {
                 Some(AuthRefusal::RepositoryRestriction)
-            } else if is_missing_scope(detail, scope) {
-                Some(AuthRefusal::MissingScope)
             } else {
                 Some(AuthRefusal::AmbiguousForbidden)
             }
@@ -1022,7 +1053,7 @@ fn is_missing_scope(detail: &str, scope: &str) -> bool {
     let scope_lower = scope.to_ascii_lowercase();
     lower.contains(&scope_lower)
         && [
-            "needs",
+            "need",
             "lacks",
             "missing",
             "requires",
@@ -1061,6 +1092,9 @@ pub(crate) fn organization_refusal(
         Some(AuthRefusal::MissingScope) => {
             error.context(format!("{what} needs the {scope} scope: run `{login}`"))
         }
+        Some(AuthRefusal::MissingScopeForEveryRepository) => error.context(format!(
+            "{what} needs a sign-in with the {scope} scope for every repository: run `{login}` and allow every repository when you approve it"
+        )),
         Some(AuthRefusal::AmbiguousForbidden) if organization_wide => error.context(format!(
             "if your credential lacks the {scope} scope, run `{login}`; if it is restricted to specific repositories, use a credential with access to every repository"
         )),
@@ -1235,6 +1269,9 @@ async fn send(
 
 /// The command's error for a refusal, naming the server's problem type.
 pub(crate) fn refused(error: ApiError, what: &str) -> anyhow::Error {
+    if error.is_private_beta_required() {
+        return error.into();
+    }
     let refusal = error
         .problem_type()
         .map(|kind| format!("{what} was refused ({kind})"));
@@ -1346,6 +1383,11 @@ pub(crate) async fn call(
         .pointer("/structuredContent/error/code")
         .and_then(Value::as_str)
     {
+        Some("PRIVATE_BETA_REQUIRED") if refused => {
+            if let Some(message) = crate::api::private_beta_tool_refusal(&value) {
+                eprintln!("{message}");
+            }
+        }
         Some("NOT_AUTHORIZED") => eprintln!("If a required scope is missing, run `{LOGIN}`."),
         // The browser sign-in that approved the setup grants ended; a plain
         // `proofline login` would drop them (#58112).
@@ -1700,6 +1742,76 @@ mod tests {
         assert_eq!(
             super::classify_auth_refusal(&problem(404, "not found"), "org:read"),
             None
+        );
+    }
+
+    #[test]
+    fn private_beta_refusals_report_settings_path_without_login_advice() {
+        use crate::api::{ApiError, PRIVATE_BETA_GUIDANCE};
+
+        let beta_problem = |detail: &str, problem_type: Option<&str>| ApiError::Problem {
+            origin: "https://api.example".to_owned(),
+            status: 403,
+            detail: detail.to_owned(),
+            code: Some("private_beta_required".to_owned()),
+            problem_type: problem_type.map(str::to_owned),
+            configuration: None,
+        };
+
+        for command in ["learnings approve", "learnings decline"] {
+            for problem_type in [None, Some("urn:proofline:api:v2:forbidden")] {
+                let error = beta_problem(
+                    "Repository learning decision handoffs are in private beta.",
+                    problem_type,
+                );
+                let rendered = format!("{:#}", super::refused(error, command));
+                assert_eq!(
+                    rendered,
+                    format!(
+                        "Repository learning decision handoffs are in private beta. {PRIVATE_BETA_GUIDANCE}"
+                    )
+                );
+                assert!(!rendered.contains("proofline login"), "{rendered}");
+            }
+        }
+
+        let org_beta = beta_problem(
+            "Slack is in private beta.",
+            Some("urn:proofline:api:v2:forbidden"),
+        );
+        assert_eq!(super::classify_auth_refusal(&org_beta, "org:read"), None);
+        let org_rendered = format!(
+            "{:#}",
+            super::organization_refusal(
+                org_beta,
+                "`config propose` on the organization",
+                "organization",
+                "org:configure",
+                super::PLAN_LOGIN,
+            )
+        );
+        assert_eq!(
+            org_rendered,
+            format!("Slack is in private beta. {PRIVATE_BETA_GUIDANCE}")
+        );
+        assert!(!org_rendered.contains("proofline login"), "{org_rendered}");
+        assert!(
+            !org_rendered.contains("repository-restricted"),
+            "{org_rendered}"
+        );
+
+        let approval_beta = beta_problem(
+            "Enterprise configuration is in private beta.",
+            Some("urn:proofline:api:v2:forbidden"),
+        );
+        let approval_rendered = format!("{:#}", super::approval_refusal(approval_beta));
+        assert_eq!(
+            approval_rendered,
+            format!("Enterprise configuration is in private beta. {PRIVATE_BETA_GUIDANCE}")
+        );
+        assert!(
+            !approval_rendered.contains("proofline login"),
+            "{approval_rendered}"
         );
     }
 }

@@ -63,6 +63,151 @@
           }
         ]
       },
+      "AgentAccountCandidate": {
+        "properties": {
+          "github_user_id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "login": {
+            "description": "Display only; a login is never matched.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "github_user_id",
+          "login"
+        ],
+        "type": "object"
+      },
+      "AgentCatalogEntry": {
+        "properties": {
+          "evidence": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AgentIdentityKind"
+          },
+          "label": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "value",
+          "label",
+          "evidence"
+        ],
+        "type": "object"
+      },
+      "AgentIdentities": {
+        "properties": {
+          "candidates": {
+            "description": "Bot accounts that authored this organization's pull requests and that\n no active declaration names, by their stable GitHub user id.",
+            "items": {
+              "$ref": "#/components/schemas/AgentAccountCandidate"
+            },
+            "type": "array"
+          },
+          "catalog": {
+            "items": {
+              "$ref": "#/components/schemas/AgentCatalogEntry"
+            },
+            "type": "array"
+          },
+          "catalog_digest": {
+            "type": "string"
+          },
+          "catalog_version": {
+            "type": "string"
+          },
+          "declared": {
+            "description": "The latest revision of each identity the organization declared.",
+            "items": {
+              "$ref": "#/components/schemas/AgentIdentity"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "description": "0 before the first declaration.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "catalog_version",
+          "catalog_digest",
+          "catalog",
+          "declared",
+          "revision",
+          "candidates"
+        ],
+        "type": "object"
+      },
+      "AgentIdentity": {
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AgentIdentityKind"
+          },
+          "label": {
+            "type": "string"
+          },
+          "login": {
+            "description": "A GitHub account's login, from a bot pull request it opened in this\n organization. Display only; a login is never matched.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "value": {
+            "description": "A GitHub user or App id, or a lowercased trailer address.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "value",
+          "label",
+          "active",
+          "revision",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "AgentIdentityKind": {
+        "description": "How an agent identity is recognized. Logins and names never are.",
+        "oneOf": [
+          {
+            "const": "GITHUB_ACCOUNT",
+            "description": "A GitHub user id, such as an agent's bot account.",
+            "type": "string"
+          },
+          {
+            "const": "GITHUB_APP",
+            "description": "A GitHub App id, matched to the App that opened the pull request.",
+            "type": "string"
+          },
+          {
+            "const": "TRAILER_ADDRESS",
+            "description": "The email address of an agent commit trailer.",
+            "type": "string"
+          }
+        ]
+      },
       "AgentSession": {
         "properties": {
           "attempt": {
@@ -512,6 +657,448 @@
           "pass_output_recorded"
         ],
         "type": "object"
+      },
+      "AuditCadenceConfig": {
+        "additionalProperties": false,
+        "description": "A cadence's limits and whether it fires. `PATCH` replaces them; the\n repository, branch and baseline of a cadence never change.",
+        "properties": {
+          "enabled": {
+            "description": "Whether the cadence fires. Absent means it does.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "interval_minutes": {
+            "description": "Refresh interval in minutes, 15 or 60. Omit to keep the current interval.",
+            "enum": [
+              15,
+              60,
+              null
+            ],
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "monthly_budget_credits": {
+            "description": "What the cadence's refreshes may be given together in one UTC calendar\n month, from `refresh_budget_credits` to 1,000,000,000.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "refresh_budget_credits": {
+            "description": "The credit cap of each refresh, 1 to 1,000,000,000, and at most the\n organization's audit ceiling.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "refresh_budget_credits",
+          "monthly_budget_credits"
+        ],
+        "type": "object"
+      },
+      "AuditCadenceCreate": {
+        "additionalProperties": false,
+        "description": "A new cadence: the audited repository, the branch whose pushes refresh\n its audit, the ended code-only audit the first refresh relates to, and\n the credits each refresh and each month's refreshes may be given.",
+        "properties": {
+          "baseline_review_id": {
+            "description": "A code-only audit of the repository that ended `COMPLETED` or\n `INCOMPLETE`. The first refresh relates every finding of an\n incomplete baseline that it did not examine as not examined.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "branch": {
+            "description": "The branch name without `refs/heads/`, such as `release/2026-11`.",
+            "type": "string"
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "interval_minutes": {
+            "description": "Refresh interval in minutes, 15 or 60. Defaults to 15.",
+            "enum": [
+              15,
+              60,
+              null
+            ],
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "monthly_budget_credits": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "refresh_budget_credits": {
+            "description": "As [`AuditCadenceConfig`] describes it.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "repository_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_id",
+          "branch",
+          "baseline_review_id",
+          "refresh_budget_credits",
+          "monthly_budget_credits"
+        ],
+        "type": "object"
+      },
+      "AuditCadenceDeleted": {
+        "properties": {
+          "id": {
+            "description": "The cadence that was removed.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "AuditCadenceFiringView": {
+        "description": "One firing: the head it captured, the audit it refreshed, and what came\n of it.",
+        "properties": {
+          "areas": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "audit_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AuditStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The refresh's status, and once it ended, its coverage and when."
+          },
+          "audited_review_id": {
+            "description": "The audit of the chain that already reads the head, for\n `ALREADY_AUDITED`.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "budget_credits": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "complete_areas": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ended_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fired_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "head_pushed_at": {
+            "description": "When the push that recorded the head arrived; the firing's delay is\n `fired_at` less this.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "head_sha": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/AuditCadenceOutcome"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AuditCadenceRefusal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "refreshes_review_id": {
+            "description": "The earlier audit the refresh relates to.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "review_id": {
+            "description": "The refresh it created.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "head_sha",
+          "head_pushed_at",
+          "refreshes_review_id",
+          "budget_credits",
+          "outcome",
+          "fired_at"
+        ],
+        "type": "object"
+      },
+      "AuditCadenceHistoryAccess": {
+        "description": "Whether repository-derived cadence history is included in a mutation\n readback or withheld because the caller lacks repository-read authority.",
+        "oneOf": [
+          {
+            "const": "INCLUDED",
+            "description": "Repository-read authority admitted the repository; `head_sha`,\n `head_pushed_at`, `firings` and `month_budget_credits` reflect the\n cadence's current history (which may be empty).",
+            "type": "string"
+          },
+          {
+            "const": "WITHHELD",
+            "description": "Repository-read authority did not admit the repository; `head_sha`,\n `head_pushed_at`, `firings` and `month_budget_credits` are omitted\n rather than reported as empty or zero.",
+            "type": "string"
+          }
+        ]
+      },
+      "AuditCadenceKind": {
+        "description": "When a cadence fires. There is one cadence today.",
+        "oneOf": [
+          {
+            "const": "PUSH",
+            "description": "After pushes to the branch, at most once each 15-minute scheduler\n cycle, subject to the configured interval, once no audit of the cadence's\n chain is running. A person's refresh of the chain's newest audit at\n the branch joins the chain as the cadence's own refreshes do.",
+            "type": "string"
+          }
+        ]
+      },
+      "AuditCadenceMutationView": {
+        "description": "Configuration receipt returned by cadence create and update. Always\n includes the saved configuration; includes repository-derived history only\n when the caller holds repository-read authority on the cadence's\n repository, omitting history fields with `history_access: WITHHELD`\n otherwise.",
+        "properties": {
+          "authorized_by_login": {
+            "description": "The administrator whose change each firing names, by their current\n login, or absent when that account was deleted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "baseline_review_id": {
+            "description": "The audit the cadence's first refresh relates to.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "cadence": {
+            "$ref": "#/components/schemas/AuditCadenceKind"
+          },
+          "config_digest": {
+            "description": "SHA-256 of the configuration, which the audit trail records.",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by_login": {
+            "description": "The original creator's current login, distinct from the latest sponsor.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_by_platform_tier": {
+            "description": "Platform tier recorded when the cadence was created, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "firings": {
+            "description": "The newest firings, newest first; omitted when `history_access` is\n `WITHHELD`.",
+            "items": {
+              "$ref": "#/components/schemas/AuditCadenceFiringView"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "head_pushed_at": {
+            "description": "When the push that recorded `head_sha` arrived; `null` before the first\n push or after deletion when `history_access` is `INCLUDED`, and omitted\n when `WITHHELD`.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "head_sha": {
+            "description": "The newest head a push to the branch recorded; `null` before the first\n push or after deletion when `history_access` is `INCLUDED`, and omitted\n when `WITHHELD`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "history_access": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AuditCadenceHistoryAccess"
+              }
+            ],
+            "description": "Whether repository-derived history (`head_sha`, `head_pushed_at`,\n `firings` and `month_budget_credits`) is included or withheld."
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "interval_minutes": {
+            "description": "Effective refresh interval in minutes.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "month_budget_credits": {
+            "description": "What this UTC month's refreshes were given; omitted when\n `history_access` is `WITHHELD`.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "monthly_budget_credits": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "refresh_budget_credits": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "repository_full_name": {
+            "description": "Current display metadata of the repository.",
+            "type": "string"
+          },
+          "repository_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "repository_id",
+          "repository_full_name",
+          "branch",
+          "cadence",
+          "interval_minutes",
+          "baseline_review_id",
+          "refresh_budget_credits",
+          "monthly_budget_credits",
+          "enabled",
+          "config_digest",
+          "history_access",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "AuditCadenceOutcome": {
+        "oneOf": [
+          {
+            "const": "CREATED",
+            "description": "The firing created the refresh `review_id`.",
+            "type": "string"
+          },
+          {
+            "const": "REFUSED",
+            "description": "The firing spent nothing, for `reason`.",
+            "type": "string"
+          }
+        ]
+      },
+      "AuditCadenceRefusal": {
+        "oneOf": [
+          {
+            "const": "UNAUTHORIZED",
+            "description": "The administrator behind the cadence no longer administers the\n organization; an administrator saves the cadence again to stand\n behind it.",
+            "type": "string"
+          },
+          {
+            "const": "MONTHLY_LIMIT",
+            "description": "The refresh would take this month's refreshes past\n `monthly_budget_credits`.",
+            "type": "string"
+          },
+          {
+            "const": "UNFUNDED",
+            "description": "Credits cannot pay for the refresh.",
+            "type": "string"
+          },
+          {
+            "const": "SPEND_LIMIT",
+            "description": "A spend limit that refuses new reviews is reached.",
+            "type": "string"
+          },
+          {
+            "const": "OVER_CEILING",
+            "description": "`refresh_budget_credits` exceeds the organization's audit ceiling, or\n audits are off.",
+            "type": "string"
+          },
+          {
+            "const": "NOT_ADMITTED",
+            "description": "Audit creation refused the refresh, as `detail` says.",
+            "type": "string"
+          },
+          {
+            "const": "ALREADY_AUDITED",
+            "description": "An audit of the cadence's chain, `audited_review_id`, already reads\n the head. Nothing needs fixing.",
+            "type": "string"
+          }
+        ]
+      },
+      "AuditStatus": {
+        "description": "The audit's lifecycle, which is its review's status.",
+        "enum": [
+          "PENDING",
+          "RUNNING",
+          "COMPLETED",
+          "INCOMPLETE",
+          "FAILED",
+          "STOPPED",
+          "SUPERSEDED"
+        ],
+        "type": "string"
       },
       "AuthorChoice": {
         "properties": {
@@ -5813,6 +6400,104 @@
         ],
         "type": "object"
       },
+      "FoundReview": {
+        "description": "A review a repository lookup found.",
+        "properties": {
+          "audit_mode": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FoundReviewAuditMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Present only when the review is a repository audit."
+          },
+          "head_commit_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/FoundReviewKind"
+          },
+          "pull_request_number": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/FoundReviewStatus"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "status"
+        ],
+        "type": "object"
+      },
+      "FoundReviewAuditMode": {
+        "description": "A repository audit's mode. A `REVISION_SCAN` review with a mode is an\n audit, whose findings are in its audit report rather than the review's\n assessments.",
+        "enum": [
+          "CODE_ONLY",
+          "INFRASTRUCTURE_AWARE"
+        ],
+        "type": "string"
+      },
+      "FoundReviewKind": {
+        "enum": [
+          "PULL_REQUEST",
+          "DEPLOYMENT",
+          "PATCH",
+          "COMMIT",
+          "FILES",
+          "MERGE_GROUP",
+          "REVISION_SCAN"
+        ],
+        "type": "string"
+      },
+      "FoundReviewStatus": {
+        "enum": [
+          "PENDING",
+          "RUNNING",
+          "COMPLETED",
+          "INCOMPLETE",
+          "EXCLUDED",
+          "FAILED",
+          "SUPERSEDED",
+          "STOPPED"
+        ],
+        "type": "string"
+      },
+      "FoundReviews": {
+        "description": "The newest reviews of one repository that match a lookup, at most 20.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/FoundReview"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "description": "Whether more reviews match than this page carries.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "items",
+          "truncated"
+        ],
+        "type": "object"
+      },
       "GateStatus": {
         "enum": [
           "REQUESTED",
@@ -6080,6 +6765,17 @@
             "format": "date-time",
             "type": "string"
           },
+          "returned": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LearningReturn"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why a proposed repository learning is offered again: its latest REVIEW.md pull request closed without merging or could not be opened. Absent otherwise."
+          },
           "scope": {
             "$ref": "#/components/schemas/LearningScope"
           },
@@ -6120,6 +6816,38 @@
           "items"
         ],
         "type": "object"
+      },
+      "LearningReturn": {
+        "properties": {
+          "failure": {
+            "description": "What the writer can fix before approving again, when Proofline recorded such a reason for the failed move.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "$ref": "#/components/schemas/LearningReturnReason"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "LearningReturnReason": {
+        "oneOf": [
+          {
+            "const": "pull_request_closed",
+            "description": "The pull request closed without merging.",
+            "type": "string"
+          },
+          {
+            "const": "not_opened",
+            "description": "The pull request could not be opened.",
+            "type": "string"
+          }
+        ]
       },
       "LearningReviewMdMove": {
         "properties": {
@@ -7096,6 +7824,7 @@
         ]
       },
       "OrganizationPermission": {
+        "description": "A permission a role grants in an organization. Terraform change\n preparation is parked: `PREPARE_TERRAFORM_CHANGES` stays so roles that\n hold it read back unchanged, and it lets no one prepare or publish a\n Terraform change.",
         "enum": [
           "VIEW_AUDIT_LOG",
           "VIEW_USAGE",
@@ -8796,7 +9525,7 @@
       "RepositoryGuidance": {
         "properties": {
           "additional_prompt": {
-            "description": "The repository-specific reviewer guidance new reviews snapshot, null when none is set.",
+            "description": "The repository-specific reviewer guidance new reviews snapshot. Null when none is set or once console guidance has retired; repository guidance then lives in the repository's `REVIEW.md`.",
             "type": [
               "string",
               "null"
@@ -9672,6 +10401,29 @@
           }
         ]
       },
+      "ReviewRulesApplied": {
+        "description": "Every rule and guideline file a review used or skipped.",
+        "properties": {
+          "rules": {
+            "description": "In the Check's order: rules by owner from widest to the repository,\n configuration-file and built-in rules, guideline files, then learned\n rules.",
+            "items": {
+              "$ref": "#/components/schemas/RuleApplied"
+            },
+            "type": "array"
+          },
+          "unread_guideline_files": {
+            "description": "Guideline files found past the read limit, which the review counted\n without reading.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rules",
+          "unread_guideline_files"
+        ],
+        "type": "object"
+      },
       "ReviewSummary": {
         "properties": {
           "assessment_count": {
@@ -10159,6 +10911,94 @@
           "rule",
           "reason_codes",
           "inline_limit_exceeded"
+        ],
+        "type": "object"
+      },
+      "RuleApplied": {
+        "description": "One rule or guideline file the review used, or skipped with a reason.",
+        "properties": {
+          "applies_to": {
+            "description": "The paths a guideline file applies to.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "file": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RulePinnedFile"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The repository file and commit the review read the rule from, and the\n line of a configuration file rule's key."
+          },
+          "name": {
+            "description": "A rule's key, a guideline file's path or a learned rule's approved\n text.",
+            "type": "string"
+          },
+          "owner": {
+            "$ref": "#/components/schemas/RuleOwner"
+          },
+          "revision": {
+            "description": "The revision of a Proofline rule the review used.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "skipped": {
+            "description": "Why the review did not use it, when it did not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "owner"
+        ],
+        "type": "object"
+      },
+      "RuleOwner": {
+        "description": "Where a rule is kept.",
+        "enum": [
+          "ENTERPRISE",
+          "ORGANIZATION",
+          "ENVIRONMENT",
+          "TEAM",
+          "REPOSITORY",
+          "CONFIGURATION_FILE",
+          "BUILT_IN",
+          "GUIDELINE_FILE",
+          "LEARNED"
+        ],
+        "type": "string"
+      },
+      "RulePinnedFile": {
+        "properties": {
+          "commit_sha": {
+            "type": "string"
+          },
+          "line": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "commit_sha"
         ],
         "type": "object"
       },
@@ -11953,7 +12793,7 @@
     },
     "/api/v1/organizations/{org_id}/exports/{dataset}": {
       "get": {
-        "description": "Returns one page of an export dataset (`reviews`, `finding_outcomes`, `finding_validations`, `spend` or `findings`) for an RFC3339 window of at most 31 days, as NDJSON by default or CSV. Each dataset has its own row version, which the `X-Proofline-Export-Version` response header states on every page, including a page with no rows. Rows respect the token's repository restriction.",
+        "description": "Returns one page of an export dataset (`reviews`, `finding_outcomes`, `finding_validations`, `spend` or `findings`) for an RFC3339 window of at most 31 days, as NDJSON by default or CSV. Data exports are in private beta: an organization that is not admitted gets 403 with the problem code `private_beta_required`. Each dataset has its own row version, which the `X-Proofline-Export-Version` response header states on every page, including a page with no rows. Rows respect the token's repository restriction.",
         "operationId": "export_reviews",
         "parameters": [
           {
@@ -12102,7 +12942,7 @@
                 }
               }
             },
-            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative. A `403` whose `code` is `private_beta_required` means the organization is not admitted to this feature's private beta."
           }
         },
         "security": [
@@ -12637,7 +13477,7 @@
     },
     "/api/v1/organizations/{org_id}/repositories/{repo_id}/coverage-reports": {
       "post": {
-        "description": "Records the LCOV, Cobertura, JaCoCo or Go coverage reports a CI run produced for one exact commit GitHub has in the repository, for COVERAGE checks that accept uploads. A branch, tag or abbreviated SHA, or a report that cannot be read, gets 422 and stores nothing. Requires a repository-restricted token and live GitHub write access, or a full platform administrator browser session with current App access. The same reports for the same commit return the report already recorded.",
+        "description": "Records the LCOV, Cobertura, JaCoCo or Go coverage reports a CI run produced for one exact commit GitHub has in the repository, for COVERAGE checks that accept uploads. Coverage uploads are in private beta: an organization that is not admitted gets 403 with the problem code `private_beta_required`. A branch, tag or abbreviated SHA, or a report that cannot be read, gets 422 and stores nothing. Requires a repository-restricted token and live GitHub write access, or a full platform administrator browser session with current App access. The same reports for the same commit return the report already recorded.",
         "operationId": "upload_coverage_reports",
         "parameters": [
           {
@@ -12711,7 +13551,7 @@
                 }
               }
             },
-            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative. A `403` whose `code` is `private_beta_required` means the organization is not admitted to this feature's private beta."
           }
         },
         "security": [
@@ -13989,6 +14829,63 @@
         "x-proofline-token-scope": "reviews:read"
       }
     },
+    "/api/v1/organizations/{org_id}/reviews/{review_id}/rules-applied": {
+      "get": {
+        "description": "Returns every rule and guideline file the review used or skipped, with its owner, revision and the repository file and commit it was read from. The Proofline check lists at most 20 of them. It names rules and never returns their text.",
+        "operationId": "get_review_rules_applied",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "review_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewRulesApplied"
+                }
+              }
+            },
+            "description": "Every rule and guideline file a review used or skipped."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get a review's applied rules",
+        "x-proofline-token-scope": "reviews:read"
+      }
+    },
     "/api/v1/organizations/{org_id}/reviews/{review_id}/stop": {
       "post": {
         "description": "Stops the holder's own pending or running withheld patch, commit or named-file review. Requires a personal or CLI device token with live GitHub read access to the review's repository. Organization, CI job and MCP OAuth tokens cannot stop reviews. A repository audit is refused on this route: only a person with live GitHub write access stops it, through the audit stop, and no token or platform authority does. The stopped review retains its findings and exact code identity; requesting the same input returns that stopped review.",
@@ -15102,6 +15999,55 @@
         "x-proofline-token-scope": "org:read"
       }
     },
+    "/v2/orgs/{org_id}/agent-identities": {
+      "get": {
+        "description": "Returns the agent-signals catalog version, digest and entries, the latest revision of each agent identity the organization declared, the organization's declaration revision (0 before the first), and the bot accounts that authored its pull requests without an active declaration. A bearer needs unrestricted org:read. Reads only. Organizations whose repositories are not on GitHub get 409.",
+        "operationId": "list_agent_identities",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentIdentities"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List declared agent identities",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
     "/v2/orgs/{org_id}/approvals/{approval_id}": {
       "get": {
         "description": "Returns whether a proposed configuration change is `pending` or `expired`, with its target, base revision, approval categories and the setting changes, with protected values masked. It never returns the submitted input or the submitting credential. An ID that is unknown, belongs to another organization or is bound to a repository outside the token's restriction is `not_found`. Reads only: it does not approve, apply or extend the proposal.",
@@ -15159,6 +16105,180 @@
         ],
         "summary": "Get a configuration approval",
         "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/audit-cadences": {
+      "post": {
+        "operationId": "create_audit_cadence",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuditCadenceCreate"
+              }
+            }
+          },
+          "description": "A new cadence: the audited repository, the branch whose pushes refresh\n its audit, the ended code-only audit the first refresh relates to, and\n the credits each refresh and each month's refreshes may be given.",
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditCadenceMutationView"
+                }
+              }
+            },
+            "description": "Configuration receipt returned by cadence create and update. Always\n includes the saved configuration; includes repository-derived history only\n when the caller holds repository-read authority on the cadence's\n repository, omitting history fields with `history_access: WITHHELD`\n otherwise."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative. A `403` whose `code` is `private_beta_required` means the organization is not admitted to this feature's private beta."
+          }
+        },
+        "security": [
+          {
+            "browserSession": []
+          }
+        ]
+      }
+    },
+    "/v2/orgs/{org_id}/audit-cadences/{cadence_id}": {
+      "delete": {
+        "operationId": "delete_audit_cadence",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "cadence_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditCadenceDeleted"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "browserSession": []
+          }
+        ]
+      },
+      "patch": {
+        "operationId": "update_audit_cadence",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "cadence_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuditCadenceConfig"
+              }
+            }
+          },
+          "description": "A cadence's limits and whether it fires. `PATCH` replaces them; the\n repository, branch and baseline of a cadence never change.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditCadenceMutationView"
+                }
+              }
+            },
+            "description": "Configuration receipt returned by cadence create and update. Always\n includes the saved configuration; includes repository-derived history only\n when the caller holds repository-read authority on the cadence's\n repository, omitting history fields with `history_access: WITHHELD`\n otherwise."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative. A `403` whose `code` is `private_beta_required` means the organization is not admitted to this feature's private beta."
+          }
+        },
+        "security": [
+          {
+            "browserSession": []
+          }
+        ]
       }
     },
     "/v2/orgs/{org_id}/billing": {
@@ -17363,6 +18483,92 @@
         ],
         "summary": "Request a pull request review",
         "x-proofline-token-scope": "reviews:request"
+      }
+    },
+    "/v2/orgs/{org_id}/repos/{repo_id}/reviews": {
+      "get": {
+        "description": "Returns the newest reviews of one repository, at most 20, each with its console link. `pull_request_number` keeps the runs of one pull request and `head_sha` the reviews of one full commit SHA. `truncated` says that more reviews match. A repository outside the token's access is not found.",
+        "operationId": "find_repository_reviews",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "Only reviews of this full commit SHA. A branch name is refused.",
+            "in": "query",
+            "name": "head_sha",
+            "schema": {
+              "description": "Only reviews of this full commit SHA. A branch name is refused.",
+              "pattern": "^[0-9a-fA-F]{40}$",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only runs of this pull request.",
+            "in": "query",
+            "name": "pull_request_number",
+            "schema": {
+              "description": "Only runs of this pull request.",
+              "format": "int64",
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FoundReviews"
+                }
+              }
+            },
+            "description": "The newest reviews of one repository that match a lookup, at most 20."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Find a repository's reviews",
+        "x-proofline-token-scope": "reviews:read"
       }
     },
     "/v2/orgs/{org_id}/repos/{repo_id}/scan-ticket-authorization": {

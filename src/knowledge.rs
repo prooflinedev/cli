@@ -132,7 +132,14 @@ pub(crate) async fn ask(
                 }
                 return print(&value);
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                if let ApiError::Problem { detail, .. } = &error
+                    && private_beta(&error)
+                {
+                    anyhow::bail!("{}", crate::api::format_private_beta_message(detail));
+                }
+                return Err(error.into());
+            }
         }
     }
     let value = mcp::call(&http, &credential, name, arguments).await?;
@@ -146,19 +153,28 @@ fn private_beta(denial: &ApiError) -> bool {
     // A server that predates the `private_beta_required` code on this route
     // sends the refusal without one; only this detail tells it apart.
     const LEGACY_PRIVATE_BETA_REASON: &str = "Investigations are in private beta for this organization. An organization administrator can request access in the console.";
-    denial.code() == Some("private_beta_required")
-        || matches!(denial, ApiError::Problem { detail, .. } if detail == LEGACY_PRIVATE_BETA_REASON)
+    denial.is_private_beta_required()
+        || matches!(
+            denial,
+            ApiError::Problem {
+                status: 403,
+                detail,
+                ..
+            } if detail == LEGACY_PRIVATE_BETA_REASON
+        )
 }
 
 fn print(value: &Value) -> anyhow::Result<Verdict> {
     tools::json(value)?;
-    Ok(
-        if value.get("isError").and_then(Value::as_bool) == Some(true) {
-            Verdict::Blocked
-        } else {
-            Verdict::Done
-        },
-    )
+    let refused = value.get("isError").and_then(Value::as_bool) == Some(true);
+    if let Some(message) = crate::api::private_beta_tool_refusal(value) {
+        eprintln!("{message}");
+    }
+    Ok(if refused {
+        Verdict::Blocked
+    } else {
+        Verdict::Done
+    })
 }
 #[derive(Debug, Subcommand)]
 pub(crate) enum PlanCommand {

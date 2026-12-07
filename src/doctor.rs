@@ -287,9 +287,10 @@ pub(crate) async fn run(
         Some(id) => (id.to_string(), id),
         None => connected_repository(&api, &args.repository).await?,
     };
-    let segments = crate::config::post_route(
+    let segments = crate::config::bound_route(
         "doctor",
         "repository",
+        "POST",
         &[
             ("org_id", &api.organization_id().to_string()),
             ("repo_id", &repository.to_string()),
@@ -301,8 +302,9 @@ pub(crate) async fn run(
         Err(ApiError::Problem {
             status: status @ (401 | 403),
             detail,
+            code,
             ..
-        }) => anyhow::bail!(
+        }) if code.as_deref() != Some("private_beta_required") => anyhow::bail!(
             "Proofline refused to validate {name}'s configuration (HTTP {status}): {detail}. `proofline doctor` needs the org:read scope and GitHub write access to the repository; to add the scope, run `{LOGIN}`"
         ),
         Err(error) => return Err(error.into()),
@@ -337,8 +339,9 @@ async fn status(
         Err(ApiError::Problem {
             status: status @ (401 | 403),
             detail,
+            code,
             ..
-        }) => anyhow::bail!(
+        }) if code.as_deref() != Some("private_beta_required") => anyhow::bail!(
             "Proofline refused the setup status (HTTP {status}): {detail}. `proofline doctor --status` needs the org:read scope on a sign-in that reaches every repository. With your setup sign-in, run `proofline setup status --org {org}`."
         ),
         Err(error) => return Err(error.into()),
