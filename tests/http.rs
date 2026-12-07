@@ -1405,7 +1405,10 @@ async fn the_first_review_of_an_unreviewed_repository_is_requested_by_name() {
 }
 
 const DEPARTED_REPOSITORY: &str = "0190f3a0-0000-7000-8000-0000000000ee";
-const DEPARTED_HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+/// The head of both the summary rows and the detail the `review` handler
+/// serves, so the fixture does not hand `findings --head` a summary at one
+/// commit and a detail at another (#123).
+const DEPARTED_HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
 
 /// A console where `acme/old` has left the installation but keeps an
 /// authorized review: `/repository-names` omits it, the review collection

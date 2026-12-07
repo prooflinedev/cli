@@ -151,6 +151,7 @@ pub(crate) async fn rerun(api: &Api, args: &RerunArgs) -> anyhow::Result<Verdict
         &args.output,
         OutputFormat::from_json(args.output.json),
         None,
+        None,
     )
     .await
 }
