@@ -1523,6 +1523,66 @@
         ],
         "type": "object"
       },
+      "ConfigurationOperationDescription": {
+        "description": "One configuration operation: what a change to it takes and, when the\n caller may read it, the value it would change.",
+        "properties": {
+          "area": {
+            "description": "The configuration area, such as `REPOSITORY_REVIEW_SETTINGS`.",
+            "type": "string"
+          },
+          "current": {
+            "description": "The value the operation would change, or `null` with `unreadable`."
+          },
+          "input_schema": {
+            "description": "The JSON Schema of the operation's request body, or `null` when it\n takes none."
+          },
+          "method": {
+            "description": "The HTTP method of the operation's route.",
+            "type": "string"
+          },
+          "operation": {
+            "description": "The operation's catalog name.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The operation's route with the organization and the given parameters\n filled in.",
+            "type": "string"
+          },
+          "revision": {
+            "description": "The revision of `current`, to send as a change's expected revision.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sensitivity": {
+            "description": "`ORDINARY` for a setting an agent applies, `SENSITIVE` for one that\n waits for an administrator's approval.",
+            "type": "string"
+          },
+          "summary": {
+            "description": "One sentence on what the operation changes.",
+            "type": "string"
+          },
+          "unreadable": {
+            "description": "Why no current value is given for an operation an agent cannot read.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "operation",
+          "area",
+          "sensitivity",
+          "summary",
+          "method",
+          "path",
+          "input_schema",
+          "current"
+        ],
+        "type": "object"
+      },
       "ConfigurationOperationList": {
         "properties": {
           "operations": {
@@ -15180,6 +15240,81 @@
           }
         ],
         "summary": "List configuration operations",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/config/operations/{operation}": {
+      "get": {
+        "description": "Returns one catalog operation's sensitivity, summary, route and input schema, with its current value and revision when the caller may read it. Send the parameters the list names for the operation as query pairs. An operation an agent cannot read returns `unreadable` in place of a value. A current value needs a CLI or MCP sign-in a person approved with `org:configure` and that person's access to the value; `org:read` alone is refused it. An unknown operation or parameter is `invalid_request`. Changes nothing and starts no work. An organization outside the token is `not_found`.",
+        "operationId": "describe_configuration_operation",
+        "parameters": [
+          {
+            "description": "A catalog operation name, as the list returns it.",
+            "in": "path",
+            "name": "operation",
+            "required": true,
+            "schema": {
+              "description": "A catalog operation name, as the list returns it.",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The parameters the list names for the operation, each sent as its own query pair, such as `?env_id=UUID`: its path parameters other than `org_id`, and any that select the value it changes. Each value is an ID or a slug.",
+            "explode": true,
+            "in": "query",
+            "name": "parameters",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "title": "Map_of_string",
+              "type": "object"
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationOperationDescription"
+                }
+              }
+            },
+            "description": "One configuration operation: what a change to it takes and, when the\n caller may read it, the value it would change."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Describe a configuration operation",
         "x-proofline-token-scope": "org:read"
       }
     },

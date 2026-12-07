@@ -232,19 +232,7 @@ impl Tool {
                 Ok(("get_configuration", arguments))
             }
             Self::Operations { .. } => bail!("`config operations` reads through API v2, not MCP"),
-            Self::Describe {
-                operation,
-                parameters,
-            } => {
-                let parameters: serde_json::Map<String, Value> = parameters
-                    .into_iter()
-                    .map(|(name, value)| (name, Value::String(value)))
-                    .collect();
-                Ok((
-                    "describe_operation",
-                    json!({"operation": operation, "parameters": parameters}),
-                ))
-            }
+            Self::Describe { .. } => bail!("`config describe` reads through API v2, not MCP"),
             Self::Propose { file } => {
                 let bytes = tokio::fs::read(&file)
                     .await
@@ -318,6 +306,26 @@ pub(crate) async fn run(
                 "config operations",
                 "organization",
                 &[],
+                &query,
+                None,
+            )
+            .await;
+        }
+        Command::Tool(Tool::Describe {
+            operation,
+            parameters,
+        }) => {
+            let query: Vec<(&str, &str)> = parameters
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            return organization_call(
+                origin,
+                token,
+                org,
+                "config describe",
+                "organization",
+                &[("operation", &operation)],
                 &query,
                 None,
             )

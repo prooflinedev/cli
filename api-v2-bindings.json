@@ -76,6 +76,61 @@
         "token_scope": "org:read"
       }
     ],
+    "config describe": [
+      {
+        "method": "GET",
+        "operation_id": "describe_configuration_operation",
+        "parameters": [
+          {
+            "description": "A catalog operation name, as the list returns it.",
+            "in": "path",
+            "name": "operation",
+            "required": true,
+            "schema": {
+              "description": "A catalog operation name, as the list returns it.",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The parameters the list names for the operation, each sent as its own query pair, such as `?env_id=UUID`: its path parameters other than `org_id`, and any that select the value it changes. Each value is an ID or a slug.",
+            "explode": true,
+            "in": "query",
+            "name": "parameters",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "title": "Map_of_string",
+              "type": "object"
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/config/operations/{operation}",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
     "config get": [
       {
         "method": "GET",

@@ -3812,25 +3812,6 @@ async fn config_reads_forward_selectors_filters_and_route_parameters_and_print_t
             json!({"gcp_installer":{"connection_id":REPOSITORY,"namespaces":["payments","checkout"]}}),
             json!({"target":{"kind":"ORGANIZATION","id":ORG},"problems":[],"operations":[]}),
         ),
-        (
-            vec!["describe", "organization.settings.update"],
-            "describe_operation",
-            json!({"operation":"organization.settings.update","parameters":{}}),
-            json!({"current":{"name":"Example"},"revision":"a".repeat(64),"input_schema":{}}),
-        ),
-        (
-            vec![
-                "describe",
-                "repository.wiki_settings.update",
-                "--param",
-                "repo_id=repo-slug",
-                "--param",
-                "label=a=b",
-            ],
-            "describe_operation",
-            json!({"operation":"repository.wiki_settings.update","parameters":{"repo_id":"repo-slug","label":"a=b"}}),
-            json!({"current":{"enabled":false},"revision":"b".repeat(64),"sensitivity":"ordinary"}),
-        ),
     ];
     for (args, name, mut arguments, data) in cases {
         arguments["organization_id"] = json!(ORG);
@@ -3961,17 +3942,6 @@ async fn config_refusals_keep_server_reasons_and_do_not_retry_or_apply() {
             "This agent's sign-in lacks the setup:write permission; reconnect the agent and approve setup:write as an organization administrator.",
         ),
         (
-            vec![
-                "config",
-                "describe",
-                "repository.wiki_settings.update",
-                "--param",
-                "repo_id=foreign",
-            ],
-            "NOT_AUTHORIZED",
-            "This agent's sign-in lacks the org:configure permission; reconnect the agent and approve org:configure as an organization administrator.",
-        ),
-        (
             vec!["config", "get"],
             "NOT_AUTHENTICATED",
             "The browser sign-in that approved this agent has ended; sign in to Proofline in the browser, then reconnect the agent and approve setup:write again.",
@@ -4012,17 +3982,6 @@ async fn config_refusals_keep_server_reasons_and_do_not_retry_or_apply() {
             ],
             "INVALID_INPUT",
             "Choose an environment or repository, not both",
-        ),
-        (
-            vec![
-                "config",
-                "describe",
-                "new.catalog.operation",
-                "--param",
-                "org_id=foreign",
-            ],
-            "INVALID_INPUT",
-            "A parameter the route does not name is refused",
         ),
     ] {
         let body = json!({"ok":false,"error":{"code":code,"message":message,"retryable":false}});
@@ -4168,10 +4127,6 @@ async fn native_mcp_commands_send_each_selected_organization() {
         ),
         (vec!["config", "get"], "get_configuration"),
         (
-            vec!["config", "describe", "organization.settings.update"],
-            "describe_operation",
-        ),
-        (
             vec!["config", "propose", file.to_str().unwrap()],
             "propose_change",
         ),
@@ -4204,8 +4159,8 @@ async fn native_mcp_commands_send_each_selected_organization() {
             }
         }
     }
-    assert_eq!(server.requests().len(), 60);
-    assert_eq!(server.frames.load(Ordering::SeqCst), 180);
+    assert_eq!(server.requests().len(), 56);
+    assert_eq!(server.frames.load(Ordering::SeqCst), 168);
 
     // A personal token names no organization, and the console shows no ID to
     // copy: the CLI asks the server for the token's only organization.
