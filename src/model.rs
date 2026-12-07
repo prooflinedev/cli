@@ -3,6 +3,8 @@
 //! compatible server addition never breaks the CLI; `tests/contract.rs` holds
 //! every field here to the committed document.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -529,4 +531,68 @@ pub struct DeployCheckpoint {
     /// Absent on older servers. An empty list means this check recorded no gaps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gaps: Option<Vec<String>>,
+}
+
+/// One page of organization setting overrides across visible repositories.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RepositoryConfigurationOverrides {
+    pub items: RepositoryOverrideItems,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Summary groups when listing all overridden keys, or matching repositories
+/// when filtering by one `key`.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum RepositoryOverrideItems {
+    Groups(Vec<RepositoryOverrideGroup>),
+    Repositories(Vec<RepositoryOverrideItem>),
+}
+
+/// One overridden organization key's page-local count and up to five examples.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RepositoryOverrideGroup {
+    pub key: String,
+    pub count: u64,
+    pub repositories: Vec<RepositoryOverrideItem>,
+}
+
+/// Known values of OpenAPI `RepositoryOverrideSource`.
+pub const KNOWN_OVERRIDE_SOURCES: &[&str] = &["api", "file"];
+
+/// One repository overriding an organization setting.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RepositoryOverrideItem {
+    pub repository_id: Uuid,
+    pub full_name: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_source: Option<RepositoryOverrideFileSource>,
+}
+
+/// The pinned `.proofline.yaml` location that declares a file override.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RepositoryOverrideFileSource {
+    pub path: String,
+    pub commit_sha: String,
+    pub line: u64,
+}
+
+/// One page of linked repositories and their effective review configuration.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RepositoryListPage {
+    pub items: Vec<RepositoryListItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// One linked repository visible to the caller and its setting overrides.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RepositoryListItem {
+    pub repository_id: Uuid,
+    pub full_name: String,
+    pub enabled: bool,
+    pub overrides: BTreeMap<String, String>,
+    pub file_overrides_known: bool,
 }

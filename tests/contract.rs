@@ -6,9 +6,11 @@ use proofline_cli::model::{
     Assessment, Check, Checks, CodeAssessment, CommitDeploy, CommitDeployVerifications,
     CommitReviewRequest, CommitReviewResponse, CoverageUploadRequest, CoverageUploadResponse,
     DeployCheckpoint, EvidenceRef, FileReviewRequest, FileReviewResponse, FileScope, FilterChoice,
-    Finding, OpenItems, PatchReviewRequest, PatchReviewResponse, RepositoryName, RepositoryNames,
-    ReviewDetail, ReviewFilters, ReviewPage, ReviewSubject, ReviewSummary, RunNowMode,
-    RunNowRequest, RunNowResponse, StopResponse, UploadedReport,
+    Finding, KNOWN_OVERRIDE_SOURCES, OpenItems, PatchReviewRequest, PatchReviewResponse,
+    RepositoryConfigurationOverrides, RepositoryListItem, RepositoryListPage, RepositoryName,
+    RepositoryNames, RepositoryOverrideFileSource, RepositoryOverrideGroup, RepositoryOverrideItem,
+    RepositoryOverrideItems, ReviewDetail, ReviewFilters, ReviewPage, ReviewSubject, ReviewSummary,
+    RunNowMode, RunNowRequest, RunNowResponse, StopResponse, UploadedReport,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -176,6 +178,59 @@ fn types_match_the_public_contract() {
     holds::<CommitDeployVerifications>("CommitDeployVerifications");
     holds::<CommitDeploy>("CommitDeploy");
     holds::<DeployCheckpoint>("DeployCoverageCheckpoint");
+    holds::<RepositoryConfigurationOverrides>("RepositoryConfigurationOverrides");
+    holds::<RepositoryOverrideGroup>("RepositoryOverrideGroup");
+    holds::<RepositoryOverrideItem>("RepositoryOverrideItem");
+    holds::<RepositoryOverrideFileSource>("RepositoryOverrideFileSource");
+    holds::<RepositoryListPage>("RepositoryListPage");
+    holds::<RepositoryListItem>("RepositoryListItem");
+
+    let document = contract();
+    assert_eq!(
+        schema(&document, "RepositoryOverrideSource")["enum"],
+        json!(KNOWN_OVERRIDE_SOURCES)
+    );
+    for full in [false, true] {
+        let repo_items = instance(
+            &document,
+            &schema(&document, "RepositoryOverrideItems")["anyOf"][1],
+            full,
+            0,
+        );
+        let decoded_items: RepositoryOverrideItems =
+            serde_json::from_value(repo_items.clone()).unwrap();
+        assert!(matches!(
+            decoded_items,
+            RepositoryOverrideItems::Repositories(_)
+        ));
+        assert_eq!(serde_json::to_value(&decoded_items).unwrap(), repo_items);
+
+        let mut key_page = instance(
+            &document,
+            schema(&document, "RepositoryConfigurationOverrides"),
+            full,
+            0,
+        );
+        key_page["items"] = repo_items;
+        let decoded_page: RepositoryConfigurationOverrides =
+            serde_json::from_value(key_page.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&decoded_page).unwrap(), key_page);
+
+        let override_source = instance(
+            &document,
+            &schema(&document, "RepositoryListItem")["properties"]["overrides"]["additionalProperties"],
+            full,
+            0,
+        );
+        let mut list_item = instance(&document, schema(&document, "RepositoryListItem"), full, 0);
+        list_item["overrides"]["strictness"] = override_source.clone();
+        let decoded_item: RepositoryListItem = serde_json::from_value(list_item.clone()).unwrap();
+        assert_eq!(
+            decoded_item.overrides.get("strictness").map(String::as_str),
+            override_source.as_str()
+        );
+        assert_eq!(serde_json::to_value(&decoded_item).unwrap(), list_item);
+    }
 
     // Schema display has no console, credentials or checkout to read. It uses
     // the bundled public contract, even when the configured origin is invalid.
@@ -273,6 +328,51 @@ fn operations_the_cli_calls_exist() {
     let approval = &document["paths"]["/v2/orgs/{org_id}/approvals/{approval_id}"]["get"];
     assert_eq!(approval["operationId"], "get_configuration_approval");
     assert_eq!(approval["x-proofline-token-scope"], "org:read");
+
+    let overrides = &document["paths"]["/v2/orgs/{org_id}/config/overrides"]["get"];
+    assert_eq!(
+        overrides["operationId"],
+        "list_repository_configuration_overrides"
+    );
+    assert_eq!(overrides["x-proofline-token-scope"], "org:read");
+    for name in ["key", "limit", "cursor"] {
+        assert!(
+            overrides["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|parameter| parameter["in"] == "query" && parameter["name"] == name),
+            "the override list lacks the {name} query parameter"
+        );
+    }
+    let overrides_response =
+        &overrides["responses"]["200"]["content"]["application/json"]["schema"];
+    assert_eq!(
+        resolve(&document, overrides_response),
+        schema(&document, "RepositoryConfigurationOverrides")
+    );
+
+    let repos = &document["paths"]["/v2/orgs/{org_id}/repos"]["get"];
+    assert_eq!(
+        repos["operationId"],
+        "list_organization_configuration_repositories"
+    );
+    assert_eq!(repos["x-proofline-token-scope"], "org:read");
+    for name in ["reviewed", "search", "limit", "cursor"] {
+        assert!(
+            repos["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|parameter| parameter["in"] == "query" && parameter["name"] == name),
+            "the repository configuration list lacks the {name} query parameter"
+        );
+    }
+    let repos_response = &repos["responses"]["200"]["content"]["application/json"]["schema"];
+    assert_eq!(
+        resolve(&document, repos_response),
+        schema(&document, "RepositoryListPage")
+    );
     let detail = &document["paths"]["/api/v1/organizations/{org_id}/reviews/{review_id}"]["get"]["responses"]
         ["200"]["content"]["application/json"]["schema"];
     assert_eq!(

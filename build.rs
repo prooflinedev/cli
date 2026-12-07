@@ -26,6 +26,7 @@ const OPERATIONS: &[(&str, &str, &[&str])] = &[
     ("get", "get_review", &["review_id"]),
     ("get", "get_review_guidance", &["repo_id"]),
     ("get", "get_review_routing", &["review_id"]),
+    ("get", "list_organization_configuration_repositories", &[]),
     (
         "get",
         "list_pull_request_reviews",
@@ -33,6 +34,7 @@ const OPERATIONS: &[(&str, &str, &[&str])] = &[
     ),
     ("get", "list_rechecks", &[]),
     ("get", "list_repositories", &[]),
+    ("get", "list_repository_configuration_overrides", &[]),
     ("get", "list_reviews", &[]),
     ("post", "request_commit_review", &["repo_id"]),
     ("post", "request_file_review", &["repo_id"]),

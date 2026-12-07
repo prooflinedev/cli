@@ -8,17 +8,22 @@ use anyhow::{Context as _, bail};
 use clap::{Subcommand, ValueEnum};
 use reqwest::header;
 use secrecy::{ExposeSecret as _, SecretString};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use url::Url;
 use uuid::Uuid;
 
 use crate::{
     Verdict,
-    api::{ApiError, Http, McpHttpError},
+    api::{Api, ApiError, Http, McpHttpError},
     credentials, mcp,
+    model::KNOWN_OVERRIDE_SOURCES,
     origin::Origin,
     tools,
 };
+
+mod overrides;
+mod repos;
 
 /// The one sign-in that the installer, the skills and the documentation name.
 /// `/mcp` admits only a token holding `reviews:read`, so the configuration
@@ -100,6 +105,10 @@ pub(crate) enum Command {
         #[arg(long, value_enum, default_value_t = PlanMethod::Patch)]
         method: PlanMethod,
     },
+    /// List one page of repositories overriding organization settings as JSON.
+    Overrides(overrides::OverridesArgs),
+    /// List one page of repositories and their review settings as JSON.
+    Repos(repos::ReposArgs),
 }
 
 /// How the input changes the selected configuration document.
@@ -397,6 +406,8 @@ pub(crate) async fn run(
                 organization_config(origin, token, org, repo.as_deref(), Some(body)).await
             };
         }
+        Command::Overrides(args) => return overrides::run(origin, token, org, &args).await,
+        Command::Repos(args) => return repos::run(origin, token, org, &args).await,
     };
     let (name, arguments) = command.request().await?;
     let (result, verdict, _) = call(origin, token, org, name, arguments).await?;
@@ -946,11 +957,18 @@ pub(crate) async fn organization_document(
         ("org:read", APPROVAL_LOGIN)
     };
     let what = format!("`{command}` on the {target}");
-    let (_, answer) = organization_request(
-        origin, token, org, command, target, parameters, query, body, None,
+    let (_, source, answer) = organization_operation(
+        origin,
+        token,
+        org,
+        command,
+        target,
+        parameters,
+        query,
+        JsonRequest::read_or_post(body, None),
     )
     .await?;
-    answer.map_err(|error| organization_refusal(error, &what, target, scope, login))
+    answer.map_err(|error| organization_refusal(error, &what, target, scope, login, source))
 }
 
 /// The cause of an HTTP 401 or 403 refusal on an organization endpoint,
@@ -1044,11 +1062,16 @@ pub(crate) fn organization_refusal(
     target: &str,
     scope: &str,
     login: &str,
+    source: credentials::Source,
 ) -> anyhow::Error {
     let classification = classify_auth_refusal(&error, scope);
     let error = refused(error, what);
     let organization_wide = !matches!(target, "repository" | "repository_name");
+    let from_environment = source == credentials::Source::Environment;
     match classification {
+        Some(AuthRefusal::Unauthenticated) if from_environment => error.context(format!(
+            "{what} needs a valid credential with the {scope} scope: replace PROOFLINE_TOKEN with one that has {scope}, or unset it and run `{login}`"
+        )),
         Some(AuthRefusal::Unauthenticated) => error.context(format!(
             "{what} needs a valid sign-in with the {scope} scope: run `{login}`"
         )),
@@ -1058,11 +1081,22 @@ pub(crate) fn organization_refusal(
         Some(AuthRefusal::RepositoryRestriction) => error.context(format!(
             "{what} requires a sign-in or token with access to the selected repository instead of a credential restricted to other repositories"
         )),
+        Some(AuthRefusal::MissingScope) if from_environment => error.context(format!(
+            "{what} needs the {scope} scope: replace PROOFLINE_TOKEN with one that has {scope}, or unset it and run `{login}`"
+        )),
         Some(AuthRefusal::MissingScope) => {
             error.context(format!("{what} needs the {scope} scope: run `{login}`"))
         }
+        Some(AuthRefusal::AmbiguousForbidden) if organization_wide && from_environment => {
+            error.context(format!(
+                "if PROOFLINE_TOKEN lacks the {scope} scope, replace it with one that has {scope}, or unset it and run `{login}`; if it is restricted to specific repositories, use a credential with access to every repository"
+            ))
+        }
         Some(AuthRefusal::AmbiguousForbidden) if organization_wide => error.context(format!(
             "if your credential lacks the {scope} scope, run `{login}`; if it is restricted to specific repositories, use a credential with access to every repository"
+        )),
+        Some(AuthRefusal::AmbiguousForbidden) if from_environment => error.context(format!(
+            "if PROOFLINE_TOKEN lacks the {scope} scope, replace it with one that has {scope}, or unset it and run `{login}`"
         )),
         Some(AuthRefusal::AmbiguousForbidden) => error.context(format!(
             "if your credential lacks the {scope} scope, run `{login}`"
@@ -1087,7 +1121,7 @@ pub(crate) async fn organization_request(
     body: Option<Value>,
     idempotency_key: Option<Uuid>,
 ) -> anyhow::Result<(Uuid, Result<Value, ApiError>)> {
-    organization_operation(
+    let (organization_id, _, answer) = organization_operation(
         origin,
         token,
         org,
@@ -1097,7 +1131,8 @@ pub(crate) async fn organization_request(
         query,
         JsonRequest::read_or_post(body, idempotency_key),
     )
-    .await
+    .await?;
+    Ok((organization_id, answer))
 }
 
 pub(crate) async fn disconnect_request(
@@ -1108,7 +1143,7 @@ pub(crate) async fn disconnect_request(
     idempotency_key: Uuid,
     body: Value,
 ) -> anyhow::Result<Result<Value, ApiError>> {
-    let (_, answer) = organization_operation(
+    let (_, _, answer) = organization_operation(
         origin,
         token,
         org,
@@ -1154,6 +1189,30 @@ impl JsonRequest {
     }
 }
 
+/// Load an organization-scoped API credential and HTTP client, refusing a bare
+/// `PROOFLINE_TOKEN` before any network discovery call.
+async fn organization_credential(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    what: &str,
+    login_hint: &str,
+) -> anyhow::Result<(Http, credentials::Credential)> {
+    // An environment token without an organization would require a discovery request.
+    if token.is_some() && org.is_none() {
+        bail!(
+            "`{command}` with PROOFLINE_TOKEN needs the organization: pass --org ORGANIZATION_ID or set PROOFLINE_ORGANIZATION_ID"
+        );
+    }
+    let credential = credentials::load_api(&origin, token, org)
+        .await
+        .with_context(|| format!("sign in for {what} with `{login_hint}`"))?
+        .credential;
+    let http = Http::new(origin)?;
+    Ok((http, credential))
+}
+
 async fn organization_operation(
     origin: Origin,
     token: Option<SecretString>,
@@ -1163,35 +1222,112 @@ async fn organization_operation(
     parameters: &[(&str, &str)],
     query: &[(&str, &str)],
     request: JsonRequest,
-) -> anyhow::Result<(Uuid, Result<Value, ApiError>)> {
+) -> anyhow::Result<(Uuid, credentials::Source, Result<Value, ApiError>)> {
     let method = request.method();
-    // An environment token without an organization would require a discovery request.
-    if token.is_some() && org.is_none() {
-        bail!(
-            "`{command}` with PROOFLINE_TOKEN needs the organization: pass --org ORGANIZATION_ID or set PROOFLINE_ORGANIZATION_ID"
-        );
-    }
     let binding = binding(command, target)?;
     let what = format!("`{command}` on the {target}");
     if binding.method != method {
         bail!("{what} must be a {method}, not {}", binding.method);
     }
-    let credential = credentials::load_api(&origin, token, org)
-        .await
-        .with_context(|| {
-            format!(
-                "sign in for {what} with `proofline login --scope {}`",
-                binding.token_scope
-            )
-        })?
-        .credential;
+    let login = format!("proofline login --scope {}", binding.token_scope);
+    let (http, credential) =
+        organization_credential(origin, token, org, command, &what, &login).await?;
     let organization = credential.organization_id.to_string();
     let mut parameters = parameters.to_vec();
     parameters.push(("org_id", &organization));
     let segments = route(&binding.path, &parameters)?;
-    let http = Http::new(origin)?;
     let answer = send(&http, &credential.token, &segments, query, request).await;
-    Ok((credential.organization_id, answer))
+    Ok((credential.organization_id, credential.source, answer))
+}
+
+/// Send one `org:read` GET to a `build.rs`-generated organization route,
+/// verify its JSON object body against `T`, and return the raw JSON and
+/// decoded model.
+async fn organization_get<T: DeserializeOwned>(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    route: impl FnOnce(&Api) -> Url,
+    query: &[(&str, &str)],
+) -> anyhow::Result<(Value, T)> {
+    let what = format!("`{command}` on the organization");
+    let (http, credential) =
+        organization_credential(origin, token, org, command, &what, APPROVAL_LOGIN).await?;
+    let api = Api::new(
+        http.clone(),
+        credential.token.clone(),
+        credential.organization_id,
+    );
+    let answer = send_url(
+        &http,
+        &credential.token,
+        route(&api),
+        query,
+        JsonRequest::Get,
+    )
+    .await;
+    let raw = answer.map_err(|error| {
+        organization_refusal(
+            error,
+            &what,
+            "organization",
+            "org:read",
+            APPROVAL_LOGIN,
+            credential.source,
+        )
+    })?;
+    if !raw.is_object() {
+        return Err(http.protocol("expected a JSON object").into());
+    }
+    let typed = T::deserialize(&raw).map_err(|error| http.protocol(error.to_string()))?;
+    Ok((raw, typed))
+}
+
+/// Trim edge whitespace and reject empty or control-character query inputs.
+fn query_value<'a>(value: &'a str, message: &str) -> anyhow::Result<&'a str> {
+    let trimmed = value.trim();
+    anyhow::ensure!(
+        !trimmed.is_empty() && !trimmed.chars().any(char::is_control),
+        "{message}"
+    );
+    Ok(trimmed)
+}
+
+/// Reject a blank pagination `--cursor` while forwarding opaque non-blank
+/// cursors verbatim.
+fn page_cursor(cursor: Option<&str>) -> anyhow::Result<Option<&str>> {
+    cursor
+        .map(|value| {
+            anyhow::ensure!(
+                !value.trim().is_empty(),
+                "supply a continuation cursor for --cursor"
+            );
+            Ok(value)
+        })
+        .transpose()
+}
+
+/// Collect distinct unrecognized override source values in first-seen order.
+fn unknown_override_sources<'a>(sources: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut unknown = Vec::new();
+    for source in sources {
+        if !KNOWN_OVERRIDE_SOURCES.contains(&source) && !unknown.contains(&source) {
+            unknown.push(source);
+        }
+    }
+    unknown
+}
+
+/// Print one sanitized `stderr` warning per unrecognized override source while
+/// keeping `stdout` JSON intact for forward compatibility.
+fn warn_unknown_override_sources<'a>(sources: impl IntoIterator<Item = &'a str>) {
+    for source in unknown_override_sources(sources) {
+        eprintln!(
+            "proofline: warning: unrecognized override source `{}`; upgrade proofline if newer fields are missing",
+            crate::text::one_line(source)
+        );
+    }
 }
 
 /// Send one request and return the JSON document of its answer.
@@ -1202,7 +1338,18 @@ async fn send(
     query: &[(&str, &str)],
     request: JsonRequest,
 ) -> Result<Value, ApiError> {
-    let mut url = http.origin().join(segments.iter().map(String::as_str));
+    let url = http.origin().join(segments.iter().map(String::as_str));
+    send_url(http, token, url, query, request).await
+}
+
+/// Send one request to `url` and return the JSON document of its answer.
+async fn send_url(
+    http: &Http,
+    token: &SecretString,
+    mut url: Url,
+    query: &[(&str, &str)],
+    request: JsonRequest,
+) -> Result<Value, ApiError> {
     if !query.is_empty() {
         url.query_pairs_mut().extend_pairs(query.iter().copied());
     }
@@ -1557,6 +1704,7 @@ mod tests {
     #[test]
     fn organization_refusal_distinguishes_missing_scope_repository_restriction_and_ambiguous_403() {
         use crate::api::ApiError;
+        use crate::credentials::Source;
 
         let problem = |status: u16, detail: &str| ApiError::Problem {
             origin: "https://api.example".to_owned(),
@@ -1586,6 +1734,7 @@ mod tests {
                     "organization",
                     "org:read",
                     super::APPROVAL_LOGIN,
+                    Source::Keychain,
                 )
             );
             assert!(
@@ -1614,6 +1763,7 @@ mod tests {
                     "organization",
                     "org:read",
                     super::APPROVAL_LOGIN,
+                    Source::Keychain,
                 )
             );
             assert!(rendered.contains(detail), "{rendered}");
@@ -1638,6 +1788,7 @@ mod tests {
                 "organization",
                 "org:read",
                 super::APPROVAL_LOGIN,
+                Source::Keychain,
             )
         );
         assert!(org_rendered.contains("Access refused."), "{org_rendered}");
@@ -1662,6 +1813,7 @@ mod tests {
                 "repository",
                 "org:read",
                 super::APPROVAL_LOGIN,
+                Source::Keychain,
             )
         );
         assert!(
@@ -1686,6 +1838,7 @@ mod tests {
                 "organization",
                 "org:configure",
                 super::PLAN_LOGIN,
+                Source::Keychain,
             )
         );
         assert!(
@@ -1695,6 +1848,60 @@ mod tests {
         assert!(
             unauth_rendered.contains("authentication required"),
             "{unauth_rendered}"
+        );
+
+        let env_unauth = format!(
+            "{:#}",
+            super::organization_refusal(
+                problem(401, "authentication required"),
+                "`config repos` on the organization",
+                "organization",
+                "org:read",
+                super::APPROVAL_LOGIN,
+                Source::Environment,
+            )
+        );
+        assert!(
+            env_unauth.contains(
+                "replace PROOFLINE_TOKEN with one that has org:read, or unset it and run `proofline login --scope org:read`"
+            ),
+            "{env_unauth}"
+        );
+
+        let env_scope = format!(
+            "{:#}",
+            super::organization_refusal(
+                problem(403, "this API token needs the org:read scope"),
+                "`config repos` on the organization",
+                "organization",
+                "org:read",
+                super::APPROVAL_LOGIN,
+                Source::Environment,
+            )
+        );
+        assert!(
+            env_scope.contains(
+                "needs the org:read scope: replace PROOFLINE_TOKEN with one that has org:read, or unset it and run `proofline login --scope org:read`"
+            ),
+            "{env_scope}"
+        );
+
+        let env_ambiguous = format!(
+            "{:#}",
+            super::organization_refusal(
+                problem(403, "Access refused."),
+                "`config repos` on the organization",
+                "organization",
+                "org:read",
+                super::APPROVAL_LOGIN,
+                Source::Environment,
+            )
+        );
+        assert!(
+            env_ambiguous.contains(
+                "if PROOFLINE_TOKEN lacks the org:read scope, replace it with one that has org:read, or unset it and run `proofline login --scope org:read`"
+            ),
+            "{env_ambiguous}"
         );
 
         assert_eq!(

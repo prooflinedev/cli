@@ -312,6 +312,11 @@ pub(crate) async fn verify(
         provider,
         json,
     } = command;
+    let source = if token.is_some() {
+        crate::credentials::Source::Environment
+    } else {
+        crate::credentials::Source::Keychain
+    };
     let (_, answer) = config::organization_request(
         origin,
         token,
@@ -334,7 +339,7 @@ pub(crate) async fn verify(
                 approval_categories,
             }) = error.configuration().cloned()
             else {
-                return Err(refusal(error));
+                return Err(refusal(error, source));
             };
             if json {
                 tools::json(&json!({
@@ -359,13 +364,14 @@ pub(crate) async fn verify(
     Ok(Verdict::Done)
 }
 
-fn refusal(error: ApiError) -> anyhow::Error {
+fn refusal(error: ApiError, source: crate::credentials::Source) -> anyhow::Error {
     config::organization_refusal(
         error,
         "`connect verify` on the organization",
         "organization",
         "org:configure",
         config::PLAN_LOGIN,
+        source,
     )
 }
 
