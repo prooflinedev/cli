@@ -3813,36 +3813,6 @@ async fn config_reads_forward_selectors_filters_and_route_parameters_and_print_t
             json!({"target":{"kind":"ORGANIZATION","id":ORG},"problems":[],"operations":[]}),
         ),
         (
-            vec!["operations"],
-            "list_operations",
-            json!({}),
-            json!({"operations":[{"name":"repository.wiki_settings.update","sensitivity":"ordinary"}]}),
-        ),
-        (
-            vec![
-                "operations",
-                "--area",
-                "REPOSITORY_REVIEW_SETTINGS",
-                "--subject",
-                "repository",
-            ],
-            "list_operations",
-            json!({"area":"REPOSITORY_REVIEW_SETTINGS","subject":"repository"}),
-            json!({"operations":[]}),
-        ),
-        (
-            vec![
-                "operations",
-                "--subject",
-                "organization",
-                "--agent-access",
-                "console_only",
-            ],
-            "list_operations",
-            json!({"subject":"organization","agent_access":"console_only"}),
-            json!({"operations":[]}),
-        ),
-        (
             vec!["describe", "organization.settings.update"],
             "describe_operation",
             json!({"operation":"organization.settings.update","parameters":{}}),
@@ -4032,11 +4002,6 @@ async fn config_refusals_keep_server_reasons_and_do_not_retry_or_apply() {
             "Configuration change not found",
         ),
         (
-            vec!["config", "operations", "--area", "NEW_SERVER_AREA"],
-            "INVALID_INPUT",
-            "Unknown configuration area",
-        ),
-        (
             vec![
                 "config",
                 "get",
@@ -4202,7 +4167,6 @@ async fn native_mcp_commands_send_each_selected_organization() {
             "request_reverification",
         ),
         (vec!["config", "get"], "get_configuration"),
-        (vec!["config", "operations"], "list_operations"),
         (
             vec!["config", "describe", "organization.settings.update"],
             "describe_operation",
@@ -4240,8 +4204,8 @@ async fn native_mcp_commands_send_each_selected_organization() {
             }
         }
     }
-    assert_eq!(server.requests().len(), 64);
-    assert_eq!(server.frames.load(Ordering::SeqCst), 192);
+    assert_eq!(server.requests().len(), 60);
+    assert_eq!(server.frames.load(Ordering::SeqCst), 180);
 
     // A personal token names no organization, and the console shows no ID to
     // copy: the CLI asks the server for the token's only organization.

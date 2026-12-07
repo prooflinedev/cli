@@ -43,6 +43,26 @@
         ],
         "type": "object"
       },
+      "AgentAccess": {
+        "description": "How an agent reaches a catalog operation.",
+        "oneOf": [
+          {
+            "const": "apply",
+            "description": "`apply_change` applies it.",
+            "type": "string"
+          },
+          {
+            "const": "approval",
+            "description": "`propose_change` holds it until an administrator approves it in a\n fresh browser session.",
+            "type": "string"
+          },
+          {
+            "const": "console_only",
+            "description": "A person makes it in the console; no tool applies or proposes it.",
+            "type": "string"
+          }
+        ]
+      },
       "AgentSession": {
         "properties": {
           "attempt": {
@@ -1500,6 +1520,93 @@
           "approval_categories",
           "changes",
           "expires_at"
+        ],
+        "type": "object"
+      },
+      "ConfigurationOperationList": {
+        "properties": {
+          "operations": {
+            "description": "The matching operations, in catalog order.",
+            "items": {
+              "$ref": "#/components/schemas/ConfigurationOperationSummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "operations"
+        ],
+        "type": "object"
+      },
+      "ConfigurationOperationSummary": {
+        "description": "One configuration operation's summary. Its input schema and current value\n are not part of the list.",
+        "properties": {
+          "agent_access": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AgentAccess"
+              }
+            ],
+            "description": "How an agent reaches the operation."
+          },
+          "area": {
+            "description": "The configuration area, such as `REPOSITORY_REVIEW_SETTINGS`.",
+            "type": "string"
+          },
+          "method": {
+            "description": "The HTTP method of the operation's route.",
+            "type": "string"
+          },
+          "name": {
+            "description": "The operation's catalog name.",
+            "type": "string"
+          },
+          "parameters": {
+            "description": "Its path parameters other than `org_id`, then the read selectors of an\n operation whose body names its target.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "path": {
+            "description": "The operation's route.",
+            "type": "string"
+          },
+          "sensitivity": {
+            "description": "`ORDINARY` for a setting an agent applies, `SENSITIVE` for one that\n waits for an administrator's approval.",
+            "type": "string"
+          },
+          "subject": {
+            "description": "What the operation is about: `organization`, `environment`,\n `repository`, `person` or `review`.",
+            "type": "string"
+          },
+          "summary": {
+            "description": "One sentence on what the operation changes.",
+            "type": "string"
+          },
+          "takes_input": {
+            "description": "Whether the operation takes a request body.",
+            "type": "boolean"
+          },
+          "unreadable": {
+            "description": "Why an agent cannot read or apply a console-only operation directly.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "area",
+          "subject",
+          "sensitivity",
+          "summary",
+          "method",
+          "path",
+          "parameters",
+          "takes_input",
+          "agent_access"
         ],
         "type": "object"
       },
@@ -4271,6 +4378,32 @@
             "type": "string"
           }
         ]
+      },
+      "ExistingProblemChannelView": {
+        "properties": {
+          "channel_id": {
+            "description": "Absent when problems are not posted to Slack.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "channel_name": {
+            "description": "Slack's name for the channel when it was chosen; absent for a channel\n saved without one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
       },
       "ExportEvidenceKind": {
         "enum": [
@@ -8658,6 +8791,29 @@
         ],
         "type": "string"
       },
+      "RepositoryScanTicketAuthorization": {
+        "properties": {
+          "authorization": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScanTicketAuthorization"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The current grant, or null when the repository has none."
+          },
+          "repository_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_id"
+        ],
+        "type": "object"
+      },
       "RequestIdConflictProblem": {
         "description": "The request ID was already used for a different submission.\n The response says nothing about that earlier submission.",
         "properties": {
@@ -10190,6 +10346,109 @@
         ],
         "type": "object"
       },
+      "ScanTicketAuthorization": {
+        "properties": {
+          "github_repository_id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "granted_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "granted_by_login": {
+            "type": "string"
+          },
+          "granted_by_name": {
+            "description": "The grantor's GitHub profile name, when they set one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "repository_full_name": {
+            "description": "Display metadata at read time; the grant names the stable IDs.",
+            "type": "string"
+          },
+          "repository_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "repository_id",
+          "github_repository_id",
+          "repository_full_name",
+          "granted_by_login",
+          "granted_at"
+        ],
+        "type": "object"
+      },
+      "ScanTicketDestination": {
+        "description": "A configured tracker destination and the provider identifiers it targets.",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "is_default": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/TicketDestinationTarget"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "target",
+          "enabled",
+          "is_default"
+        ],
+        "type": "object"
+      },
+      "ScanTicketDestinationPage": {
+        "properties": {
+          "existing_problem_channel": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ExistingProblemChannelView"
+              }
+            ],
+            "description": "The organization's Slack channel for existing problems."
+          },
+          "items": {
+            "description": "Destinations ordered by ascending ID.",
+            "items": {
+              "$ref": "#/components/schemas/ScanTicketDestination"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Null on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "existing_problem_channel"
+        ],
+        "type": "object"
+      },
       "ScimToken": {
         "description": "One SCIM token, without its value or hash. A SCIM token does not expire;\n it works until it is revoked.",
         "properties": {
@@ -10998,6 +11257,98 @@
         ],
         "type": "string"
       },
+      "TicketDestinationTarget": {
+        "oneOf": [
+          {
+            "properties": {
+              "github_repository_id": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "kind": {
+                "const": "GITHUB_ISSUES",
+                "type": "string"
+              },
+              "repository_full_name": {
+                "description": "Display metadata at read time; the destination names the IDs.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repository_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "repository_id",
+              "github_repository_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "close_transition_id": {
+                "type": "string"
+              },
+              "connection_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "JIRA",
+                "type": "string"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "site_id": {
+                "description": "The Jira Cloud site's cloudId.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "connection_id",
+              "project_id",
+              "close_transition_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "close_state_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "connection_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "const": "LINEAR",
+                "type": "string"
+              },
+              "team_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "connection_id",
+              "team_id",
+              "close_state_id"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "UnreadCause": {
         "description": "Changed lines a code assessment did not read, named apart from the\n `EVIDENCE_UNAVAILABLE` it records.",
         "oneOf": [
@@ -11318,7 +11669,7 @@
   },
   "info": {
     "title": "Proofline Review API",
-    "version": "11.15.0"
+    "version": "11.16.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -12059,7 +12410,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Get a commit's deploy verifications",
+        "summary": "Get Verify results for a commit",
         "x-proofline-token-scope": "reviews:read"
       }
     },
@@ -14660,6 +15011,102 @@
         "x-proofline-token-scope": "org:read"
       }
     },
+    "/v2/orgs/{org_id}/config/operations": {
+      "get": {
+        "description": "Lists the configuration catalog's operations, each with its area, subject, sensitivity, summary, route, parameters and how an agent reaches it: `apply` for an ordinary setting an agent applies, `approval` for a sensitive one an administrator approves, or `console_only` for one a person makes in the console. Filter by `area`, `subject` and `agent_access`; an unknown area or subject is `invalid_request`. Private-beta operations appear only for an organization in the beta. Reads no configuration value and starts no work. An organization outside the token is `not_found`.",
+        "operationId": "list_configuration_operations",
+        "parameters": [
+          {
+            "description": "Only operations an agent reaches this way: `apply` for those it\n applies itself, `approval` for those an administrator approves, or\n `console_only` for those a person makes in the Proofline console.",
+            "in": "query",
+            "name": "agent_access",
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/AgentAccess"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only operations an agent reaches this way: `apply` for those it\n applies itself, `approval` for those an administrator approves, or\n `console_only` for those a person makes in the Proofline console."
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only operations in this area, such as `REPOSITORY_REVIEW_SETTINGS`.",
+            "in": "query",
+            "name": "area",
+            "schema": {
+              "description": "Only operations in this area, such as `REPOSITORY_REVIEW_SETTINGS`.",
+              "maxLength": 60,
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only operations about this subject: `organization`, `environment`,\n `repository`, `person` or `review`.",
+            "in": "query",
+            "name": "subject",
+            "schema": {
+              "description": "Only operations about this subject: `organization`, `environment`,\n `repository`, `person` or `review`.",
+              "maxLength": 20,
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationOperationList"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List configuration operations",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
     "/v2/orgs/{org_id}/config/overrides": {
       "get": {
         "description": "Checks up to 25 candidates per page against current GitHub permissions. Returns a page-local count and up to five visible examples per overridden organization key. Supply a key to list its matching repositories and whether each override comes from the API or the recorded file. Follow next_cursor even on an empty page. Combine counts and show a total after the final page. Each request reads current settings and permissions.",
@@ -16427,6 +16874,65 @@
         "x-proofline-token-scope": "org:read"
       }
     },
+    "/v2/orgs/{org_id}/repos/{repo_id}/scan-ticket-authorization": {
+      "get": {
+        "description": "Returns the repository's current standing authorization to file scan tickets, or null in the authorization field when it has none. Repository restrictions apply.",
+        "operationId": "get_scan_ticket_authorization",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryScanTicketAuthorization"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read a repository's scan ticket authorization",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
     "/v2/orgs/{org_id}/repository-clusters": {
       "get": {
         "description": "Returns the organization's repository clusters in creation order, each at its current revision with its member repositories by repository ID and role. A stored member grants no code read. A browser needs the organization administrator permission; an API token with org:read reads only while the person who granted it administers the organization. A token limited to some repositories is refused. Use next_cursor to continue.",
@@ -16728,6 +17234,84 @@
           }
         ],
         "summary": "Read an organization rule",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/scan-ticket-destinations": {
+      "get": {
+        "description": "Returns a page of ticket destinations in ascending destination ID order and the organization's existing-problem Slack channel. Requires access to every repository.",
+        "operationId": "list_scan_ticket_destinations",
+        "parameters": [
+          {
+            "description": "Continuation from the preceding page.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "Continuation from the preceding page.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Number of destinations to return, from 1 to 100. Defaults to 50.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Number of destinations to return, from 1 to 100. Defaults to 50.",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScanTicketDestinationPage"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List scan ticket destinations",
         "x-proofline-token-scope": "org:read"
       }
     },

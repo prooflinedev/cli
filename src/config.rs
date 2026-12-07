@@ -231,23 +231,7 @@ impl Tool {
                 }
                 Ok(("get_configuration", arguments))
             }
-            Self::Operations {
-                area,
-                subject,
-                agent_access,
-            } => {
-                let mut arguments = json!({});
-                if let Some(area) = area {
-                    arguments["area"] = json!(area);
-                }
-                if let Some(subject) = subject {
-                    arguments["subject"] = json!(subject);
-                }
-                if let Some(access) = agent_access.and_then(|access| access.to_possible_value()) {
-                    arguments["agent_access"] = json!(access.get_name());
-                }
-                Ok(("list_operations", arguments))
-            }
+            Self::Operations { .. } => bail!("`config operations` reads through API v2, not MCP"),
             Self::Describe {
                 operation,
                 parameters,
@@ -309,6 +293,35 @@ pub(crate) async fn run(
             ..
         }) => {
             return organization_config(origin, token, org, repo.as_deref(), None).await;
+        }
+        Command::Tool(Tool::Operations {
+            area,
+            subject,
+            agent_access,
+        }) => {
+            let access = agent_access.and_then(|access| access.to_possible_value());
+            let query: Vec<(&str, &str)> = [
+                ("area", area.as_deref()),
+                ("subject", subject.as_deref()),
+                (
+                    "agent_access",
+                    access.as_ref().map(clap::builder::PossibleValue::get_name),
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?)))
+            .collect();
+            return organization_call(
+                origin,
+                token,
+                org,
+                "config operations",
+                "organization",
+                &[],
+                &query,
+                None,
+            )
+            .await;
         }
         Command::Tool(command) => command,
         Command::Approval {

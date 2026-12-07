@@ -251,6 +251,82 @@
         "token_scope": "org:read"
       }
     ],
+    "config operations": [
+      {
+        "method": "GET",
+        "operation_id": "list_configuration_operations",
+        "parameters": [
+          {
+            "description": "Only operations an agent reaches this way: `apply` for those it\n applies itself, `approval` for those an administrator approves, or\n `console_only` for those a person makes in the Proofline console.",
+            "in": "query",
+            "name": "agent_access",
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/AgentAccess"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only operations an agent reaches this way: `apply` for those it\n applies itself, `approval` for those an administrator approves, or\n `console_only` for those a person makes in the Proofline console."
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only operations in this area, such as `REPOSITORY_REVIEW_SETTINGS`.",
+            "in": "query",
+            "name": "area",
+            "schema": {
+              "description": "Only operations in this area, such as `REPOSITORY_REVIEW_SETTINGS`.",
+              "maxLength": 60,
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only operations about this subject: `organization`, `environment`,\n `repository`, `person` or `review`.",
+            "in": "query",
+            "name": "subject",
+            "schema": {
+              "description": "Only operations about this subject: `organization`, `environment`,\n `repository`, `person` or `review`.",
+              "maxLength": 20,
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/config/operations",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
     "config plan": [
       {
         "method": "POST",
@@ -1019,6 +1095,26 @@
   },
   "components": {
     "schemas": {
+      "AgentAccess": {
+        "description": "How an agent reaches a catalog operation.",
+        "oneOf": [
+          {
+            "const": "apply",
+            "description": "`apply_change` applies it.",
+            "type": "string"
+          },
+          {
+            "const": "approval",
+            "description": "`propose_change` holds it until an administrator approves it in a\n fresh browser session.",
+            "type": "string"
+          },
+          {
+            "const": "console_only",
+            "description": "A person makes it in the console; no tool applies or proposes it.",
+            "type": "string"
+          }
+        ]
+      },
       "ConfigurationPlanMethod": {
         "enum": [
           "PUT",
