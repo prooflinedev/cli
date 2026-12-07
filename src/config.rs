@@ -1146,7 +1146,7 @@ pub(crate) async fn disconnect_request(
         origin,
         token,
         org,
-        "connections disconnect",
+        "disconnect",
         "organization",
         &[("connection_id", &connection_id.to_string())],
         &[],
