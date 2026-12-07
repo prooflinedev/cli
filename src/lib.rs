@@ -635,7 +635,8 @@ enum CiCommand {
 #[derive(Debug, Args)]
 struct CiReviewArgs {
     /// Full commit SHA under test. Defaults to `COMMIT_SHA`, then the pull
-    /// request's head on a GitHub Actions pull-request event, then `GITHUB_SHA`.
+    /// request's head on a GitHub Actions pull-request event or the completed
+    /// run's head on a `workflow_run` event, then `GITHUB_SHA`.
     #[arg(long, value_name = "SHA")]
     commit: Option<String>,
     /// Also write the review as SARIF 2.1.0 to this file.
@@ -3039,8 +3040,8 @@ fn say_not_complete(ended: Outcome, style: Style) {
 
 /// The commit a CI job tests: `--commit`, else the runner's `COMMIT_SHA`
 /// (Cloud Build), else the GitHub Actions job's commit: the pull request's head
-/// on a pull-request event, `GITHUB_SHA` otherwise. Only a full SHA is
-/// accepted, never a ref.
+/// on a pull-request event, the completed run's head on a `workflow_run` event,
+/// `GITHUB_SHA` otherwise. Only a full SHA is accepted, never a ref.
 fn ci_commit(flag: Option<&str>) -> anyhow::Result<String> {
     let cloud_build = std::env::var("COMMIT_SHA")
         .ok()
@@ -3981,6 +3982,8 @@ mod tests {
             (false, "pull_request", Verdict::Done),
             (true, "pull_request", Verdict::Unavailable),
             (false, "push", Verdict::Unavailable),
+            // A `workflow_run` job follows another run's head; it only reads.
+            (false, "workflow_run", Verdict::Unavailable),
         ] {
             let case = format!("token {stored_token}, {event}");
             let start = tokio::time::Instant::now();

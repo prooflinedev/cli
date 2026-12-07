@@ -139,6 +139,8 @@ Repository commands use the checkout’s `origin` by default. Use `--remote NAME
 
 In GitHub Actions, `proofline ci review --annotations` prints unresolved findings as workflow annotations at verified cited lines. Findings without a verified head location appear on the job. The review link contains the full result.
 
+`proofline ci review` reads the review of the pull request's head on a `pull_request` event. On a `workflow_run` event, such as a workflow that runs after a fork's pull-request checks with access to `PROOFLINE_TOKEN`, it reads the review of the completed run's head commit, not the default-branch commit in `GITHUB_SHA`. A `workflow_run` job only reads reviews and never asks for one. Pass `--commit` to choose a commit yourself.
+
 Verify is in private beta. An organization administrator asks for access on the Private beta page of the organization's settings in the Proofline console. Until then, Proofline records no checks for the organization's deploys, and `proofline ci deploy` prints that advice when it finds no checked deploy.
 
 For a CodePipeline execution or Amplify job, run `proofline ci deploy --commit SHA --aws-run ID` in a later pipeline. Add `--environment-id UUID` to select its Proofline environment. The output names the AWS provider and run ID. Proofline records successful CodePipeline executions and failed, stopped or cancelled ones it ties to the ECS rollout that served the commit. A reader inside a still-running execution finds no matching deploy, waits until its timeout and exits 2. On a GitHub `workflow_run` event, an explicit `--aws-run` disables the default Actions run and attempt filters.
