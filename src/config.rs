@@ -240,49 +240,9 @@ impl Tool {
                 }
                 Ok(("get_configuration", arguments))
             }
-            Self::Operations {
-                area,
-                subject,
-                agent_access,
-            } => {
-                let mut arguments = json!({});
-                if let Some(area) = area {
-                    arguments["area"] = json!(area);
-                }
-                if let Some(subject) = subject {
-                    arguments["subject"] = json!(subject);
-                }
-                if let Some(access) = agent_access.and_then(|access| access.to_possible_value()) {
-                    arguments["agent_access"] = json!(access.get_name());
-                }
-                Ok(("list_operations", arguments))
-            }
-            Self::Describe {
-                operation,
-                parameters,
-            } => {
-                let parameters: serde_json::Map<String, Value> = parameters
-                    .into_iter()
-                    .map(|(name, value)| (name, Value::String(value)))
-                    .collect();
-                Ok((
-                    "describe_operation",
-                    json!({"operation": operation, "parameters": parameters}),
-                ))
-            }
-            Self::Propose { file } => {
-                let bytes = tokio::fs::read(&file)
-                    .await
-                    .with_context(|| format!("could not read {}", file.display()))?;
-                let mut arguments: Value = serde_json::from_slice(&bytes).with_context(|| {
-                    format!("{} must contain a JSON change object", file.display())
-                })?;
-                let object = arguments
-                    .as_object_mut()
-                    .context("the change file must contain a JSON object")?;
-                object.insert("request_id".to_owned(), json!(Uuid::now_v7()));
-                Ok(("propose_change", arguments))
-            }
+            Self::Operations { .. } => bail!("`config operations` reads through API v2, not MCP"),
+            Self::Describe { .. } => bail!("`config describe` reads through API v2, not MCP"),
+            Self::Propose { .. } => bail!("`config propose` writes through API v2, not MCP"),
             Self::Apply { change_id } => Ok(("apply_change", json!({"change_id": change_id}))),
         }
     }
@@ -318,6 +278,90 @@ pub(crate) async fn run(
             ..
         }) => {
             return organization_config(origin, token, org, repo.as_deref(), None).await;
+        }
+        Command::Tool(Tool::Operations {
+            area,
+            subject,
+            agent_access,
+        }) => {
+            let access = agent_access.and_then(|access| access.to_possible_value());
+            let query: Vec<(&str, &str)> = [
+                ("area", area.as_deref()),
+                ("subject", subject.as_deref()),
+                (
+                    "agent_access",
+                    access.as_ref().map(clap::builder::PossibleValue::get_name),
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?)))
+            .collect();
+            return organization_call(
+                origin,
+                token,
+                org,
+                "config operations",
+                "organization",
+                &[],
+                &query,
+                None,
+            )
+            .await;
+        }
+        Command::Tool(Tool::Describe {
+            operation,
+            parameters,
+        }) => {
+            let query: Vec<(&str, &str)> = parameters
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            return organization_call(
+                origin,
+                token,
+                org,
+                "config describe",
+                "organization",
+                &[("operation", &operation)],
+                &query,
+                None,
+            )
+            .await;
+        }
+        Command::Tool(Tool::Propose { file }) => {
+            let bytes = tokio::fs::read(&file)
+                .await
+                .with_context(|| format!("could not read {}", file.display()))?;
+            let mut change: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)
+                .with_context(|| format!("{} must contain a JSON change object", file.display()))?;
+            // The path names the organization. A file that names one must
+            // name the selected one, checked before anything is sent.
+            if let Some(target) = change.remove("organization_id") {
+                const MISMATCH: &str = "the change file's organization_id must match the selected organization (--org or stored sign-in)";
+                let target: Uuid =
+                    serde_json::from_value(target).map_err(|_| anyhow::anyhow!(MISMATCH))?;
+                let selected = credentials::load_api(&origin, token.clone(), org)
+                    .await
+                    .with_context(|| format!("sign in for the proposal with `{PLAN_LOGIN}`"))?
+                    .credential
+                    .organization_id;
+                if target != selected {
+                    bail!(MISMATCH);
+                }
+            }
+            // Every invocation is a new proposal.
+            change.insert("request_id".to_owned(), json!(Uuid::now_v7()));
+            return organization_call(
+                origin,
+                token,
+                org,
+                "config propose",
+                "organization",
+                &[],
+                &[],
+                Some(Value::Object(change)),
+            )
+            .await;
         }
         Command::Tool(command) => command,
         Command::Approval {

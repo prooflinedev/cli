@@ -404,16 +404,16 @@ async fn doctor_status_prints_the_v2_setup_gaps_without_a_checkout() {
     ]});
     let owner_gaps = json!({"gaps": [
         {"code": "GITHUB_APP_SUSPENDED", "scope": {"kind": "organization"},
-         "sentence": "Restore the GitHub App.", "command": "proofline setup status --json"},
+         "sentence": "Restore the GitHub App.", "command": "proofline doctor --status"},
         {"code": "GITHUB_PERMISSIONS_PENDING", "scope": {"kind": "organization"},
-         "sentence": "Accept the new permissions.", "command": "proofline setup status --json"}
+         "sentence": "Accept the new permissions.", "command": "proofline doctor --status"}
     ]});
     let access_url = "https://github.com/organizations/acme/settings/installations/12345";
     let mut linked = owner_gaps.clone();
     linked["github_repository_access_url"] = json!(access_url);
     let owner_lines = format!(
-        "Organization  Restore the GitHub App.  proofline --org {ORG} setup status --json\n\
-         Organization  Accept the new permissions.  proofline --org {ORG} setup status --json\n"
+        "Organization  Restore the GitHub App.  proofline --org {ORG} doctor --status\n\
+         Organization  Accept the new permissions.  proofline --org {ORG} doctor --status\n"
     );
     let linked_lines = format!("{owner_lines}Manage GitHub access at {access_url}\n");
     let no_gaps = format!(

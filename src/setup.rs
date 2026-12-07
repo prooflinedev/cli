@@ -167,6 +167,7 @@ pub(crate) fn gap_list_lines(gaps: &Value, organization: Uuid) -> anyhow::Result
             let mut command = match gap.command.as_str() {
                 "proofline init"
                 | "proofline setup status --json"
+                | "proofline doctor --status"
                 | "proofline config get"
                 | "proofline config get --repo OWNER/REPO" => {
                     gap.command.replacen("proofline ", &target, 1)

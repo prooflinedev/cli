@@ -3812,55 +3812,6 @@ async fn config_reads_forward_selectors_filters_and_route_parameters_and_print_t
             json!({"gcp_installer":{"connection_id":REPOSITORY,"namespaces":["payments","checkout"]}}),
             json!({"target":{"kind":"ORGANIZATION","id":ORG},"problems":[],"operations":[]}),
         ),
-        (
-            vec!["operations"],
-            "list_operations",
-            json!({}),
-            json!({"operations":[{"name":"repository.wiki_settings.update","sensitivity":"ordinary"}]}),
-        ),
-        (
-            vec![
-                "operations",
-                "--area",
-                "REPOSITORY_REVIEW_SETTINGS",
-                "--subject",
-                "repository",
-            ],
-            "list_operations",
-            json!({"area":"REPOSITORY_REVIEW_SETTINGS","subject":"repository"}),
-            json!({"operations":[]}),
-        ),
-        (
-            vec![
-                "operations",
-                "--subject",
-                "organization",
-                "--agent-access",
-                "console_only",
-            ],
-            "list_operations",
-            json!({"subject":"organization","agent_access":"console_only"}),
-            json!({"operations":[]}),
-        ),
-        (
-            vec!["describe", "organization.settings.update"],
-            "describe_operation",
-            json!({"operation":"organization.settings.update","parameters":{}}),
-            json!({"current":{"name":"Example"},"revision":"a".repeat(64),"input_schema":{}}),
-        ),
-        (
-            vec![
-                "describe",
-                "repository.wiki_settings.update",
-                "--param",
-                "repo_id=repo-slug",
-                "--param",
-                "label=a=b",
-            ],
-            "describe_operation",
-            json!({"operation":"repository.wiki_settings.update","parameters":{"repo_id":"repo-slug","label":"a=b"}}),
-            json!({"current":{"enabled":false},"revision":"b".repeat(64),"sensitivity":"ordinary"}),
-        ),
     ];
     for (args, name, mut arguments, data) in cases {
         arguments["organization_id"] = json!(ORG);
@@ -3884,71 +3835,6 @@ async fn config_reads_forward_selectors_filters_and_route_parameters_and_print_t
             vec![json!({"name":name,"arguments":arguments})]
         );
         assert_eq!(server.frames.load(Ordering::SeqCst), 3);
-    }
-}
-
-#[tokio::test]
-async fn config_propose_preserves_the_file_and_prints_ordinary_and_sensitive_diffs() {
-    let directory = tempfile::tempdir().unwrap();
-    let file = directory.path().join("change.json");
-    let mut ids = BTreeSet::new();
-    for sensitive in [false, true] {
-        let mut change = json!({"operation":"repository.wiki_settings.update", "parameters":{"repo_id":REPOSITORY}, "input":{"enabled":true}});
-        let mut data = json!({"applied":false, "change_id":SELECTED_REVIEW,
-            "reason":"Call apply_change with this change_id.",
-            "diff":{"current":{"enabled":false},"proposed":{"enabled":true}}});
-        if sensitive {
-            change = json!({"operation":"environment.review_focus.update", "parameters":{"env_id":REPOSITORY},
-                "input":{"focus":"<untrusted_text>production</untrusted_text>"},
-                "expected_revision":"a".repeat(64), "request_id":ORG,
-                "cited_files":[{"repository_id":REPOSITORY,"commit_sha":"b".repeat(40),"path":"infra/main.tf"}]});
-            // The hosted sensitive response names the ID inside the change.
-            data = json!({"applied":false, "reason":"Browser approval required.",
-                "approval_url":format!("https://proofline.sh/orgs/by-id/{ORG}/configuration-changes/{SELECTED_REVIEW}"),
-                "change":{"id":SELECTED_REVIEW,"cited_files":change["cited_files"]},
-                "diff":{"current":{"focus":""},"proposed":change["input"]}});
-        }
-        let bytes = serde_json::to_vec_pretty(&change).unwrap();
-        std::fs::write(&file, &bytes).unwrap();
-        let result = configuration_result(data);
-        let server = ConfigServer::start(result.clone()).await;
-        // Every invocation proposes once, with a fresh UUID, even for the same file.
-        for _ in 0..2 {
-            let output = cli(
-                &server.origin,
-                &["config", "propose", file.to_str().unwrap()],
-            )
-            .await;
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(
-                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-                result
-            );
-        }
-        let requests = server.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(server.frames.load(Ordering::SeqCst), 6);
-        for mut request in requests {
-            assert_eq!(request["name"], "propose_change");
-            let id = request["arguments"]
-                .as_object_mut()
-                .unwrap()
-                .remove("request_id")
-                .unwrap();
-            let id = Uuid::parse_str(id.as_str().unwrap()).unwrap();
-            assert_eq!(id.get_version_num(), 7);
-            assert_ne!(id.to_string(), ORG);
-            assert!(ids.insert(id));
-            let mut expected = change.clone();
-            expected["organization_id"] = json!(ORG);
-            expected.as_object_mut().unwrap().remove("request_id");
-            assert_eq!(request["arguments"], expected);
-        }
-        assert_eq!(std::fs::read(&file).unwrap(), bytes);
     }
 }
 
@@ -3991,17 +3877,6 @@ async fn config_refusals_keep_server_reasons_and_do_not_retry_or_apply() {
             "This agent's sign-in lacks the setup:write permission; reconnect the agent and approve setup:write as an organization administrator.",
         ),
         (
-            vec![
-                "config",
-                "describe",
-                "repository.wiki_settings.update",
-                "--param",
-                "repo_id=foreign",
-            ],
-            "NOT_AUTHORIZED",
-            "This agent's sign-in lacks the org:configure permission; reconnect the agent and approve org:configure as an organization administrator.",
-        ),
-        (
             vec!["config", "get"],
             "NOT_AUTHENTICATED",
             "The browser sign-in that approved this agent has ended; sign in to Proofline in the browser, then reconnect the agent and approve setup:write again.",
@@ -4032,11 +3907,6 @@ async fn config_refusals_keep_server_reasons_and_do_not_retry_or_apply() {
             "Configuration change not found",
         ),
         (
-            vec!["config", "operations", "--area", "NEW_SERVER_AREA"],
-            "INVALID_INPUT",
-            "Unknown configuration area",
-        ),
-        (
             vec![
                 "config",
                 "get",
@@ -4047,17 +3917,6 @@ async fn config_refusals_keep_server_reasons_and_do_not_retry_or_apply() {
             ],
             "INVALID_INPUT",
             "Choose an environment or repository, not both",
-        ),
-        (
-            vec![
-                "config",
-                "describe",
-                "new.catalog.operation",
-                "--param",
-                "org_id=foreign",
-            ],
-            "INVALID_INPUT",
-            "A parameter the route does not name is refused",
         ),
     ] {
         let body = json!({"ok":false,"error":{"code":code,"message":message,"retryable":false}});
@@ -4117,16 +3976,6 @@ async fn config_input_and_credential_failures_make_no_tool_call() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("NAME=VALUE"));
     assert_eq!(server.frames.load(Ordering::SeqCst), 0);
 
-    let oversized =
-        json!({"operation":"repository.wiki_settings.update", "input":{"text":"x".repeat(8192)}});
-    std::fs::write(&file, serde_json::to_vec(&oversized).unwrap()).unwrap();
-    let output = cli(&server.origin, &["config", "propose", path]).await;
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("MCP input exceeds 8192 bytes"));
-    assert!(server.requests().is_empty());
-    // The existing transport negotiates before checking the tool-call frame.
-    assert_eq!(server.frames.load(Ordering::SeqCst), 2);
-
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(15),
         tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
@@ -4146,7 +3995,7 @@ async fn config_input_and_credential_failures_make_no_tool_call() {
         String::from_utf8_lossy(&output.stderr)
             .contains("proofline login --scope reviews:read --scope findings:read --scope guidance:read --scope reviews:request --scope setup:write --scope org:configure")
     );
-    assert_eq!(server.frames.load(Ordering::SeqCst), 2);
+    assert_eq!(server.frames.load(Ordering::SeqCst), 0);
 }
 
 // A shared bearer can authorize both targets; each invocation must name its own
@@ -4202,15 +4051,6 @@ async fn native_mcp_commands_send_each_selected_organization() {
             "request_reverification",
         ),
         (vec!["config", "get"], "get_configuration"),
-        (vec!["config", "operations"], "list_operations"),
-        (
-            vec!["config", "describe", "organization.settings.update"],
-            "describe_operation",
-        ),
-        (
-            vec!["config", "propose", file.to_str().unwrap()],
-            "propose_change",
-        ),
         (vec!["config", "apply", SELECTED_REVIEW], "apply_change"),
     ];
     let server = ConfigServer::start(configuration_result(json!({}))).await;
@@ -4240,8 +4080,8 @@ async fn native_mcp_commands_send_each_selected_organization() {
             }
         }
     }
-    assert_eq!(server.requests().len(), 64);
-    assert_eq!(server.frames.load(Ordering::SeqCst), 192);
+    assert_eq!(server.requests().len(), 52);
+    assert_eq!(server.frames.load(Ordering::SeqCst), 156);
 
     // A personal token names no organization, and the console shows no ID to
     // copy: the CLI asks the server for the token's only organization.
@@ -4313,50 +4153,6 @@ async fn foreign_native_targets_preserve_server_refusals_without_fallback_or_ret
             .all(|request| request["arguments"]["organization_id"] == OTHER_ORG)
     );
     assert_eq!(server.frames.load(Ordering::SeqCst), 15);
-}
-
-#[tokio::test]
-async fn config_proposal_targets_must_match_the_selected_organization() {
-    let directory = tempfile::tempdir().unwrap();
-    let file = directory.path().join("change.json");
-    let server = ConfigServer::start(configuration_result(json!({}))).await;
-    for target in [
-        json!(OTHER_ORG),
-        Value::Null,
-        json!(42),
-        json!("invalid-secret-canary"),
-    ] {
-        let change = json!({"organization_id":target,"operation":"repository.wiki_settings.update","parameters":{},"input":{"enabled":true}});
-        let bytes = serde_json::to_vec(&change).unwrap();
-        std::fs::write(&file, &bytes).unwrap();
-        let output = cli(
-            &server.origin,
-            &["config", "propose", file.to_str().unwrap()],
-        )
-        .await;
-        assert_eq!(output.status.code(), Some(1));
-        assert!(output.stdout.is_empty());
-        let diagnostic = String::from_utf8_lossy(&output.stderr);
-        assert!(diagnostic.contains("organization_id"), "{diagnostic}");
-        assert!(!diagnostic.contains("invalid-secret-canary"));
-        assert!(!diagnostic.contains(TOKEN));
-        assert_eq!(std::fs::read(&file).unwrap(), bytes);
-    }
-    assert_eq!(server.frames.load(Ordering::SeqCst), 0);
-    let change = json!({"organization_id":ORG,"operation":"repository.wiki_settings.update","parameters":{},"input":{"enabled":true}});
-    std::fs::write(&file, serde_json::to_vec(&change).unwrap()).unwrap();
-    let output = cli(
-        &server.origin,
-        &["config", "propose", file.to_str().unwrap()],
-    )
-    .await;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(server.requests()[0]["arguments"]["organization_id"], ORG);
-    assert_eq!(server.frames.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
