@@ -1523,6 +1523,91 @@
         ],
         "type": "object"
       },
+      "ConfigurationChangeCitedFile": {
+        "additionalProperties": false,
+        "description": "One repository file at an exact commit.",
+        "properties": {
+          "commit_sha": {
+            "description": "The full 40-character commit SHA.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The file's path, relative to the repository root.",
+            "type": "string"
+          },
+          "repository_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_id",
+          "commit_sha",
+          "path"
+        ],
+        "type": "object"
+      },
+      "ConfigurationChangeProposal": {
+        "description": "A recorded proposal: where it stands, the checked diff and how it goes\n on. Nothing was applied by proposing it.",
+        "properties": {
+          "applied": {
+            "description": "Whether the change has been applied. A new proposal is not.",
+            "type": "boolean"
+          },
+          "approval_url": {
+            "description": "Where an administrator approves a sensitive change in the browser.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "change": {
+            "description": "The proposal's record, with its state and expiry."
+          },
+          "change_id": {
+            "description": "The ID that applies an ordinary proposal.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "diff": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ConfigurationChangeProposalDiff"
+              }
+            ],
+            "description": "The current value and the proposed input, as checked."
+          },
+          "reason": {
+            "description": "What the proposal waits for, or what became of it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "applied",
+          "reason",
+          "change",
+          "diff"
+        ],
+        "type": "object"
+      },
+      "ConfigurationChangeProposalDiff": {
+        "properties": {
+          "current": {
+            "description": "The value the proposal was checked against."
+          },
+          "proposed": {
+            "description": "The proposed request body."
+          }
+        },
+        "required": [
+          "current",
+          "proposed"
+        ],
+        "type": "object"
+      },
       "ConfigurationOperationDescription": {
         "description": "One configuration operation: what a change to it takes and, when the\n caller may read it, the value it would change.",
         "properties": {
@@ -7850,6 +7935,55 @@
         "title": "Problem",
         "type": "object"
       },
+      "ProposeChange": {
+        "additionalProperties": false,
+        "properties": {
+          "cited_files": {
+            "default": [],
+            "description": "The pinned repository files the agent read to infer a value, each at\n its full commit SHA. Leave it empty for values the person typed.",
+            "items": {
+              "$ref": "#/components/schemas/ConfigurationChangeCitedFile"
+            },
+            "type": "array"
+          },
+          "expected_revision": {
+            "description": "The `revision` `describe_operation` returned. When present, a value\n that has moved since refuses the proposal.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input": {
+            "default": null,
+            "description": "The request body, as the operation's `input_schema` describes it.\n Leave it out for an operation without a body."
+          },
+          "operation": {
+            "description": "A catalog operation name, as `list_operations` lists it.",
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "parameters": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "The parameters `list_operations` names for the operation: its path\n parameters other than `org_id`, by the names in its route, and any\n that select the value it changes. Each value is an ID or a slug.",
+            "type": "object"
+          },
+          "request_id": {
+            "description": "A new UUID for this proposal. Retrying with the same ID returns the\n same change.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation",
+          "request_id"
+        ],
+        "type": "object"
+      },
       "Prose": {
         "properties": {
           "headline": {
@@ -11756,7 +11890,7 @@
   },
   "info": {
     "title": "Proofline Review API",
-    "version": "11.16.0"
+    "version": "11.17.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -15407,6 +15541,65 @@
         ],
         "summary": "List repositories that override organization settings",
         "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/config/proposals": {
+      "post": {
+        "description": "Records a proposal for one catalog operation and returns the checked diff. It applies nothing: an ordinary proposal returns the `change_id` that applies it, and a sensitive one returns the link where an administrator approves it in a fresh browser session. Send a new `request_id` UUID with each proposal; repeating a request with the same `request_id` returns the same proposal. An `expected_revision` that the value has moved past refuses the proposal. It needs an approved CLI or MCP sign-in with `org:configure` and no repository restriction.",
+        "operationId": "propose_configuration_change",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProposeChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationChangeProposal"
+                }
+              }
+            },
+            "description": "A recorded proposal: where it stands, the checked diff and how it goes\n on. Nothing was applied by proposing it."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Propose a configuration change",
+        "x-proofline-token-scope": "org:configure"
       }
     },
     "/v2/orgs/{org_id}/config:plan": {

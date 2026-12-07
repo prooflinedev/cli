@@ -502,6 +502,44 @@
         "token_scope": "org:configure"
       }
     ],
+    "config propose": [
+      {
+        "method": "POST",
+        "operation_id": "propose_configuration_change",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/config/proposals",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProposeChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:configure"
+      }
+    ],
     "connect verify": [
       {
         "method": "POST",
@@ -1170,6 +1208,30 @@
           }
         ]
       },
+      "ConfigurationChangeCitedFile": {
+        "additionalProperties": false,
+        "description": "One repository file at an exact commit.",
+        "properties": {
+          "commit_sha": {
+            "description": "The full 40-character commit SHA.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The file's path, relative to the repository root.",
+            "type": "string"
+          },
+          "repository_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_id",
+          "commit_sha",
+          "path"
+        ],
+        "type": "object"
+      },
       "ConfigurationPlanMethod": {
         "enum": [
           "PUT",
@@ -1335,6 +1397,55 @@
           "PATCH"
         ],
         "type": "string"
+      },
+      "ProposeChange": {
+        "additionalProperties": false,
+        "properties": {
+          "cited_files": {
+            "default": [],
+            "description": "The pinned repository files the agent read to infer a value, each at\n its full commit SHA. Leave it empty for values the person typed.",
+            "items": {
+              "$ref": "#/components/schemas/ConfigurationChangeCitedFile"
+            },
+            "type": "array"
+          },
+          "expected_revision": {
+            "description": "The `revision` `describe_operation` returned. When present, a value\n that has moved since refuses the proposal.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input": {
+            "default": null,
+            "description": "The request body, as the operation's `input_schema` describes it.\n Leave it out for an operation without a body."
+          },
+          "operation": {
+            "description": "A catalog operation name, as `list_operations` lists it.",
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "parameters": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "The parameters `list_operations` names for the operation: its path\n parameters other than `org_id`, by the names in its route, and any\n that select the value it changes. Each value is an ID or a slug.",
+            "type": "object"
+          },
+          "request_id": {
+            "description": "A new UUID for this proposal. Retrying with the same ID returns the\n same change.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation",
+          "request_id"
+        ],
+        "type": "object"
       },
       "ValidateRepositoryConfiguration": {
         "additionalProperties": false,

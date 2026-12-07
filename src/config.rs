@@ -233,19 +233,7 @@ impl Tool {
             }
             Self::Operations { .. } => bail!("`config operations` reads through API v2, not MCP"),
             Self::Describe { .. } => bail!("`config describe` reads through API v2, not MCP"),
-            Self::Propose { file } => {
-                let bytes = tokio::fs::read(&file)
-                    .await
-                    .with_context(|| format!("could not read {}", file.display()))?;
-                let mut arguments: Value = serde_json::from_slice(&bytes).with_context(|| {
-                    format!("{} must contain a JSON change object", file.display())
-                })?;
-                let object = arguments
-                    .as_object_mut()
-                    .context("the change file must contain a JSON object")?;
-                object.insert("request_id".to_owned(), json!(Uuid::now_v7()));
-                Ok(("propose_change", arguments))
-            }
+            Self::Propose { .. } => bail!("`config propose` writes through API v2, not MCP"),
             Self::Apply { change_id } => Ok(("apply_change", json!({"change_id": change_id}))),
         }
     }
@@ -328,6 +316,41 @@ pub(crate) async fn run(
                 &[("operation", &operation)],
                 &query,
                 None,
+            )
+            .await;
+        }
+        Command::Tool(Tool::Propose { file }) => {
+            let bytes = tokio::fs::read(&file)
+                .await
+                .with_context(|| format!("could not read {}", file.display()))?;
+            let mut change: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)
+                .with_context(|| format!("{} must contain a JSON change object", file.display()))?;
+            // The path names the organization. A file that names one must
+            // name the selected one, checked before anything is sent.
+            if let Some(target) = change.remove("organization_id") {
+                const MISMATCH: &str = "the change file's organization_id must match the selected organization (--org or stored sign-in)";
+                let target: Uuid =
+                    serde_json::from_value(target).map_err(|_| anyhow::anyhow!(MISMATCH))?;
+                let selected = credentials::load_api(&origin, token.clone(), org)
+                    .await
+                    .with_context(|| format!("sign in for the proposal with `{PLAN_LOGIN}`"))?
+                    .credential
+                    .organization_id;
+                if target != selected {
+                    bail!(MISMATCH);
+                }
+            }
+            // Every invocation is a new proposal.
+            change.insert("request_id".to_owned(), json!(Uuid::now_v7()));
+            return organization_call(
+                origin,
+                token,
+                org,
+                "config propose",
+                "organization",
+                &[],
+                &[],
+                Some(Value::Object(change)),
             )
             .await;
         }
