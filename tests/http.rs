@@ -2781,6 +2781,259 @@ async fn ci_review_annotations_put_open_findings_on_the_diff_as_escaped_workflow
 }
 
 #[tokio::test]
+async fn ci_review_gitlab_ci_resolves_merge_request_source_sha_and_refuses_synthetic_merge_commit()
+{
+    let (origin, _) = ci_console("PULL_REQUEST", StatusCode::OK, "COMPLETED", None, None).await;
+    let merge = "0123456789abcdef0123456789abcdef01234567";
+    let cases = [
+        (Some("merged_result"), Some(CI_HEAD), Some(merge), 0),
+        (Some("merged_result"), None, Some(merge), 1),
+        (Some("merge_train"), None, Some(merge), 1),
+        (Some("detached"), None, Some(CI_HEAD), 0),
+        (None, None, Some(CI_HEAD), 0),
+    ];
+    for (event_type, source_sha, commit_sha, code) in cases {
+        let directory = tempfile::tempdir().unwrap();
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command
+            .args(["--base-url", &origin, "--org", ORG, "ci", "review"])
+            .args(["--repo", "acme/app", "--timeout", "0"])
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("COMMIT_SHA")
+            .env_remove("GITHUB_EVENT_NAME")
+            .env_remove("GITHUB_EVENT_PATH")
+            .env_remove("GITHUB_SHA")
+            .env_remove("CI_MERGE_REQUEST_EVENT_TYPE")
+            .env_remove("CI_MERGE_REQUEST_SOURCE_BRANCH_SHA")
+            .env_remove("CI_COMMIT_SHA")
+            .env("PATH", "")
+            .current_dir(directory.path())
+            .kill_on_drop(true);
+        if let Some(value) = event_type {
+            command.env("CI_MERGE_REQUEST_EVENT_TYPE", value);
+        }
+        if let Some(value) = source_sha {
+            command.env("CI_MERGE_REQUEST_SOURCE_BRANCH_SHA", value);
+        }
+        if let Some(value) = commit_sha {
+            command.env("CI_COMMIT_SHA", value);
+        }
+        let output = tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+            .await
+            .unwrap()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{event_type:?} {source_sha:?} {commit_sha:?}: {stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ci_review_gitlab_code_quality_writes_verified_open_findings_and_reports_omitted() {
+    let finding = |id: &str,
+                   severity: &str,
+                   domain: &str,
+                   lifecycle_state: &str,
+                   claim: &str,
+                   fingerprint: Option<&str>,
+                   refs: Value| {
+        json!({
+            "id": id,
+            "finding_fingerprint": fingerprint,
+            "severity": severity,
+            "risk_domain": domain,
+            "claim": claim,
+            "impact": "orders are lost",
+            "lifecycle_state": lifecycle_state,
+            "evidence_refs": refs,
+        })
+    };
+    let reference = |path: &str, line: u32, commit: &str| {
+        json!([{
+            "kind": "repository_file",
+            "label": path,
+            "provenance_status": "VERIFIED_REPOSITORY_READ",
+            "repository_path": path,
+            "start_line": line,
+            "end_line": line + 2,
+            "commit_sha": commit,
+            "companion_repository": null,
+        }])
+    };
+    let env_findings = json!([
+        finding(
+            "0190f3a0-0000-7000-8000-0000000000b1",
+            "SERIOUS",
+            "iam_permissions",
+            "NEW",
+            "Worker lacks kms:Decrypt.",
+            Some("fp-iam-1"),
+            reference("infra/iam.tf", 18, CI_HEAD),
+        ),
+        finding(
+            "0190f3a0-0000-7000-8000-0000000000b2",
+            "WARNING",
+            "network_reachability",
+            "NEW",
+            "Cited at an older commit.",
+            Some("fp-net-2"),
+            reference(
+                "infra/net.tf",
+                7,
+                "fedcba9876543210fedcba9876543210fedcba98"
+            ),
+        ),
+        finding(
+            "0190f3a0-0000-7000-8000-0000000000b3",
+            "SERIOUS",
+            "data_integrity",
+            "RESOLVED",
+            "Already resolved.",
+            Some("fp-res-3"),
+            reference("src/orders.rs", 9, CI_HEAD),
+        ),
+    ]);
+    let code_findings = json!([finding(
+        "0190f3a0-0000-7000-8000-0000000000b4",
+        "CRITICAL",
+        "injection",
+        "NEW",
+        "Raw query\u{202E}escapes.",
+        Some("fp-code-4"),
+        reference("src/db.rs", 42, CI_HEAD),
+    )]);
+    let app = Router::new()
+        .route(
+            &format!("/api/v1/organizations/{ORG}/repository-names"),
+            get(|| async {
+                Json(json!({ "repositories": [{ "id": CI_REPOSITORY, "full_name": "acme/app" }] }))
+            }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews"),
+            get(|| async {
+                Json(json!({
+                    "items": [{
+                        "id": CI_REVIEW,
+                        "kind": "PULL_REQUEST",
+                        "status": "COMPLETED",
+                        "created_at": "2026-10-01T00:00:00Z",
+                        "head_commit_sha": CI_HEAD,
+                        "pull_request_number": 12,
+                        "repository_id": CI_REPOSITORY,
+                        "run_number": 1,
+                    }],
+                    "next_cursor": null,
+                    "truncated": false,
+                    "filters": { "repositories": [], "environments": [], "authors": [] },
+                }))
+            }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews/{CI_REVIEW}"),
+            get(move || {
+                let env_findings = env_findings.clone();
+                let code_findings = code_findings.clone();
+                async move {
+                    Json(json!({
+                        "id": CI_REVIEW,
+                        "kind": "PULL_REQUEST",
+                        "status": "COMPLETED",
+                        "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+                        "head_commit_sha": CI_HEAD,
+                        "pull_request_number": 12,
+                        "run_number": 1,
+                        "assessment_count": 1,
+                        "open_items": {
+                            "open_findings": 3,
+                            "serious_findings": 2,
+                            "accepted_risks": 0,
+                            "not_assessed": [],
+                        },
+                        "code_assessment": {
+                            "id": "0190f3a0-0000-7000-8000-0000000000f5",
+                            "status": "COMPLETED",
+                            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+                            "head_commit_sha": CI_HEAD,
+                            "findings": code_findings,
+                        },
+                        "assessments": [{
+                            "id": "0190f3a0-0000-7000-8000-0000000000f2",
+                            "environment_display_name": "production",
+                            "status": "COMPLETED",
+                            "findings": env_findings,
+                            "checks": { "receipt_recorded": true, "status": "READY", "families": [] },
+                        }],
+                    }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let directory = tempfile::tempdir().unwrap();
+    let report_path = directory.path().join("gl-code-quality-report.json");
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+            .args(["--base-url", &origin, "--org", ORG, "ci", "review"])
+            .args(["--repo", "acme/app", "--timeout", "0", "--json"])
+            .arg("--gitlab-code-quality")
+            .arg(&report_path)
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("COMMIT_SHA")
+            .env_remove("GITHUB_EVENT_NAME")
+            .env_remove("GITHUB_EVENT_PATH")
+            .env_remove("GITHUB_SHA")
+            .env("CI_MERGE_REQUEST_EVENT_TYPE", "merged_result")
+            .env("CI_MERGE_REQUEST_SOURCE_BRANCH_SHA", CI_HEAD)
+            .env("CI_COMMIT_SHA", "0123456789abcdef0123456789abcdef01234567")
+            .env("PATH", "")
+            .current_dir(directory.path())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("omitted 1 open finding(s) without a verified head file location"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(CI_REVIEW), "{stderr}");
+
+    let raw_bytes = std::fs::read(&report_path).unwrap();
+    assert!(!raw_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+    let issues: Vec<Value> = serde_json::from_slice(&raw_bytes).unwrap();
+    assert_eq!(issues.len(), 2);
+    assert_eq!(issues[0]["severity"], "critical");
+    assert_eq!(issues[0]["check_name"], "proofline/code/injection");
+    assert_eq!(issues[0]["location"]["path"], "src/db.rs");
+    assert_eq!(issues[0]["location"]["lines"]["begin"], 42);
+    assert_eq!(
+        issues[0]["description"],
+        "[code] Raw query\u{FFFD}escapes. — orders are lost"
+    );
+    assert_eq!(issues[1]["severity"], "major");
+    assert_eq!(
+        issues[1]["check_name"],
+        "proofline/env/production/iam_permissions"
+    );
+    assert_eq!(issues[1]["location"]["path"], "infra/iam.tf");
+    assert_eq!(issues[1]["location"]["lines"]["begin"], 18);
+    assert_ne!(issues[0]["fingerprint"], issues[1]["fingerprint"]);
+
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["outcome"], "COMPLETED");
+}
+
+#[tokio::test]
 async fn native_tools_keep_tenant_paths_and_reruns_make_one_attempt() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&requests);

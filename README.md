@@ -76,6 +76,8 @@ Repository commands use the checkout’s `origin` by default. Use `--remote NAME
 
 In GitHub Actions, `proofline ci review --annotations` prints unresolved findings as workflow annotations at verified cited lines. Findings without a verified head location appear on the job. The review link contains the full result.
 
+In GitLab CI, `proofline ci review` detects the commit under test from `CI_MERGE_REQUEST_SOURCE_BRANCH_SHA` (refusing to fall back to `CI_COMMIT_SHA` on merged-result or merge-train pipelines) or `CI_COMMIT_SHA`. Add `--gitlab-code-quality gl-code-quality-report.json` to write unresolved findings with verified head locations as a UTF-8 GitLab Code Quality report for `artifacts:reports:codequality`; any unresolved findings without a verified head file location are reported on stderr with the review link.
+
 Deploy verification is in private beta. An organization administrator asks for access on the Private beta page of the organization's settings in the Proofline console. Until then, Proofline records no checks for the organization's deploys, and `proofline ci deploy` prints that advice when it finds no checked deploy.
 
 For a CodePipeline execution or Amplify job, run `proofline ci deploy --commit SHA --aws-run ID` in a later pipeline. Add `--environment-id UUID` to select its Proofline environment. The output names the AWS provider and run ID. Proofline records successful CodePipeline executions and failed, stopped or cancelled ones it ties to the ECS rollout that served the commit. A reader inside a still-running execution finds no matching deploy, waits until its timeout and exits 2. On a GitHub `workflow_run` event, an explicit `--aws-run` disables the default Actions run and attempt filters.
