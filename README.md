@@ -371,6 +371,14 @@ The list prints one JSON page: organization learnings first, then repository
 learnings by repository ID. Each learning has its sentence, scope, `status`
 (`proposed`, `approved`, `declined` or `retired`), `last_confirmed_at`
 and up to 50 evidence references, each with its `kind` and `source_id`.
+A proposed repository learning whose approval returned to the queue also
+carries `returned`. Its `reason` is `pull_request_closed` when the
+`REVIEW.md` pull request closed without merging and `not_opened` when
+Proofline could not open it. When Proofline recorded a cause the writer can
+fix, `failure` holds that fixed sentence; it is absent otherwise. Fix the
+named cause before you request approval again, or the next pull request
+fails the same way; [Approve a repository learning](https://proofline.sh/help/approve-learnings#approve-a-repository-learning)
+lists each sentence and its fix.
 `--repository` lists one repository's learnings, and `--status proposed` lists
 only those waiting for a decision; keep the same filters when you pass
 `next_cursor` on the next call, until the value is null. A token limited
