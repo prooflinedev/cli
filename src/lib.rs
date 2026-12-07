@@ -1071,7 +1071,18 @@ async fn clerk_login(
         )
     } else {
         (
-            clerk_sign_in::sign_in(http.origin(), clerk, !args.no_browser, say).await?,
+            clerk_sign_in::sign_in(
+                http.origin(),
+                clerk,
+                !args.no_browser,
+                if args.scoped {
+                    clerk_sign_in::approved_scopes(&args.scopes)
+                } else {
+                    &[]
+                },
+                say,
+            )
+            .await?,
             Resource::Api,
         )
     };

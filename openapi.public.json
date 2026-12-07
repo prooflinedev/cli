@@ -2036,7 +2036,7 @@
             "description": "The effective value of each setting."
           },
           "explain": {
-            "description": "With `explain=true`: each setting's effective value and its source. A\n source names a layer, revision and author, or a file, commit and line.\n An inherited task model names the immediate fallback task in `inherited_from`.\n Recorded document provenance includes `author_display_name` (falling\n back to the author's login) and the RFC 3339 `written_at` timestamp.\n `redacted` is present and `true` when the setting is protected and its\n whole value is masked as `[redacted]`; such an entry has no\n `member_sources`. Other entries omit `redacted`."
+            "description": "With `explain=true`: each setting's effective value and its source. A\n source names a layer, revision and author, or a file, commit and line.\n `lock_owner` is present when a layer locks the key, and `file_owner`\n when the repository's pinned file owns it; each has the shape of a\n source, and may differ from the source the value comes from.\n `member_sources` maps JSON Pointers relative to the setting, in\n lexicographic order, to the source of each member whose source differs\n from its nearest enclosing value; a member it omits has the nearest\n reported source, starting with the setting's `source`.\n An inherited task model names the immediate fallback task in `inherited_from`.\n Recorded document provenance includes `author_display_name` (falling\n back to the author's login) and the RFC 3339 `written_at` timestamp.\n `redacted` is present and `true` when the setting is protected and its\n whole value is masked as `[redacted]`; such an entry has no\n `member_sources`. Other entries omit `redacted`."
           },
           "model_key_status": {
             "anyOf": [
@@ -13085,7 +13085,7 @@
                 }
               }
             },
-            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative. A `403` whose `code` is `private_beta_required` means the organization is not admitted to this feature's private beta."
           }
         },
         "security": [
@@ -13152,7 +13152,7 @@
                 }
               }
             },
-            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative. A `403` whose `code` is `private_beta_required` means the organization is not admitted to this feature's private beta."
           }
         },
         "security": [
@@ -13209,7 +13209,7 @@
                 }
               }
             },
-            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative. A `403` whose `code` is `private_beta_required` means the organization is not admitted to this feature's private beta."
           }
         },
         "security": [

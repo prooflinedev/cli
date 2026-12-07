@@ -5,8 +5,11 @@
 //! or on Proofline's device page when no browser can open here. Both ask for a
 //! token for Proofline's API resource and no scopes: a Clerk token carries the
 //! person's full access, and a narrower sign-in exchanges it for a scoped
-//! Proofline token with [`exchange`]. An unscoped sign-in keeps Clerk's
-//! refresh token, and [`renew`] replaces its access token once it expires.
+//! Proofline token with [`exchange`]. A sign-in for `setup:write` or
+//! `org:configure` asks Clerk for its scopes ([`approved_scopes`]), so
+//! Proofline's page shows them to the administrator who approves them. An
+//! unscoped sign-in keeps Clerk's refresh token, and [`renew`] replaces its
+//! access token once it expires.
 
 use std::time::Duration;
 
@@ -218,13 +221,31 @@ fn device_lines(code: &str, address: &Url) -> [String; 4] {
     ]
 }
 
+/// The scopes a scoped sign-in asks Clerk for. `setup:write` and
+/// `org:configure` act for the browser session that approves them, so the
+/// approval page must show the request: Clerk gets every scope, and the
+/// exchange accepts the token only with that approval. Any other sign-in asks
+/// Clerk for none and narrows at the exchange alone.
+#[must_use]
+pub fn approved_scopes(scopes: &[String]) -> &[String] {
+    if scopes
+        .iter()
+        .any(|scope| matches!(scope.as_str(), "setup:write" | "org:configure"))
+    {
+        scopes
+    } else {
+        &[]
+    }
+}
+
 /// Signs the person in at Clerk for the API of `proofline`: in a browser
 /// here when `browser` allows it and one opens, with the device flow
-/// otherwise. `say` prints progress.
+/// otherwise. `scopes` are the ones Clerk is asked for. `say` prints progress.
 pub async fn sign_in(
     proofline: &Origin,
     config: &Settings,
     browser: bool,
+    scopes: &[String],
     say: impl Fn(&str),
 ) -> anyhow::Result<SignIn> {
     let issuer = Http::new(config.issuer.clone())?;
@@ -233,14 +254,14 @@ pub async fn sign_in(
     if browser {
         let client = browser_client(config, &issuer, &document, resource.clone())?;
         say("Finish signing in to Proofline in the browser window that opens. Waiting...");
-        match client.authorize_sign_in(&[], BROWSER_TIMEOUT).await {
+        match client.authorize_sign_in(scopes, BROWSER_TIMEOUT).await {
             Ok(signed) => return Ok(signed),
             Err(error) if error.is::<BrowserUnavailable>() => say("No browser could open here."),
             Err(error) => return Err(error),
         }
     }
     let metadata = clerk::device_metadata(&issuer, &document)?;
-    let challenge = clerk::start(&issuer, &metadata, &config.client_id, &[], &resource).await?;
+    let challenge = clerk::start(&issuer, &metadata, &config.client_id, scopes, &resource).await?;
     let address = device_page(proofline, challenge.user_code.expose_secret());
     for line in device_lines(challenge.user_code.expose_secret(), &address) {
         say(&line);
@@ -366,6 +387,21 @@ mod tests {
                 error.to_string().contains("PROOFLINE_CLERK_ISSUER"),
                 "{error}"
             );
+        }
+    }
+
+    #[test]
+    fn only_a_delegated_sign_in_asks_clerk_for_its_scopes() {
+        let scopes = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(approved_scopes(&scopes(&["reviews:read", "findings:read"])).is_empty());
+        for delegated in ["setup:write", "org:configure"] {
+            let asked = scopes(&["reviews:read", delegated]);
+            assert_eq!(approved_scopes(&asked), asked.as_slice());
         }
     }
 

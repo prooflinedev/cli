@@ -141,8 +141,9 @@ pub(crate) enum Tool {
         /// Read the configuration of this Proofline environment.
         #[arg(long, value_name = "ID")]
         environment: Option<Uuid>,
-        /// Read the configuration of this repository. With `--explain`, the
-        /// name or repository ID selects a public API v2 read.
+        /// Read the configuration of this repository by OWNER/NAME. A
+        /// repository ID applies only with `--explain`, which selects a public
+        /// API v2 read.
         #[arg(long, value_name = "OWNER/NAME|ID")]
         repo: Option<String>,
         /// Generate this GKE connection's installer with the organization read.
@@ -226,6 +227,12 @@ impl Tool {
                     arguments["environment_id"] = json!(id);
                 }
                 if let Some(repository) = repo {
+                    // The setup read looks a repository up by full name only.
+                    if Uuid::parse_str(&repository).is_ok() {
+                        bail!(
+                            "`config get --repo` takes OWNER/NAME; read a repository ID with `config get --repo REPOSITORY_ID --explain`"
+                        );
+                    }
                     arguments["repository"] = json!(repository);
                 }
                 if let Some(connection_id) = gcp_installer {
@@ -1476,6 +1483,15 @@ mod tests {
             request(&["--repo", "owner/name"]).await,
             ("get_configuration", json!({"repository": "owner/name"}))
         );
+        // A repository ID takes `--explain`; the plain read refuses it before
+        // building any tool call.
+        let error = Config::try_parse_from(["config", "get", "--repo", CONNECTION])
+            .unwrap()
+            .command
+            .request()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("--explain"), "{error}");
         let parse = |args: &[&str]| Config::try_parse_from([&["config", "get"], args].concat());
         for refused in [
             &["--explain", "--environment", CONNECTION][..],
