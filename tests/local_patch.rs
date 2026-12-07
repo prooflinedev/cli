@@ -680,6 +680,51 @@ async fn added_context_deleted_and_quoted_content_refuses_before_http() {
 }
 
 #[tokio::test]
+async fn cloud_and_registry_credentials_refuse_before_http() {
+    let azure = format!(
+        "DefaultEndpointsProtocol=https;AccountName=demo;AccountKey={}==;EndpointSuffix=core.windows.net",
+        "K".repeat(86)
+    );
+    let gitlab = format!("glpat-{}", "g".repeat(20));
+    let npm = format!("npm_{}", "n".repeat(36));
+    let hugging_face = format!("hf_{}", "h".repeat(34));
+    let pypi = format!("pypi-AgEIcHlwaS5vcmc{}", "p".repeat(50));
+    for (path, secret, kind) in [
+        (
+            "appsettings.json",
+            azure.as_str(),
+            "an Azure Storage account key",
+        ),
+        (".gitlab-ci.yml", gitlab.as_str(), "a GitLab token"),
+        (".npmrc", npm.as_str(), "an npm token"),
+        ("train.py", hugging_face.as_str(), "a Hugging Face token"),
+        (".pypirc", pypi.as_str(), "a PyPI token"),
+    ] {
+        let checkout = Checkout::new(&[]).await;
+        checkout
+            .write(path, &format!("first\nvalue = \"{secret}\"\n"))
+            .await;
+        let index = checkout.index().await;
+        let server = Server::start(true).await;
+        let output = checkout
+            .review(&server, &[], &["--include-untracked"])
+            .await;
+        assert_refusal(
+            &output,
+            &format!("contains {kind} at \"{path}\":2 (new line)"),
+            secret,
+        );
+        server.assert_no_requests();
+        assert_eq!(checkout.index().await, index);
+        let output = checkout
+            .review(&server, &[path], &["--include-untracked"])
+            .await;
+        assert!(output.status.success(), "{output:?}");
+        server.close().await;
+    }
+}
+
+#[tokio::test]
 async fn exact_overrides_keep_other_paths_blocked_and_upload_the_original_patch() {
     let github = format!("ghp_{}", "B".repeat(36));
     let checkout = Checkout::new(&[]).await;
