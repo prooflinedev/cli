@@ -296,14 +296,14 @@ pub(crate) struct ApiCredential {
     pub from_clerk: bool,
 }
 
-/// An explicit token wins. With Clerk enabled, only an absent API entry
-/// permits using the Proofline slot (where scoped sign-in keeps its token).
+/// An explicit token wins. Only an absent Clerk API entry permits using the
+/// Proofline slot, where a device sign-in and a scoped sign-in keep their token.
 pub(crate) async fn load_api(
     origin: &Origin,
     environment_token: Option<SecretString>,
     organization: Option<Uuid>,
 ) -> anyhow::Result<ApiCredential> {
-    if environment_token.is_none() && clerk_sign_in::Config::from_environment()?.is_some() {
+    if environment_token.is_none() {
         match load_clerk(origin, Resource::Api, None, organization).await {
             Ok(credential) => {
                 return Ok(ApiCredential {
@@ -360,7 +360,7 @@ pub(crate) async fn mcp_credential(
     token: Option<SecretString>,
     org: Option<Uuid>,
 ) -> anyhow::Result<Credential> {
-    if token.is_some() || clerk_sign_in::Config::from_environment()?.is_none() {
+    if token.is_some() {
         return Ok(load(origin, token, org).await?);
     }
     Ok(stored_mcp(origin, org).await?.0)
@@ -391,15 +391,10 @@ pub(crate) async fn mcp_token(
             clerk_expires_at: None,
         });
     }
-    let clerk = clerk_sign_in::Config::from_environment()?.is_some();
-    let (credential, from_clerk) = if clerk {
-        stored_mcp(origin, org).await?
-    } else {
-        (load(origin, None, org).await?, false)
-    };
-    // With Clerk configured, a plain `proofline login` stores an API sign-in,
-    // which the bridge does not use, so the MCP sign-in is the one to renew.
-    let command = if clerk {
+    let (credential, from_clerk) = stored_mcp(origin, org).await?;
+    // A Clerk MCP sign-in is renewed by its own command: a plain
+    // `proofline login` would store an API sign-in, which the bridge does not use.
+    let command = if from_clerk {
         format!("proofline login --mcp --org {}", credential.organization_id)
     } else {
         let mut command = format!("proofline login --org {}", credential.organization_id);
@@ -427,7 +422,7 @@ pub(crate) async fn mcp_token(
     })
 }
 
-/// The MCP sign-in with Clerk enabled, and whether it is the Clerk record.
+/// The stored MCP sign-in, and whether it is the Clerk record.
 async fn stored_mcp(origin: &Origin, org: Option<Uuid>) -> anyhow::Result<(Credential, bool)> {
     let stores = Stores::platform();
     let command = "proofline login --mcp --org ORGANIZATION_ID";
@@ -443,10 +438,10 @@ async fn stored_mcp(origin: &Origin, org: Option<Uuid>) -> anyhow::Result<(Crede
                 .await?
                 .is_none()
             {
-                match load_slot(&stores, origin, Slot::Device, None, org).await {
-                    Err(CredentialError::Missing(_)) => {}
-                    result => return Ok((result?, false)),
-                }
+                return Ok((
+                    load_slot(&stores, origin, Slot::Device, None, org).await?,
+                    false,
+                ));
             }
             anyhow::bail!("no MCP sign-in for {origin}; run `{command}`");
         }
@@ -713,10 +708,12 @@ pub async fn probe(origin: &Origin) -> Result<(), CredentialError> {
     }
 }
 
-/// Keeps the sign-in in the keychain, or in the credential file when the
-/// keychain cannot be reached. Returns where it went.
+/// Keeps a Proofline token as the only sign-in for `origin`, in the keychain,
+/// or in the credential file when the keychain cannot be reached. Returns
+/// where it went. Both Clerk credentials go: one left behind would be selected
+/// before this token.
 pub async fn store(origin: &Origin, credential: &Credential) -> Result<Source, CredentialError> {
-    store_slot(&Stores::platform(), origin, Slot::Device, credential).await
+    replace_with_scoped(&Stores::platform(), origin, credential).await
 }
 
 /// Keeps a Clerk credential for exactly `resource` at `origin`, where [`store`]
@@ -735,6 +732,7 @@ pub async fn store_clerk(
     store_stored(&Stores::platform(), origin, Slot::Clerk(resource), &stored).await
 }
 
+#[cfg(test)]
 async fn store_slot(
     stores: &Stores,
     origin: &Origin,
@@ -778,14 +776,6 @@ pub async fn remove(origin: &Origin) -> Result<bool, CredentialError> {
 pub async fn remove_clerk(origin: &Origin, resource: Resource) -> Result<bool, CredentialError> {
     let keys = vec![Slot::Clerk(resource).key(origin)];
     remove_keys(&Stores::platform(), origin, keys).await
-}
-
-/// Replaces every previous sign-in for this origin with the exchanged token.
-pub(crate) async fn store_scoped(
-    origin: &Origin,
-    credential: &Credential,
-) -> Result<Source, CredentialError> {
-    replace_with_scoped(&Stores::platform(), origin, credential).await
 }
 
 async fn replace_with_scoped(

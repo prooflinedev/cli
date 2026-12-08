@@ -7706,7 +7706,14 @@
       "OrganizationConnectionRow": {
         "properties": {
           "account_display_name": {
-            "description": "The provider's account name or identifier, when known.",
+            "description": "The provider's human-readable account or workspace name, when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "account_id": {
+            "description": "The provider's secondary account or workspace identifier, when distinct from the display name.",
             "type": [
               "string",
               "null"
@@ -7736,6 +7743,13 @@
           },
           "reason": {
             "description": "Why the connection needs attention.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service_display_name": {
+            "description": "The service or resource kind this connection reads, when a provider has multiple kinds.",
             "type": [
               "string",
               "null"
@@ -9923,6 +9937,59 @@
           "promote_findings",
           "stop",
           "validate_findings"
+        ],
+        "type": "object"
+      },
+      "ReviewCandidate": {
+        "description": "One open pull request a first review can run on.",
+        "properties": {
+          "head_sha": {
+            "description": "The full commit SHA of the pull request's recorded head.",
+            "type": "string"
+          },
+          "pull_request_number": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "repository_full_name": {
+            "type": "string"
+          },
+          "repository_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "title": {
+            "description": "Provider text: render as text, never as markup.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_id",
+          "repository_full_name",
+          "pull_request_number",
+          "title",
+          "head_sha"
+        ],
+        "type": "object"
+      },
+      "ReviewCandidates": {
+        "description": "The open pull requests a first review can run on, through API v2.",
+        "properties": {
+          "items": {
+            "description": "The most recently active first, or the closest matches to `search`.",
+            "items": {
+              "$ref": "#/components/schemas/ReviewCandidate"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "description": "True when more open pull requests match than this page carries.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "items",
+          "truncated"
         ],
         "type": "object"
       },
@@ -17212,6 +17279,68 @@
         ],
         "summary": "List the enterprise rules an organization inherits",
         "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/first-review-candidates": {
+      "get": {
+        "description": "Returns the open pull requests a first review can run on, at most 20, with each one's repository, number, title and head SHA. They are the most recently active first, or the closest matches to `search`, which matches title, repository, author or number. `truncated` says that more match. Only repositories the token can read are listed.",
+        "operationId": "list_review_candidates",
+        "parameters": [
+          {
+            "description": "Only open pull requests whose title, repository or author contains\n this text, or whose number it is. Omitted, the most recent ones.",
+            "in": "query",
+            "name": "search",
+            "schema": {
+              "description": "Only open pull requests whose title, repository or author contains\n this text, or whose number it is. Omitted, the most recent ones.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewCandidates"
+                }
+              }
+            },
+            "description": "The open pull requests a first review can run on, through API v2."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List first review candidates",
+        "x-proofline-token-scope": "reviews:read"
       }
     },
     "/v2/orgs/{org_id}/fix-rules": {

@@ -812,6 +812,18 @@ impl Api {
         Err(problem)
     }
 
+    /// The open pull requests a first review can run on, at most 20.
+    pub(crate) async fn list_review_candidates(
+        &self,
+        search: Option<&str>,
+    ) -> Result<serde_json::Value, ApiError> {
+        let mut url = self.url_list_review_candidates();
+        if let Some(search) = search {
+            url.query_pairs_mut().append_pair("search", search);
+        }
+        self.get(url).await
+    }
+
     /// One repository's newest reviews that match the filters, at most 20.
     pub(crate) async fn find_repository_reviews(
         &self,

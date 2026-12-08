@@ -135,7 +135,16 @@ enum Command {
     #[command(subcommand)]
     Secret(secret::Command),
     /// List one page of reviews, retaining its continuation cursor.
-    Reviews(tools::ListArgs),
+    ///
+    /// `reviews candidates` lists the open pull requests a first review can
+    /// run on.
+    #[command(args_conflicts_with_subcommands = true)]
+    Reviews {
+        #[command(flatten)]
+        list: tools::ListArgs,
+        #[command(subcommand)]
+        command: Option<tools::ReviewsCommand>,
+    },
     /// Read the routing decisions of a review as JSON.
     Routing { review_id: Uuid },
     /// Read every rule and guideline file a review used or skipped as JSON.
@@ -718,7 +727,14 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             .await
         }
         Command::Plan(command) => knowledge::run(origin, token, cli.org, command.request()).await,
-        Command::Reviews(args) => {
+        Command::Reviews {
+            command: Some(tools::ReviewsCommand::Candidates { search }),
+            ..
+        } => {
+            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            tools::json(&api.list_review_candidates(search.as_deref()).await?)
+        }
+        Command::Reviews { list: args, .. } => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             // The filters name one repository's bounded lookup, the read
             // the setup chat's `find_reviews` makes.
@@ -1001,11 +1017,6 @@ async fn login(
     if environment {
         bail!("PROOFLINE_TOKEN is set, and it takes precedence over a sign-in; unset it first");
     }
-    if args.mcp && clerk.is_none() {
-        bail!(
-            "login --mcp needs PROOFLINE_CLERK_DISCOVERY=1 or both PROOFLINE_CLERK_ISSUER and PROOFLINE_CLERK_CLIENT_ID"
-        );
-    }
     // Refuse before the person approves anything if the token cannot be kept.
     if let Err(error) = credentials::probe(http.origin()).await {
         let detail = match error {
@@ -1014,9 +1025,14 @@ async fn login(
         };
         return Err(StorageRefused(storage_refusal(http.origin(), &args.scopes, &detail)).into());
     }
-    if let Some(clerk) = clerk {
-        let settings = clerk.resolve(http).await?;
+    if let Some(settings) = clerk.for_sign_in(http).await? {
         return clerk_login(http, &settings, args, org).await;
+    }
+    if args.mcp {
+        bail!(
+            "{} does not sign in through Clerk by default, and login --mcp needs it; set PROOFLINE_CLERK_DISCOVERY=1, or both PROOFLINE_CLERK_ISSUER and PROOFLINE_CLERK_CLIENT_ID",
+            http.origin()
+        );
     }
     let challenge = device::start(http, &args.scopes, args.organization.as_deref()).await?;
     let code = challenge.user_code.expose_secret();
@@ -1136,7 +1152,7 @@ async fn clerk_login(
         )
         .await?;
         drop(signed);
-        let kept = credentials::store_scoped(http.origin(), &credential).await?;
+        let kept = credentials::store(http.origin(), &credential).await?;
         say(&format!(
             "Signed in to {} for organization {}{}.",
             http.origin(),

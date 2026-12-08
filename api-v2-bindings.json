@@ -1460,6 +1460,48 @@
         "token_scope": "reviews:read"
       }
     ],
+    "reviews candidates": [
+      {
+        "method": "GET",
+        "operation_id": "list_review_candidates",
+        "parameters": [
+          {
+            "description": "Only open pull requests whose title, repository or author contains\n this text, or whose number it is. Omitted, the most recent ones.",
+            "in": "query",
+            "name": "search",
+            "schema": {
+              "description": "Only open pull requests whose title, repository or author contains\n this text, or whose number it is. Omitted, the most recent ones.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/first-review-candidates",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "reviews:read"
+      }
+    ],
     "rules get": [
       {
         "method": "GET",

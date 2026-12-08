@@ -285,6 +285,18 @@ pub(crate) struct ListArgs {
     pub head_sha: Option<String>,
 }
 
+#[derive(Debug, Subcommand)]
+pub(crate) enum ReviewsCommand {
+    /// List the open pull requests a first review can run on, at most 20,
+    /// with each one's repository, number, title and head SHA.
+    Candidates {
+        /// Only pull requests whose title, repository or author contains
+        /// this text, or whose number it is.
+        #[arg(long)]
+        search: Option<String>,
+    },
+}
+
 #[derive(Debug, Args)]
 pub(crate) struct RunArgs {
     /// Pull request number.

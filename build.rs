@@ -34,6 +34,7 @@ const OPERATIONS: &[(&str, &str, &[&str])] = &[
         &["repository", "pull_request_number"],
     ),
     ("get", "list_repositories", &[]),
+    ("get", "list_review_candidates", &[]),
     ("get", "list_reviews", &[]),
     ("post", "request_commit_review", &["repo_id"]),
     ("post", "request_file_review", &["repo_id"]),
