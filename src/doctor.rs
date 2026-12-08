@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     RepositoryArgs, Verdict,
-    api::{ApiError, Http},
+    api::{ApiError, FileValidation, Http},
     connected_repository,
     origin::Origin,
 };
@@ -184,18 +184,37 @@ fn diagnostics(file: &str, located: Vec<Located>) -> Vec<Diagnostic> {
         .collect()
 }
 
-fn report(file: &str, validation: Validation) -> Report {
-    Report {
+/// The report for the server's answer. A 422 refusal is `INVALID` even
+/// without a located error; a 200 counts only when it says `VALID`, so an
+/// answer this CLI cannot read never passes as a checked file.
+fn report(file: &str, validation: FileValidation) -> anyhow::Result<Report> {
+    let (refused, raw) = match validation {
+        FileValidation::Refused(raw) => (true, raw),
+        FileValidation::Answered(raw) => (false, raw),
+    };
+    let validation = serde_json::from_value::<Validation>(raw)
+        .context("Proofline sent a validation this CLI cannot read")?;
+    let status = if refused {
+        "INVALID"
+    } else if validation
+        .status
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        == Some("VALID")
+        && validation.errors.is_empty()
+    {
+        "VALID"
+    } else {
+        anyhow::bail!(
+            "Proofline answered the validation of {file} without a VALID status; the file was not checked"
+        )
+    };
+    Ok(Report {
         file: Some(file.to_owned()),
-        status: validation
-            .status
-            .as_ref()
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("INVALID")
-            .to_owned(),
+        status: status.to_owned(),
         errors: diagnostics(file, validation.errors),
         notices: diagnostics(file, validation.notices),
-    }
+    })
 }
 
 /// `FILE:LINE: KEY: MESSAGE`, dropping the line or key the server did not name.
@@ -214,6 +233,7 @@ fn line(diagnostic: &Diagnostic, label: &str) -> String {
 }
 
 fn print(report: &Report, json: bool) -> anyhow::Result<Verdict> {
+    let invalid = report.status == "INVALID" || !report.errors.is_empty();
     let mut stdout = std::io::stdout().lock();
     if json {
         writeln!(stdout, "{}", serde_json::to_string(report)?)?;
@@ -225,7 +245,14 @@ fn print(report: &Report, json: bool) -> anyhow::Result<Verdict> {
             writeln!(stdout, "{}", line(notice, "notice: "))?;
         }
         if report.errors.is_empty() {
-            writeln!(stdout, "{file} has no invalid keys.")?;
+            if invalid {
+                writeln!(
+                    stdout,
+                    "Proofline refused {file} without naming an invalid key."
+                )?;
+            } else {
+                writeln!(stdout, "{file} has no invalid keys.")?;
+            }
         }
     } else {
         writeln!(
@@ -233,10 +260,10 @@ fn print(report: &Report, json: bool) -> anyhow::Result<Verdict> {
             "No .proofline.yaml in this checkout; the repository uses its stored settings."
         )?;
     }
-    Ok(if report.errors.is_empty() {
-        Verdict::Done
-    } else {
+    Ok(if invalid {
         Verdict::Blocked
+    } else {
+        Verdict::Done
     })
 }
 
@@ -297,8 +324,7 @@ pub(crate) async fn run(
         ],
     )?;
     let validation = match api.validate_repository_file(&segments, &yaml).await {
-        Ok(raw) => serde_json::from_value::<Validation>(raw)
-            .context("Proofline sent a validation this CLI cannot read")?,
+        Ok(validation) => validation,
         Err(ApiError::Problem {
             status: status @ (401 | 403),
             detail,
@@ -309,7 +335,7 @@ pub(crate) async fn run(
         ),
         Err(error) => return Err(error.into()),
     };
-    print(&report(file, validation), args.json)
+    print(&report(file, validation)?, args.json)
 }
 
 /// Print the setup gaps `GET /v2/orgs/{org_id}/status` returns, or with
@@ -377,27 +403,20 @@ async fn status(
 mod tests {
     use super::*;
 
-    fn located(key: &str, line: Option<u64>, reason: &str) -> Located {
-        Located {
-            key: key.to_owned(),
-            reason: reason.to_owned(),
-            line,
-        }
-    }
-
     #[test]
     fn doctor_names_each_invalid_key_with_file_line_and_reason() {
         let report = report(
             ".proofline.yaml",
-            Validation {
-                status: None,
-                errors: vec![
-                    located("review.depth", Some(3), "unknown variant `deepest`"),
-                    located("", None, "the file is not a mapping"),
+            FileValidation::Refused(serde_json::json!({
+                "status": 422,
+                "errors": [
+                    {"key": "review.depth", "line": 3, "reason": "unknown variant `deepest`"},
+                    {"key": "", "reason": "the file is not a mapping"},
                 ],
-                notices: vec![located("legacy", Some(9), "does nothing")],
-            },
-        );
+                "notices": [{"key": "legacy", "line": 9, "reason": "does nothing"}],
+            })),
+        )
+        .unwrap();
         assert_eq!(report.status, "INVALID");
         let lines: Vec<String> = report.errors.iter().map(|e| line(e, "")).collect();
         assert_eq!(

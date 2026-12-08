@@ -598,6 +598,63 @@ async fn code_results_keep_their_identity_and_cannot_complete_environment_assess
 }
 
 #[tokio::test]
+async fn sarif_carries_the_review_environment_coverage() {
+    let schema = schema();
+    let export_run = |document: Value| {
+        let schema = &schema;
+        async move {
+            let origin = serve(Console::new(document)).await;
+            let output = export(&origin).await;
+            (
+                output.status.code(),
+                report(&output, schema)["runs"][0].clone(),
+            )
+        }
+    };
+    // An older server omits the field; an unrecognized value never reads as
+    // checked.
+    for (label, recorded, exported) in [
+        ("omitted", None, "UNKNOWN"),
+        ("checked", Some("CHECKED"), "CHECKED"),
+        ("not checked", Some("NOT_CHECKED"), "NOT_CHECKED"),
+        ("unknown", Some("UNKNOWN"), "UNKNOWN"),
+        ("unrecognized", Some("PARTIALLY_CHECKED"), "UNKNOWN"),
+    ] {
+        let mut document = review(vec![finding(1, "WARNING", Vec::new())]);
+        if let Some(recorded) = recorded {
+            document["environment_coverage"] = json!(recorded);
+        }
+        let (code, run) = export_run(document).await;
+        assert_eq!(code, Some(0), "{label}");
+        assert_eq!(
+            run["properties"]["environmentCoverage"], exported,
+            "{label}"
+        );
+    }
+
+    // A code-only review with no findings exports NOT_CHECKED and keeps the
+    // invocation, results and assessment projections it had without the field.
+    let mut code_only = code_review();
+    code_only["code_assessment"]["findings"] = json!([]);
+    let (code_before, mut before) = export_run(code_only.clone()).await;
+    code_only["environment_coverage"] = json!("NOT_CHECKED");
+    let (code_after, mut after) = export_run(code_only).await;
+    assert_eq!(code_after, code_before);
+    assert_eq!(after["properties"]["environmentCoverage"], "NOT_CHECKED");
+    assert_eq!(after["invocations"], before["invocations"]);
+    assert_eq!(after["invocations"][0]["executionSuccessful"], true);
+    assert_eq!(after["results"], json!([]));
+    assert_eq!(after["properties"]["codeAssessment"]["status"], "COMPLETED");
+    // Each export has its own server, so only the review link's origin differs.
+    for run in [&mut before, &mut after] {
+        let properties = run["properties"].as_object_mut().unwrap();
+        properties.remove("environmentCoverage");
+        properties.remove("reviewUrl");
+    }
+    assert_eq!(after["properties"], before["properties"]);
+}
+
+#[tokio::test]
 async fn sarif_retains_identity_and_filters_locations_at_the_recorded_head() {
     let mut references = vec![
         code("src/orders #100%.rs", 10, Some(14)),

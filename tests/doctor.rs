@@ -117,7 +117,15 @@ fn text(bytes: &[u8]) -> String {
 
 /// The route's 422 for an invalid file.
 fn invalid() -> Reply {
-    Arc::new(|| {
+    refused(json!([
+        {"key": "review.depth", "line": 3, "reason": "unknown variant `deepest`"},
+        {"key": "review.mode", "line": null, "reason": "an organization rule locks this key"},
+    ]))
+}
+
+/// The route's 422 with `errors`, which the published schema lets be empty.
+fn refused(errors: Value) -> Reply {
+    Arc::new(move || {
         let mut response = (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({
@@ -125,10 +133,7 @@ fn invalid() -> Reply {
                 "title": "Unprocessable Entity",
                 "status": 422,
                 "detail": "Correct the listed errors in the configuration file.",
-                "errors": [
-                    {"key": "review.depth", "line": 3, "reason": "unknown variant `deepest`"},
-                    {"key": "review.mode", "line": null, "reason": "an organization rule locks this key"},
-                ],
+                "errors": errors,
                 "notices": [],
             })),
         )
@@ -188,6 +193,44 @@ async fn doctor_accepts_a_valid_file() {
         text(&output.stdout),
         ".proofline.yaml has no invalid keys.\n"
     );
+}
+
+/// A 422 refusal with no located error still fails, in text and JSON, while
+/// the 200 VALID control above passes.
+#[tokio::test]
+async fn doctor_fails_a_refusal_without_diagnostics() {
+    let (origin, _) = serve(refused(json!([]))).await;
+    let output = doctor(&origin, Some(YAML), &[]).await;
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "Proofline refused .proofline.yaml without naming an invalid key.\n"
+    );
+
+    let output = doctor(&origin, Some(YAML), &["--json"]).await;
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        printed,
+        json!({"file": ".proofline.yaml", "status": "INVALID", "errors": [], "notices": []})
+    );
+}
+
+/// A 200 that does not say VALID is no validation: the command fails and
+/// prints no result.
+#[tokio::test]
+async fn doctor_fails_an_answer_without_a_valid_status() {
+    let (origin, _) = serve(answer(json!({"notices": []}))).await;
+    for args in [&[][..], &["--json"]] {
+        let output = doctor(&origin, Some(YAML), args).await;
+        assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+        assert_eq!(text(&output.stdout), "");
+        assert!(
+            text(&output.stderr).contains("without a VALID status; the file was not checked"),
+            "{}",
+            text(&output.stderr)
+        );
+    }
 }
 
 /// With a repository ID in `--repo`, the API v2 validation is the only request.

@@ -299,6 +299,15 @@ impl ApiError {
     }
 }
 
+/// The validation route's answer to a draft configuration file.
+pub(crate) enum FileValidation {
+    /// 200: the body names the file's status and its notices.
+    Answered(serde_json::Value),
+    /// 422 `invalid_configuration`: the server refused the file, with or
+    /// without located errors.
+    Refused(serde_json::Value),
+}
+
 #[derive(Deserialize)]
 struct Problem {
     #[serde(rename = "type")]
@@ -788,12 +797,12 @@ impl Api {
     /// route `segments`. A valid file answers 200 with its status and notices;
     /// an invalid one answers a 422 `invalid_configuration` problem that
     /// carries the located errors, which is the command's result, not its
-    /// failure.
+    /// failure. The refusal stands even when its error list is empty.
     pub(crate) async fn validate_repository_file(
         &self,
         segments: &[String],
         yaml: &str,
-    ) -> Result<serde_json::Value, ApiError> {
+    ) -> Result<FileValidation, ApiError> {
         let url = self.http.origin.join(segments.iter().map(String::as_str));
         let body = serde_json::json!({ "yaml": yaml });
         let (reply, _) = self
@@ -801,13 +810,13 @@ impl Api {
             .send(self.request(Method::POST, url).await?.json(&body))
             .await?;
         if reply.status.is_success() {
-            return self.decode(&reply.body);
+            return self.decode(&reply.body).map(FileValidation::Answered);
         }
         let problem = self.http.problem(&reply);
         if reply.status == StatusCode::UNPROCESSABLE_ENTITY
             && problem.problem_type() == Some(INVALID_CONFIGURATION)
         {
-            return self.decode(&reply.body);
+            return self.decode(&reply.body).map(FileValidation::Refused);
         }
         Err(problem)
     }
