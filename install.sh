@@ -15,7 +15,7 @@
 set -eu
 
 PROOFLINE_CLI=https://proofline.sh/cli
-PROOFLINE_INSTALLER_VERSION=0.27.12
+PROOFLINE_INSTALLER_VERSION=0.27.13
 
 say() {
   printf 'proofline install: %s\n' "$*" >&2
@@ -70,7 +70,7 @@ sha256() {
   fi
 }
 
-# Quote a path for the person or agent that copies the printed command.
+# Quote one shell word for the person or agent that copies a printed command.
 shell_word() {
   word=$1
   printf "'"
@@ -212,7 +212,6 @@ main() {
     say "signing in to Proofline; approve the sign-in and install the GitHub App for your team"
     status=0
     "$directory/proofline" init "$@" || status=$?
-    retry="$directory/proofline init${*:+ $*}"
     case "$status" in
       0)
         if [ "$binary" = proofline ]; then
@@ -223,11 +222,18 @@ main() {
           say "  $binary setup status"
         fi
         ;;
-      2) say "the GitHub App installation was not recorded in time; the CLI and MCP entries remain installed; follow the install or approval instructions printed by init above, then run '$retry' to continue setup" ;;
-      3) say "CLI sign-in did not finish; the CLI and MCP entries remain installed; sign in as proofline's message above says, then run '$retry' to continue setup" ;;
-      4) say "Proofline could not be reached; the CLI and MCP entries remain installed; run '$retry' to continue setup" ;;
-      *) say "proofline init failed; the CLI and MCP entries remain installed; fix the reported problem and run '$retry'" ;;
+      2) say "the GitHub App installation was not recorded in time; the CLI and MCP entries remain installed; follow the install or approval instructions printed by init above, then run this command to continue setup" ;;
+      3) say "CLI sign-in did not finish; the CLI and MCP entries remain installed; sign in as proofline's message above says, then run this command to continue setup" ;;
+      4) say "Proofline could not be reached; the CLI and MCP entries remain installed; run this command to continue setup" ;;
+      *) say "proofline init failed; the CLI and MCP entries remain installed; fix the reported problem, then run this command" ;;
     esac
+    if [ "$status" -ne 0 ]; then
+      retry="$(shell_word "$directory/proofline") init"
+      for argument in "$@"; do
+        retry="$retry $(shell_word "$argument")"
+      done
+      say "  $retry"
+    fi
     # The skipped agents are named last on every outcome, so nothing buries them.
     [ -z "$skipped" ] ||
       say "no MCP entry was written for:$skipped; see the reason above for each"

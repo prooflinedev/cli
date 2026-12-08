@@ -844,7 +844,33 @@ pub(crate) async fn learnings(
         .as_str()
         .context("the learning handoff is missing its confirmation URL")?;
     writeln!(std::io::stdout().lock(), "{url}")?;
+    for note in handoff_notes(&handoff, decision) {
+        writeln!(std::io::stderr().lock(), "{note}")?;
+    }
     Ok(Verdict::Done)
+}
+
+/// What the writer should know before opening the confirmation URL. Stdout
+/// stays the URL alone, so scripts keep reading it.
+fn handoff_notes(handoff: &Value, decision: &str) -> Vec<&'static str> {
+    let state = handoff["learning_state"].as_str();
+    let mut notes = Vec::new();
+    if let Some(note) = match state {
+        Some("APPROVED") => Some("This learning is already approved."),
+        Some("DECLINED") => Some("This learning was declined."),
+        Some("RETIRED") => Some("Proofline retired this learning; it can no longer be decided."),
+        Some("EXPIRED") => Some("This learning expired; it can no longer be decided."),
+        _ => None,
+    } {
+        notes.push(note);
+    }
+    if decision == "APPROVE"
+        && matches!(state, None | Some("OPEN" | "APPROVED"))
+        && handoff["reviews_read_review_md"] == Value::Bool(false)
+    {
+        notes.push("Reviews read no REVIEW.md until an administrator turns guideline reads on.");
+    }
+    notes
 }
 
 /// A refused learning decision handoff. Its private beta is invite-only, so a

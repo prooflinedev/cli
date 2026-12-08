@@ -78,12 +78,14 @@ pub struct Cli {
     #[arg(long, global = true, env = "PROOFLINE_BASE_URL", default_value = DEFAULT_ORIGIN)]
     base_url: String,
 
-    /// Organization ID. Required for a token from the environment, except by the
-    /// raw mcp bridge; a browser sign-in already names its organization. Native
-    /// knowledge, fix and config commands send this target per MCP call; the
-    /// server authorizes it. The raw mcp bridge relays each call's own target and
-    /// only checks this one against a stored sign-in. Any value given must be a
-    /// UUID.
+    /// Organization ID, a UUID. With a token from the environment and no ID,
+    /// the CLI asks the server for the token's organizations and uses the only
+    /// one; pass an ID when the token reaches several or the lookup fails. A
+    /// given ID always takes precedence. A browser sign-in already names its
+    /// organization and refuses a different ID. Native knowledge, fix and
+    /// config commands send this target per MCP call; the server authorizes
+    /// it. The raw mcp bridge relays each call's own target and only checks
+    /// this one against a stored sign-in.
     #[arg(long, global = true, env = "PROOFLINE_ORGANIZATION_ID")]
     org: Option<Uuid>,
 
@@ -258,9 +260,25 @@ enum Command {
     ///   1  any other error, such as a malformed command line
     #[command(verbatim_doc_comment)]
     Init(init::InitArgs),
-    /// Sign in through the browser and keep the token in the OS keychain.
+    /// Sign in through the browser and keep the token in the OS keychain, or in
+    /// the credential file when the keychain cannot be reached.
+    ///
+    /// On Linux and macOS, when the keychain cannot be reached, such as over
+    /// SSH or in a container with no Secret Service bus, the sign-in is kept in
+    /// the owner-only file `$XDG_CONFIG_HOME/proofline/credentials.json`, or
+    /// `~/.config/proofline/credentials.json`, and login says so. A locked or
+    /// refusing keychain is not bypassed, and Windows has no credential file:
+    /// then, and when the file cannot be used either, login refuses before any
+    /// approval and names a personal token or browser setup instead.
     Login(LoginArgs),
-    /// Remove the stored token from the OS keychain.
+    /// Remove this console's stored sign-ins from the OS keychain and the
+    /// credential file.
+    ///
+    /// Removes the device sign-in and both Clerk sign-ins kept for the
+    /// `--base-url` console, from the keychain and from the owner-only
+    /// credential file. Other consoles' sign-ins stay. A removed token stays
+    /// valid until it expires unless you revoke it in the console. A locked or
+    /// refusing keychain is reported, and nothing is removed.
     Logout,
     /// Show which organization and token the CLI uses.
     Status,
@@ -1210,17 +1228,37 @@ async fn clerk_login(
 }
 
 async fn logout(origin: &Origin, environment: bool) -> anyhow::Result<()> {
-    if credentials::remove(origin).await? {
-        say(&format!(
-            "Removed the {origin} token from this computer. It stays valid until it expires unless you revoke it under Personal tokens in the console."
-        ));
-    } else {
-        say(&format!("No {origin} token is stored on this computer."));
-    }
-    if environment {
-        say("PROOFLINE_TOKEN is still set in this shell.");
+    let removed = credentials::remove(origin).await?;
+    for line in logout_notes(origin, removed, environment) {
+        say(&line);
     }
     Ok(())
+}
+
+/// What `logout` tells the person. Logout only deletes local records, so each
+/// note names the console control that ends the removed sign-in's access: a
+/// Proofline-issued token is revoked under Personal tokens, while a Clerk token
+/// works only through the connection the person made for each organization,
+/// which Connected apps disconnects.
+fn logout_notes(origin: &Origin, removed: credentials::Removed, environment: bool) -> Vec<String> {
+    let mut notes = Vec::new();
+    if removed.proofline {
+        notes.push(format!(
+            "Removed the {origin} token from this computer. It stays valid until it expires unless you revoke it under Personal tokens in the console."
+        ));
+    }
+    if removed.clerk {
+        notes.push(format!(
+            "Removed the {origin} Clerk sign-in from this computer. Its access token stays valid until it expires unless you disconnect the CLI under Connected apps on each organization's API tokens settings page."
+        ));
+    }
+    if !removed.proofline && !removed.clerk {
+        notes.push(format!("No {origin} token is stored on this computer."));
+    }
+    if environment {
+        notes.push("PROOFLINE_TOKEN is still set in this shell.".to_owned());
+    }
+    notes
 }
 
 async fn status(http: Http, token: Option<SecretString>, org: Option<Uuid>) -> anyhow::Result<()> {
@@ -3210,5 +3248,58 @@ mod tests {
         let (started, kept) = poll_script(8, &[(9, "late")]).await;
         assert_eq!(started, [0]);
         assert_eq!(kept, None);
+    }
+
+    #[test]
+    fn logout_names_the_console_control_for_each_removed_sign_in() {
+        use credentials::Removed;
+        let origin = Origin::parse("https://a.example").unwrap();
+        let proofline = Removed {
+            proofline: true,
+            clerk: false,
+        };
+        let clerk = Removed {
+            proofline: false,
+            clerk: true,
+        };
+
+        let notes = logout_notes(&origin, proofline, false);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("revoke it under Personal tokens"));
+        assert!(!notes[0].contains("Connected apps"));
+
+        let notes = logout_notes(&origin, clerk, false);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("Clerk sign-in"));
+        assert!(notes[0].contains("disconnect the CLI under Connected apps"));
+        assert!(!notes[0].contains("Personal tokens"));
+
+        let both = Removed {
+            proofline: true,
+            clerk: true,
+        };
+        let notes = logout_notes(&origin, both, true);
+        assert_eq!(notes.len(), 3);
+        assert!(notes[0].contains("Personal tokens"));
+        assert!(notes[1].contains("Connected apps"));
+        assert_eq!(notes[2], "PROOFLINE_TOKEN is still set in this shell.");
+
+        // Nothing was revoked, so no note claims a remote change.
+        for notes in [proofline, clerk, both].map(|removed| logout_notes(&origin, removed, false)) {
+            assert!(
+                notes
+                    .iter()
+                    .all(|note| note.contains("stays valid until it expires"))
+            );
+        }
+
+        let notes = logout_notes(&origin, Removed::default(), true);
+        assert_eq!(
+            notes,
+            [
+                "No https://a.example token is stored on this computer.",
+                "PROOFLINE_TOKEN is still set in this shell.",
+            ]
+        );
     }
 }

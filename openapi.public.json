@@ -6516,6 +6516,36 @@
         ],
         "type": "string"
       },
+      "HandoffLearningState": {
+        "oneOf": [
+          {
+            "enum": [
+              "DECLINED"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "OPEN",
+            "description": "Proposed and not expired: the writer can approve or decline it.",
+            "type": "string"
+          },
+          {
+            "const": "APPROVED",
+            "description": "Already approved: its REVIEW.md pull request was requested.",
+            "type": "string"
+          },
+          {
+            "const": "RETIRED",
+            "description": "Retired by Proofline; retirement is final.",
+            "type": "string"
+          },
+          {
+            "const": "EXPIRED",
+            "description": "No evidence confirmed it within 90 days.",
+            "type": "string"
+          }
+        ]
+      },
       "HandoffStatus": {
         "enum": [
           "BROWSER_CONFIRMATION_REQUIRED"
@@ -6675,6 +6705,15 @@
             "format": "uuid",
             "type": "string"
           },
+          "learning_state": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/HandoffLearningState"
+              }
+            ],
+            "default": "OPEN",
+            "description": "Whether a decision can still take effect. Only `OPEN` accepts one; any\n other state refuses the decision the confirmation URL submits."
+          },
           "repository_full_name": {
             "type": "string"
           },
@@ -6692,6 +6731,11 @@
               }
             ],
             "description": "Why this proposed learning is offered again: its latest REVIEW.md pull request closed without merging or could not be opened. Absent otherwise."
+          },
+          "reviews_read_review_md": {
+            "default": false,
+            "description": "Whether this organization's reviews read `REVIEW.md`. False when\n guideline files are set to `IGNORE`: an approval still opens its pull\n request, but no review applies the rule until guideline reads are on.",
+            "type": "boolean"
           },
           "sentence": {
             "type": "string"

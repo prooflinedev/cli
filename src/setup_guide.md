@@ -111,9 +111,11 @@ citation.
   For an existing organization, use the app installation or repository access
   link supplied by Proofline. Confirm the GitHub account and repository scope.
   Let the person complete sign-in, App installation, terms and browser consent.
-  For CLI setup access, have them approve the sign-in named by the CLI. If the
-  CLI reports that its keychain is unavailable, give the person the supported
-  browser setup link it prints. Do not bypass an access or policy refusal.
+  For CLI setup access, have them approve the sign-in named by the CLI. A notice
+  that the CLI kept the sign-in in its credential file is not a refusal; continue
+  setup. Only if the CLI refuses to sign in because no sign-in can be kept here,
+  give the person the supported browser setup link it prints. Do not bypass an
+  access or policy refusal.
 - **Approvals.** Explain the change before proposing it. Show the returned diff
   and get agreement before applying an ordinary proposal. For a sensitive
   change, give the authorized administrator the exact `approval_url` on its own

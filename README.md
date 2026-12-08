@@ -37,10 +37,27 @@ On Linux, coding agents that omit `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DI
 can still use the stored sign-in when the standard `/run/user/<uid>/bus` socket
 is available. An explicit bus address or runtime directory keeps precedence.
 `PROOFLINE_TOKEN` continues to take precedence over the stored sign-in.
-A host with no keychain at all, such as a shell over SSH or in a container,
-cannot keep a sign-in: `proofline login` refuses before any approval and names
-`/account/tokens` in the console, where the person creates a personal token to
-set as `PROOFLINE_TOKEN`. A token that works in one organization needs no
+On Linux and macOS, when the keychain cannot be reached, such as in a shell over
+SSH or in a container with no Secret Service bus, `proofline login` keeps the
+sign-in in an owner-only credential file instead and says so after you approve:
+`$XDG_CONFIG_HOME/proofline/credentials.json`, or
+`~/.config/proofline/credentials.json` when `XDG_CONFIG_HOME` is unset. The CLI
+keeps its directory at mode `0700` and the file at `0600`, and refuses a file that
+another user owns or that group or others can access. Later commands read the
+keychain first, then this file. A locked keychain, or one that refuses access, is
+not bypassed, and Windows has no credential file. In those cases, and when the
+file cannot be used either, `proofline login` refuses before any approval. It
+names `/account/tokens` in the console, where the person creates a personal token
+to set as `PROOFLINE_TOKEN`, or `/setup` for a sign-in that asks for setup scopes.
+
+`proofline logout` removes every sign-in kept for the selected console
+(`--base-url` or `PROOFLINE_BASE_URL`) from both the keychain and the credential
+file, and leaves other consoles' sign-ins in place. A removed token stays valid
+until it expires unless you revoke it under Personal tokens in the console. When
+the keychain is locked or refuses access, logout reports the error and removes
+nothing; unlock it and run logout again.
+
+A token that works in one organization needs no
 `--org`: commands that target an organization read it from the server, and
 `proofline mcp` reads none.
 
@@ -461,7 +478,12 @@ Each command prints the returned URL after one request. The repository writer
 opens it, checks the repository, proposed sentence and action, and submits the
 decision in the browser. Confirming approval requests a pull request against
 `REVIEW.md`, and the page then shows a link to that pull request once it opens,
-or the reason it could not open. Confirming a decline records the decision. When
+or the reason it could not open. Confirming a decline records the decision.
+Standard error names a learning that can no longer be decided (`learning_state`
+is `APPROVED`, `DECLINED`, `RETIRED` or `EXPIRED`), and the page offers no
+decision for it. For `approve`, it also says when `reviews_read_review_md` is
+`false`: reviews read no `REVIEW.md` until an administrator turns guideline
+reads on. Standard output stays the URL alone. When
 the API refuses because the organization is not admitted
 (`private_beta_required`), the CLI prints that guidance and exits nonzero; for
 other refusals it prints the problem type and exits nonzero.

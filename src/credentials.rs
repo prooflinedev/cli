@@ -283,7 +283,7 @@ impl Slot {
         }
     }
 
-    /// Every record `origin` can hold, which `logout` clears.
+    /// Every record `origin` can hold.
     fn keys(origin: &Origin) -> Vec<String> {
         Self::ALL.map(|slot| slot.key(origin)).to_vec()
     }
@@ -764,10 +764,20 @@ async fn store_stored(
     }
 }
 
+/// Which kinds of sign-in [`remove`] found for one origin. Each is ended
+/// remotely by a different console control, so `logout` names each one.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Removed {
+    /// The Proofline-issued token of the device or scoped sign-in.
+    pub proofline: bool,
+    /// A Clerk API or MCP credential.
+    pub clerk: bool,
+}
+
 /// Removes every credential stored for `origin`, the device sign-in and both
 /// Clerk credentials, from the keychain and the credential file. Returns
-/// whether one existed. Other origins keep theirs.
-pub async fn remove(origin: &Origin) -> Result<bool, CredentialError> {
+/// which existed. Other origins keep theirs.
+pub async fn remove(origin: &Origin) -> Result<Removed, CredentialError> {
     remove_in(&Stores::platform(), origin).await
 }
 
@@ -817,8 +827,11 @@ async fn replace_with_scoped(
     }
 }
 
-async fn remove_in(stores: &Stores, origin: &Origin) -> Result<bool, CredentialError> {
-    remove_keys(stores, origin, Slot::keys(origin)).await
+async fn remove_in(stores: &Stores, origin: &Origin) -> Result<Removed, CredentialError> {
+    let proofline = remove_keys(stores, origin, vec![Slot::Device.key(origin)]).await?;
+    let clerk_keys = [Resource::Api, Resource::Mcp].map(|r| Slot::Clerk(r).key(origin));
+    let clerk = remove_keys(stores, origin, clerk_keys.to_vec()).await?;
+    Ok(Removed { proofline, clerk })
 }
 
 fn delete_keys(store: &CredentialStore, keys: &[String]) -> keyring_core::Result<bool> {
@@ -1085,6 +1098,11 @@ mod resource_tests {
     const ORGANIZATION: Uuid = Uuid::from_u128(1);
     /// A device sign-in as releases before Clerk credentials wrote it.
     const LEGACY: &str = r#"{"token":"legacy-token","organization_id":"00000000-0000-0000-0000-000000000001","scope":"reviews:read findings:read","expires_at":1700000000}"#;
+    /// What `logout` finds after a device or scoped sign-in alone.
+    const PROOFLINE: Removed = Removed {
+        proofline: true,
+        clerk: false,
+    };
 
     #[derive(Clone, Copy, Debug)]
     enum Keychain {
@@ -1417,7 +1435,7 @@ mod resource_tests {
             ));
         }
 
-        assert!(remove_in(&stores, &origin).await.unwrap());
+        assert_eq!(remove_in(&stores, &origin).await.unwrap(), PROOFLINE);
         assert!(matches!(
             device(&stores, &origin).await,
             Err(CredentialError::Missing(_))
@@ -1439,7 +1457,7 @@ mod resource_tests {
         assert_eq!(read.token.expose_secret(), "legacy-token");
         assert_eq!(read.source, Source::File);
 
-        assert!(remove_in(&stores, &origin).await.unwrap());
+        assert_eq!(remove_in(&stores, &origin).await.unwrap(), PROOFLINE);
         assert!(!file.path().exists());
     }
 
@@ -1463,7 +1481,11 @@ mod resource_tests {
                 }
             }
 
-            assert!(remove_in(&stores, &signed_out).await.unwrap());
+            let both = Removed {
+                proofline: true,
+                clerk: true,
+            };
+            assert_eq!(remove_in(&stores, &signed_out).await.unwrap(), both);
             for slot in slots {
                 assert!(matches!(
                     load_slot(&stores, &signed_out, slot, None, None).await,
@@ -1471,7 +1493,8 @@ mod resource_tests {
                 ));
                 assert!(load_slot(&stores, &kept, slot, None, None).await.is_ok());
             }
-            assert!(!remove_in(&stores, &signed_out).await.unwrap());
+            let none = Removed::default();
+            assert_eq!(remove_in(&stores, &signed_out).await.unwrap(), none);
         }
     }
 
@@ -1485,7 +1508,11 @@ mod resource_tests {
             .await
             .unwrap();
 
-        assert!(remove_in(&stores, &origin).await.unwrap());
+        let clerk_only = Removed {
+            proofline: false,
+            clerk: true,
+        };
+        assert_eq!(remove_in(&stores, &origin).await.unwrap(), clerk_only);
         assert!(matches!(
             clerk(&stores, &origin, Resource::Mcp, None).await,
             Err(CredentialError::Missing(_))
