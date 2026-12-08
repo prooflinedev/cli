@@ -10,6 +10,7 @@ use crate::model::{
 };
 use crate::outcome::{self, Outcome};
 use crate::severity::Severity;
+use crate::style::{Sgr, Style};
 use crate::text::{one_line, terminal_safe};
 
 pub(crate) fn location(finding: &Finding) -> Vec<String> {
@@ -27,71 +28,107 @@ pub(crate) fn location(finding: &Finding) -> Vec<String> {
         .collect()
 }
 
-fn finding(out: &mut Vec<String>, finding: &Finding) {
+fn finding(out: &mut Vec<String>, finding: &Finding, style: Style) {
+    let severity = match finding.severity.as_str() {
+        "CRITICAL" => Some(Sgr::BoldRed),
+        "SERIOUS" => Some(Sgr::Red),
+        "WARNING" => Some(Sgr::Yellow),
+        "NOTE" => Some(Sgr::DimCyan),
+        _ => None,
+    };
     out.push(format!(
         "  {:<8} {}  {}",
-        one_line(&finding.severity),
+        style.paint_if(severity, &one_line(&finding.severity)),
         one_line(&finding.risk_domain),
         one_line(&finding.claim)
     ));
     for place in location(finding) {
-        out.push(format!("           at {place}"));
+        out.push(format!(
+            "           {} {place}",
+            style.paint(Sgr::Dim, "at")
+        ));
     }
-    out.push(format!("           impact: {}", one_line(&finding.impact)));
+    out.push(format!(
+        "           {} {}",
+        style.paint(Sgr::Dim, "impact:"),
+        one_line(&finding.impact)
+    ));
     if let Some(remediation) = &finding.remediation {
-        out.push(format!("           fix: {}", one_line(remediation)));
+        out.push(format!(
+            "           {} {}",
+            style.paint(Sgr::Dim, "fix:"),
+            one_line(remediation)
+        ));
     }
     // fix and session commands take this ID, so text output must not need --json
-    out.push(format!("           id: {}", finding.id));
+    out.push(format!(
+        "           {} {}",
+        style.paint(Sgr::Dim, "id:"),
+        finding.id
+    ));
 }
 
-fn assessment(out: &mut Vec<String>, assessment: &Assessment) {
+fn assessment(out: &mut Vec<String>, assessment: &Assessment, style: Style) {
     let name = one_line(&assessment.environment_display_name);
-    let mut findings: Vec<&Finding> = assessment.findings.iter().collect();
-    // Most severe first; a severity this CLI does not know prints last.
-    findings.sort_by_key(|item| Reverse(Severity::display_rank(&item.severity)));
-    match outcome::gap(assessment) {
-        Some(reasons) => {
-            out.push(format!(
-                "{name}: {} (incomplete: {})",
-                one_line(&assessment.status),
-                one_line(&reasons.join(", "))
-            ));
-            if !findings.is_empty() {
-                out.push("  findings so far, not a complete result:".to_owned());
-            }
-        }
-        None if findings.is_empty() => {
-            out.push(format!("{name}: COMPLETED, no findings"));
-        }
-        None => {
-            out.push(format!("{name}: COMPLETED, {} findings", findings.len()));
-        }
-    }
-    for item in findings {
-        finding(out, item);
-    }
+    assessment_block(
+        out,
+        &name,
+        &one_line(&assessment.status),
+        outcome::gap(assessment),
+        &assessment.findings,
+        style,
+    );
 }
 
-fn code_assessment(out: &mut Vec<String>, code: &CodeAssessment) {
-    let mut findings: Vec<&Finding> = code.findings.iter().collect();
-    findings.sort_by_key(|item| Reverse(Severity::display_rank(&item.severity)));
-    match outcome::code_gap(code) {
-        Some(reasons) => {
+fn code_assessment(out: &mut Vec<String>, code: &CodeAssessment, style: Style) {
+    assessment_block(
+        out,
+        "Code-only",
+        code.status.as_str(),
+        outcome::code_gap(code),
+        &code.findings,
+        style,
+    );
+}
+
+fn assessment_block(
+    out: &mut Vec<String>,
+    name: &str,
+    status: &str,
+    gap: Option<Vec<String>>,
+    findings: &[Finding],
+    style: Style,
+) {
+    if let Some(reasons) = gap {
+        out.push(format!(
+            "{} {} {})",
+            style.paint(Sgr::BoldYellow, &format!("{name}: {status}")),
+            style.paint(Sgr::Yellow, "(incomplete:"),
+            one_line(&reasons.join(", "))
+        ));
+        if !findings.is_empty() {
             out.push(format!(
-                "Code-only: {} (incomplete: {})",
-                code.status.as_str(),
-                one_line(&reasons.join(", "))
+                "  {}",
+                style.paint(Sgr::Yellow, "findings so far, not a complete result:")
             ));
-            if !findings.is_empty() {
-                out.push("  findings so far, not a complete result:".to_owned());
-            }
         }
-        None if findings.is_empty() => out.push("Code-only: COMPLETED, no findings".to_owned()),
-        None => out.push(format!("Code-only: COMPLETED, {} findings", findings.len())),
+    } else {
+        let count = if findings.is_empty() {
+            "no findings".to_owned()
+        } else {
+            format!("{} findings", findings.len())
+        };
+        out.push(
+            style
+                .paint(Sgr::Bold, &format!("{name}: COMPLETED, {count}"))
+                .to_string(),
+        );
     }
-    for item in findings {
-        finding(out, item);
+    let mut ordered: Vec<_> = findings.iter().collect();
+    // Most severe first; a severity this CLI does not know prints last.
+    ordered.sort_by_key(|item| Reverse(Severity::display_rank(&item.severity)));
+    for item in ordered {
+        finding(out, item, style);
     }
 }
 
@@ -207,14 +244,43 @@ fn stored_check(out: &mut Vec<String>, check: &StoredCheck) {
 /// A whole-repository review read as a review. Its findings are in its
 /// report, which the review page at `url` links.
 pub fn audit(url: &Url) -> String {
-    format!("Whole-repository review: its findings are in its report, not in this review.\n{url}\n")
+    styled_audit(url, Style::default())
+}
+
+pub(crate) fn styled_audit(url: &Url, style: Style) -> String {
+    format!(
+        "{} its findings are in its report, not in this review.\n{url}\n",
+        style.paint(Sgr::Bold, "Whole-repository review:")
+    )
 }
 
 /// The review, with separate CODE and environment assessment blocks.
 pub fn review(review: &ReviewDetail, state: Option<Outcome>, url: &Url) -> String {
-    let mut out = vec![headline(review, state), url.to_string()];
+    styled_review(review, state, url, Style::default())
+}
+
+pub(crate) fn styled_review(
+    review: &ReviewDetail,
+    state: Option<Outcome>,
+    url: &Url,
+    style: Style,
+) -> String {
+    let headline_style = if state == Some(Outcome::Incomplete) {
+        Sgr::BoldYellow
+    } else {
+        Sgr::Bold
+    };
+    let mut out = vec![
+        style
+            .paint(headline_style, &headline(review, state))
+            .to_string(),
+        url.to_string(),
+    ];
     if let Some(reason) = outcome::review_gap(review) {
-        out.push(format!("Review incomplete: {reason}"));
+        out.push(format!(
+            "{} {reason}",
+            style.paint(Sgr::Yellow, "Review incomplete:")
+        ));
     }
     out.extend(selected_files(review));
     if let Some(coverage) = review.environment_coverage {
@@ -222,16 +288,26 @@ pub fn review(review: &ReviewDetail, state: Option<Outcome>, url: &Url) -> Strin
     }
     if let Some(code) = outcome::code_assessment(review) {
         out.push(String::new());
-        code_assessment(&mut out, code);
+        code_assessment(&mut out, code, style);
     } else if outcome::code_unavailable(review) {
-        out.push("Code-only: incomplete (CODE_ASSESSMENT_UNAVAILABLE)".to_owned());
+        out.push(format!(
+            "{} (CODE_ASSESSMENT_UNAVAILABLE)",
+            style.paint(Sgr::BoldYellow, "Code-only: incomplete")
+        ));
     }
     if review.assessments.is_empty() && review.assessment_count != 0 {
-        out.push("no environment assessment has been recorded yet".to_owned());
+        out.push(
+            style
+                .paint(
+                    Sgr::Yellow,
+                    "no environment assessment has been recorded yet",
+                )
+                .to_string(),
+        );
     }
     for item in &review.assessments {
         out.push(String::new());
-        assessment(&mut out, item);
+        assessment(&mut out, item, style);
     }
     reverifications(&mut out, &review.local_reverifications);
     out.push(String::new());

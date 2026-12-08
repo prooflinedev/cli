@@ -17,7 +17,7 @@ use crate::{
     api::{ApiError, Http, McpHttpError},
     credentials, mcp,
     origin::Origin,
-    tools,
+    progress, tools,
 };
 
 /// The one sign-in that the installer, the skills and the documentation name.
@@ -500,8 +500,15 @@ async fn read_approval(
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait.seconds);
     let mut last = None;
+    // Shown once a receipt is pending, and erased before the receipt prints.
+    let mut progress: Option<progress::Wait> = None;
     while tokio::time::Instant::now() < deadline {
-        let Ok(result) = tokio::time::timeout_at(deadline, read()).await else {
+        let reading = tokio::time::timeout_at(deadline, read());
+        let reading = match &progress {
+            Some(progress) => progress.during(reading).await,
+            None => reading.await,
+        };
+        let Ok(result) = reading else {
             break;
         };
         let now = tokio::time::Instant::now();
@@ -514,8 +521,11 @@ async fn read_approval(
         if !pending {
             break;
         }
-        tokio::time::sleep_until(deadline.min(now + wait.interval)).await;
+        progress::show(&mut progress, "Approval is pending".to_owned())
+            .during(tokio::time::sleep_until(deadline.min(now + wait.interval)))
+            .await;
     }
+    drop(progress);
     let receipt = last.with_context(|| {
         format!(
             "no approval status was received before the {}-second deadline",
@@ -635,12 +645,14 @@ fn route(path: &str, parameters: &[(&str, &str)]) -> anyhow::Result<Vec<String>>
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum RulesCommand {
-    /// List one page of organization or enterprise rules with an org:read grant.
+    /// List one page of organization or enterprise rules.
+    ///
+    /// Needs an `org:read` grant.
     List {
         /// Enterprise ID covered by the `org:read` grant in `PROOFLINE_TOKEN`.
         #[arg(long, value_name = "ENTERPRISE_ID")]
         enterprise: Option<Uuid>,
-        /// Read the enterprise rules the selected organization inherits with org:read.
+        /// Read the enterprise rules the selected organization inherits.
         #[arg(long, conflicts_with = "enterprise")]
         inherited: bool,
         /// Rules to return, from 1 to 100. The service defaults to 50.
@@ -650,7 +662,9 @@ pub(crate) enum RulesCommand {
         #[arg(long)]
         cursor: Option<String>,
     },
-    /// Read the latest revision of an organization or enterprise rule with an org:read grant.
+    /// Read the latest revision of an organization or enterprise rule.
+    ///
+    /// Needs an `org:read` grant.
     Get {
         /// The stored rule name.
         name: String,
@@ -743,9 +757,9 @@ pub(crate) enum LearningsCommand {
     /// access to the repository. Open the link to review the proposed sentence
     /// and confirm the decline.
     Decline { learning_id: Uuid },
-    /// List one page of the organization's learnings with an org:read grant.
+    /// List one page of the organization's learnings.
     ///
-    /// Organization learnings come first, then repository learnings by
+    /// Needs an `org:read` grant. Organization learnings come first, then repository learnings by
     /// repository ID. Each learning prints its sentence, scope, status (from
     /// its latest decision), last confirmation time and evidence references.
     /// Select the organization with --org or the stored sign-in.

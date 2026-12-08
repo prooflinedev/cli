@@ -26,6 +26,7 @@ use crate::clerk_pkce::{BrowserUnavailable, PublicClient};
 use crate::credentials::{Credential, Renewal, Resource};
 use crate::device::{self, DeviceError, clerk};
 use crate::origin::Origin;
+use crate::progress::Wait;
 
 pub const ISSUER_VARIABLE: &str = "PROOFLINE_CLERK_ISSUER";
 pub const DISCOVERY_VARIABLE: &str = "PROOFLINE_CLERK_DISCOVERY";
@@ -308,7 +309,10 @@ pub async fn sign_in(
     if browser {
         let client = browser_client(config, &issuer, &document, resource.clone())?;
         say("Finish signing in to Proofline in the browser window that opens. Waiting...");
-        match client.authorize_sign_in(scopes, BROWSER_TIMEOUT).await {
+        let signing_in = Wait::start("Waiting for the browser sign-in")
+            .during(client.authorize_sign_in(scopes, BROWSER_TIMEOUT))
+            .await;
+        match signing_in {
             Ok(signed) => return Ok(signed),
             Err(error) if error.is::<BrowserUnavailable>() => say("No browser could open here."),
             Err(error) => return Err(error),
@@ -320,8 +324,15 @@ pub async fn sign_in(
     for line in device_lines(challenge.user_code.expose_secret(), &address) {
         say(&line);
     }
-    let tokens =
-        clerk::finish(&issuer, &metadata, &config.client_id, &challenge, &resource).await?;
+    let tokens = Wait::start("Waiting for approval")
+        .during(clerk::finish(
+            &issuer,
+            &metadata,
+            &config.client_id,
+            &challenge,
+            &resource,
+        ))
+        .await?;
     Ok(SignIn {
         access_token: tokens.access_token,
         refresh_token: tokens.refresh_token,
@@ -340,7 +351,10 @@ pub(crate) async fn sign_in_mcp(
     let resource = resource_url(proofline, Resource::Mcp);
     let client = browser_client(config, &issuer, &document, resource)?;
     say("Finish signing in for MCP in the browser window that opens. Waiting...");
-    match client.authorize_sign_in(&[], BROWSER_TIMEOUT).await {
+    let signing_in = Wait::start("Waiting for the browser sign-in")
+        .during(client.authorize_sign_in(&[], BROWSER_TIMEOUT))
+        .await;
+    match signing_in {
         Err(error) if error.is::<BrowserUnavailable>() => anyhow::bail!(
             "MCP sign-in needs a browser on this machine; run `proofline login --mcp --org ORGANIZATION_ID` on a host with a browser"
         ),

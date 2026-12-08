@@ -15,7 +15,7 @@
 set -eu
 
 PROOFLINE_CLI=https://proofline.sh/cli
-PROOFLINE_INSTALLER_VERSION=0.27.19
+PROOFLINE_INSTALLER_VERSION=0.28.0
 
 say() {
   printf 'proofline install: %s\n' "$*" >&2
@@ -115,10 +115,10 @@ main() {
     --help)
       [ "$#" -eq 1 ] || refuse "--help takes no arguments"
       say "usage: curl -fsSL https://proofline.sh/cli | sh -s -- [--setup [--org ID [--organization github/LOGIN]]]"
-      say "--setup registers MCP in Claude Code, Cursor and Codex, then runs proofline init to sign in, wait for the GitHub App and print the setup brief; it needs git"
+      say "--setup registers MCP in whichever of Claude Code, Cursor and Codex this machine has, then runs proofline init to sign in and install the GitHub App; it needs git"
       return
       ;;
-    *) [ "$#" -eq 0 ] || refuse "unknown arguments; use --setup for coding-agent installation or --help for usage" ;;
+    *) [ "$#" -eq 0 ] || refuse "unknown argument '$1'; use --setup or --help" ;;
   esac
 
   # Agent registration runs git to keep agent configuration out of Git working
@@ -168,6 +168,12 @@ main() {
     { "$work/proofline" agent install claude-code --print >/dev/null &&
       "$work/proofline" init --help >/dev/null; } ||
       refuse "release $version does not support one-command setup, which needs proofline init; install the latest release"
+    # Releases before --if-present write every agent's configuration and
+    # print each preview; they keep the verbose loop below.
+    concise=false
+    if "$work/proofline" agent install claude-code --help 2>/dev/null | grep -q -- --if-present; then
+      concise=true
+    fi
   fi
 
   mkdir -p "$directory" || refuse "could not create $directory"
@@ -205,35 +211,49 @@ main() {
   fi
   if [ "$setup" = true ]; then
     # Setup from the shell needs no MCP entry, so an agent whose configuration
-    # proofline will not write is skipped rather than stopping sign-in.
+    # proofline will not write is skipped rather than stopping sign-in. An
+    # agent this machine does not have is left alone.
+    absent=
     skipped=
     for client in claude-code cursor codex; do
-      if ! "$directory/proofline" agent install "$client" --yes; then
-        skipped="$skipped $client"
-        say "skipped $client; to add its MCP entry yourself, run '$binary agent install $client --print' and follow what it prints"
+      if [ "$concise" = true ]; then
+        # The quiet install prints one line when it writes or finds an entry
+        # and nothing when the agent is absent.
+        if result=$(PROOFLINE_NO_UPDATE_CHECK=1 "$directory/proofline" agent install "$client" --yes --if-present --quiet 2>&1); then
+          if [ -n "$result" ]; then
+            say "$client: $result"
+          else
+            absent="$absent $client"
+          fi
+          continue
+        fi
+        [ -z "$result" ] || printf '%s\n' "$result" >&2
+      elif "$directory/proofline" agent install "$client" --yes; then
+        continue
       fi
+      skipped="$skipped $client"
+      say "skipped $client; to add its MCP entry yourself, run '$binary agent install $client --print' and follow what it prints"
     done
+    [ -z "$absent" ] || say "not found on this machine, so not configured:$absent"
     # init signs in, prints the GitHub App install address and waits for the
     # installation, then prints the setup brief. On a host with no OS keychain
     # it names the browser setup page instead; rerunning the installer there
     # would fail the same way.
-    say "signing in to Proofline; approve the sign-in and install the GitHub App for your team"
+    say "running proofline init: approve the sign-in and install the GitHub App"
     status=0
     "$directory/proofline" init "$@" || status=$?
     case "$status" in
       0)
-        if [ "$binary" = proofline ]; then
-          say "setup brief printed above; a coding agent can follow it from its shell now; restart the agent or reload MCP only to use Proofline's MCP tools"
-        else
-          say "setup brief printed above; $path_issue, so a coding agent must use $binary for the brief's commands or run the export PATH line printed above first; restart the agent or reload MCP only to use Proofline's MCP tools"
-          say "read setup status with this command."
+        say "init finished; restart your coding agent or reload MCP to use Proofline's tools"
+        if [ "$binary" != proofline ]; then
+          say "$path_issue; run the export PATH line above, or use the full path:"
           say "  $binary setup status"
         fi
         ;;
-      2) say "the GitHub App installation was not recorded in time; the CLI and MCP entries remain installed; follow the install or approval instructions printed by init above, then run this command to continue setup" ;;
-      3) say "CLI sign-in did not finish; the CLI and MCP entries remain installed; sign in as proofline's message above says, then run this command to continue setup" ;;
-      4) say "Proofline could not be reached; the CLI and MCP entries remain installed; run this command to continue setup" ;;
-      *) say "proofline init failed; the CLI and MCP entries remain installed; fix the reported problem, then run this command" ;;
+      2) say "the GitHub App installation was not recorded in time; finish it as init said, then run:" ;;
+      3) say "CLI sign-in did not finish; sign in as init said, then run:" ;;
+      4) say "Proofline could not be reached; run this to continue:" ;;
+      *) say "proofline init failed; fix the reported problem, then run:" ;;
     esac
     if [ "$status" -ne 0 ]; then
       retry="$(shell_word "$directory/proofline") init"

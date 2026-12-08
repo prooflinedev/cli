@@ -59,15 +59,13 @@ the file that owns the key, and `lock_owner` names the layer that locked it.
 
 Explained settings and API v2 approval reads need `org:read`, which first-review
 setup does not request. Ask for it only when the person needs one of those
-reads. If the current sign-in lacks the scope, run
-`proofline login --scope org:read` and have the person approve the grant in the
-browser for the same organization. Signing in replaces the stored sign-in, so
-repeat any already approved scopes you still need as `--scope` flags in that
-command. Reading the organization's effective settings needs access to every
+reads: run `proofline login --scope org:read` and have the person approve the
+grant in the browser for the same organization. Signing in replaces the stored
+sign-in, so repeat any already approved scopes you still need as `--scope`
+flags. Reading the organization's effective settings needs access to every
 repository. If the person declines or the CLI refuses, report what you could
-not establish.
-Do not try another organization or credential. First-review setup can continue
-without this read.
+not establish and continue first-review setup. Do not try another organization
+or credential.
 
 Preview changes to an organization or repository settings document with
 `proofline config plan`. For example, save this as `change.yaml` to preview
@@ -106,10 +104,8 @@ citation.
 
 ## Make only the authorized change
 
-- **Sign-in and access.** New users can start from
-  [Proofline's sign-up page](https://proofline.sh/free-code-review/?utm_source=skills_sh&utm_medium=referral&utm_campaign=free150&utm_content=skills_onboarding).
-  For an existing organization, use the app installation or repository access
-  link supplied by Proofline. Confirm the GitHub account and repository scope.
+- **Sign-in and access.** Use the app installation or repository access link
+  Proofline supplies. Confirm the GitHub account and repository scope.
   Let the person complete sign-in, App installation, terms and browser consent.
   For CLI setup access, have them approve the sign-in named by the CLI. A notice
   that the CLI kept the sign-in in its credential file is not a refusal; continue
@@ -170,8 +166,8 @@ findings and any environment assessment. Say what the records do not establish.
 ## Commands available today
 
 Use the command beside each tool or operation when working from a terminal.
-Replace the example repository, pull request number, operation and UUIDs with
-the authorized values. Read the CLI's JSON even if a command exits nonzero,
+Replace the uppercase placeholders and the example pull request number with
+authorized values. Read the CLI's JSON even if a command exits nonzero,
 since the response may contain a refusal or approval link.
 
 | Hosted tool or API operation | Command |
@@ -180,7 +176,7 @@ since the response may contain a refusal or approval link.
 | `list_setup_candidates` | `proofline setup candidates` |
 | `get_configuration` | `proofline config get` |
 | `get_config` | `proofline config get --explain` |
-| `get_repo_config` | `proofline config get --repo 00000000-0000-0000-0000-000000000003 --explain` |
+| `get_repo_config` | `proofline config get --repo REPOSITORY_ID --explain` |
 | `get_repo_config_by_name` | `proofline config get --explain --repo OWNER/REPO` |
 | `plan_organization_configuration` | `proofline config plan --file change.yaml` |
 | `plan_repository_configuration` | `proofline config plan --file change.yaml --repo REPOSITORY_ID` |
@@ -188,9 +184,9 @@ since the response may contain a refusal or approval link.
 | `list_operations` | `proofline config operations` |
 | `describe_operation` | `proofline config describe OPERATION --param NAME=VALUE` |
 | `propose_change` | `proofline config propose change.json` |
-| `apply_change` | `proofline config apply 00000000-0000-0000-0000-000000000001` |
+| `apply_change` | `proofline config apply CHANGE_ID` |
 | `request_review` | `proofline review --repo OWNER/REPO --pr 123 --no-wait --json` |
-| `get_review` | `proofline findings --review 00000000-0000-0000-0000-000000000002 --json` |
+| `get_review` | `proofline findings --review REVIEW_ID --json` |
 
 If you need the signed-in installation page, run `proofline setup --print`.
 For a repository or environment setup inventory, use `proofline config get`

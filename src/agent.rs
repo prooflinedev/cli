@@ -28,6 +28,10 @@ enum AgentCommand {
 }
 
 #[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent command-line flag"
+)]
 struct InstallArgs {
     /// Coding agent whose user configuration receives the MCP server.
     #[arg(value_enum)]
@@ -38,6 +42,12 @@ struct InstallArgs {
     /// Save the previewed entry without an interactive confirmation.
     #[arg(long, conflicts_with = "print")]
     yes: bool,
+    /// Write nothing, and succeed, when the agent's configuration is not in the user home.
+    #[arg(long, conflicts_with = "print")]
+    if_present: bool,
+    /// Skip the preview and report the result in one line; requires --yes.
+    #[arg(long, requires = "yes")]
+    quiet: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -59,6 +69,26 @@ impl Client {
             Self::Gemini => ".gemini/settings.json",
             Self::Kiro => ".kiro/settings/mcp.json",
         }
+    }
+
+    /// Entries in the user home that show the agent is set up on this machine.
+    const fn markers(self) -> &'static [&'static str] {
+        match self {
+            Self::ClaudeCode => &[".claude.json", ".claude"],
+            Self::Codex => &[".codex"],
+            Self::Cursor => &[".cursor"],
+            Self::Gemini => &[".gemini"],
+            Self::Kiro => &[".kiro"],
+        }
+    }
+
+    /// An entry that exists but cannot be inspected counts as present, so the
+    /// installer's own checks report it.
+    fn present(self, home: &Path) -> bool {
+        self.markers().iter().any(|marker| {
+            std::fs::symlink_metadata(home.join(marker))
+                .map_or_else(|error| error.kind() != io::ErrorKind::NotFound, |_| true)
+        })
     }
 }
 
@@ -156,6 +186,7 @@ enum Outcome {
     Cancelled,
     Existing,
     Installed,
+    Absent,
 }
 
 pub(crate) async fn run(args: AgentArgs, origin: Origin) -> anyhow::Result<()> {
@@ -211,6 +242,18 @@ fn install(
     {
         return Err(InstallError::CustomCodexHome);
     }
+    if args.if_present && !args.client.present(home) {
+        if !args.quiet {
+            writeln!(
+                diagnostics,
+                "No {} configuration in {}; nothing was written.",
+                args.client,
+                home.display()
+            )
+            .map_err(|error| InstallError::console("report the absent agent", error))?;
+        }
+        return Ok(Outcome::Absent);
+    }
     let layout = store::Layout::new(home, args.client)?;
     let before = layout.read()?;
     let config::Update::Change(bytes) = config::prepare(args.client, before.bytes(), origin)?
@@ -219,13 +262,15 @@ fn install(
         return Ok(Outcome::Existing);
     };
     layout.writable(&before)?;
-    writeln!(
-        diagnostics,
-        "Add this {0} server to {1}:\n{snippet}",
-        args.client,
-        layout.target().display()
-    )
-    .map_err(|error| InstallError::console("show the proposed server entry", error))?;
+    if !args.quiet {
+        writeln!(
+            diagnostics,
+            "Add this {0} server to {1}:\n{snippet}",
+            args.client,
+            layout.target().display()
+        )
+        .map_err(|error| InstallError::console("show the proposed server entry", error))?;
+    }
     if !args.yes {
         write!(diagnostics, "Write this entry? [y/N] ")
             .and_then(|()| diagnostics.flush())
@@ -249,6 +294,15 @@ fn install(
         store::Saved::Existing => {
             existing(&layout, diagnostics)?;
             Ok(Outcome::Existing)
+        }
+        store::Saved::Installed if args.quiet => {
+            writeln!(
+                diagnostics,
+                "Added Proofline to {}.",
+                layout.target().display()
+            )
+            .map_err(|error| InstallError::console("report the saved configuration", error))?;
+            Ok(Outcome::Installed)
         }
         store::Saved::Installed => {
             writeln!(diagnostics, "Added Proofline to {}. Sign in to the same console with `{}`, using the same `--base-url`; the coding agent uses the CLI's existing credential.", layout.target().display(), crate::config::LOGIN)

@@ -194,3 +194,62 @@ fn without_git_registration_names_the_recovery_and_a_repository_still_refuses() 
     assert!(refused.contains("Git working tree") && !refused.contains("install Git"));
     assert_eq!(fs::read_dir(&home).unwrap().count(), 1);
 }
+
+#[test]
+fn setup_flags_skip_absent_agents_and_report_one_line() {
+    let home = TempDir::new().unwrap();
+    let binary = Path::new(env!("CARGO_BIN_EXE_proofline"));
+    let run = |args: &[&str]| {
+        let output = command(binary, home.path())
+            .args(["agent", "install"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty());
+        String::from_utf8(output.stderr).unwrap()
+    };
+
+    for client in ["claude-code", "cursor", "codex"] {
+        assert_eq!(run(&[client, "--yes", "--if-present", "--quiet"]), "");
+    }
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+    let absent = run(&["codex", "--yes", "--if-present"]);
+    assert_eq!(absent.lines().count(), 1, "{absent}");
+    assert!(absent.starts_with("No Codex configuration in "), "{absent}");
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+
+    // A `.claude` directory alone shows Claude Code is set up; Cursor shows
+    // by its directory before it has an MCP file.
+    fs::create_dir_all(home.path().join(".claude")).unwrap();
+    fs::create_dir_all(home.path().join(".cursor")).unwrap();
+    for (client, relative) in [
+        ("claude-code", ".claude.json"),
+        ("cursor", ".cursor/mcp.json"),
+    ] {
+        let target = home.path().canonicalize().unwrap().join(relative);
+        let added = run(&[client, "--yes", "--if-present", "--quiet"]);
+        assert_eq!(added, format!("Added Proofline to {}.\n", target.display()));
+        assert!(target.is_file());
+        let replay = run(&[client, "--yes", "--if-present", "--quiet"]);
+        assert_eq!(replay.lines().count(), 1, "{replay}");
+        assert!(replay.contains("already exists"), "{replay}");
+    }
+    assert!(!home.path().join(".codex").exists());
+
+    for refused in [
+        vec!["cursor", "--quiet"],
+        vec!["cursor", "--if-present", "--print"],
+    ] {
+        let output = command(binary, home.path())
+            .args(["agent", "install"])
+            .args(&refused)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{refused:?}");
+    }
+}

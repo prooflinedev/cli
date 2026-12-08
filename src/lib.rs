@@ -24,6 +24,7 @@ mod notifications;
 pub mod origin;
 pub mod outcome;
 mod preflight;
+mod progress;
 pub mod render;
 mod repositories;
 mod result;
@@ -32,6 +33,7 @@ mod scan;
 mod secret;
 mod setup;
 mod severity;
+pub mod style;
 pub mod text;
 mod tls;
 pub mod update;
@@ -59,6 +61,7 @@ use crate::model::{
 use crate::origin::{DEFAULT_ORIGIN, Origin};
 use crate::outcome::Outcome;
 use crate::severity::Severity;
+use crate::style::{Color, Sgr, Style};
 
 const FIRST_POLL_SECONDS: u64 = 5;
 const LONGEST_POLL_SECONDS: u64 = 60;
@@ -66,6 +69,59 @@ const SEARCH_PAGES: usize = 10;
 /// What `findings`, `review` and `stop` need. The approval page shows each one
 /// and can narrow them.
 const DEFAULT_SCOPES: [&str; 3] = ["reviews:read", "findings:read", "reviews:request"];
+
+/// The heading of the options every command accepts, listed after a
+/// command's own options.
+const GLOBAL_OPTIONS: &str = "Global options";
+
+/// The top-level help lists commands under these headings, everyday work
+/// first. Every visible command belongs to exactly one.
+const COMMAND_GROUPS: [(&str, &[&str]); 5] = [
+    (
+        "Get started",
+        &["init", "login", "logout", "status", "setup", "doctor"],
+    ),
+    (
+        "Reviews",
+        &[
+            "review", "findings", "reviews", "history", "rerun", "stop", "ci", "hooks",
+        ],
+    ),
+    (
+        "Configuration",
+        &[
+            "config",
+            "repos",
+            "rules",
+            "learnings",
+            "connections",
+            "connect",
+            "disconnect",
+            "notifications",
+            "follows",
+            "secret",
+        ],
+    ),
+    ("Tools", &["agent", "mcp", "update", "completions", "help"]),
+    (
+        "Private beta & advanced",
+        &[
+            "fix",
+            "fix-prompt",
+            "recheck",
+            "session",
+            "ask",
+            "scan",
+            "export",
+            "coverage",
+            "routing",
+            "rules-applied",
+            "run",
+            "guidance",
+            "architecture",
+        ],
+    ),
+];
 
 #[derive(Debug, Parser)]
 #[command(
@@ -75,10 +131,18 @@ const DEFAULT_SCOPES: [&str; 3] = ["reviews:read", "findings:read", "reviews:req
 )]
 pub struct Cli {
     /// Proofline console origin.
-    #[arg(long, global = true, env = "PROOFLINE_BASE_URL", default_value = DEFAULT_ORIGIN)]
+    #[arg(
+        long,
+        global = true,
+        env = "PROOFLINE_BASE_URL",
+        default_value = DEFAULT_ORIGIN,
+        help_heading = GLOBAL_OPTIONS
+    )]
     base_url: String,
 
-    /// Organization ID, a UUID. With a token from the environment and no ID,
+    /// Organization ID, a UUID, to act in.
+    ///
+    /// With a token from the environment and no ID,
     /// the CLI asks the server for the token's organizations and uses the only
     /// one; pass an ID when the token reaches several or the lookup fails. A
     /// given ID always takes precedence. A browser sign-in already names its
@@ -86,13 +150,39 @@ pub struct Cli {
     /// config commands send this target per MCP call; the server authorizes
     /// it. The raw mcp bridge relays each call's own target and only checks
     /// this one against a stored sign-in.
-    #[arg(long, global = true, env = "PROOFLINE_ORGANIZATION_ID")]
+    #[arg(
+        long,
+        global = true,
+        env = "PROOFLINE_ORGANIZATION_ID",
+        help_heading = GLOBAL_OPTIONS
+    )]
     org: Option<Uuid>,
 
     /// PEM file of extra root certificates to trust beside the existing
     /// roots, such as the root of a TLS-inspecting corporate proxy.
-    #[arg(long, global = true, env = "PROOFLINE_CA_CERT", value_name = "FILE")]
+    #[arg(
+        long,
+        global = true,
+        env = "PROOFLINE_CA_CERT",
+        value_name = "FILE",
+        help_heading = GLOBAL_OPTIONS
+    )]
     ca_cert: Option<PathBuf>,
+
+    /// Color for terminal text.
+    ///
+    /// Auto styles each terminal stream unless `TERM=dumb`. A non-empty,
+    /// nonzero `CLICOLOR_FORCE` forces styling in auto, even through a pipe.
+    /// A non-empty `NO_COLOR` takes precedence in auto. Always and never
+    /// override the environment.
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        default_value = "auto",
+        help_heading = "Global options"
+    )]
+    color: Color,
 
     #[command(subcommand)]
     command: Command,
@@ -103,19 +193,29 @@ enum Command {
     /// Read, propose and apply configuration through the hosted tools.
     #[command(subcommand)]
     Config(config::Command),
-    /// Read organization or enterprise rule documents with an org:read grant.
+    /// Read organization or enterprise rule documents.
+    ///
+    /// Needs an `org:read` grant.
     #[command(subcommand)]
     Rules(config::RulesCommand),
-    /// List learnings and request browser confirmation for a repository decision with org:read.
+    /// List learnings and request browser confirmation for a repository decision.
+    ///
+    /// Needs an `org:read` grant.
     #[command(subcommand)]
     Learnings(config::LearningsCommand),
-    /// Read the organization's provider connections with an org:read grant.
+    /// Read the organization's provider connections.
+    ///
+    /// Needs an `org:read` grant.
     #[command(subcommand)]
     Connections(connections::Command),
-    /// List the organization's linked repositories with an org:read grant.
+    /// List the organization's linked repositories.
+    ///
+    /// Needs an `org:read` grant.
     #[command(subcommand)]
     Repos(repositories::Command),
-    /// Propose verifying a recorded cloud connection with an org:configure grant.
+    /// Propose verifying a recorded cloud connection.
+    ///
+    /// Needs an `org:configure` grant.
     #[command(subcommand)]
     Connect(connections::ConnectCommand),
     /// Ask an administrator to approve removal of a recorded connection.
@@ -243,16 +343,20 @@ enum Command {
     UpdateCheck,
     /// Configure a coding agent to use the existing local MCP bridge.
     Agent(agent::AgentArgs),
-    /// Sign in, wait for the GitHub App installation, and print the setup brief.
+    /// Sign in, wait for the GitHub App installation and print the setup brief
     ///
     /// Uses `PROOFLINE_TOKEN` when set, then a stored sign-in that holds
     /// `setup:write`, and otherwise signs in through the browser with the
     /// setup scopes. When the organization has no GitHub App installation, it
     /// prints the install address and waits for setup status to record one.
-    /// The brief goes to standard output; progress goes to standard error.
+    /// The setup brief for a coding agent goes to standard output when that is
+    /// not a terminal or `--brief` is set. In a terminal, a short summary of
+    /// the setup gaps and next steps takes its place. Progress goes to
+    /// standard error.
     ///
     /// Exit codes:
-    ///   0  signed in, the GitHub App is installed, and the brief is printed
+    ///   0  signed in, the GitHub App is installed, and the brief or summary
+    ///      is printed
     ///   2  the GitHub App installation was not recorded within `--timeout`
     ///   3  sign-in was refused, expired, cannot be kept on this host, or the
     ///      token was refused for setup
@@ -260,10 +364,10 @@ enum Command {
     ///   1  any other error, such as a malformed command line
     #[command(verbatim_doc_comment)]
     Init(init::InitArgs),
-    /// Sign in through the browser and keep the token in the OS keychain, or in
-    /// the credential file when the keychain cannot be reached.
+    /// Sign in through the browser and keep the token in the OS keychain.
     ///
-    /// On Linux and macOS, when the keychain cannot be reached, such as over
+    /// When the keychain cannot be reached, the token is kept in the credential
+    /// file instead. On Linux and macOS, when the keychain cannot be reached, such as over
     /// SSH or in a container with no Secret Service bus, the sign-in is kept in
     /// the owner-only file `$XDG_CONFIG_HOME/proofline/credentials.json`, or
     /// `~/.config/proofline/credentials.json`, and login says so. A locked or
@@ -271,8 +375,7 @@ enum Command {
     /// then, and when the file cannot be used either, login refuses before any
     /// approval and names a personal token or browser setup instead.
     Login(LoginArgs),
-    /// Remove this console's stored sign-ins from the OS keychain and the
-    /// credential file.
+    /// Remove this console's stored sign-ins.
     ///
     /// Removes the device sign-in and both Clerk sign-ins kept for the
     /// `--base-url` console, from the keychain and from the owner-only
@@ -282,8 +385,10 @@ enum Command {
     Logout,
     /// Show which organization and token the CLI uses.
     Status,
-    /// Review the checkout's local changes, pushed commits, or an open pull
-    /// request's current head.
+    /// Review local changes, pushed commits or an open pull request.
+    ///
+    /// Reviews the checkout's local changes, its pushed commits, or an open
+    /// pull request's current head.
     Review(ReviewArgs),
     /// Stop your own pending or running local patch, pushed-commit or named-file review.
     Stop(StopArgs),
@@ -303,7 +408,8 @@ enum Command {
     Coverage(coverage::Command),
     /// Install or remove Git hooks that review each commit and push.
     Hooks(hooks::HooksArgs),
-    /// Run an installed Git hook. Git calls this from the hook script.
+    /// Run an installed Git hook; Git calls this from the hook script.
+    #[command(hide = true)]
     Hook(hooks::HookArgs),
 }
 
@@ -463,6 +569,8 @@ enum RepositorySelector {
 
 #[derive(Debug, Args)]
 struct OutputArgs {
+    #[arg(from_global)]
+    color: Option<Color>,
     /// Print JSON instead of text.
     #[arg(long)]
     json: bool,
@@ -621,6 +729,10 @@ pub enum Verdict {
 }
 
 impl Cli {
+    pub fn stderr_style(&self) -> Style {
+        self.color.stderr()
+    }
+
     /// Secret writes and disconnect proposals contact only the organization API.
     pub fn check_for_updates(&self) {
         if !matches!(self.command, Command::Secret(_) | Command::Disconnect(_)) {
@@ -628,10 +740,53 @@ impl Cli {
         }
     }
 
+    /// The command-line definition, with the top-level help listing commands
+    /// under [`COMMAND_GROUPS`]. Clap lists all subcommands under one
+    /// heading, so the grouped list replaces it in the help template.
+    #[must_use]
+    pub fn grouped_command() -> clap::Command {
+        let mut command = <Self as clap::CommandFactory>::command();
+        // Building adds clap's own `help` subcommand to the list.
+        command.build();
+        let styles = command.get_styles();
+        let (header, literal) = (*styles.get_header(), *styles.get_literal());
+        let about = |name: &str| {
+            command
+                .find_subcommand(name)
+                .and_then(clap::Command::get_about)
+                .map(ToString::to_string)
+                .unwrap_or_default()
+        };
+        let width = COMMAND_GROUPS
+            .iter()
+            .flat_map(|(_, names)| names.iter())
+            .map(|name| name.len())
+            .max()
+            .unwrap_or_default();
+        let groups: String = COMMAND_GROUPS
+            .iter()
+            .map(|(heading, names)| {
+                let rows: String = names
+                    .iter()
+                    .map(|name| {
+                        let pad = width - name.len();
+                        format!("  {literal}{name}{literal:#}{:pad$}  {}\n", "", about(name))
+                    })
+                    .collect();
+                format!("{header}{heading}:{header:#}\n{rows}\n")
+            })
+            .collect();
+        let template = format!(
+            "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{groups}\
+             {header}Options:{header:#}\n{{options}}{{after-help}}"
+        );
+        command.help_template(template)
+    }
+
     /// Parses the process's command line as `try_parse` does, and records
     /// whether `login` was given `--scope` or took its default scopes.
     pub fn try_parse_command_line() -> Result<Self, clap::Error> {
-        let mut command = <Self as clap::CommandFactory>::command();
+        let mut command = Self::grouped_command();
         let matches = command.try_get_matches_from_mut(std::env::args_os())?;
         let mut cli = <Self as clap::FromArgMatches>::from_arg_matches(&matches)
             .map_err(|error| error.format(&mut command))?;
@@ -670,6 +825,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         _ => {}
     }
     let origin = Origin::parse(&cli.base_url)?;
+    let color = cli.color;
     match cli.command {
         Command::Completions { shell } => {
             completions(shell, &mut std::io::stdout().lock())?;
@@ -710,14 +866,20 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         }
         Command::Rules(command) => config::read_rules(origin, token, cli.org, command).await,
         Command::Learnings(command) => config::learnings(origin, token, cli.org, command).await,
-        Command::Connections(command) => connections::run(origin, token, cli.org, command).await,
-        Command::Repos(command) => repositories::run(origin, token, cli.org, command).await,
+        Command::Connections(command) => {
+            connections::run(origin, token, cli.org, command, color.stdout()).await
+        }
+        Command::Repos(command) => {
+            repositories::run(origin, token, cli.org, command, color.stdout()).await
+        }
         Command::Connect(command) => connections::verify(origin, token, cli.org, command).await,
         Command::Disconnect(args) => connections::disconnect(origin, token, cli.org, args).await,
         Command::Notifications(command) => {
-            notifications::notifications(origin, token, cli.org, command).await
+            notifications::notifications(origin, token, cli.org, command, color.stdout()).await
         }
-        Command::Follows(command) => notifications::follows(origin, token, cli.org, command).await,
+        Command::Follows(command) => {
+            notifications::follows(origin, token, cli.org, command, color.stdout()).await
+        }
         Command::Config(command) => config::run(origin, token, cli.org, command).await,
         Command::Secret(secret::Command::Set(args)) => {
             let value = secret::value(&args)?;
@@ -855,7 +1017,9 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                     .raw,
             )
         }
-        Command::Doctor(args) => doctor::run(Http::new(origin)?, token, cli.org, &args).await,
+        Command::Doctor(args) => {
+            doctor::run(Http::new(origin)?, token, cli.org, &args, color.stdout()).await
+        }
         Command::Guidance(args) => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             let (_, repository) = connected_repository(&api, &args).await?;
@@ -888,7 +1052,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let http = Http::new(origin)?;
             let event = std::env::var(github_actions::EVENT_NAME).unwrap_or_default();
             let issuer = github_actions::Issuer::from_environment();
-            let result = ci_job(http, token, issuer, &event, cli.org, &args, &commit).await;
+            let result = ci_job(http, token, issuer, &event, cli.org, &args, &commit, color).await;
             ci_ending(result)
         }
         Command::Ci(CiCommand::Deploy(mut args)) => {
@@ -960,10 +1124,7 @@ fn completions(shell: clap_complete::Shell, out: &mut dyn std::io::Write) -> any
 
 fn say(line: &str) {
     // Progress goes to standard error so standard output stays the result.
-    let mut stderr = std::io::stderr().lock();
-    if writeln!(stderr, "{line}").is_err() {
-        // A closed standard error leaves nothing to report the failure to.
-    }
+    progress::say(line);
 }
 
 /// What `proofline login` prints while it waits for approval. The address
@@ -1079,7 +1240,9 @@ async fn login(
     ) {
         say(&line);
     }
-    let credential = device::finish(http, &challenge, org).await?;
+    let credential = progress::Wait::start("Waiting for approval")
+        .during(device::finish(http, &challenge, org))
+        .await?;
     let kept = credentials::store(http.origin(), &credential).await?;
     say(&format!(
         "Signed in to {} for organization {}{}.",
@@ -1679,7 +1842,12 @@ async fn review(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
     ));
     if let Some(warning) = &requested.model_warning {
         say(&format!(
-            "This review checks fixed rules only: {}",
+            "{} {}",
+            args.output
+                .color
+                .unwrap_or_default()
+                .stderr()
+                .paint(Sgr::Yellow, "This review checks fixed rules only:"),
             text::terminal_safe(&warning.cause)
         ));
     }
@@ -1908,12 +2076,7 @@ async fn read_review(
         deadline,
         || read_review_once(api, review_id, sarif),
         |read: &ReviewRead| read.2.is_some(),
-        |read: &ReviewRead, delay| {
-            say(&format!(
-                "Review is {}; checking again in {delay} seconds.",
-                text::one_line(&read.1.status)
-            ));
-        },
+        |read: &ReviewRead| format!("Review is {}", text::one_line(&read.1.status)),
     )
     .await
 }
@@ -1921,13 +2084,13 @@ async fn read_review(
 /// Reads until `done` holds or `deadline` passes, waiting 5 seconds after the
 /// first read and twice as long after each later one, up to a minute. No read
 /// starts at or after the deadline. A read still pending then is dropped and
-/// the last answer before it stands; `None` means no read answered. `waiting`
-/// hears each unfinished read and the pause that follows it.
+/// the last answer before it stands; `None` means no read answered. After an
+/// unfinished read, the status line shows the `phase` it names.
 async fn poll_until<T, F>(
     deadline: tokio::time::Instant,
     mut read: impl FnMut() -> F,
     done: impl Fn(&T) -> bool,
-    waiting: impl Fn(&T, u64),
+    phase: impl Fn(&T) -> String,
 ) -> anyhow::Result<Option<T>>
 where
     F: Future<Output = anyhow::Result<T>>,
@@ -1935,8 +2098,15 @@ where
     let mut delay = FIRST_POLL_SECONDS;
     // A request the deadline cuts off leaves the last read standing.
     let mut last = None;
+    // Shown only once a read is unfinished, so a finished review prints none.
+    let mut wait: Option<progress::Wait> = None;
     loop {
-        let Ok(answer) = tokio::time::timeout_at(deadline, read()).await else {
+        let reading = tokio::time::timeout_at(deadline, read());
+        let reading = match &wait {
+            Some(wait) => wait.during(reading).await,
+            None => reading.await,
+        };
+        let Ok(answer) = reading else {
             return Ok(last);
         };
         let answer = answer?;
@@ -1944,8 +2114,11 @@ where
         if done(&answer) || now >= deadline {
             return Ok(Some(answer));
         }
-        waiting(&answer, delay);
-        tokio::time::sleep_until(deadline.min(now + Duration::from_secs(delay))).await;
+        let wait = progress::show(&mut wait, phase(&answer));
+        wait.during(tokio::time::sleep_until(
+            deadline.min(now + Duration::from_secs(delay)),
+        ))
+        .await;
         if tokio::time::Instant::now() >= deadline {
             return Ok(Some(answer));
         }
@@ -1981,6 +2154,7 @@ async fn show(
     format: OutputFormat,
     fail_on: Option<Severity>,
 ) -> anyhow::Result<Verdict> {
+    let color = output.color.unwrap_or_default();
     let deadline = if wait {
         Some(poll_deadline(output.timeout)?)
     } else {
@@ -1993,10 +2167,10 @@ async fn show(
     };
     // `audit_mode` marks an audit, as on a listed review (`ReviewSummary`).
     if raw.get("audit_mode").is_some_and(|mode| !mode.is_null()) {
-        print_audit(api, raw, &detail, format)?;
+        print_audit(api, raw, &detail, format, color.stdout())?;
         return Ok(Verdict::NotComplete);
     }
-    print_review(api, review_id, raw, &detail, state, format)?;
+    print_review(api, review_id, raw, &detail, state, format, color.stdout())?;
     match state {
         Some(Outcome::Completed) => {
             let verdict = review_verdict(&detail, fail_on);
@@ -2015,24 +2189,37 @@ async fn show(
             }
             return Ok(verdict);
         }
-        Some(ended) => say_not_complete(ended),
+        Some(ended) => say_not_complete(ended, color.stderr()),
         None if wait => say(&format!(
             "After {} minutes the review was {} when last read; see its current status at {}",
             output.timeout,
             text::one_line(&detail.status),
             api.review_url(review_id)
         )),
-        None => say("The review has not finished; pass --wait to wait for its result."),
+        None => say(&format!(
+            "{} pass {} to wait for its result.",
+            color
+                .stderr()
+                .paint(Sgr::Yellow, "The review has not finished;"),
+            color.stderr().paint(Sgr::Bold, "--wait")
+        )),
     }
     Ok(Verdict::NotComplete)
 }
 
-fn say_not_complete(ended: Outcome) {
-    say(if ended == Outcome::Incomplete {
-        "The result is incomplete: a code or environment assessment is unavailable or incomplete."
+fn say_not_complete(ended: Outcome, style: Style) {
+    let (prefix, detail) = if ended == Outcome::Incomplete {
+        (
+            "The result is incomplete:",
+            "a code or environment assessment is unavailable or incomplete.",
+        )
     } else {
-        "The review did not finish, so it has no complete result."
-    });
+        (
+            "The review did not finish,",
+            "so it has no complete result.",
+        )
+    };
+    say(&format!("{} {detail}", style.paint(Sgr::Yellow, prefix)));
 }
 
 /// The commit a CI job tests: `--commit`, else the runner's `COMMIT_SHA`
@@ -2057,7 +2244,10 @@ fn ci_commit(flag: Option<&str>) -> anyhow::Result<String> {
 fn ci_ending(result: anyhow::Result<Verdict>) -> anyhow::Result<Verdict> {
     match result {
         Err(error) if unavailable(&error) => {
-            say(&format!("proofline: {error:#}"));
+            say(&format!(
+                "proofline: {}",
+                text::terminal_safe(&format!("{error:#}"))
+            ));
             Ok(Verdict::Unavailable)
         }
         result => result,
@@ -2083,6 +2273,7 @@ async fn ci_job(
     org: Option<Uuid>,
     args: &CiReviewArgs,
     commit: &str,
+    color: Color,
 ) -> anyhow::Result<Verdict> {
     let (api, request) = match (token, issuer) {
         (None, Some(issuer)) => {
@@ -2093,7 +2284,7 @@ async fn ci_job(
         }
         (token, _) => (connect(http, token, org).await?, None),
     };
-    ci_review(&api, args, commit, request.as_ref()).await
+    ci_review(&api, args, commit, request.as_ref(), color).await
 }
 
 /// How long a pull-request job waits for the App's review of its head before
@@ -2156,6 +2347,7 @@ async fn ci_review(
     args: &CiReviewArgs,
     commit: &str,
     request: Option<&github_actions::ReviewRequest>,
+    color: Color,
 ) -> anyhow::Result<Verdict> {
     let started = tokio::time::Instant::now();
     let deadline = poll_deadline(args.timeout)?;
@@ -2195,9 +2387,18 @@ async fn ci_review(
         &detail,
         state,
         OutputFormat::from_json(args.json),
+        color.stdout(),
     )?;
     let verdict = ci_verdict(state, detail.open_items.as_ref(), args.fail_on);
-    say_ci_ending(api, review_id, &detail, state, verdict, args.timeout);
+    say_ci_ending(
+        api,
+        review_id,
+        &detail,
+        state,
+        verdict,
+        args.timeout,
+        color.stderr(),
+    );
     Ok(verdict)
 }
 
@@ -2216,11 +2417,15 @@ async fn wait_for_head_review(
 ) -> anyhow::Result<Option<Uuid>> {
     let request_at = started + REQUEST_AFTER;
     let mut delay = FIRST_POLL_SECONDS;
+    let mut wait: Option<progress::Wait> = None;
     loop {
-        let found = latest(api, repository_id, commit, |item| {
+        let listing = latest(api, repository_id, commit, |item| {
             item.kind == "PULL_REQUEST" && item.head_commit_sha.as_deref() == Some(commit)
-        })
-        .await?;
+        });
+        let found = match &wait {
+            Some(wait) => wait.during(listing).await,
+            None => listing.await,
+        }?;
         if found.is_some() {
             return Ok(found);
         }
@@ -2237,11 +2442,16 @@ async fn wait_for_head_review(
         {
             return Ok(Some(id));
         }
-        say(&format!(
-            "No review of {name} at {commit} yet; checking again in {delay} seconds."
-        ));
+        let short = commit.get(..12).unwrap_or(commit);
+        let wait = progress::show(
+            &mut wait,
+            format!("Waiting for a review of {name} at {short}"),
+        );
         let pending = request.is_some().then_some(request_at);
-        tokio::time::sleep(next_pause(delay, now, deadline, pending)).await;
+        wait.during(tokio::time::sleep(next_pause(
+            delay, now, deadline, pending,
+        )))
+        .await;
         delay = (delay * 2).min(LONGEST_POLL_SECONDS);
     }
 }
@@ -2307,6 +2517,7 @@ fn say_ci_ending(
     state: Option<Outcome>,
     verdict: Verdict,
     timeout_minutes: u64,
+    style: Style,
 ) {
     match state {
         None => say(&format!(
@@ -2327,7 +2538,7 @@ fn say_ci_ending(
             | Verdict::Regressed
             | Verdict::Refused => {}
         },
-        Some(ended) => say_not_complete(ended),
+        Some(ended) => say_not_complete(ended, style),
     }
 }
 
@@ -2392,6 +2603,7 @@ fn print_audit(
     raw: serde_json::Value,
     detail: &ReviewDetail,
     format: OutputFormat,
+    style: Style,
 ) -> anyhow::Result<()> {
     let url = api.review_url(detail.id);
     let mut stdout = std::io::stdout().lock();
@@ -2407,7 +2619,7 @@ fn print_audit(
         }
         // `read_review` refuses SARIF for any review but a pull request's.
         OutputFormat::Sarif | OutputFormat::Text => {
-            write!(stdout, "{}", render::audit(&url))?;
+            write!(stdout, "{}", render::styled_audit(&url, style))?;
         }
     }
     Ok(())
@@ -2420,6 +2632,7 @@ fn print_review(
     detail: &ReviewDetail,
     state: Option<Outcome>,
     format: OutputFormat,
+    style: Style,
 ) -> anyhow::Result<()> {
     let mut stdout = std::io::stdout().lock();
     match format {
@@ -2447,7 +2660,7 @@ fn print_review(
             write!(
                 stdout,
                 "{}",
-                render::review(detail, state, &api.review_url(detail.id))
+                render::styled_review(detail, state, &api.review_url(detail.id), style)
             )?;
         }
     }
@@ -2733,9 +2946,18 @@ mod tests {
             };
             let token = stored_token.then(|| SecretString::from("plp_stored"));
             let org = stored_token.then(|| ORG.parse().unwrap());
-            let ended = ci_job(http, token, Some(issuer), event, org, &args, HEAD)
-                .await
-                .unwrap();
+            let ended = ci_job(
+                http,
+                token,
+                Some(issuer),
+                event,
+                org,
+                &args,
+                HEAD,
+                Color::Never,
+            )
+            .await
+            .unwrap();
             assert_eq!(ended, verdict, "{case}");
 
             let received = received.lock().unwrap().clone();
@@ -2803,7 +3025,17 @@ mod tests {
                 remote: "origin".to_owned(),
             },
         };
-        let verdict = ci_job(http, None, Some(issuer), "pull_request", None, &args, HEAD).await;
+        let verdict = ci_job(
+            http,
+            None,
+            Some(issuer),
+            "pull_request",
+            None,
+            &args,
+            HEAD,
+            Color::Never,
+        )
+        .await;
         ticker.abort();
         let received = received.lock().unwrap().clone();
         (verdict, received)
@@ -3126,7 +3358,9 @@ mod tests {
 
     #[test]
     fn parked_knowledge_commands_stay_out_of_help_and_completions() {
-        let help = Cli::try_parse_from(["proofline", "--help"]).unwrap_err();
+        let help = Cli::grouped_command()
+            .try_get_matches_from(["proofline", "--help"])
+            .unwrap_err();
         assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
         let help = help.to_string();
         let mut shell = Vec::new();
@@ -3162,6 +3396,32 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    /// A new command cannot drop out of the grouped top-level help, and a
+    /// group cannot name a hidden or removed command.
+    #[test]
+    fn every_visible_command_is_in_exactly_one_help_group() {
+        let command = Cli::grouped_command();
+        let mut grouped: Vec<&str> = COMMAND_GROUPS
+            .iter()
+            .flat_map(|(_, names)| names.iter().copied())
+            .collect();
+        for name in &grouped {
+            let subcommand = command.find_subcommand(name);
+            assert!(
+                subcommand.is_some_and(|subcommand| !subcommand.is_hide_set()),
+                "{name} is grouped but is not a visible command"
+            );
+        }
+        let mut visible: Vec<&str> = command
+            .get_subcommands()
+            .filter(|subcommand| !subcommand.is_hide_set())
+            .map(clap::Command::get_name)
+            .collect();
+        grouped.sort_unstable();
+        visible.sort_unstable();
+        assert_eq!(grouped, visible);
     }
 
     /// Every visible long flag says what it takes in `--help`, so a new flag
@@ -3219,7 +3479,7 @@ mod tests {
                 }
             },
             |answer: &&str| *answer == "finished",
-            |_: &&str, _| {},
+            |answer: &&str| (*answer).to_owned(),
         )
         .await
         .unwrap();

@@ -17,6 +17,8 @@ use crate::{
     api::{ApiError, FileValidation, Http},
     connected_repository,
     origin::Origin,
+    style::{Sgr, Style},
+    text::terminal_safe,
 };
 
 /// The file names the server reads, in its order.
@@ -218,37 +220,46 @@ fn report(file: &str, validation: FileValidation) -> anyhow::Result<Report> {
 }
 
 /// `FILE:LINE: KEY: MESSAGE`, dropping the line or key the server did not name.
-fn line(diagnostic: &Diagnostic, label: &str) -> String {
-    let mut text = diagnostic.line.map_or_else(
-        || format!("{}: ", diagnostic.file),
-        |line| format!("{}:{line}: ", diagnostic.file),
+fn line(diagnostic: &Diagnostic, notice: bool, style: Style) -> String {
+    let location = diagnostic.line.map_or_else(
+        || format!("{}:", diagnostic.file),
+        |line| format!("{}:{line}:", diagnostic.file),
     );
-    text.push_str(label);
+    let mut text = if notice {
+        format!(
+            "{} {} ",
+            terminal_safe(&location),
+            style.paint(Sgr::Yellow, "notice:")
+        )
+    } else {
+        format!("{} ", style.paint(Sgr::BoldRed, &terminal_safe(&location)))
+    };
     if !diagnostic.key.is_empty() {
-        text.push_str(&diagnostic.key);
+        text.push_str(&terminal_safe(&diagnostic.key));
         text.push_str(": ");
     }
-    text.push_str(&diagnostic.message);
-    crate::text::terminal_safe(&text)
+    text.push_str(&terminal_safe(&diagnostic.message));
+    text
 }
 
-fn print(report: &Report, json: bool) -> anyhow::Result<Verdict> {
+fn print(report: &Report, json: bool, style: Style) -> anyhow::Result<Verdict> {
     let invalid = report.status == "INVALID" || !report.errors.is_empty();
     let mut stdout = std::io::stdout().lock();
     if json {
         writeln!(stdout, "{}", serde_json::to_string(report)?)?;
     } else if let Some(file) = &report.file {
         for error in &report.errors {
-            writeln!(stdout, "{}", line(error, ""))?;
+            writeln!(stdout, "{}", line(error, false, style))?;
         }
         for notice in &report.notices {
-            writeln!(stdout, "{}", line(notice, "notice: "))?;
+            writeln!(stdout, "{}", line(notice, true, style))?;
         }
         if report.errors.is_empty() {
             if invalid {
                 writeln!(
                     stdout,
-                    "Proofline refused {file} without naming an invalid key."
+                    "{} {file} without naming an invalid key.",
+                    style.paint(Sgr::BoldRed, "Proofline refused")
                 )?;
             } else {
                 writeln!(stdout, "{file} has no invalid keys.")?;
@@ -272,6 +283,7 @@ pub(crate) async fn run(
     token: Option<SecretString>,
     org: Option<Uuid>,
     args: &DoctorArgs,
+    style: Style,
 ) -> anyhow::Result<Verdict> {
     if args.status {
         return status(http.origin().clone(), token, org, args.json).await;
@@ -285,7 +297,7 @@ pub(crate) async fn run(
                 errors: Vec::new(),
                 notices: Vec::new(),
             };
-            return print(&absent, args.json);
+            return print(&absent, args.json, style);
         }
         Found::Invalid(name, message) => {
             let invalid = Report {
@@ -299,7 +311,7 @@ pub(crate) async fn run(
                 }],
                 notices: Vec::new(),
             };
-            return print(&invalid, args.json);
+            return print(&invalid, args.json, style);
         }
         Found::One(file, yaml) => (file, yaml),
     };
@@ -335,7 +347,7 @@ pub(crate) async fn run(
         ),
         Err(error) => return Err(error.into()),
     };
-    print(&report(file, validation)?, args.json)
+    print(&report(file, validation)?, args.json, style)
 }
 
 /// Print the setup gaps `GET /v2/orgs/{org_id}/status` returns, or with
@@ -418,7 +430,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.status, "INVALID");
-        let lines: Vec<String> = report.errors.iter().map(|e| line(e, "")).collect();
+        let lines: Vec<String> = report
+            .errors
+            .iter()
+            .map(|e| line(e, false, Style::default()))
+            .collect();
         assert_eq!(
             lines,
             [
@@ -427,7 +443,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            line(&report.notices[0], "notice: "),
+            line(&report.notices[0], true, Style::default()),
             ".proofline.yaml:9: notice: legacy: does nothing"
         );
     }

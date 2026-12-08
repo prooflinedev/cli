@@ -100,6 +100,9 @@ async fn doctor_for(origin: &str, root: &Path, repo: &str, args: &[&str]) -> std
             "unix:path=/proofline-test-unavailable-bus",
         )
         .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("TERM", "xterm")
         .env("PATH", "")
         .current_dir(&nested);
     tokio::time::timeout(
@@ -158,6 +161,13 @@ async fn doctor_prints_each_invalid_key_and_exits_nonzero() {
          .proofline.yaml: review.mode: an organization rule locks this key\n",
         "{}",
         text(&output.stderr)
+    );
+    let styled = doctor(&origin, Some(YAML), &["--color=always"]).await;
+    assert_eq!(styled.status.code(), Some(1));
+    assert_eq!(
+        text(&styled.stdout),
+        "\u{1b}[1;31m.proofline.yaml:3:\u{1b}[0m review.depth: unknown variant `deepest`\n\
+         \u{1b}[1;31m.proofline.yaml:\u{1b}[0m review.mode: an organization rule locks this key\n"
     );
 }
 
@@ -361,7 +371,7 @@ async fn doctor_names_the_permission_a_refused_credential_lacks() {
             Json(json!({
                 "title": "forbidden",
                 "status": 403,
-                "detail": "this API token needs the org:read scope",
+                "detail": "this API token needs the org:read scope\u{1b}[2J",
             })),
         )
             .into_response()
@@ -376,6 +386,16 @@ async fn doctor_names_the_permission_a_refused_credential_lacks() {
         "{stderr}"
     );
     assert!(stderr.contains("--scope org:read"), "{stderr}");
+    assert!(stderr.contains("scope\u{fffd}[2J"), "{stderr}");
+    assert!(!stderr.contains('\u{1b}'), "{stderr}");
+
+    let styled = doctor(&origin, Some(YAML), &["--color=always"]).await;
+    assert_eq!(styled.status.code(), Some(1));
+    assert!(styled.stdout.is_empty());
+    assert_eq!(
+        text(&styled.stderr),
+        stderr.replacen("proofline:", "\u{1b}[1;31mproofline:\u{1b}[0m", 1)
+    );
 }
 
 /// A loopback v2 status route. The count covers every request the stand-in

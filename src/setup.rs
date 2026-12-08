@@ -63,7 +63,7 @@ impl Command {
     ) -> anyhow::Result<Verdict> {
         if matches!(self, Self::Status { json: false })
             && verdict == Verdict::Done
-            && let Some(lines) = status_lines(result, organization)?
+            && let Some(lines) = status_lines(status_data(result), organization)?
         {
             let mut stdout = std::io::stdout().lock();
             for line in lines {
@@ -98,20 +98,30 @@ pub(crate) async fn read_gap_lines(
             == Some(true),
         "the server did not confirm setup status"
     );
-    status_lines(&result, credential.organization_id)?
+    status_lines(status_data(&result), credential.organization_id)?
         .context("the server returned no setup gap list")
 }
 
-/// The gaps of a status read, after the GitHub repository import when one is
-/// running or failed. The server emits no gap for either, so an empty gap list
-/// then means "wait" or "relay the failure", never "ready".
-fn status_lines(result: &Value, organization: Uuid) -> anyhow::Result<Option<Vec<String>>> {
-    let Some(gaps) = result.pointer("/structuredContent/data/gaps") else {
+fn status_data(result: &Value) -> &Value {
+    result
+        .pointer("/structuredContent/data")
+        .unwrap_or(&Value::Null)
+}
+
+/// The gaps of a status read's data, after the GitHub repository import when
+/// one is running or failed. The server emits no gap for either, so an empty
+/// gap list then means "wait" or "relay the failure", never "ready". `None`
+/// when an older server sends no gap list.
+pub(crate) fn status_lines(
+    status: &Value,
+    organization: Uuid,
+) -> anyhow::Result<Option<Vec<String>>> {
+    let Some(gaps) = status.get("gaps") else {
         return Ok(None);
     };
     let mut gaps = gap_list_lines(gaps, organization)?;
-    let Some(import) = result
-        .pointer("/structuredContent/data/blockers")
+    let Some(import) = status
+        .get("blockers")
         .and_then(Value::as_array)
         .and_then(|blockers| {
             blockers.iter().find(|blocker| {
@@ -143,8 +153,8 @@ fn status_lines(result: &Value, organization: Uuid) -> anyhow::Result<Option<Vec
     } else if !failed {
         lines.push("Read setup status again once the import finishes.".to_owned());
     }
-    let no_gaps = result
-        .pointer("/structuredContent/data/gaps")
+    let no_gaps = status
+        .get("gaps")
         .and_then(Value::as_array)
         .is_some_and(Vec::is_empty);
     if !no_gaps {
@@ -242,7 +252,9 @@ mod tests {
             let example = example.strip_suffix("` |").unwrap();
             assert!(example.starts_with("proofline "), "{example}");
             let args = example.split_ascii_whitespace().map(|arg| match arg {
-                "REPOSITORY_ID" | "APPROVAL_ID" => "00000000-0000-0000-0000-000000000003",
+                "REPOSITORY_ID" | "APPROVAL_ID" | "CHANGE_ID" | "REVIEW_ID" => {
+                    "00000000-0000-0000-0000-000000000003"
+                }
                 other => other,
             });
             let cli =

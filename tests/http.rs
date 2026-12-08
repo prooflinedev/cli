@@ -4592,9 +4592,15 @@ async fn config_approval_wait_stops_at_a_decision_or_expiry() {
         assert_eq!(code, Some(exit), "{last}: {stderr}");
         assert_eq!(printed, Some(receipt), "{last}");
         assert_eq!(seen, approval_reads(2), "{last}");
+        // A log gets the pending status once, as a plain line.
+        assert!(
+            stderr.starts_with("Approval is pending (0s)...\n"),
+            "{last}: {stderr:?}"
+        );
+        assert!(!stderr.contains(['\r', '\x1b']), "{last}: {stderr:?}");
         match diagnostic {
             Some(diagnostic) => assert!(stderr.contains(diagnostic), "{last}: {stderr}"),
-            None => assert!(stderr.is_empty(), "{stderr}"),
+            None => assert_eq!(stderr, "Approval is pending (0s)...\n"),
         }
     }
 }

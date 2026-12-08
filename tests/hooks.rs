@@ -626,7 +626,8 @@ async fn a_finding_read_before_the_timeout_still_blocks() {
     let text = stderr(&output);
     assert_eq!(reads.load(Ordering::SeqCst), 1, "{text}");
     assert_eq!(output.status.code(), Some(1), "{text}");
-    assert!(text.contains("checking again in 5 seconds"), "{text}");
+    assert!(text.contains("Review is RUNNING (0s)...\n"), "{text}");
+    assert!(!text.contains('\r'), "{text:?}");
     assert!(
         text.contains("blocked this commit: a finding at or above SERIOUS."),
         "{text}"

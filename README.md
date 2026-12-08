@@ -13,11 +13,11 @@ curl -fsSL https://proofline.sh/cli | sh
 proofline init
 ```
 
-`curl -fsSL https://proofline.sh/cli | sh -s -- --setup` also registers the MCP server with Claude Code, Cursor and Codex, then runs `proofline init`. When `proofline agent install` refuses one of those agents, for example because `CLAUDE_CONFIG_DIR` or a non-default `CODEX_HOME` is set, the installer prints the reason and the `proofline agent install CLIENT --print` command, skips that agent and continues; its last line names each skipped agent. A download or checksum failure still stops the installer.
+`curl -fsSL https://proofline.sh/cli | sh -s -- --setup` also registers the MCP server with whichever of Claude Code, Cursor and Codex the machine has, in one line per agent, then runs `proofline init`. It leaves an agent with no configuration in the home directory alone and names it. When `proofline agent install` refuses one of those agents, for example because `CLAUDE_CONFIG_DIR` or a non-default `CODEX_HOME` is set, the installer prints the reason and the `proofline agent install CLIENT --print` command, skips that agent and continues; its last line names each skipped agent. A download or checksum failure still stops the installer.
 
-If you started on the signup page, use the `proofline init` command it gives you. Its organization options select the team shown on that page. Approve sign-in if prompted and install the GitHub App if it is missing. Once Proofline records the installation, the CLI prints the setup brief. Run `proofline setup status` to see the current gaps.
+If you started on the signup page, use the `proofline init` command it gives you. Its organization options select the team shown on that page. Approve sign-in if prompted and install the GitHub App if it is missing. Once Proofline records the installation, a terminal shows a short summary: the organization, the GitHub App, up to six setup gaps and the next commands. Run `proofline setup status` to see every gap.
 
-`proofline init` requests the `setup:write` and `org:configure` scopes when it needs a new sign-in. It waits up to 15 minutes by default. Change the wait with `--timeout MINUTES`, or use `--no-browser` to print the install address without opening it. Exit code 0 means the brief is printed, 2 that the installation was not recorded in time, 3 that the sign-in or token was refused, and 4 that Proofline could not be reached. `proofline setup guide` prints the same brief and needs no sign-in. When a token in `PROOFLINE_TOKEN` works in more than one organization, add `--org ORGANIZATION_ID` to `init` and every later setup command, so each reads the organization you authorized.
+`proofline init` requests the `setup:write` and `org:configure` scopes when it needs a new sign-in. It waits up to 15 minutes by default. Change the wait with `--timeout MINUTES`, or use `--no-browser` to print the install address without opening it. When standard output is not a terminal, as when a coding agent runs `init`, or with `--brief`, the CLI prints the full setup brief for a coding agent instead of the summary. Exit code 0 means the summary or brief is printed, 2 that the installation was not recorded in time, 3 that the sign-in or token was refused, and 4 that Proofline could not be reached. `proofline setup guide` prints the same brief and needs no sign-in. When a token in `PROOFLINE_TOKEN` works in more than one organization, add `--org ORGANIZATION_ID` to `init` and every later setup command, so each reads the organization you authorized.
 
 `proofline setup status` refreshes the gap list. It prints one line for each gap, with its scope (`Organization` or the repository's full name), a sentence naming what is missing, and the command to run. For a cloud trust or connection gap, follow its command and use the recorded repair link when someone needs to act in a browser. While the GitHub repository import runs, or after it fails, the import's state, detail and any recovery link come first. An empty list prints `Setup has no gaps.`, which does not mean an environment was checked. `proofline setup status --json` prints the complete hosted status, including gap codes, readiness, blockers, links and first-review candidates. `proofline setup candidates [--query NAME]` prints, as JSON, the repositories and environments an answer may name. Both need `setup:write`, like `proofline config get`. The agent saves answers with the [configuration commands](#configuration).
 
@@ -63,7 +63,7 @@ A token that works in one organization needs no
 
 ### MCP agent registration
 
-To register MCP without a prompt, run `proofline agent install CLIENT --yes`. Supported clients include `claude-code` (or `claude`), `cursor`, `codex`, `gemini`, and `kiro`. Without `--yes`, the command previews the entry and asks for confirmation, while `--print` previews without writing. Existing Proofline entries remain unchanged. New entries use this executable's absolute path and store no credentials. Claude Code uses the top-level `mcpServers` in `~/.claude.json`; a custom `CLAUDE_CONFIG_DIR` requires manual configuration with `--print`.
+To register MCP without a prompt, run `proofline agent install CLIENT --yes`. Supported clients include `claude-code` (or `claude`), `cursor`, `codex`, `gemini`, and `kiro`. Without `--yes`, the command previews the entry and asks for confirmation, while `--print` previews without writing. With `--yes`, `--quiet` skips the preview and prints one line naming the configuration file. `--if-present` writes nothing and succeeds when the agent's configuration is not in the home directory: `~/.claude.json` or `~/.claude` for Claude Code, and `~/.cursor`, `~/.codex`, `~/.gemini` or `~/.kiro` for the others. Existing Proofline entries remain unchanged. New entries use this executable's absolute path and store no credentials. Claude Code uses the top-level `mcpServers` in `~/.claude.json`; a custom `CLAUDE_CONFIG_DIR` requires manual configuration with `--print`.
 
 For Codex's default configuration, add the entry to `~/.codex/config.toml` with this command.
 
@@ -486,10 +486,8 @@ Standard error names a learning that can no longer be decided (`learning_state`
 is `APPROVED`, `DECLINED`, `RETIRED` or `EXPIRED`), and the page offers no
 decision for it. For `approve`, it also says when `reviews_read_review_md` is
 `false`: reviews read no `REVIEW.md` until an administrator turns guideline
-reads on. Standard output stays the URL alone. When
-the API refuses because the organization is not admitted
-(`private_beta_required`), the CLI prints that guidance and exits nonzero; for
-other refusals it prints the problem type and exits nonzero.
+reads on. Standard output stays the URL alone. A refusal prints the problem
+type and exits nonzero.
 
 ## Secrets
 

@@ -14,15 +14,16 @@ use crate::{
     api::{ApiError, ConfigurationProblem},
     config,
     origin::Origin,
+    style::{Sgr, Style},
     text::one_line,
     tools,
 };
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// List the organization's connections with an org:read grant.
+    /// List the organization's connections.
     ///
-    /// Each row names the connection's group, provider, state and account. A
+    /// Needs an `org:read` grant. Each row names the connection's group, provider, state and account. A
     /// provider that is available and has no account is listed without one.
     /// Select the organization with --org or the stored sign-in.
     List {
@@ -157,6 +158,7 @@ pub(crate) async fn run(
     token: Option<SecretString>,
     org: Option<Uuid>,
     command: Command,
+    style: Style,
 ) -> anyhow::Result<Verdict> {
     let Command::List { json } = command;
     let document = config::organization_document(
@@ -176,7 +178,7 @@ pub(crate) async fn run(
     let connections: Connections = serde_json::from_value(document)
         .context("the service's connection list is not the published document")?;
     let mut out = std::io::stdout().lock();
-    for line in table(&connections.items) {
+    for line in table(&connections.items, style) {
         writeln!(out, "{line}")?;
     }
     Ok(Verdict::Done)
@@ -184,7 +186,7 @@ pub(crate) async fn run(
 
 /// The connections as aligned columns under a header. A connection that needs
 /// attention carries its reason on the next line.
-fn table(rows: &[Row]) -> Vec<String> {
+fn table(rows: &[Row], style: Style) -> Vec<String> {
     if rows.is_empty() {
         return vec!["No connections are visible to this caller.".to_owned()];
     }
@@ -204,7 +206,7 @@ fn table(rows: &[Row]) -> Vec<String> {
         })
         .collect();
     let header = ["GROUP", "PROVIDER", "STATE", "ACCOUNT", "ID"];
-    let widths: [usize; 5] = std::array::from_fn(|column| {
+    let widths: [usize; 4] = std::array::from_fn(|column| {
         cells
             .iter()
             .map(|row| row[column].chars().count())
@@ -212,19 +214,39 @@ fn table(rows: &[Row]) -> Vec<String> {
             .max()
             .unwrap_or_default()
     });
-    let line = |cells: [&str; 5]| {
+    let line = |cells: [&str; 5], styles: [Option<Sgr>; 5]| {
         let padded: Vec<String> = cells
             .iter()
-            .zip(widths)
-            .map(|(cell, width)| format!("{cell:<width$}"))
+            .zip(widths.into_iter().chain([0]))
+            .zip(styles)
+            .map(|((cell, width), sgr)| format!("{:<width$}", style.paint_if(sgr, cell)))
             .collect();
-        padded.join("  ").trim_end().to_owned()
+        padded.join("  ")
     };
-    let mut out = vec![line(header)];
+    let mut out = vec![style.paint(Sgr::Bold, &line(header, [None; 5])).to_string()];
     for (row, cells) in rows.iter().zip(&cells) {
-        out.push(line(cells.each_ref().map(String::as_str)));
+        let state = match row.state.as_str() {
+            "connected" => Some(Sgr::Green),
+            "needs_attention" => Some(Sgr::Yellow),
+            "not_connected" => Some(Sgr::Dim),
+            _ => None,
+        };
+        out.push(line(
+            cells.each_ref().map(String::as_str),
+            [
+                None,
+                None,
+                state,
+                row.account_display_name.is_none().then_some(Sgr::Dim),
+                row.connection_id.is_none().then_some(Sgr::Dim),
+            ],
+        ));
         if let Some(reason) = &row.reason {
-            out.push(format!("  reason: {}", one_line(reason)));
+            out.push(format!(
+                "  {} {}",
+                style.paint(Sgr::Dim, "reason:"),
+                one_line(reason)
+            ));
         }
     }
     out
@@ -232,10 +254,9 @@ fn table(rows: &[Row]) -> Vec<String> {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConnectCommand {
-    /// Propose verifying a recorded AWS, GCP or Azure connection with an
-    /// org:configure grant.
+    /// Propose verifying a recorded AWS, GCP or Azure connection.
     ///
-    /// Sends one request naming the provider and the connection ID that
+    /// Needs an `org:configure` grant. Sends one request naming the provider and the connection ID that
     /// `proofline connections list` shows. Proofline answers with an approval
     /// link for an administrator, or with the verification result once one
     /// exists. The command lists nothing and contacts no provider.
@@ -447,7 +468,7 @@ mod tests {
             row("AZURE", "not_connected", None, None),
         ];
         assert_eq!(
-            table(&rows),
+            table(&rows, Style::default()),
             [
                 "GROUP   PROVIDER      STATE            ACCOUNT       ID",
                 "clouds  AWS           connected        123456789012  -",
@@ -456,10 +477,18 @@ mod tests {
                 "clouds  AZURE         not_connected    -             -",
             ]
         );
+        let styled = table(&rows, crate::style::Color::Always.stdout());
+        assert!(styled[0].starts_with("\x1b[1mGROUP"));
+        assert!(styled[1].contains("\x1b[32mconnected      \x1b[0m  "));
+        assert!(styled[2].contains("\x1b[33mneeds_attention\x1b[0m  prod\u{fffd}[2J"));
+        assert!(styled[4].ends_with("\x1b[2m-\x1b[0m"));
     }
 
     #[test]
     fn an_empty_list_says_so() {
-        assert_eq!(table(&[]), ["No connections are visible to this caller."]);
+        assert_eq!(
+            table(&[], Style::default()),
+            ["No connections are visible to this caller."]
+        );
     }
 }

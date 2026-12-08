@@ -1,32 +1,43 @@
 //! The `proofline` binary.
 
+use std::io::{self, Write as _};
 use std::process::ExitCode;
 
+use clap::ValueEnum as _;
+use proofline_cli::style::{Color, Sgr, Style};
+use proofline_cli::text::terminal_safe;
 use proofline_cli::{Cli, Verdict, run};
 use secrecy::SecretString;
 
 fn main() -> ExitCode {
     if let Err(error) = use_user_session_bus() {
-        eprintln!("proofline: could not connect to the user session bus: {error}");
+        report_error(
+            requested_color().stderr(),
+            &format!("could not connect to the user session bus: {error}"),
+        );
         return ExitCode::FAILURE;
     }
     let cli = match Cli::try_parse_command_line() {
         Ok(cli) => cli,
         Err(error) => {
             proofline_cli::update::on_invocation();
-            if error.print().is_err() {
-                // A closed stream leaves nothing to report the failure to.
-            }
             // `--help` and `--version` arrive here and are not failures. For a
             // refused command line clap exits 2, which this CLI keeps for a
             // review without a complete result.
             return if error.use_stderr() {
+                let _ = write_parse_error(
+                    &mut io::stderr().lock(),
+                    &error.to_string(),
+                    requested_color().stderr(),
+                );
                 ExitCode::FAILURE
             } else {
+                let _ = write!(io::stdout().lock(), "{}", terminal_safe(&error.to_string()));
                 ExitCode::SUCCESS
             };
         }
     };
+    let stderr = cli.stderr_style();
     cli.check_for_updates();
     // Read here rather than through clap, so the value never appears in help.
     let token = std::env::var("PROOFLINE_TOKEN")
@@ -39,7 +50,7 @@ fn main() -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("proofline: could not start: {error}");
+            report_error(stderr, &format!("could not start: {error}"));
             return ExitCode::FAILURE;
         }
     };
@@ -57,17 +68,59 @@ fn main() -> ExitCode {
         Ok(Verdict::ThresholdReached | Verdict::Regressed | Verdict::Refused) => ExitCode::from(3),
         Ok(Verdict::Blocked) => ExitCode::FAILURE,
         Err(error) => {
-            eprintln!("proofline: {error:#}");
+            report_error(stderr, &format!("{error:#}"));
             ExitCode::FAILURE
         }
     }
+}
+
+fn report_error(style: Style, message: &str) {
+    let _ = writeln!(
+        io::stderr().lock(),
+        "{} {}",
+        style.paint(Sgr::BoldRed, "proofline:"),
+        terminal_safe(message)
+    );
+}
+
+fn write_parse_error(mut out: impl io::Write, message: &str, style: Style) -> io::Result<()> {
+    for line in terminal_safe(message).split_inclusive('\n') {
+        if let Some(detail) = line.strip_prefix("error:") {
+            write!(out, "{}{detail}", style.paint(Sgr::BoldRed, "error:"))?;
+        } else if let Some(detail) = line.strip_prefix("  tip:") {
+            write!(out, "  {}{detail}", style.paint(Sgr::Bold, "tip:"))?;
+        } else {
+            write!(out, "{line}")?;
+        }
+    }
+    Ok(())
+}
+
+/// A parse failure has no `Cli`. Recover just the color request for its diagnostic.
+fn requested_color() -> Color {
+    let mut args = std::env::args_os()
+        .skip(1)
+        .take_while(|arg| arg != "--")
+        .peekable();
+    let mut color = Color::Auto;
+    while let Some(arg) = args.next() {
+        let value = if arg == "--color" {
+            args.peek().and_then(|next| next.to_str())
+        } else {
+            arg.to_str().and_then(|arg| arg.strip_prefix("--color="))
+        };
+        if let Some(mode) = value.and_then(|value| Color::from_str(value, false).ok()) {
+            color = mode;
+        }
+    }
+    color
 }
 
 /// The keychain library reads its bus address from the environment. Restart
 /// with the discovered address before initialization, keeping environment
 /// mutation out of this process. The explicit address ends discovery on restart.
 #[cfg(target_os = "linux")]
-fn use_user_session_bus() -> std::io::Result<()> {
+fn use_user_session_bus() -> io::Result<()> {
     use std::os::unix::process::CommandExt as _;
 
     if let Some(address) = proofline_cli::credentials::default_session_bus() {
@@ -81,6 +134,6 @@ fn use_user_session_bus() -> std::io::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn use_user_session_bus() -> std::io::Result<()> {
+fn use_user_session_bus() -> io::Result<()> {
     Ok(())
 }

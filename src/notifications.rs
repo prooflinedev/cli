@@ -18,15 +18,16 @@ use crate::{
     api::ApiError,
     config::{self, ConditionalWrite},
     origin::Origin,
+    style::{Sgr, Style},
     text::one_line,
     tools,
 };
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum NotificationsCommand {
-    /// Read your notification choices and email route with an org:read grant.
+    /// Read your notification choices and email route.
     ///
-    /// Prints each notification kind's inbox and email choice, the email
+    /// Needs an `org:read` grant. Prints each notification kind's inbox and email choice, the email
     /// address used for this organization and the revision that
     /// `notifications set` takes. Select the organization with --org or the
     /// stored sign-in.
@@ -35,10 +36,9 @@ pub(crate) enum NotificationsCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Change one notification choice or your email route with an
-    /// org:configure grant.
+    /// Change one notification choice or your email route.
     ///
-    /// Pass the revision `notifications get` printed. Give --kind, --channel
+    /// Needs an `org:configure` grant. Pass the revision `notifications get` printed. Give --kind, --channel
     /// and --enabled to change one choice, or --email or --no-email to change
     /// the address. A revision that changed since your read is refused: read
     /// again and repeat the edit.
@@ -76,9 +76,9 @@ pub(crate) enum NotificationsCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum DefaultsCommand {
-    /// Read the organization's inbox defaults with an org:read grant.
+    /// Read the organization's inbox defaults.
     ///
-    /// Each row names a notification kind and whether it reaches the inbox
+    /// Needs an `org:read` grant. Each row names a notification kind and whether it reaches the inbox
     /// of members who made no choice of their own: the organization's
     /// default, or the catalog's when the organization sets none. The
     /// revision it ends with is the one `set` changes. Select the
@@ -88,9 +88,9 @@ pub(crate) enum DefaultsCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Change one kind's inbox default with an org:configure grant.
+    /// Change one kind's inbox default.
     ///
-    /// Pass the revision `get` printed. When the defaults changed since that
+    /// Needs an `org:configure` grant. Pass the revision `get` printed. When the defaults changed since that
     /// read, the service refuses the change and nothing is saved.
     Set {
         /// The notification kind, such as `REVIEW_PUBLISHED`.
@@ -130,10 +130,9 @@ impl Setting {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum FollowsCommand {
-    /// List one page of the repositories and environments you follow with an
-    /// org:read grant.
+    /// List one page of the repositories and environments you follow.
     ///
-    /// Each row names the subject, how closely you follow it and its revision.
+    /// Needs an `org:read` grant. Each row names the subject, how closely you follow it and its revision.
     /// Every subject not listed is followed at PARTICIPATING. A page that has
     /// more after it ends with the cursor to pass to --cursor.
     List {
@@ -148,10 +147,9 @@ pub(crate) enum FollowsCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Set how closely you follow one repository or environment with an
-    /// org:configure grant.
+    /// Set how closely you follow one repository or environment.
     ///
-    /// Pass the subject's revision from `follows list`, or --new for a subject
+    /// Needs an `org:configure` grant. Pass the subject's revision from `follows list`, or --new for a subject
     /// the list does not return.
     #[command(group(ArgGroup::new("precondition").required(true).multiple(false)))]
     Set {
@@ -456,6 +454,7 @@ pub(crate) async fn notifications(
     token: Option<SecretString>,
     org: Option<Uuid>,
     command: NotificationsCommand,
+    style: Style,
 ) -> anyhow::Result<Verdict> {
     let (json, reread) = match &command {
         NotificationsCommand::Get { json } | NotificationsCommand::Set { json, .. } => {
@@ -470,7 +469,7 @@ pub(crate) async fn notifications(
         return tools::json(&document);
     }
     let lines = match command {
-        NotificationsCommand::Get { .. } => settings(document)?,
+        NotificationsCommand::Get { .. } => settings(document, style)?,
         NotificationsCommand::Set { .. } => vec![saved(document)?],
         NotificationsCommand::Defaults(_) => defaults_table(
             &serde_json::from_value(document)
@@ -527,6 +526,7 @@ pub(crate) async fn follows(
     token: Option<SecretString>,
     org: Option<Uuid>,
     command: FollowsCommand,
+    style: Style,
 ) -> anyhow::Result<Verdict> {
     let json = match &command {
         FollowsCommand::List { json, .. } | FollowsCommand::Set { json, .. } => *json,
@@ -543,7 +543,7 @@ pub(crate) async fn follows(
         return tools::json(&document);
     }
     let lines = match command {
-        FollowsCommand::List { .. } => page(document)?,
+        FollowsCommand::List { .. } => page(document, style)?,
         FollowsCommand::Set { .. } => vec![followed(document)?],
     };
     print(&lines)
@@ -590,20 +590,35 @@ struct Email {
 impl ChannelChoice {
     /// `on` or `off`, marked `set` when it is your own choice and
     /// `unavailable` when you cannot turn it on now.
-    fn cell(&self) -> String {
-        let mut cell = if self.enabled { "on" } else { "off" }.to_owned();
-        if self.chosen.is_some() {
-            cell.push_str(" (set)");
+    fn note(&self) -> &'static str {
+        match (self.chosen.is_some(), !self.available && !self.enabled) {
+            (true, true) => " (set) (unavailable)",
+            (true, false) => " (set)",
+            (false, true) => " (unavailable)",
+            (false, false) => "",
         }
-        if !self.available && !self.enabled {
-            cell.push_str(" (unavailable)");
-        }
-        cell
+    }
+
+    const fn value(&self) -> &'static str {
+        if self.enabled { "on" } else { "off" }
+    }
+
+    fn cell(&self, style: Style, width: usize) -> String {
+        let tone = if self.enabled { Sgr::Green } else { Sgr::Dim };
+        let value = self.value();
+        let note = self.note();
+        let padding = width.saturating_sub(value.len() + note.len());
+        format!(
+            "{}{}{:padding$}",
+            style.paint(tone, value),
+            style.paint(Sgr::Dim, note),
+            ""
+        )
     }
 }
 
 /// The email route, the choices as aligned columns, and the revision to edit.
-fn settings(document: Value) -> anyhow::Result<Vec<String>> {
+fn settings(document: Value, style: Style) -> anyhow::Result<Vec<String>> {
     let settings: Settings = serde_json::from_value(document)
         .context("the service's notification settings are not the published document")?;
     let route = if settings.email.routed {
@@ -626,33 +641,37 @@ fn settings(document: Value) -> anyhow::Result<Vec<String>> {
             .collect();
         out.push(format!("Verified addresses: {}", addresses.join(", ")));
     }
-    let rows: Vec<[String; 3]> = settings
+    let rows: Vec<_> = settings
         .choices
         .iter()
-        .map(|(kind, channels)| [one_line(kind), channels.inbox.cell(), channels.email.cell()])
+        .map(|(kind, channels)| (one_line(kind), channels))
         .collect();
     let kind_width = rows
         .iter()
-        .map(|row| row[0].chars().count())
+        .map(|(kind, _)| kind.chars().count())
         .chain(["KIND".len()])
         .max()
         .unwrap_or_default();
     let inbox_width = rows
         .iter()
-        .map(|row| row[1].chars().count())
+        .map(|(_, channels)| channels.inbox.value().len() + channels.inbox.note().len())
         .chain(["INBOX".len()])
         .max()
         .unwrap_or_default();
-    out.push(format!(
-        "{:<kind_width$}  {:<inbox_width$}  EMAIL",
-        "KIND", "INBOX"
-    ));
-    for [kind, inbox, email] in rows {
+    let header = format!("{:<kind_width$}  {:<inbox_width$}  EMAIL", "KIND", "INBOX");
+    out.push(style.paint(Sgr::Bold, &header).to_string());
+    for (kind, channels) in rows {
         out.push(format!(
-            "{kind:<kind_width$}  {inbox:<inbox_width$}  {email}"
+            "{kind:<kind_width$}  {}  {}",
+            channels.inbox.cell(style, inbox_width),
+            channels.email.cell(style, 0)
         ));
     }
-    out.push(format!("Revision: {}", one_line(&settings.revision)));
+    out.push(format!(
+        "{} {}",
+        style.paint(Sgr::Dim, "Revision:"),
+        one_line(&settings.revision)
+    ));
     Ok(out)
 }
 
@@ -684,7 +703,7 @@ struct Page {
 
 /// The page as aligned columns under a header, then the cursor of the next
 /// page when there is one. A page can be empty and still continue.
-fn page(document: Value) -> anyhow::Result<Vec<String>> {
+fn page(document: Value, style: Style) -> anyhow::Result<Vec<String>> {
     let page: Page = serde_json::from_value(document)
         .context("the service's subscription list is not the published document")?;
     let mut out = Vec::new();
@@ -714,22 +733,38 @@ fn page(document: Value) -> anyhow::Result<Vec<String>> {
                 .unwrap_or_default()
         });
         let [subject_width, level_width] = widths;
-        out.push(format!(
+        let header = format!(
             "{:<subject_width$}  {:<level_width$}  REVISION",
             "SUBJECT", "LEVEL"
-        ));
+        );
+        out.push(style.paint(Sgr::Bold, &header).to_string());
         for (item, [subject, level, revision]) in page.items.iter().zip(rows) {
+            let tone = match item.level.as_str() {
+                "PARTICIPATING" | "ALL_ACTIVITY" | "CUSTOM" => Some(Sgr::Green),
+                "IGNORE" => Some(Sgr::Dim),
+                _ => None,
+            };
             out.push(format!(
-                "{subject:<subject_width$}  {level:<level_width$}  {revision}"
+                "{subject:<subject_width$}  {:<level_width$}  {revision}",
+                style.paint_if(tone, &level)
             ));
             if !item.kinds.is_empty() {
                 let kinds: Vec<String> = item.kinds.iter().map(|kind| one_line(kind)).collect();
-                out.push(format!("  kinds: {}", kinds.join(", ")));
+                out.push(format!(
+                    "  {} {}",
+                    style.paint(Sgr::Dim, "kinds:"),
+                    kinds.join(", ")
+                ));
             }
         }
     }
     if let Some(cursor) = &page.next_cursor {
-        out.push(format!("More: --cursor {}", one_line(cursor)));
+        out.push(format!(
+            "{} {} {}",
+            style.paint(Sgr::Dim, "More:"),
+            style.paint(Sgr::Bold, "--cursor"),
+            one_line(cursor)
+        ));
     }
     Ok(out)
 }
@@ -938,7 +973,7 @@ mod tests {
             }
         });
         assert_eq!(
-            settings(document).unwrap(),
+            settings(document.clone(), Style::default()).unwrap(),
             [
                 "Email: me@example.com (chosen)",
                 "Verified addresses: me@example.com, me@work.example",
@@ -948,6 +983,13 @@ mod tests {
                 "Revision: r7",
             ]
         );
+        let styled = settings(document, crate::style::Color::Always.stdout()).unwrap();
+        assert_eq!(
+            styled[2],
+            "\x1b[1mKIND              INBOX      EMAIL\x1b[0m"
+        );
+        assert!(styled[3].ends_with("\x1b[2moff\x1b[0m\x1b[2m (unavailable)\x1b[0m"));
+        assert!(styled[4].contains("\x1b[32mon\x1b[0m         \x1b[32mon\x1b[0m"));
         assert_eq!(
             saved(json!({"revision": "r8"})).unwrap(),
             "Saved. Revision: r8"
@@ -964,7 +1006,7 @@ mod tests {
             "next_cursor": "next"
         });
         assert_eq!(
-            page(document).unwrap(),
+            page(document.clone(), Style::default()).unwrap(),
             [
                 "SUBJECT        LEVEL   REVISION",
                 "repository:a   CUSTOM  s1",
@@ -973,8 +1015,12 @@ mod tests {
                 "More: --cursor next",
             ]
         );
+        let styled = page(document, crate::style::Color::Always.stdout()).unwrap();
+        assert_eq!(styled[0], "\x1b[1mSUBJECT        LEVEL   REVISION\x1b[0m");
+        assert!(styled[2].contains("\x1b[2mkinds:\x1b[0m"));
+        assert!(styled[3].contains("\x1b[2mIGNORE\x1b[0m"));
         assert_eq!(
-            page(json!({"items": [], "next_cursor": null})).unwrap(),
+            page(json!({"items": [], "next_cursor": null}), Style::default()).unwrap(),
             ["You follow every subject at PARTICIPATING."]
         );
     }

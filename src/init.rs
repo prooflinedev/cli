@@ -1,8 +1,9 @@
 //! `proofline init`: the one command the console's setup prompt runs. It
 //! signs in, waits for the organization's GitHub App installation, and prints
-//! the setup brief. It reads installation only through `get_setup_status`.
+//! the setup brief for a coding agent or a short summary for a person at a
+//! terminal. It reads installation only through `get_setup_status`.
 
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::time::Duration;
 
 use clap::Args;
@@ -15,7 +16,7 @@ use crate::clerk_pkce::AuthorizationRefused;
 use crate::credentials::{self, Credential};
 use crate::device::{self, DeviceError};
 use crate::mcp::{self, McpError};
-use crate::{LoginArgs, StorageRefused, Verdict, config, login, say, setup};
+use crate::{LoginArgs, StorageRefused, Verdict, config, login, progress, say, setup};
 
 /// The blocker for an organization with no GitHub App installation.
 const NOT_INSTALLED: &str = "GITHUB_NOT_INSTALLED";
@@ -24,6 +25,8 @@ const NOT_INSTALLED: &str = "GITHUB_NOT_INSTALLED";
 const APPROVAL_PENDING: &str = "GITHUB_APPROVAL_PENDING";
 const DEFAULT_POLL: Duration = Duration::from_secs(5);
 const MAX_POLL: Duration = Duration::from_secs(30);
+/// Gap lines the terminal summary shows before it points to `setup status`.
+const SUMMARY_GAPS: usize = 6;
 
 #[derive(Debug, Args)]
 pub(crate) struct InitArgs {
@@ -37,6 +40,9 @@ pub(crate) struct InitArgs {
     /// sign-in is needed.
     #[arg(long, value_name = "github/LOGIN")]
     organization: Option<String>,
+    /// Print the full setup brief for a coding agent, even in a terminal.
+    #[arg(long)]
+    brief: bool,
 }
 
 /// Why `init` stopped short. Each maps to its own exit code.
@@ -85,24 +91,35 @@ pub(crate) async fn run(
                         "The stored sign-in was refused for setup ({reason}). Signing in again."
                     ));
                     match device_sign_in(&http, Some(credential.organization_id), args).await? {
-                        Ok(credential) => {
-                            wait_for_installation(&http, &credential, args, wait).await
-                        }
+                        Ok(credential) => wait_for_installation(&http, &credential, args, wait)
+                            .await
+                            .map(|(state, status)| (state, status, credential.organization_id)),
                         Err(stop) => Err(stop),
                     }
                 }
-                outcome => outcome,
+                outcome => {
+                    outcome.map(|(state, status)| (state, status, credential.organization_id))
+                }
             }
         }
         Err(stop) => Err(stop),
     };
     Ok(match outcome {
-        Ok(Installation::Recorded) => {
-            say("The GitHub App is installed. The setup brief follows.");
-            write!(std::io::stdout().lock(), "{}", setup::GUIDE)?;
+        Ok((Installation::Recorded, status, organization)) => {
+            let mut stdout = std::io::stdout().lock();
+            // A coding agent or script captures standard output and reads the
+            // brief; a person at a terminal gets the summary.
+            if args.brief || !stdout.is_terminal() {
+                say("The GitHub App is installed. The setup brief follows.");
+                write!(stdout, "{}", setup::GUIDE)?;
+            } else {
+                for line in summary(&status, organization) {
+                    writeln!(stdout, "{line}")?;
+                }
+            }
             Verdict::Done
         }
-        Ok(Installation::Missing { install_url }) => {
+        Ok((Installation::Missing { install_url }, ..)) => {
             say(&format!(
                 "The GitHub App installation was not recorded within {} minutes. {} then rerun the same init command.",
                 args.timeout,
@@ -114,7 +131,7 @@ pub(crate) async fn run(
             ));
             Verdict::NotComplete
         }
-        Ok(Installation::Pending { request_url, .. }) => {
+        Ok((Installation::Pending { request_url, .. }, ..)) => {
             say(&format!(
                 "No GitHub organization owner approved the GitHub App request within {} minutes. {} then rerun the same init command.",
                 args.timeout,
@@ -221,20 +238,24 @@ fn unavailable(error: &ApiError) -> bool {
 /// Reads setup status until it records an installation or `wait` passes.
 /// The wait starts after sign-in, so a slow approval does not shorten it.
 /// Returns `Installation::Recorded`, or the state the last read saw when the
-/// wait passed first.
+/// wait passed first, with that read's status.
 async fn wait_for_installation(
     http: &Http,
     credential: &Credential,
     args: &InitArgs,
     wait: Duration,
-) -> Result<Installation, Stop> {
+) -> Result<(Installation, Value), Stop> {
     let deadline = tokio::time::Instant::now() + wait;
     let mut announced = None;
+    let mut progress: Option<progress::Wait> = None;
     loop {
-        let status = setup_status(http, credential).await?;
+        let status = match &progress {
+            Some(progress) => progress.during(setup_status(http, credential)).await,
+            None => setup_status(http, credential).await,
+        }?;
         let current = installation(&status);
         if current == Installation::Recorded {
-            return Ok(current);
+            return Ok((current, status));
         }
         // A changed state is announced again even when its address is the
         // same, as when a member's request turns a missing App into a wait
@@ -252,12 +273,64 @@ async fn wait_for_installation(
             }
             announced = Some(current.clone());
         }
+        let progress = progress::show(
+            &mut progress,
+            match current {
+                Installation::Pending { .. } => {
+                    "Waiting for an owner to approve the GitHub App installation"
+                }
+                _ => "Waiting for the GitHub App installation",
+            }
+            .to_owned(),
+        );
         let pause = poll_interval(&status);
         if tokio::time::Instant::now() + pause > deadline {
-            return Ok(current);
+            return Ok((current, status));
         }
-        tokio::time::sleep(pause).await;
+        progress.during(tokio::time::sleep(pause)).await;
     }
+}
+
+/// The terminal summary of an installed organization: the sign-in, the App,
+/// the setup gaps of the status read that confirmed the installation, and
+/// the next commands. Setup status carries no organization name, so the
+/// summary names the organization by its ID.
+fn summary(status: &Value, organization: Uuid) -> Vec<String> {
+    let mut lines = vec![
+        format!("Signed in to Proofline organization {organization}."),
+        "The GitHub App is installed.".to_owned(),
+    ];
+    match setup::status_lines(status, organization) {
+        Ok(Some(gaps)) if gaps.len() == 1 && gaps[0] == "Setup has no gaps." => {
+            lines.extend(gaps);
+        }
+        Ok(Some(gaps)) => {
+            lines.push("Setup gaps:".to_owned());
+            let more = gaps.len().saturating_sub(SUMMARY_GAPS);
+            lines.extend(
+                gaps.into_iter()
+                    .take(SUMMARY_GAPS)
+                    .map(|gap| format!("  {gap}")),
+            );
+            if more > 0 {
+                lines.push(format!("  and {more} more."));
+            }
+        }
+        // An older server sends no gap list; `setup status` below reads it.
+        Ok(None) => {}
+        Err(error) => lines.push(format!("Setup gaps could not be read: {error:#}.")),
+    }
+    lines.extend(
+        [
+            "",
+            "Next steps:",
+            "  proofline review         review this checkout's changes; add --repo OWNER/REPO --pr N for a pull request",
+            "  proofline setup status   list setup gaps and the commands that close them",
+            "  proofline setup guide    print the full setup brief for a coding agent",
+        ]
+        .map(str::to_owned),
+    );
+    lines
 }
 
 /// Names the owner's approval as the next step. It opens no browser: the
@@ -395,7 +468,7 @@ mod tests {
 
     use super::{
         DEFAULT_POLL, Installation, MAX_POLL, Stop, installation, poll_interval, reusable,
-        sign_in_stop,
+        sign_in_stop, summary,
     };
     use crate::StorageRefused;
     use crate::api::ApiError;
@@ -490,6 +563,73 @@ mod tests {
             poll_interval(&json!({"refresh_after_ms": 600_000})),
             MAX_POLL
         );
+    }
+
+    fn gap(full_name: &str) -> serde_json::Value {
+        json!({"scope": {"kind": "repository", "full_name": full_name},
+            "sentence": "Code reviews are off.\nTurn them on.",
+            "command": "proofline config get --repo OWNER/REPO"})
+    }
+
+    #[test]
+    fn the_terminal_summary_names_the_organization_gaps_and_next_steps() {
+        let organization = Uuid::from_u128(42);
+        let ready = summary(&json!({"gaps": [], "blockers": []}), organization);
+        assert_eq!(
+            ready[..3],
+            [
+                format!("Signed in to Proofline organization {organization}."),
+                "The GitHub App is installed.".to_owned(),
+                "Setup has no gaps.".to_owned(),
+            ]
+        );
+        assert_eq!(ready[4], "Next steps:");
+        for command in [
+            "proofline review ",
+            "proofline setup status ",
+            "proofline setup guide ",
+        ] {
+            assert!(
+                ready
+                    .iter()
+                    .any(|line| line.trim_start().starts_with(command))
+            );
+        }
+
+        let open = summary(&json!({"gaps": [gap("acme/api")]}), organization);
+        assert_eq!(
+            open[2..4],
+            [
+                "Setup gaps:".to_owned(),
+                format!(
+                    "  acme/api  Code reviews are off. Turn them on.  proofline --org {organization} config get --repo acme/api"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_terminal_summary_stays_short_with_many_gaps() {
+        let gaps: Vec<_> = (0..20).map(|n| gap(&format!("acme/repo{n}"))).collect();
+        let lines = summary(&json!({"gaps": gaps}), Uuid::nil());
+        assert!(lines.len() <= 15, "{lines:#?}");
+        assert!(lines.contains(&"  and 14 more.".to_owned()), "{lines:#?}");
+        assert!(lines.iter().all(|line| !line.contains("acme/repo6 ")));
+    }
+
+    #[test]
+    fn the_terminal_summary_reports_an_import_and_an_older_or_unreadable_status() {
+        let importing = summary(
+            &json!({"gaps": [], "blockers": [{"code": "GITHUB_IMPORT_RUNNING"}]}),
+            Uuid::nil(),
+        );
+        assert_eq!(importing[2], "Setup gaps:");
+        assert_eq!(importing[3], "  GitHub repository import is running");
+        // An older server sends no gap list: no gap line, the next steps remain.
+        let older = summary(&json!({"blockers": []}), Uuid::nil());
+        assert_eq!(older[2], "");
+        let unreadable = summary(&json!({"gaps": [{"scope": "?"}]}), Uuid::nil());
+        assert!(unreadable[2].starts_with("Setup gaps could not be read"));
     }
 
     fn stored(scope: &str, expires_at: Option<u64>) -> Credential {

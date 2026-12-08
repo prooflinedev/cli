@@ -135,8 +135,14 @@ async fn init(origin: &str, args: &[&str]) -> Output {
 
 fn init_command(origin: &str, home: &Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command.args(["--base-url", origin, "init", "--no-browser"]);
+    isolate(&mut command, home);
     command
-        .args(["--base-url", origin, "init", "--no-browser"])
+}
+
+/// Keeps a run away from the developer's sign-ins, keychain and update check.
+fn isolate(command: &mut tokio::process::Command, home: &Path) {
+    command
         .env_remove("PROOFLINE_TOKEN")
         .env_remove("PROOFLINE_ORGANIZATION_ID")
         .env_remove("PROOFLINE_CLERK_DISCOVERY")
@@ -152,7 +158,6 @@ fn init_command(origin: &str, home: &Path) -> tokio::process::Command {
         .env("PROOFLINE_NO_UPDATE_CHECK", "1")
         .env("PATH", "")
         .current_dir(home);
-    command
 }
 
 async fn run_init(mut command: tokio::process::Command) -> Output {
@@ -187,6 +192,73 @@ async fn an_installed_organization_gets_the_brief_and_exit_zero() {
         json!({"name": "get_setup_status", "arguments": {"organization_id": ORG}})
     );
     assert_eq!(read.authorization, format!("Bearer {TOKEN}"));
+}
+
+#[tokio::test]
+async fn brief_prints_the_brief_and_exit_zero() {
+    let (origin, _) = serve(vec![installed()]).await;
+    let output = init(&origin, &["--brief"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), GUIDE);
+}
+
+/// Runs init under `script`, so its standard output is a terminal, and
+/// returns the exit code and what the terminal showed.
+#[cfg(target_os = "linux")]
+async fn init_in_terminal(origin: &str, flags: &str) -> (Option<i32>, String) {
+    let home = tempfile::tempdir().unwrap();
+    let line = format!(
+        "'{}' --base-url '{origin}' init --no-browser --org {ORG} {flags}",
+        env!("CARGO_BIN_EXE_proofline")
+    );
+    let mut command = tokio::process::Command::new("/usr/bin/script");
+    command.args(["--quiet", "--return", "--command", &line, "/dev/null"]);
+    isolate(&mut command, home.path());
+    command
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env("SHELL", "/bin/sh");
+    let output = run_init(command).await;
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_terminal_gets_a_short_summary_unless_brief_is_set() {
+    let (origin, _) = serve(vec![Answer::Result(json!({
+        "isError": false,
+        "content": [],
+        "structuredContent": {"ok": true, "data": {"blockers": [], "gaps": [{
+            "scope": {"kind": "organization"},
+            "sentence": "No repository is enabled for review.",
+            "command": "proofline setup status --json"}]}},
+    }))])
+    .await;
+    let (code, shown) = init_in_terminal(&origin, "").await;
+    assert_eq!(code, Some(0), "{shown}");
+    let summary = format!(
+        "Signed in to Proofline organization {ORG}.\n\
+         The GitHub App is installed.\n\
+         Setup gaps:\n  \
+         Organization  No repository is enabled for review.  proofline --org {ORG} setup status --json\n\
+         \n\
+         Next steps:\n"
+    );
+    assert!(shown.contains(&summary), "{shown}");
+    for command in [
+        "proofline review ",
+        "proofline setup status ",
+        "proofline setup guide ",
+    ] {
+        assert!(shown.contains(&format!("  {command}")), "{shown}");
+    }
+    assert!(!shown.contains("Brief version"), "{shown}");
+
+    let (code, shown) = init_in_terminal(&origin, "--brief").await;
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(shown.contains(&GUIDE.replace("\r\n", "\n")), "{shown}");
 }
 
 #[tokio::test]

@@ -8,13 +8,19 @@ use secrecy::SecretString;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::{Verdict, config, origin::Origin, text::one_line, tools};
+use crate::{
+    Verdict, config,
+    origin::Origin,
+    style::{Sgr, Style},
+    text::one_line,
+    tools,
+};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// List one page of the organization's repositories with an org:read grant.
+    /// List one page of the organization's repositories.
     ///
-    /// Each row names a linked repository this caller can read, its
+    /// Needs an `org:read` grant. Each row names a linked repository this caller can read, its
     /// repository ID and whether reviews are enabled. A page that has more
     /// after it ends with the cursor to pass to --cursor. Select the
     /// organization with --org or the stored sign-in.
@@ -58,6 +64,7 @@ pub(crate) async fn run(
     token: Option<SecretString>,
     org: Option<Uuid>,
     command: Command,
+    style: Style,
 ) -> anyhow::Result<Verdict> {
     let Command::List {
         search,
@@ -97,7 +104,7 @@ pub(crate) async fn run(
     let page: Page = serde_json::from_value(document)
         .context("the service's repository list is not the published document")?;
     let mut out = std::io::stdout().lock();
-    for line in table(&page) {
+    for line in table(&page, style) {
         writeln!(out, "{line}")?;
     }
     Ok(Verdict::Done)
@@ -107,7 +114,7 @@ pub(crate) async fn run(
 /// page when there is one. An empty page reports only what it returned: a
 /// search or review-state filter can empty any page, including the last, for a
 /// caller who sees repositories.
-fn table(page: &Page) -> Vec<String> {
+fn table(page: &Page, style: Style) -> Vec<String> {
     let mut out = Vec::new();
     if page.items.is_empty() {
         out.push("No repositories on this page.".to_owned());
@@ -123,9 +130,14 @@ fn table(page: &Page) -> Vec<String> {
             .chain(["REPOSITORY".len()])
             .max()
             .unwrap_or_default();
-        out.push(format!("{:<width$}  {:<8}  ID", "REPOSITORY", "REVIEWS"));
+        let header = format!("{:<width$}  {:<8}  ID", "REPOSITORY", "REVIEWS");
+        out.push(style.paint(Sgr::Bold, &header).to_string());
         for (row, name) in page.items.iter().zip(&names) {
-            let reviews = if row.enabled { "enabled" } else { "disabled" };
+            let reviews = if row.enabled {
+                style.paint(Sgr::Green, "enabled")
+            } else {
+                style.paint(Sgr::Yellow, "disabled")
+            };
             out.push(format!(
                 "{name:<width$}  {reviews:<8}  {}",
                 row.repository_id
@@ -133,7 +145,12 @@ fn table(page: &Page) -> Vec<String> {
         }
     }
     if let Some(cursor) = &page.next_cursor {
-        out.push(format!("More: --cursor {}", one_line(cursor)));
+        out.push(format!(
+            "{} {} {}",
+            style.paint(Sgr::Dim, "More:"),
+            style.paint(Sgr::Bold, "--cursor"),
+            one_line(cursor)
+        ));
     }
     out
 }
@@ -160,7 +177,7 @@ mod tests {
             next_cursor: Some("next".to_owned()),
         };
         assert_eq!(
-            table(&page),
+            table(&page, Style::default()),
             [
                 "REPOSITORY            REVIEWS   ID",
                 "acme/api              enabled   00000000-0000-0000-0000-000000000000",
@@ -168,6 +185,13 @@ mod tests {
                 "More: --cursor next",
             ]
         );
+        let styled = table(&page, crate::style::Color::Always.stdout());
+        assert_eq!(
+            styled[0],
+            "\x1b[1mREPOSITORY            REVIEWS   ID\x1b[0m"
+        );
+        assert!(styled[1].contains("\x1b[32menabled \x1b[0m  "));
+        assert!(styled[2].contains("acme/web\u{fffd}[2J-console  \x1b[33mdisabled\x1b[0m  "));
     }
 
     #[test]
@@ -178,13 +202,16 @@ mod tests {
             items: Vec::new(),
             next_cursor: None,
         };
-        assert_eq!(table(&last), ["No repositories on this page."]);
+        assert_eq!(
+            table(&last, Style::default()),
+            ["No repositories on this page."]
+        );
         let continuing = Page {
             items: Vec::new(),
             next_cursor: Some("next".to_owned()),
         };
         assert_eq!(
-            table(&continuing),
+            table(&continuing, Style::default()),
             ["No repositories on this page.", "More: --cursor next"]
         );
     }
