@@ -29,7 +29,7 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// List the repositories and deployments a setup answer may name, as JSON.
+    /// List the repositories and environments a setup answer may name, as JSON.
     Candidates {
         /// Keep the candidates whose name matches, 1 to 100 characters.
         #[arg(long)]
