@@ -16265,6 +16265,7 @@
     },
     "/v2/orgs/{org_id}/audit-cadences": {
       "post": {
+        "description": "Adds a scheduled review of code that reviews one branch after pushes to it, from a baseline code-only audit of that repository that ended COMPLETED or INCOMPLETE, at most every 15 or 60 minutes, with a credit cap for each review and for each month's reviews. Takes a browser session. Requires admission to the Scheduled scans private beta.",
         "operationId": "create_audit_cadence",
         "parameters": [
           {
@@ -16317,11 +16318,13 @@
           {
             "browserSession": []
           }
-        ]
+        ],
+        "summary": "Add a scheduled review of code"
       }
     },
     "/v2/orgs/{org_id}/audit-cadences/{cadence_id}": {
       "delete": {
+        "description": "Deletes a scheduled review of code. Takes a browser session.",
         "operationId": "delete_audit_cadence",
         "parameters": [
           {
@@ -16354,7 +16357,7 @@
                 }
               }
             },
-            "description": ""
+            "description": "The scheduled review was deleted."
           },
           "default": {
             "content": {
@@ -16371,9 +16374,11 @@
           {
             "browserSession": []
           }
-        ]
+        ],
+        "summary": "Delete a scheduled review of code"
       },
       "patch": {
+        "description": "Changes a scheduled review of code: its interval, credit caps or whether it fires. Takes a browser session. Requires admission to the Scheduled scans private beta.",
         "operationId": "update_audit_cadence",
         "parameters": [
           {
@@ -16434,7 +16439,8 @@
           {
             "browserSession": []
           }
-        ]
+        ],
+        "summary": "Change a scheduled review of code"
       }
     },
     "/v2/orgs/{org_id}/billing": {

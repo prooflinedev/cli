@@ -339,7 +339,12 @@ proofline disconnect CONNECTION_ID --provider gcp
 proofline disconnect CONNECTION_ID --provider aws --confirmation RESOURCE_NAME --provider-cleanup-acknowledged
 ```
 
-The supported providers are `aws`, `gcp`, `azure`, `slack` and `sentry`. Slack is in private beta (`beta-slack`) and Sentry is part of the Investigations private beta (`beta-investigations`); an unadmitted organization receives a refusal directing an organization administrator to Settings → Organization → Private beta in the Proofline console. For AWS,
+The supported providers are `aws`, `gcp`, `azure`, `slack` and `sentry`.
+Connecting Slack needs the Slack private beta (`beta-slack`), and connecting
+Sentry needs the Investigations private beta (`beta-investigations`). Removing
+a saved Slack or Sentry connection needs neither: an organization outside
+those betas, or one whose admission ended, removes it with the same scope,
+API v2 rollout and administrator approval as any other connection. For AWS,
 use the resource name from the removal preview and acknowledge that you remove
 the role in AWS. A pending proposal prints its approval link, categories and
 idempotency key and exits `2`. To retrieve an approved removal receipt, run the

@@ -15,7 +15,7 @@
 set -eu
 
 PROOFLINE_CLI=https://proofline.sh/cli
-PROOFLINE_INSTALLER_VERSION=0.27.13
+PROOFLINE_INSTALLER_VERSION=0.27.14
 
 say() {
   printf 'proofline install: %s\n' "$*" >&2
@@ -49,6 +49,14 @@ target() {
       if [ "$arch" = x86_64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then
         arch=arm64
       fi
+      ;;
+    # Git Bash, MSYS2 and Cygwin on Windows. The release's Windows archive is
+    # installed by hand, so name the guide instead of downloading.
+    MINGW* | MSYS* | CYGWIN*)
+      case "$arch" in
+        x86_64 | amd64) refuse "this is Windows ($os), which this installer does not install; nothing was downloaded; install proofline-x86_64-pc-windows-msvc.tar.gz and check it against SHA256SUMS as https://proofline.sh/docs/cli/#windows shows" ;;
+        *) refuse "no Proofline release is built for $arch on Windows; the Windows release is x86_64 only" ;;
+      esac
       ;;
     *) refuse "no Proofline release is built for $os; set PROOFLINE_TOKEN and call the API, or build https://github.com/prooflinedev/cli from source" ;;
   esac
