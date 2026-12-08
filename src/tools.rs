@@ -1,5 +1,7 @@
 //! Native operations on the existing token API.
+use std::collections::BTreeSet;
 use std::io::{IsTerminal as _, Write as _};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 use clap::{Args, Subcommand, ValueEnum};
@@ -9,6 +11,7 @@ use crate::{
     OutputArgs, OutputFormat, RepositoryArgs, Verdict,
     api::{Api, ApiError},
     say, show,
+    text::{one_line, terminal_safe},
 };
 
 #[derive(Debug, Args)]
@@ -100,6 +103,11 @@ enum Format {
     Ndjson,
 }
 
+/// The most pages `--all` reads from one window. A page holds at most 5,000
+/// rows, so the cap is far beyond what a 31-day window has held; reaching it
+/// means the continuation does not end.
+const MAX_EXPORT_PAGES: usize = 1_000;
+
 #[derive(Debug, Args)]
 pub(crate) struct ExportArgs {
     #[arg(value_enum)]
@@ -114,11 +122,19 @@ pub(crate) struct ExportArgs {
     #[arg(long, value_enum, default_value = "ndjson")]
     format: Format,
     /// Opaque continuation from the preceding page; keep the same filters.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "all")]
     cursor: Option<String>,
     /// Grouping for `finding_outcomes` only.
     #[arg(long)]
     group_by: Option<String>,
+    /// Follow every continuation of the window and write all of its pages
+    /// to `--output` as one file, instead of printing one page.
+    #[arg(long, requires = "output")]
+    all: bool,
+    /// The file `--all` writes. It replaces an existing file only once the
+    /// last page has arrived, so a failed export leaves that file as it was.
+    #[arg(long, value_name = "FILE", requires = "all")]
+    output: Option<PathBuf>,
 }
 
 pub(crate) fn json(value: &serde_json::Value) -> anyhow::Result<Verdict> {
@@ -202,10 +218,19 @@ fn recheck_error(error: ApiError, subject: &str, id: Uuid) -> anyhow::Error {
     }
 }
 
-pub(crate) async fn export(api: &Api, args: &ExportArgs) -> anyhow::Result<Verdict> {
-    if args.group_by.is_some() && !matches!(args.dataset, Dataset::FindingOutcomes) {
-        bail!("--group-by is available only for finding_outcomes");
-    }
+/// One page of an export, after the checks every page passes: the format and
+/// row version the CLI knows, a settled horizon and UTF-8 content.
+struct ExportPage {
+    body: String,
+    settled_until: String,
+    next_cursor: Option<String>,
+}
+
+async fn export_page(
+    api: &Api,
+    args: &ExportArgs,
+    cursor: Option<&str>,
+) -> anyhow::Result<ExportPage> {
     let (format, accept) = match args.format {
         Format::Csv => ("csv", "text/csv"),
         Format::Ndjson => ("ndjson", "application/x-ndjson"),
@@ -215,8 +240,8 @@ pub(crate) async fn export(api: &Api, args: &ExportArgs) -> anyhow::Result<Verdi
         ("to", args.to.clone()),
         ("format", format.to_owned()),
     ];
-    if let Some(cursor) = &args.cursor {
-        query.push(("cursor", cursor.clone()));
+    if let Some(cursor) = cursor {
+        query.push(("cursor", cursor.to_owned()));
     }
     if let Some(group) = &args.group_by {
         query.push(("group_by", group.clone()));
@@ -236,29 +261,153 @@ pub(crate) async fn export(api: &Api, args: &ExportArgs) -> anyhow::Result<Verdi
     {
         bail!("the server returned an unsupported export format or version");
     }
-    let horizon = reply
+    let settled_until = reply
         .headers
         .get("x-proofline-export-settled-until")
         .context("the export has no settled horizon")?
-        .to_str()?;
-    let body = std::str::from_utf8(&reply.body).context("the export is not UTF-8")?;
+        .to_str()?
+        .to_owned();
+    let next_cursor = match reply.headers.get("x-proofline-export-next-cursor") {
+        Some(cursor) => Some(cursor.to_str()?.to_owned()),
+        None => None,
+    };
+    let body = String::from_utf8(reply.body).context("the export is not UTF-8")?;
+    Ok(ExportPage {
+        body,
+        settled_until,
+        next_cursor,
+    })
+}
+
+pub(crate) async fn export(api: &Api, args: &ExportArgs) -> anyhow::Result<Verdict> {
+    if args.group_by.is_some() && !matches!(args.dataset, Dataset::FindingOutcomes) {
+        bail!("--group-by is available only for finding_outcomes");
+    }
+    if args.all {
+        return export_all(api, args).await;
+    }
+    let page = export_page(api, args, args.cursor.as_deref()).await?;
     let stdout = std::io::stdout();
     if stdout.is_terminal() {
-        write!(stdout.lock(), "{}", crate::text::terminal_safe(body))?;
+        write!(stdout.lock(), "{}", terminal_safe(&page.body))?;
     } else {
-        stdout.lock().write_all(&reply.body)?;
+        stdout.lock().write_all(page.body.as_bytes())?;
     }
     say(&format!(
         "settled-until: {}",
-        crate::text::terminal_safe(horizon)
+        terminal_safe(&page.settled_until)
     ));
-    if let Some(cursor) = reply.headers.get("x-proofline-export-next-cursor") {
-        say(&format!(
-            "next-cursor: {}",
-            crate::text::terminal_safe(cursor.to_str()?)
-        ));
+    if let Some(cursor) = &page.next_cursor {
+        say(&format!("next-cursor: {}", terminal_safe(cursor)));
     }
     Ok(Verdict::Done)
+}
+
+/// Follows the window's continuations from its first page to its last and
+/// writes every page to `--output`. The pages go to a temporary file beside
+/// it, which replaces it only after the last page: a failure in any page
+/// leaves an existing output as it was and removes the partial file. The
+/// export fails closed when the pages are not one export: a settled horizon
+/// that changes, a continuation that repeats or is empty, a CSV header that
+/// differs from the first page's, or a continuation that outlasts
+/// [`MAX_EXPORT_PAGES`].
+async fn export_all(api: &Api, args: &ExportArgs) -> anyhow::Result<Verdict> {
+    let path = args
+        .output
+        .as_deref()
+        .context("--all needs --output FILE")?;
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let mut file = tempfile::NamedTempFile::new_in(directory)
+        .with_context(|| format!("could not write beside {}", path.display()))?;
+    let mut seen = BTreeSet::new();
+    let mut cursor: Option<String> = None;
+    let mut settled_until: Option<String> = None;
+    let mut header: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        if pages == MAX_EXPORT_PAGES {
+            bail!(
+                "the export did not end within {MAX_EXPORT_PAGES} pages; narrow the window with --from and --to"
+            );
+        }
+        let page = export_page(api, args, cursor.as_deref()).await?;
+        pages += 1;
+        if let Some(first) = &settled_until {
+            if *first != page.settled_until {
+                bail!(
+                    "the settled horizon changed from {} to {} between pages, so they are not one export",
+                    one_line(first),
+                    one_line(&page.settled_until)
+                );
+            }
+        } else {
+            settled_until = Some(page.settled_until.clone());
+        }
+        let rows = match args.format {
+            Format::Csv => csv_rows(&page.body, &mut header)?,
+            Format::Ndjson => page.body.as_str(),
+        };
+        write_rows(&mut file, rows)
+            .with_context(|| format!("could not write beside {}", path.display()))?;
+        match page.next_cursor {
+            None => break,
+            Some(next) if next.is_empty() => {
+                bail!("the server returned an empty continuation, so the export cannot end");
+            }
+            Some(next) => {
+                if !seen.insert(next.clone()) {
+                    bail!(
+                        "the server returned a continuation it already returned, so the export cannot end"
+                    );
+                }
+                cursor = Some(next);
+            }
+        }
+    }
+    file.as_file().sync_all()?;
+    file.persist(path)
+        .with_context(|| format!("could not replace {}", path.display()))?;
+    if let Some(settled_until) = &settled_until {
+        say(&format!("settled-until: {}", terminal_safe(settled_until)));
+    }
+    say(&format!("pages: {pages}"));
+    Ok(Verdict::Done)
+}
+
+/// The rows of one CSV page. Every CSV page repeats the column header: the
+/// first page's header becomes the file's, and each later page's is checked
+/// against it and dropped.
+fn csv_rows<'a>(page: &'a str, header: &mut Option<String>) -> anyhow::Result<&'a str> {
+    let (line, rest) = page.split_once('\n').unwrap_or((page, ""));
+    let line = line.trim_end_matches('\r');
+    if line.is_empty() {
+        bail!("a CSV page has no header");
+    }
+    match header {
+        None => {
+            *header = Some(line.to_owned());
+            Ok(page)
+        }
+        Some(first) if first == line => Ok(rest),
+        Some(first) => bail!(
+            "a CSV page's header ({}) differs from the first page's ({})",
+            one_line(line),
+            one_line(first)
+        ),
+    }
+}
+
+/// Writes a page's rows and ends them with a newline, so a row of the next
+/// page never joins the last row of this one.
+fn write_rows(file: &mut impl std::io::Write, rows: &str) -> std::io::Result<()> {
+    file.write_all(rows.as_bytes())?;
+    if !rows.is_empty() && !rows.ends_with('\n') {
+        file.write_all(b"\n")?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Args)]
@@ -363,4 +512,47 @@ pub(crate) async fn session(api: &Api, command: SessionCommand) -> anyhow::Resul
         }
     };
     json(&value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{csv_rows, write_rows};
+
+    #[test]
+    fn the_first_csv_header_is_kept_and_later_ones_are_dropped() {
+        let mut header = None;
+        assert_eq!(
+            csv_rows("id,claim\r\n1,\"a,b\"\r\n", &mut header).unwrap(),
+            "id,claim\r\n1,\"a,b\"\r\n"
+        );
+        assert_eq!(header.as_deref(), Some("id,claim"));
+        assert_eq!(
+            csv_rows("id,claim\r\n2,c\r\n", &mut header).unwrap(),
+            "2,c\r\n"
+        );
+        // A page with only its header adds no row, whatever its line ending.
+        assert_eq!(csv_rows("id,claim\n", &mut header).unwrap(), "");
+        assert_eq!(csv_rows("id,claim", &mut header).unwrap(), "");
+    }
+
+    #[test]
+    fn a_csv_page_with_another_header_or_none_is_refused() {
+        let mut header = Some("id,claim".to_owned());
+        let error = csv_rows("id,severity\r\n1,x\r\n", &mut header).unwrap_err();
+        assert!(error.to_string().contains("id,severity"), "{error}");
+        assert!(error.to_string().contains("id,claim"), "{error}");
+        let error = csv_rows("", &mut header).unwrap_err();
+        assert!(error.to_string().contains("no header"), "{error}");
+        let error = csv_rows("\r\n1,x\r\n", &mut None).unwrap_err();
+        assert!(error.to_string().contains("no header"), "{error}");
+    }
+
+    #[test]
+    fn rows_end_with_a_newline_and_an_empty_page_adds_nothing() {
+        let mut out = Vec::new();
+        write_rows(&mut out, "{\"a\":1}\n{\"a\":2}").unwrap();
+        write_rows(&mut out, "").unwrap();
+        write_rows(&mut out, "{\"a\":3}\n").unwrap();
+        assert_eq!(out, b"{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n");
+    }
 }
