@@ -104,15 +104,13 @@ pub(crate) async fn run(
 }
 
 /// The page as aligned columns under a header, then the cursor of the next
-/// page when there is one. A filtered page can be empty and still continue.
+/// page when there is one. An empty page reports only what it returned: a
+/// search or review-state filter can empty any page, including the last, for a
+/// caller who sees repositories.
 fn table(page: &Page) -> Vec<String> {
     let mut out = Vec::new();
     if page.items.is_empty() {
-        out.push(if page.next_cursor.is_some() {
-            "No repository on this page matches.".to_owned()
-        } else {
-            "No repositories are visible to this caller.".to_owned()
-        });
+        out.push("No repositories on this page.".to_owned());
     } else {
         let names: Vec<String> = page
             .items
@@ -173,22 +171,21 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_page_says_whether_the_list_continues() {
+    fn an_empty_page_claims_no_access_and_says_whether_the_list_continues() {
+        // A final page emptied by --search or --reviewed, or an unfiltered
+        // first page: neither tells the caller what the organization holds.
         let last = Page {
             items: Vec::new(),
             next_cursor: None,
         };
-        assert_eq!(
-            table(&last),
-            ["No repositories are visible to this caller."]
-        );
-        let filtered = Page {
+        assert_eq!(table(&last), ["No repositories on this page."]);
+        let continuing = Page {
             items: Vec::new(),
             next_cursor: Some("next".to_owned()),
         };
         assert_eq!(
-            table(&filtered),
-            ["No repository on this page matches.", "More: --cursor next"]
+            table(&continuing),
+            ["No repositories on this page.", "More: --cursor next"]
         );
     }
 }

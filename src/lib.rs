@@ -1081,6 +1081,31 @@ async fn login(
     Ok(credential)
 }
 
+/// The one organization an unscoped Clerk sign-in can act in. With several
+/// or none, nothing is stored and the person is told what to pass.
+async fn only_organization(http: &Http, token: &SecretString) -> anyhow::Result<Uuid> {
+    let listed = clerk_sign_in::organizations(http, token).await?;
+    match listed.as_slice() {
+        [only] => Ok(only.id),
+        [] => bail!(
+            "your account belongs to no organization on {} that admits CLI sign-in through Clerk; nothing was stored",
+            http.origin()
+        ),
+        several => bail!(
+            "your account can act in several organizations; nothing was stored. Pass --org with one of these IDs:\n{}",
+            several
+                .iter()
+                .map(|organization| format!(
+                    "  {}  {}",
+                    organization.id,
+                    text::one_line(&organization.name)
+                ))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+    }
+}
+
 /// Signs in through Clerk. With `--scope` (and for `init`), the Clerk token is
 /// exchanged for a Proofline token limited to those scopes and then dropped;
 /// without it, the Clerk token is kept for the selected resource.
@@ -1091,14 +1116,13 @@ async fn clerk_login(
     org: Option<Uuid>,
 ) -> anyhow::Result<Credential> {
     // A Clerk token names no organization, and the stored credential records
-    // the one its commands act in.
-    let kept_for = match (args.scoped, org) {
-        (true, _) => None,
-        (false, Some(org)) => Some(org),
-        (false, None) => bail!(
+    // the one its commands act in. Without --org, an API sign-in asks which
+    // organizations it can act in once it holds the token.
+    if !args.scoped && args.mcp && org.is_none() {
+        bail!(
             "a Clerk sign-in without --scope does not say which organization it acts in; pass --org with the organization ID"
-        ),
-    };
+        );
+    }
     let (signed, resource) = if args.mcp {
         (
             clerk_sign_in::sign_in_mcp(http.origin(), clerk, say).await?,
@@ -1121,7 +1145,11 @@ async fn clerk_login(
             Resource::Api,
         )
     };
-    let (credential, kept) = if let Some(organization_id) = kept_for {
+    let (credential, kept) = if !args.scoped {
+        let organization_id = match org {
+            Some(org) => org,
+            None => only_organization(http, &signed.access_token).await?,
+        };
         // Only an unscoped sign-in keeps Clerk's refresh token, filed with the
         // issuer and client that renew it.
         let renewal = signed

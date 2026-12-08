@@ -15,6 +15,7 @@ const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
 const TOKEN: &str = "pld_secretsecretsecret";
 const VALUE: &str = "sk-live value with spaces";
 const FROM_ENV: [&str; 5] = ["secret", "set", "MODEL_KEY", "--from-env", "MODEL_KEY"];
+const MAX_VALUE_BYTES: usize = 32_768;
 
 #[derive(Debug)]
 struct Request {
@@ -78,7 +79,7 @@ fn silent_about_the_value(output: &Output) {
     }
 }
 
-fn assert_one_put(received: &Received) {
+fn assert_one_put(received: &Received, value: &str) {
     let requests = received.lock().unwrap();
     assert_eq!(requests.len(), 1);
     let request = &requests[0];
@@ -93,15 +94,15 @@ fn assert_one_put(received: &Received) {
     );
     assert_eq!(
         serde_json::from_slice::<Value>(&request.body).unwrap(),
-        json!({ "value": VALUE })
+        json!({ "value": value })
     );
 }
 
-fn assert_success(output: &Output, received: &Received) {
+fn assert_success(output: &Output, received: &Received, value: &str) {
     silent_about_the_value(output);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(String::from_utf8_lossy(&output.stdout), "MODEL_KEY\n");
-    assert_one_put(received);
+    assert_one_put(received, value);
 }
 
 #[tokio::test]
@@ -109,15 +110,16 @@ async fn set_sends_the_value_once_from_the_environment_or_a_file_and_never_print
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("key.txt");
     std::fs::write(&file, format!("{VALUE}\n")).unwrap();
+    let variable_value = format!("{VALUE}\r\n");
     let (origin, received) = serve(StatusCode::OK, json!({ "name": "MODEL_KEY" })).await;
     let output = cli(&origin, directory.path())
         .args(["--org", ORG])
         .args(FROM_ENV)
-        .env("MODEL_KEY", VALUE)
+        .env("MODEL_KEY", &variable_value)
         .output()
         .await
         .unwrap();
-    assert_success(&output, &received);
+    assert_success(&output, &received, &variable_value);
 
     let (origin, received) = serve(StatusCode::OK, json!({ "name": "MODEL_KEY" })).await;
     let output = cli(&origin, directory.path())
@@ -127,7 +129,59 @@ async fn set_sends_the_value_once_from_the_environment_or_a_file_and_never_print
         .output()
         .await
         .unwrap();
-    assert_success(&output, &received);
+    assert_success(&output, &received, VALUE);
+}
+
+#[tokio::test]
+async fn set_accepts_a_file_at_the_byte_limit_after_removing_crlf() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("key.txt");
+    let value = format!("{VALUE}{}\n", "x".repeat(MAX_VALUE_BYTES - VALUE.len() - 1));
+    std::fs::write(&file, format!("{value}\r\n")).unwrap();
+    let (origin, received) = serve(StatusCode::OK, json!({ "name": "MODEL_KEY" })).await;
+    let output = cli(&origin, directory.path())
+        .args(["--org", ORG, "secret", "set", "MODEL_KEY", "--from-file"])
+        .arg(file)
+        .output()
+        .await
+        .unwrap();
+    assert_success(&output, &received, &value);
+}
+
+#[tokio::test]
+async fn set_rejects_oversized_values_from_a_file_or_environment_before_any_request() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("key.txt");
+    let value = format!(
+        "{VALUE}{}",
+        "é".repeat((MAX_VALUE_BYTES - VALUE.len()).div_ceil(2))
+    );
+    assert_eq!(value.len(), MAX_VALUE_BYTES + 1);
+    std::fs::write(&file, format!("{value}\r\n")).unwrap();
+    let (origin, received) = serve(StatusCode::OK, json!({ "name": "MODEL_KEY" })).await;
+    let from_file = cli(&origin, directory.path())
+        .args(["--org", ORG, "secret", "set", "MODEL_KEY", "--from-file"])
+        .arg(file)
+        .output()
+        .await
+        .unwrap();
+    let from_env = cli(&origin, directory.path())
+        .args(["--org", ORG])
+        .args(FROM_ENV)
+        .env("MODEL_KEY", value)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(received.lock().unwrap().len(), 0);
+    for output in [from_file, from_env] {
+        silent_about_the_value(&output);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "proofline: the secret value must be at most 32768 bytes\n"
+        );
+    }
 }
 
 #[tokio::test]
@@ -193,7 +247,7 @@ async fn stored_sign_in_writes_once_to_its_approved_organization() {
         .output()
         .await
         .unwrap();
-    assert_success(&output, &received);
+    assert_success(&output, &received, VALUE);
 
     let other = "0190f3a0-0000-7000-8000-000000000002";
     let refused = cli(&origin, directory.path())
@@ -207,7 +261,7 @@ async fn stored_sign_in_writes_once_to_its_approved_organization() {
     silent_about_the_value(&refused);
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains(ORG));
-    assert_one_put(&received);
+    assert_one_put(&received, VALUE);
 }
 
 #[tokio::test]
@@ -227,7 +281,7 @@ async fn set_reports_a_refusal_and_a_missing_source_without_the_value() {
         .unwrap();
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("org:configure is required"));
-    assert_one_put(&received);
+    assert_one_put(&received, VALUE);
     silent_about_the_value(&refused);
 
     // An unset variable, a bad name and a missing source stop before any request.
@@ -282,6 +336,6 @@ async fn set_renders_a_typed_problem_by_its_code_without_the_value() {
         "{stderr}"
     );
     assert!(!stderr.contains("returned HTTP 403"), "{stderr}");
-    assert_one_put(&received);
+    assert_one_put(&received, VALUE);
     silent_about_the_value(&output);
 }

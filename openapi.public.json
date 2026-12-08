@@ -17537,7 +17537,7 @@
     },
     "/v2/orgs/{org_id}/learnings/{learning_id}/decision-handoff": {
       "post": {
-        "description": "Returns a confirmation URL, repository, sentence and requested decision after checking current repository read access. Approval and decline require a browser session with repository write access or platform authority over a repository the App can reach. Requesting the link records no decision and opens no pull request.",
+        "description": "Returns a confirmation URL, repository, sentence and requested decision after checking current repository read access. Learning decision handoffs are in private beta: an organization that is not admitted gets 403 with the problem code `private_beta_required`. Approval and decline require a browser session with repository write access or platform authority over a repository the App can reach. Requesting the link records no decision and opens no pull request.",
         "operationId": "request_learning_decision_handoff",
         "parameters": [
           {

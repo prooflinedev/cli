@@ -391,6 +391,34 @@ pub async fn exchange(
     device::issued(http, &reply, requested)
 }
 
+/// One organization an unscoped Clerk sign-in can act in.
+#[derive(Debug, serde::Deserialize)]
+pub struct Organization {
+    pub id: Uuid,
+    pub name: String,
+}
+
+/// Asks Proofline which organizations the signed-in account can act in with
+/// this Clerk token, for a sign-in that named none.
+pub async fn organizations(
+    http: &Http,
+    access_token: &SecretString,
+) -> Result<Vec<Organization>, DeviceError> {
+    #[derive(serde::Deserialize)]
+    struct Listed {
+        organizations: Vec<Organization>,
+    }
+    let url = http.origin().join(["auth", "clerk", "cli-organizations"]);
+    let request = http.get(url).bearer_auth(access_token.expose_secret());
+    let (reply, _) = http.send(request).await?;
+    if !reply.status.is_success() {
+        return Err(http.problem(&reply).into());
+    }
+    let listed = serde_json::from_slice::<Listed>(&reply.body)
+        .map_err(|_| http.protocol("the organization list is not valid JSON"))?;
+    Ok(listed.organizations)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
