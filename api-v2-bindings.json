@@ -1072,6 +1072,98 @@
         "token_scope": "org:read"
       }
     ],
+    "notifications defaults get": [
+      {
+        "method": "GET",
+        "operation_id": "get_notification_defaults",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/notification-defaults",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "notifications defaults set": [
+      {
+        "method": "PATCH",
+        "operation_id": "patch_notification_defaults",
+        "parameters": [
+          {
+            "description": "The quoted `ETag` of the read this patch follows.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "A UUID the client chooses for this patch. Repeating the patch with the same key within 24 hours returns the first attempt's result and changes nothing.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/notification-defaults",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotificationDefaultPatch"
+              }
+            }
+          },
+          "description": "A change to one kind's inbox default.",
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:configure"
+      }
+    ],
     "notifications get": [
       {
         "method": "GET",
@@ -2033,6 +2125,26 @@
           "kind",
           "channel",
           "enabled"
+        ],
+        "type": "object"
+      },
+      "NotificationDefaultPatch": {
+        "additionalProperties": false,
+        "description": "A change to one kind's inbox default.",
+        "properties": {
+          "enabled": {
+            "description": "The organization's default, or null to clear it so the catalog's\n default applies again. Required: a body that leaves it out is refused\n instead of being read as a clear.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NotificationKind"
+          }
+        },
+        "required": [
+          "kind"
         ],
         "type": "object"
       },

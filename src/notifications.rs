@@ -1,6 +1,7 @@
 //! Read and change the signed-in person's own notification choices and
-//! follows in one organization through the public API. Each command sends one
-//! API v2 operation; the service validates every edit.
+//! follows in one organization, and the organization's inbox defaults, through
+//! the public API. Each command sends one API v2 operation; the service
+//! validates every edit.
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -68,6 +69,63 @@ pub(crate) enum NotificationsCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Read and change the inbox defaults an organization administrator sets.
+    #[command(subcommand)]
+    Defaults(DefaultsCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DefaultsCommand {
+    /// Read the organization's inbox defaults with an org:read grant.
+    ///
+    /// Each row names a notification kind and whether it reaches the inbox
+    /// of members who made no choice of their own: the organization's
+    /// default, or the catalog's when the organization sets none. The
+    /// revision it ends with is the one `set` changes. Select the
+    /// organization with --org or the stored sign-in.
+    Get {
+        /// Print the service's JSON document instead of the table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change one kind's inbox default with an org:configure grant.
+    ///
+    /// Pass the revision `get` printed. When the defaults changed since that
+    /// read, the service refuses the change and nothing is saved.
+    Set {
+        /// The notification kind, such as `REVIEW_PUBLISHED`.
+        kind: String,
+        /// Turn the kind on or off for members who made no choice, or clear
+        /// the organization's default so the catalog's applies again.
+        value: Setting,
+        /// The revision `get` printed for the defaults this change follows.
+        #[arg(long)]
+        revision: String,
+        /// Reuse a previous attempt's UUID to repeat it without a second change.
+        #[arg(long)]
+        idempotency_key: Option<Uuid>,
+        /// Print the service's JSON document instead of the table.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Setting {
+    On,
+    Off,
+    Clear,
+}
+
+impl Setting {
+    /// The `enabled` member, always present so a clear is explicit.
+    const fn enabled(self) -> Value {
+        match self {
+            Self::On => Value::Bool(true),
+            Self::Off => Value::Bool(false),
+            Self::Clear => Value::Null,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -224,8 +282,52 @@ impl NotificationsCommand {
                     }),
                 }
             }
+            Self::Defaults(command) => command.request(),
         }
     }
+}
+
+impl DefaultsCommand {
+    fn request(&self) -> Request {
+        match self {
+            Self::Get { .. } => Request {
+                command: "notifications defaults get",
+                parameters: Vec::new(),
+                query: Vec::new(),
+                write: None,
+            },
+            Self::Set {
+                kind,
+                value,
+                revision,
+                idempotency_key,
+                ..
+            } => {
+                let key = idempotency_key.unwrap_or_else(Uuid::now_v7);
+                Request {
+                    command: "notifications defaults set",
+                    parameters: Vec::new(),
+                    query: Vec::new(),
+                    write: Some(ConditionalWrite {
+                        method: "PATCH",
+                        body: defaults_patch(kind, *value),
+                        headers: vec![
+                            ("If-Match", quoted(revision.trim())),
+                            ("Idempotency-Key", key.to_string()),
+                        ],
+                    }),
+                }
+            }
+        }
+    }
+}
+
+/// The patch for one kind, with `enabled` sent even when it clears.
+fn defaults_patch(kind: &str, value: Setting) -> Value {
+    json!({
+        "kind": kind.trim().to_ascii_uppercase().replace('-', "_"),
+        "enabled": value.enabled(),
+    })
 }
 
 impl FollowsCommand {
@@ -355,25 +457,69 @@ pub(crate) async fn notifications(
     org: Option<Uuid>,
     command: NotificationsCommand,
 ) -> anyhow::Result<Verdict> {
-    let json = match &command {
-        NotificationsCommand::Get { json } | NotificationsCommand::Set { json, .. } => *json,
+    let (json, reread) = match &command {
+        NotificationsCommand::Get { json } | NotificationsCommand::Set { json, .. } => {
+            (*json, "proofline notifications get")
+        }
+        NotificationsCommand::Defaults(
+            DefaultsCommand::Get { json } | DefaultsCommand::Set { json, .. },
+        ) => (*json, "proofline notifications defaults get"),
     };
-    let document = send(
-        origin,
-        token,
-        org,
-        command.request(),
-        "proofline notifications get",
-    )
-    .await?;
+    let document = send(origin, token, org, command.request(), reread).await?;
     if json {
         return tools::json(&document);
     }
     let lines = match command {
         NotificationsCommand::Get { .. } => settings(document)?,
         NotificationsCommand::Set { .. } => vec![saved(document)?],
+        NotificationsCommand::Defaults(_) => defaults_table(
+            &serde_json::from_value(document)
+                .context("the service's notification defaults are not the published document")?,
+        ),
     };
     print(&lines)
+}
+
+/// One kind's organization default. Unknown fields stay in `--json`.
+#[derive(Debug, Deserialize)]
+struct KindDefault {
+    kind: String,
+    catalog_default: bool,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Defaults {
+    revision: String,
+    defaults: Vec<KindDefault>,
+}
+
+/// The defaults as aligned columns under a header, then the revision.
+fn defaults_table(defaults: &Defaults) -> Vec<String> {
+    let kinds: Vec<String> = defaults
+        .defaults
+        .iter()
+        .map(|default| one_line(&default.kind))
+        .collect();
+    let width = kinds
+        .iter()
+        .map(|kind| kind.chars().count())
+        .chain(["KIND".len()])
+        .max()
+        .unwrap_or_default();
+    let mut out = vec![format!("{:<width$}  {:<7}  SOURCE", "KIND", "INBOX")];
+    for (default, kind) in defaults.defaults.iter().zip(&kinds) {
+        let (enabled, source) = default
+            .enabled
+            .map_or((default.catalog_default, "catalog"), |enabled| {
+                (enabled, "organization")
+            });
+        let inbox = if enabled { "on" } else { "off" };
+        out.push(format!("{kind:<width$}  {inbox:<7}  {source}"));
+    }
+    out.push(format!("Revision: {}", one_line(&defaults.revision)));
+    out
 }
 
 pub(crate) async fn follows(
@@ -879,6 +1025,83 @@ mod tests {
                  `notifications set` was refused (urn:proofline:api:v2:invalid_request)"
             ),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn defaults_get_reads_the_organization_defaults() {
+        let request = notifications(&["defaults", "get"]);
+        assert_eq!(route(&request), "GET /v2/orgs/ORG/notification-defaults");
+        assert!(request.write.is_none());
+        assert_eq!(
+            config::bound_scope("notifications defaults get", "organization").unwrap(),
+            "org:read"
+        );
+    }
+
+    #[test]
+    fn defaults_set_patches_one_kind_with_an_explicit_null_under_the_revision() {
+        let request = notifications(&[
+            "defaults",
+            "set",
+            " review-published ",
+            "clear",
+            "--revision",
+            "r7",
+            "--idempotency-key",
+            "0190b6a0-0000-7000-8000-000000000001",
+        ]);
+        let write = request.write.as_ref().unwrap();
+        assert_eq!(write.method, "PATCH");
+        assert_eq!(
+            write.body,
+            json!({"kind": "REVIEW_PUBLISHED", "enabled": null})
+        );
+        assert_eq!(
+            write.headers,
+            [
+                ("If-Match", "\"r7\"".to_owned()),
+                (
+                    "Idempotency-Key",
+                    "0190b6a0-0000-7000-8000-000000000001".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            config::bound_scope("notifications defaults set", "organization").unwrap(),
+            "org:configure"
+        );
+        assert_eq!(
+            defaults_patch("DEPLOYMENT_GATE", Setting::Off),
+            json!({"kind": "DEPLOYMENT_GATE", "enabled": false})
+        );
+    }
+
+    #[test]
+    fn default_rows_name_the_effective_default_and_its_source() {
+        let defaults = Defaults {
+            revision: "r7".to_owned(),
+            defaults: vec![
+                KindDefault {
+                    kind: "REVIEW_PUBLISHED".to_owned(),
+                    catalog_default: true,
+                    enabled: None,
+                },
+                KindDefault {
+                    kind: "DEPLOYMENT_GATE\u{1b}[2J".to_owned(),
+                    catalog_default: true,
+                    enabled: Some(false),
+                },
+            ],
+        };
+        assert_eq!(
+            defaults_table(&defaults),
+            [
+                "KIND                 INBOX    SOURCE",
+                "REVIEW_PUBLISHED     on       catalog",
+                "DEPLOYMENT_GATE\u{FFFD}[2J  off      organization",
+                "Revision: r7",
+            ]
         );
     }
 }

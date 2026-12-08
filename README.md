@@ -263,6 +263,25 @@ ends with the cursor: pass it to `--cursor` with the same filters, also after
 a short or empty page. Use `--json` to print the API response, which adds each
 repository's overridden settings.
 
+### Notification defaults
+
+```sh
+proofline notifications defaults get [--json]
+proofline notifications defaults set KIND on|off|clear --revision REVISION [--idempotency-key UUID] [--json]
+```
+
+An organization administrator reads and changes the inbox defaults that apply
+to members who made no choice of their own. `get` needs `org:read`. It prints
+each notification kind, whether it reaches the inbox and whether that comes
+from the organization's default or the catalog's, then the defaults' revision.
+`set` needs `org:configure` and changes one kind: `on` or `off` sets the
+organization's default and `clear` removes it so the catalog's default applies
+again. Pass the revision `get` printed. When the defaults changed since that
+read, the command saves nothing, exits `1` with `revision_mismatch` and asks
+you to read again. Each `set` sends a new request ID; pass a previous one to
+`--idempotency-key` to repeat that attempt without a second change. A refusal
+names the service's problem code. Use `--json` to print the API response.
+
 ### Connections
 
 ```sh
