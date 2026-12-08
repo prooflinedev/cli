@@ -24,6 +24,18 @@ jobs:
       - run: cargo test --locked
       - run: cargo install cargo-deny --locked --version 0.20.2 && cargo deny check
 
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
   windows:
     runs-on: windows-2025
     timeout-minutes: 30
