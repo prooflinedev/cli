@@ -17,6 +17,7 @@ mod doctor;
 pub mod git;
 mod github_actions;
 mod hooks;
+mod incident;
 mod init;
 mod mcp;
 pub mod model;
@@ -289,6 +290,9 @@ enum Command {
     Stop(StopArgs),
     /// Show the findings of the latest review of a commit or pull request.
     Findings(FindingsArgs),
+    /// Assemble one commit's evidence: its review, findings, merge gate and
+    /// deploy checks, as a Markdown dossier or JSON.
+    Incident(incident::IncidentArgs),
     /// Forward a coding agent's stdio messages to this console's MCP server.
     Mcp,
     /// Commands for a CI job.
@@ -876,6 +880,10 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             findings(&api, &args).await
         }
+        Command::Incident(args) => {
+            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            incident::run(&api, &args).await
+        }
         Command::Mcp => {
             let http = Http::new(origin)?;
             let sign_in = credentials::mcp_token(http.origin(), token, cli.org).await?;
@@ -1429,7 +1437,7 @@ fn unique(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RepositoryRead {
+pub(crate) enum RepositoryRead {
     Connected,
     Scan,
     History,
@@ -1440,7 +1448,7 @@ async fn connected_repository(api: &Api, args: &RepositoryArgs) -> anyhow::Resul
     resolve_repository(api, args, RepositoryRead::Connected).await
 }
 
-async fn resolve_repository(
+pub(crate) async fn resolve_repository(
     api: &Api,
     args: &RepositoryArgs,
     read: RepositoryRead,
@@ -1615,7 +1623,7 @@ fn route_name(full_name: &str) -> &str {
 }
 
 /// The newest review in `repository` that `matches`, searching with `search`.
-async fn latest(
+pub(crate) async fn latest(
     api: &Api,
     repository: Uuid,
     search: &str,
