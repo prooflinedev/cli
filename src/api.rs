@@ -49,6 +49,10 @@ fn mcp_request_timeout() -> Duration {
 pub(crate) const PRIVATE_BETA_GUIDANCE: &str =
     "An organization administrator can request access in Settings → Organization → Private beta.";
 
+/// The refusal for repository learning decision handoffs. Their private beta
+/// is invite-only, so the console offers no request and the refusal names none.
+pub(crate) const LEARNING_DECISIONS_BETA_REFUSAL: &str = "Repository learning decision handoffs are in private beta, and Proofline admits organizations to it by invitation.";
+
 /// Formats a `private_beta_required` refusal so it always tells an organization
 /// administrator where to request access, without duplicating guidance the
 /// server already supplied.
@@ -1361,12 +1365,8 @@ mod tests {
     #[test]
     fn private_beta_message_appends_settings_path_without_duplicating_existing_guidance() {
         assert_eq!(
-            format_private_beta_message(
-                "Repository learning decision handoffs are in private beta."
-            ),
-            format!(
-                "Repository learning decision handoffs are in private beta. {PRIVATE_BETA_GUIDANCE}"
-            )
+            format_private_beta_message("Walkthroughs are in private beta."),
+            format!("Walkthroughs are in private beta. {PRIVATE_BETA_GUIDANCE}")
         );
         assert_eq!(
             format_private_beta_message("Fixes require private beta admission"),

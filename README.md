@@ -447,9 +447,9 @@ the read with `--repository`.
 
 For a repository learning, request the confirmation link for the action you
 want the writer to take. These commands are available to organizations in
-the repository learning decisions private beta; an organization administrator
-can request access in Settings → Organization → Private beta in the Proofline
-console. The caller needs the `org:read` grant for
+the repository learning decisions private beta. Proofline admits organizations
+to it by invitation, so the console offers no request for it, and an
+unadmitted organization's request prints that refusal and exits nonzero. The caller needs the `org:read` grant for
 `request_learning_decision_handoff` and access to the repository.
 
 ```sh
