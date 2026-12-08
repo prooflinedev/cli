@@ -5048,3 +5048,336 @@ async fn ask_coded_private_beta_refusal_skips_mcp_and_directs_admin_to_settings(
     );
     assert!(!stderr.contains("in the console."), "{stderr}");
 }
+
+const EXPORT_FROM: &str = "2026-10-01T00:00:00Z";
+const EXPORT_TO: &str = "2026-10-25T00:00:00Z";
+const EXPORT_HORIZON: &str = "2026-10-25T00:00:00Z";
+
+/// One export page as the server sends it: a body under the format's content
+/// type, the row version, the settled horizon and, unless this is the last
+/// page, the continuation of the next one.
+fn export_page(
+    content_type: &str,
+    body: &str,
+    next_cursor: Option<&str>,
+    settled_until: &str,
+) -> Response {
+    let mut response = (StatusCode::OK, body.to_owned()).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+    headers.insert("x-proofline-export-version", "1".parse().unwrap());
+    headers.insert(
+        "x-proofline-export-settled-until",
+        settled_until.parse().unwrap(),
+    );
+    if let Some(cursor) = next_cursor {
+        headers.insert("x-proofline-export-next-cursor", cursor.parse().unwrap());
+    }
+    response
+}
+
+fn ndjson_page(body: &str, next_cursor: Option<&str>) -> Response {
+    export_page("application/x-ndjson", body, next_cursor, EXPORT_HORIZON)
+}
+
+fn csv_page(body: &str, next_cursor: Option<&str>) -> Response {
+    export_page("text/csv", body, next_cursor, EXPORT_HORIZON)
+}
+
+/// Serves the `reviews` export route with `answer`, which gets the index of
+/// the request and the cursor it carried, and records every request's query.
+async fn export_stand_in(
+    answer: impl Fn(usize, Option<&str>) -> Response + Send + Sync + 'static,
+) -> (
+    String,
+    Arc<Mutex<Vec<std::collections::BTreeMap<String, String>>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    let answer = Arc::new(answer);
+    let app = Router::new().fallback(move |request: axum::extract::Request| {
+        let seen = Arc::clone(&seen);
+        let answer = Arc::clone(&answer);
+        async move {
+            assert_eq!(
+                request.headers()[header::AUTHORIZATION],
+                format!("Bearer {TOKEN}")
+            );
+            assert_eq!(
+                request.uri().path(),
+                format!("/api/v1/organizations/{ORG}/exports/reviews")
+            );
+            let query: std::collections::BTreeMap<String, String> =
+                url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
+                    .into_owned()
+                    .collect();
+            let index = {
+                let mut seen = seen.lock().unwrap();
+                seen.push(query.clone());
+                seen.len() - 1
+            };
+            answer(index, query.get("cursor").map(String::as_str))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (origin, requests, server)
+}
+
+/// The names of the entries in `directory`, sorted.
+fn entry_names(directory: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+async fn export_all(
+    origin: &str,
+    directory: &std::path::Path,
+    args: &[&str],
+) -> std::process::Output {
+    let mut command = vec![
+        "export",
+        "reviews",
+        "--from",
+        EXPORT_FROM,
+        "--to",
+        EXPORT_TO,
+    ];
+    command.extend_from_slice(args);
+    cli_in(origin, &command, directory).await
+}
+
+/// `--all` sends the window once per page with each page's continuation, and
+/// the pages land in `--output` as one file: a page without a final newline
+/// still ends before the next page's first row, and a page with no rows adds
+/// nothing. Stdout stays empty, and the horizon and page count go to stderr.
+#[tokio::test]
+async fn export_all_follows_every_continuation_into_one_file() {
+    let (origin, requests, server) = export_stand_in(|_, cursor| match cursor {
+        None => ndjson_page("{\"row\":1}\n{\"row\":2}", Some("c one")),
+        Some("c one") => ndjson_page("{\"row\":3}\n", Some("c/two=")),
+        Some("c/two=") => ndjson_page("", None),
+        Some(other) => panic!("unexpected cursor {other:?}"),
+    })
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let output = export_all(
+        &origin,
+        directory.path(),
+        &["--all", "--output", "reviews.ndjson"],
+    )
+    .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("settled-until: 2026-10-25T00:00:00Z"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("pages: 3"), "{stderr}");
+    assert!(!stderr.contains("next-cursor"), "{stderr}");
+    assert_eq!(
+        std::fs::read(directory.path().join("reviews.ndjson")).unwrap(),
+        b"{\"row\":1}\n{\"row\":2}\n{\"row\":3}\n"
+    );
+    // The temporary file was renamed into place, so nothing else is left.
+    assert_eq!(entry_names(directory.path()), ["reviews.ndjson"]);
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|query| query.get("cursor").cloned())
+            .collect::<Vec<_>>(),
+        [None, Some("c one".to_owned()), Some("c/two=".to_owned())]
+    );
+    for query in requests.iter() {
+        assert_eq!(query.get("from").map(String::as_str), Some(EXPORT_FROM));
+        assert_eq!(query.get("to").map(String::as_str), Some(EXPORT_TO));
+        assert_eq!(query.get("format").map(String::as_str), Some("ndjson"));
+    }
+    server.abort();
+}
+
+/// Every CSV page repeats the column header; the file carries it once, and
+/// the rows keep their CRLF endings. An existing output file is replaced
+/// only when the whole export has arrived.
+#[tokio::test]
+async fn export_all_writes_one_csv_header_and_replaces_the_output_at_the_end() {
+    let (origin, _, server) = export_stand_in(|_, cursor| match cursor {
+        None => csv_page("dataset_version,claim\r\n1,\"a,b\"\r\n", Some("next")),
+        Some("next") => csv_page("dataset_version,claim\r\n2,c\r\n", None),
+        Some(other) => panic!("unexpected cursor {other:?}"),
+    })
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("reviews.csv");
+    std::fs::write(&path, "old\n").unwrap();
+    let output = export_all(
+        &origin,
+        directory.path(),
+        &["--format", "csv", "--all", "--output", "reviews.csv"],
+    )
+    .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"dataset_version,claim\r\n1,\"a,b\"\r\n2,c\r\n"
+    );
+    assert_eq!(entry_names(directory.path()), ["reviews.csv"]);
+    server.abort();
+}
+
+/// A page that fails ends the export without touching an existing output
+/// file, and leaves no partial file beside it.
+#[tokio::test]
+async fn export_all_leaves_an_existing_output_when_a_later_page_fails() {
+    let (origin, requests, server) = export_stand_in(|_, cursor| match cursor {
+        None => ndjson_page("{\"row\":1}\n", Some("next")),
+        Some(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"title": "internal error", "status": 500})),
+        )
+            .into_response(),
+    })
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("reviews.ndjson");
+    std::fs::write(&path, "old\n").unwrap();
+    let output = export_all(
+        &origin,
+        directory.path(),
+        &["--all", "--output", "reviews.ndjson"],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(!output.stderr.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), b"old\n");
+    assert_eq!(entry_names(directory.path()), ["reviews.ndjson"]);
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    server.abort();
+}
+
+/// Pages that are not one export are refused rather than joined: a settled
+/// horizon that changes between pages, a continuation the server already
+/// returned, an empty continuation, and a CSV page whose header differs from
+/// the first page's. Nothing is written in any of these cases.
+#[tokio::test]
+async fn export_all_refuses_pages_that_are_not_one_export() {
+    let mode = Arc::new(Mutex::new("horizon"));
+    let selected = Arc::clone(&mode);
+    let (origin, _, server) = export_stand_in(move |_, cursor| {
+        let mode = *selected.lock().unwrap();
+        match (mode, cursor) {
+            ("horizon", None) => ndjson_page("{\"row\":1}\n", Some("next")),
+            ("horizon", Some(_)) => export_page(
+                "application/x-ndjson",
+                "{\"row\":2}\n",
+                None,
+                "2026-10-25T00:05:00Z",
+            ),
+            ("repeat", _) => ndjson_page("{\"row\":1}\n", Some("same")),
+            ("empty", _) => ndjson_page("{\"row\":1}\n", Some("")),
+            ("header", None) => csv_page("dataset_version,claim\r\n1,a\r\n", Some("next")),
+            ("header", Some(_)) => csv_page("dataset_version,severity\r\n2,b\r\n", None),
+            (mode, cursor) => panic!("unexpected request in {mode} with {cursor:?}"),
+        }
+    })
+    .await;
+    for (selected_mode, format, expected) in [
+        ("horizon", "ndjson", "settled horizon changed"),
+        ("repeat", "ndjson", "continuation it already returned"),
+        ("empty", "ndjson", "empty continuation"),
+        ("header", "csv", "differs from the first page's"),
+    ] {
+        *mode.lock().unwrap() = selected_mode;
+        let directory = tempfile::tempdir().unwrap();
+        let output = export_all(
+            &origin,
+            directory.path(),
+            &["--format", format, "--all", "--output", "export.out"],
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(1), "{selected_mode}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{selected_mode}: {stderr}");
+        assert!(
+            entry_names(directory.path()).is_empty(),
+            "{selected_mode} wrote {:?}",
+            entry_names(directory.path())
+        );
+    }
+    server.abort();
+}
+
+/// A continuation that never ends stops at the page cap: the export fails,
+/// names the cap, and writes nothing.
+#[tokio::test]
+async fn export_all_stops_at_the_page_cap() {
+    let (origin, requests, server) =
+        export_stand_in(|index, _| ndjson_page("{}\n", Some(&format!("c{index}")))).await;
+    let directory = tempfile::tempdir().unwrap();
+    let output = export_all(
+        &origin,
+        directory.path(),
+        &["--all", "--output", "reviews.ndjson"],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("1000 pages"), "{stderr}");
+    assert_eq!(requests.lock().unwrap().len(), 1000);
+    assert!(entry_names(directory.path()).is_empty());
+    server.abort();
+}
+
+/// `--all` and `--output` go together, and `--all` starts from the window's
+/// first page, so it takes no `--cursor`. Each refusal happens before any
+/// request. A single page without `--all` is read as before.
+#[tokio::test]
+async fn export_all_needs_output_and_takes_no_cursor() {
+    let (origin, requests, server) =
+        export_stand_in(|_, _| ndjson_page("{\"row\":1}\n", Some("next"))).await;
+    let directory = tempfile::tempdir().unwrap();
+    for (args, named) in [
+        (&["--all"][..], "--output"),
+        (&["--output", "reviews.ndjson"][..], "--all"),
+        (
+            &["--all", "--output", "reviews.ndjson", "--cursor", "next"][..],
+            "--cursor",
+        ),
+    ] {
+        let output = export_all(&origin, directory.path(), args).await;
+        assert_ne!(output.status.code(), Some(0), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(named), "{args:?}: {stderr}");
+        assert!(entry_names(directory.path()).is_empty(), "{args:?}");
+    }
+    assert_eq!(requests.lock().unwrap().len(), 0);
+    let output = export_all(&origin, directory.path(), &[]).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"{\"row\":1}\n");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("next-cursor: next"));
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    server.abort();
+}
