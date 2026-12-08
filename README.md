@@ -186,6 +186,7 @@ the command says that either it found no such finding or fix, or the organizatio
 re-checks yet. Evidence is re-checked from the console.
 
 `review` and `findings` print each finding’s ID in text output for use with `fix context`, `fix-prompt`, and `review --verify`.
+When an assessment lists any finding that is not new, text output also prints the lifecycle state of each of its findings (`new`, `unchanged`, `reintroduced` or `resolved`) and counts them in the assessment line, for example `Code-only: COMPLETED, 3 findings (1 new, 2 unchanged)`.
 
 ```sh
 proofline fix list --repo owner/repository --pr 42
