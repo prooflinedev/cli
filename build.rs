@@ -45,7 +45,6 @@ const OPERATIONS: &[(&str, &str, &[&str])] = &[
     ("post", "start_agent_session", &["finding_id"]),
     ("post", "stop_review", &["review_id"]),
     ("post", "upload_coverage_reports", &["repo_id"]),
-    ("put", "set_organization_secret", &["name"]),
 ];
 
 // A source checkout keeps the public contract beside the SDKs, and this
@@ -53,6 +52,31 @@ const OPERATIONS: &[(&str, &str, &[&str])] = &[
 // first, so a stale copy at the crate root is never built there. Sources and
 // tests read the copy written to OUT_DIR.
 const CONTRACTS: [&str; 2] = ["../sdk/openapi.public.json", "openapi.public.json"];
+
+/// The CLI's generated API v2 bindings, which the sources embed too.
+const BINDINGS: &str = "api-v2-bindings.json";
+
+/// The operation IDs the generated CLI bindings select.
+fn bound_operations() -> Result<BTreeSet<String>, Box<dyn Error>> {
+    let document: Value = serde_json::from_slice(&fs::read(BINDINGS)?)?;
+    let mut operations = BTreeSet::new();
+    for selection in document["bindings"]
+        .as_object()
+        .ok_or("missing generated CLI bindings")?
+        .values()
+    {
+        let variants = selection
+            .as_array()
+            .map_or_else(|| std::slice::from_ref(selection), Vec::as_slice);
+        for variant in variants {
+            let id = variant["operation_id"]
+                .as_str()
+                .ok_or("a generated CLI binding has no operation ID")?;
+            operations.insert(id.to_owned());
+        }
+    }
+    Ok(operations)
+}
 
 fn main() -> Result<(), Box<dyn Error>> {
     let contract = CONTRACTS
@@ -62,6 +86,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .ok_or("missing the public API contract")?;
     println!("cargo::rerun-if-changed={}", contract.display());
     println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed={BINDINGS}");
     let output = PathBuf::from(env::var_os("OUT_DIR").ok_or("missing Cargo output directory")?);
     let raw = fs::read(contract)?;
     fs::write(output.join("openapi.public.json"), &raw)?;
@@ -79,6 +104,19 @@ fn main() -> Result<(), Box<dyn Error>> {
             {
                 return Err(format!("duplicate public operation {id}").into());
             }
+        }
+    }
+    let bound = bound_operations()?;
+    for &(_, name, _) in OPERATIONS {
+        let &(_, path) = routes
+            .get(name)
+            .ok_or_else(|| format!("missing public operation {name}"))?;
+        // One write path: every API v2 call a command makes is a generated binding.
+        if (path.starts_with("/v2/") || path.starts_with("/api/v2/")) && !bound.contains(name) {
+            return Err(format!(
+                "{name} is an API v2 operation without a CLI binding: map its command to it in tools/ci/api_v2_binding_names.json and run python3 -m tools.ci.generate_api_v2_bindings"
+            )
+            .into());
         }
     }
     let mut code = String::from("impl Api {\n");

@@ -987,15 +987,17 @@ impl Api {
 
     /// Stores a secret value. The request body is the only place the value
     /// goes: the server answers with the name alone, and a refusal names no value.
+    /// `route` holds the path segments of the generated `secret set` binding.
     pub(crate) async fn put_secret(
         &self,
-        name: &str,
+        route: &[String],
         value: &SecretString,
     ) -> Result<(), ApiError> {
+        let url = self.http.origin.join(route.iter().map(String::as_str));
         let (reply, _) = self
             .http
             .send(
-                self.request(Method::PUT, self.url_set_organization_secret(name))
+                self.request(Method::PUT, url)
                     .await?
                     .json(&serde_json::json!({ "value": value.expose_secret() })),
             )

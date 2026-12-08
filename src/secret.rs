@@ -14,6 +14,14 @@ use secrecy::SecretString;
 use crate::Verdict;
 use crate::api::Api;
 
+/// The command's name in the generated API v2 bindings.
+const COMMAND: &str = "secret set";
+
+/// The token scope the `secret set` binding declares.
+pub(crate) fn scope() -> anyhow::Result<String> {
+    crate::config::bound_scope(COMMAND, "organization")
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Store a value under a name, replacing any earlier value.
@@ -82,7 +90,16 @@ pub(crate) async fn set(
     args: &SetArgs,
     value: &SecretString,
 ) -> anyhow::Result<Verdict> {
-    api.put_secret(&args.name, value).await?;
+    let route = crate::config::bound_route(
+        COMMAND,
+        "organization",
+        "PUT",
+        &[
+            ("org_id", &api.organization_id().to_string()),
+            ("name", &args.name),
+        ],
+    )?;
+    api.put_secret(&route, value).await?;
     writeln!(std::io::stdout().lock(), "{}", args.name)?;
     Ok(Verdict::Done)
 }

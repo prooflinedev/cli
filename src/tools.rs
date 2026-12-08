@@ -263,8 +263,9 @@ pub(crate) async fn export(api: &Api, args: &ExportArgs) -> anyhow::Result<Verdi
 
 #[derive(Debug, Args)]
 pub(crate) struct ListArgs {
-    /// Only this repository's reviews. An unfiltered page lists the IDs under
-    /// `filters.repositories`.
+    /// Only this repository's reviews: alone, its 20 newest and `truncated`
+    /// when more exist; with `--search` or `--cursor`, a page. An unfiltered
+    /// page lists the IDs under `filters.repositories`.
     #[arg(long)]
     pub repository_id: Option<Uuid>,
     /// Search text, as the console's Reviews search takes it. A full head

@@ -253,3 +253,35 @@ async fn set_reports_a_refusal_and_a_missing_source_without_the_value() {
     }
     assert_eq!(received.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn set_renders_a_typed_problem_by_its_code_without_the_value() {
+    let directory = tempfile::tempdir().unwrap();
+    let (origin, received) = serve(
+        StatusCode::FORBIDDEN,
+        json!({
+            "type": "urn:proofline:api:v2:private_beta_required",
+            "title": "Forbidden",
+            "status": 403,
+            "detail": "Forbidden",
+            "code": "private_beta_required",
+        }),
+    )
+    .await;
+    let output = cli(&origin, directory.path())
+        .args(["--org", ORG])
+        .args(FROM_ENV)
+        .env("MODEL_KEY", VALUE)
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("This feature is in private beta for this organization."),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("returned HTTP 403"), "{stderr}");
+    assert_one_put(&received);
+    silent_about_the_value(&output);
+}

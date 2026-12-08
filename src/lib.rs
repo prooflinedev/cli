@@ -708,7 +708,14 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                     "`secret set` with PROOFLINE_TOKEN needs the organization: pass --org ORGANIZATION_ID or set PROOFLINE_ORGANIZATION_ID"
                 );
             }
-            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            let scope = secret::scope()?;
+            let api = connect(Http::new(origin)?, token, cli.org)
+                .await
+                .with_context(|| {
+                    format!(
+                        "sign in for `proofline secret set` with `proofline login --scope {scope}`"
+                    )
+                })?;
             secret::set(&api, &args, &value).await
         }
         Command::Fix(command) => knowledge::run(origin, token, cli.org, command.request()?).await,
@@ -736,10 +743,11 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         }
         Command::Reviews { list: args, .. } => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
-            // The filters name one repository's bounded lookup, the read
-            // the setup chat's `find_reviews` makes.
+            // One repository without a search or cursor is the bounded
+            // lookup the setup chat's `find_reviews` makes; a search or a
+            // cursor pages the listing.
             let found = match args.repository_id {
-                Some(repository) if args.pr.is_some() || args.head_sha.is_some() => {
+                Some(repository) if args.search.is_none() && args.cursor.is_none() => {
                     api.find_repository_reviews(repository, args.pr, args.head_sha.as_deref())
                         .await?
                 }

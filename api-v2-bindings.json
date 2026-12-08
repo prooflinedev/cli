@@ -1741,6 +1741,54 @@
         "target": "organization",
         "token_scope": "org:read"
       }
+    ],
+    "secret set": [
+      {
+        "method": "PUT",
+        "operation_id": "set_organization_secret",
+        "parameters": [
+          {
+            "description": "The secret's name: an ASCII letter, then letters, digits, `_` or `-`,\n at most 64 characters.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "description": "The secret's name: an ASCII letter, then letters, digits, `_` or `-`,\n at most 64 characters.",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/secrets/{name}",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SecretValue"
+              }
+            }
+          },
+          "description": "The value to store under the secret's name.",
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:configure"
+      }
     ]
   },
   "components": {
@@ -2268,6 +2316,20 @@
             "description": "`EXISTING_OR_NEW`, the default, returns any review that already owns the live head.\n `FULL` returns a pending or running review of that head or starts a new one."
           }
         },
+        "type": "object"
+      },
+      "SecretValue": {
+        "additionalProperties": false,
+        "description": "The value to store under the secret's name.",
+        "properties": {
+          "value": {
+            "description": "The secret value, from 1 to 32,768 bytes. Proofline stores it\n write-only and never returns it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "value"
+        ],
         "type": "object"
       },
       "ValidateRepositoryConfiguration": {
