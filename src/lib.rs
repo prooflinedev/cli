@@ -2385,7 +2385,7 @@ fn review_verdict(detail: &ReviewDetail, fail_on: Option<Severity>) -> Verdict {
     }
 }
 
-/// A repository audit read as a review: its findings are in its report, which
+/// A whole-repository review read as a review: its findings are in its report, which
 /// the review page links, so it is never a result to read as complete.
 fn print_audit(
     api: &Api,
@@ -3093,6 +3093,16 @@ mod tests {
         assert_eq!(
             ci_verdict(Some(Outcome::Incomplete), None, serious),
             Verdict::NotComplete
+        );
+    }
+
+    #[test]
+    fn audit_text_names_a_whole_repository_review() {
+        let url = url::Url::parse("https://app.proofline.sh/reviews/1").unwrap();
+        assert_eq!(
+            render::audit(&url),
+            "Whole-repository review: its findings are in its report, not in this review.\n\
+             https://app.proofline.sh/reviews/1\n"
         );
     }
 
