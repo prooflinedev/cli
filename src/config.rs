@@ -736,18 +736,12 @@ pub(crate) enum LearningsCommand {
     /// The `request_learning_decision_handoff` operation requires org:read and
     /// access to the repository. Open the link to review the proposed sentence.
     /// Confirming approval requests a pull request that adds it to REVIEW.md.
-    ///
-    /// Repository learning decision handoffs are in private beta, and
-    /// Proofline admits organizations to it by invitation.
     Approve { learning_id: Uuid },
     /// Print the browser link for a repository writer to confirm a decline.
     ///
     /// The `request_learning_decision_handoff` operation requires org:read and
     /// access to the repository. Open the link to review the proposed sentence
     /// and confirm the decline.
-    ///
-    /// Repository learning decision handoffs are in private beta, and
-    /// Proofline admits organizations to it by invitation.
     Decline { learning_id: Uuid },
     /// List one page of the organization's learnings with an org:read grant.
     ///
@@ -839,7 +833,7 @@ pub(crate) async fn learnings(
         None,
     )
     .await?;
-    let handoff = answer.map_err(|error| learning_decision_refusal(error, command))?;
+    let handoff = answer.map_err(|error| refused(error, command))?;
     let url = handoff["confirmation_url"]
         .as_str()
         .context("the learning handoff is missing its confirmation URL")?;
@@ -871,15 +865,6 @@ fn handoff_notes(handoff: &Value, decision: &str) -> Vec<&'static str> {
         notes.push("Reviews read no REVIEW.md until an administrator turns guideline reads on.");
     }
     notes
-}
-
-/// A refused learning decision handoff. Its private beta is invite-only, so a
-/// beta refusal names no request path.
-fn learning_decision_refusal(error: ApiError, command: &str) -> anyhow::Error {
-    if error.is_private_beta_required() {
-        return anyhow::anyhow!(crate::api::LEARNING_DECISIONS_BETA_REFUSAL);
-    }
-    refused(error, command)
 }
 
 /// Execute one generated enterprise binding with the explicit grant and print its JSON response.
@@ -1840,7 +1825,7 @@ mod tests {
 
     #[test]
     fn private_beta_refusals_report_settings_path_without_login_advice() {
-        use crate::api::{ApiError, LEARNING_DECISIONS_BETA_REFUSAL, PRIVATE_BETA_GUIDANCE};
+        use crate::api::{ApiError, PRIVATE_BETA_GUIDANCE};
 
         let beta_problem = |detail: &str, problem_type: Option<&str>| ApiError::Problem {
             origin: "https://api.example".to_owned(),
@@ -1850,23 +1835,6 @@ mod tests {
             problem_type: problem_type.map(str::to_owned),
             configuration: None,
         };
-
-        for command in ["learnings approve", "learnings decline"] {
-            for problem_type in [None, Some("urn:proofline:api:v2:forbidden")] {
-                let error = beta_problem(
-                    "Repository learning decision handoffs are in private beta.",
-                    problem_type,
-                );
-                let rendered = format!("{:#}", super::learning_decision_refusal(error, command));
-                assert_eq!(
-                    rendered,
-                    "Repository learning decision handoffs are in private beta, and Proofline admits organizations to it by invitation."
-                );
-                assert_eq!(rendered, LEARNING_DECISIONS_BETA_REFUSAL);
-                assert!(!rendered.contains("proofline login"), "{rendered}");
-                assert!(!rendered.contains("request access"), "{rendered}");
-            }
-        }
 
         let org_beta = beta_problem(
             "Slack is in private beta.",

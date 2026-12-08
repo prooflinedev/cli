@@ -468,11 +468,9 @@ exits nonzero. If repository access checks cannot complete a page, narrow
 the read with `--repository`.
 
 For a repository learning, request the confirmation link for the action you
-want the writer to take. These commands are available to organizations in
-the repository learning decisions private beta. Proofline admits organizations
-to it by invitation, so the console offers no request for it, and an
-unadmitted organization's request prints that refusal and exits nonzero. The caller needs the `org:read` grant for
-`request_learning_decision_handoff` and access to the repository.
+want the writer to take. The caller needs the `org:read` grant for
+`request_learning_decision_handoff` and access to the repository. A refusal
+prints the server's problem text and exits nonzero.
 
 ```sh
 proofline learnings approve LEARNING_ID --org ORGANIZATION_ID

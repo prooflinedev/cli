@@ -49,10 +49,6 @@ fn mcp_request_timeout() -> Duration {
 pub(crate) const PRIVATE_BETA_GUIDANCE: &str =
     "An organization administrator can request access in Settings → Organization → Private beta.";
 
-/// The refusal for repository learning decision handoffs. Their private beta
-/// is invite-only, so the console offers no request and the refusal names none.
-pub(crate) const LEARNING_DECISIONS_BETA_REFUSAL: &str = "Repository learning decision handoffs are in private beta, and Proofline admits organizations to it by invitation.";
-
 /// Formats a `private_beta_required` refusal so it always tells an organization
 /// administrator where to request access, without duplicating guidance the
 /// server already supplied.
@@ -1416,15 +1412,13 @@ mod tests {
     fn api_error_display_formats_coded_private_beta_refusals_cleanly() {
         let beta = problem(
             403,
-            "Repository learning decision handoffs are in private beta.",
+            "Fixes are in private beta.",
             Some("private_beta_required"),
         );
         assert!(beta.is_private_beta_required());
         assert_eq!(
             beta.to_string(),
-            format!(
-                "Repository learning decision handoffs are in private beta. {PRIVATE_BETA_GUIDANCE}"
-            )
+            format!("Fixes are in private beta. {PRIVATE_BETA_GUIDANCE}")
         );
 
         let other_403 = problem(403, "missing scope", Some("scope_required"));
