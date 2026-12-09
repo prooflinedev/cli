@@ -3692,6 +3692,90 @@ async fn setup_gaps_keep_the_explicit_organization_in_copied_commands() {
     );
 }
 
+// #65075: an empty gap list beside a recorded first review reads as that
+// review, with the setup prompt's precedence: completion, then a running review
+// or retry, then the latest stopped attempt and the command that opens it.
+#[tokio::test]
+async fn setup_status_reports_the_recorded_first_review_ahead_of_its_gaps() {
+    const REVIEW: &str = "0f9c7a4e-4c1e-4b5e-9a57-1f2d3c4b5a69";
+    let running = json!({
+        "code":"FIRST_REVIEW_RUNNING", "lane":"REVIEW", "owner":"PROOFLINE",
+        "subject":{"kind":"ORGANIZATION","id":ORG},
+        "detail":"Proofline is reviewing a pull request.\nIt takes a few minutes.",
+    });
+    let gap = json!({
+        "code":"CODE_REVIEWS_OFF", "scope":{"kind":"repository","full_name":"acme/web"},
+        "sentence":"Enable code reviews.", "command":"proofline config get --repo OWNER/REPO",
+    });
+    let gap_line = format!(
+        "acme/web  Enable code reviews.  proofline --org {ORG} config get --repo acme/web\n"
+    );
+    let stopped = |outcome: &str| json!({"review_id":REVIEW, "outcome":outcome, "ended_at":"2026-12-08T10:00:00Z"});
+    let open = format!("proofline --org {ORG} findings --review {REVIEW}");
+    let next = "It reviews the next pull request in a repository the GitHub App can read.";
+    let running_line = "First review  Proofline is reviewing a pull request. It takes a few minutes.  \
+                        Read setup status again once the review finishes.\n";
+    let failed_line = format!(
+        "First review {REVIEW}  Proofline could not finish reviewing the first pull request. {next}  {open}\n"
+    );
+    let cases = [
+        // A retry runs after an incomplete attempt: the running review wins.
+        (
+            json!({"gaps":[], "blockers":[running.clone()], "stopped_first_review":null,
+                "first_pull_request_review_complete":false}),
+            running_line.to_owned(),
+        ),
+        (
+            json!({"gaps":[], "blockers":[running.clone()], "stopped_first_review":stopped("INCOMPLETE"),
+                "first_pull_request_review_complete":false}),
+            running_line.to_owned(),
+        ),
+        (
+            json!({"gaps":[], "blockers":[], "stopped_first_review":stopped("FAILED"),
+                "first_pull_request_review_complete":false}),
+            failed_line.clone(),
+        ),
+        (
+            json!({"gaps":[], "blockers":[], "stopped_first_review":stopped("INCOMPLETE"),
+                "first_pull_request_review_complete":false, "deployments_only_reviews":true}),
+            format!(
+                "First review {REVIEW}  Proofline reviewed the first pull request but could not finish.  {open}\n"
+            ),
+        ),
+        (
+            json!({"gaps":[gap.clone()], "blockers":[], "stopped_first_review":stopped("FAILED"),
+                "first_pull_request_review_complete":false}),
+            format!("{failed_line}{gap_line}"),
+        ),
+        // A recorded completion wins over a running blocker in the same read.
+        (
+            json!({"gaps":[], "blockers":[running], "stopped_first_review":null,
+                "first_pull_request_review_complete":true}),
+            "Setup has no gaps.\n".to_owned(),
+        ),
+        (
+            json!({"gaps":[], "blockers":[]}),
+            "Setup has no gaps.\n".to_owned(),
+        ),
+    ];
+    for (data, expected) in cases {
+        let result = configuration_result(data);
+        let server = ConfigServer::with_routes(result.clone(), status_routes()).await;
+        let output = cli(&server.origin, &["setup", "status"]).await;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            on(&server.origin, &expected)
+        );
+        let output = cli(&server.origin, &["setup", "status", "--json"]).await;
+        assert!(output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            result
+        );
+    }
+}
+
 // #64369: a member's App request waits on a GitHub organization owner. The
 // status keeps the missing-App gap, so text status names the owner's step
 // in its place rather than another `proofline init`.

@@ -84,7 +84,7 @@ impl Command {
             }
         } else if matches!(self, Self::Status { json: false })
             && verdict == Verdict::Done
-            && let Some(lines) = status_lines(
+            && let Some(lines) = status_command_lines(
                 status_data(result),
                 &command_prefix(Some(origin), target),
                 Layout::for_stdout(),
@@ -227,6 +227,94 @@ pub(crate) fn status_lines(
         lines.append(&mut gaps);
     }
     Ok(Some(lines))
+}
+
+/// What `proofline setup status` prints: the recorded first-review activity
+/// ahead of [`status_lines`]. An empty gap list beside that activity reads as
+/// the activity alone, never "Setup has no gaps." `None` when an older server
+/// sends no gap list.
+fn status_command_lines(
+    status: &Value,
+    prefix: &str,
+    layout: Layout,
+) -> anyhow::Result<Option<Vec<String>>> {
+    let Some(mut lines) = status_lines(status, prefix, layout)? else {
+        return Ok(None);
+    };
+    let mut review = first_review_lines(status, prefix, layout);
+    if review.is_empty() {
+        return Ok(Some(lines));
+    }
+    let no_gaps = status
+        .get("gaps")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    if !(no_gaps && lines == ["Setup has no gaps."]) {
+        if layout == Layout::Blocks {
+            review.push(String::new());
+        }
+        review.append(&mut lines);
+    }
+    Ok(Some(review))
+}
+
+/// The first pull request review the status records, with the setup prompt's
+/// precedence: a recorded completion shows nothing, a running review or
+/// retry comes next, then the latest review that failed or ended incomplete,
+/// with the command that opens it. Empty when none applies.
+fn first_review_lines(status: &Value, prefix: &str, layout: Layout) -> Vec<String> {
+    if status["first_pull_request_review_complete"] == true {
+        return Vec::new();
+    }
+    let running = status
+        .get("blockers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|blocker| blocker["code"] == "FIRST_REVIEW_RUNNING");
+    if let Some(running) = running {
+        let detail = running["detail"].as_str().map_or_else(
+            || "Proofline is reviewing a pull request.".to_owned(),
+            one_line,
+        );
+        let wait = "Read setup status again once the review finishes.";
+        return match layout {
+            Layout::Lines => vec![format!("First review  {detail}  {wait}")],
+            Layout::Blocks => vec![
+                "First review  FIRST_REVIEW_RUNNING".to_owned(),
+                format!("  {detail}"),
+                format!("  {wait}"),
+            ],
+        };
+    }
+    let stopped = &status["stopped_first_review"];
+    let (Some(review), Some(outcome)) = (
+        stopped["review_id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok()),
+        stopped["outcome"].as_str(),
+    ) else {
+        return Vec::new();
+    };
+    let mut sentence = match outcome {
+        "FAILED" => "Proofline could not finish reviewing the first pull request.",
+        "INCOMPLETE" => "Proofline reviewed the first pull request but could not finish.",
+        _ => return Vec::new(),
+    }
+    .to_owned();
+    if status["deployments_only_reviews"] != true {
+        sentence
+            .push_str(" It reviews the next pull request in a repository the GitHub App can read.");
+    }
+    let command = format!("{prefix}findings --review {review}");
+    match layout {
+        Layout::Lines => vec![format!("First review {review}  {sentence}  {command}")],
+        Layout::Blocks => vec![
+            format!("First review {review}  {outcome}"),
+            format!("  {sentence}"),
+            format!("    {command}"),
+        ],
+    }
 }
 
 /// The gaps with the missing-App gap turned into the owner's step while a
@@ -402,12 +490,38 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        DEFAULT_ORIGIN, GUIDE, Layout, Origin, command_prefix, gap_list_lines, status_data,
-        status_lines,
+        DEFAULT_ORIGIN, GUIDE, Layout, Origin, command_prefix, gap_list_lines,
+        status_command_lines, status_data, status_lines,
     };
     use crate::Cli;
 
     const ORG: Uuid = Uuid::from_u128(1);
+
+    #[test]
+    fn a_terminal_puts_the_stopped_first_review_in_a_block_above_the_gaps() {
+        let review = Uuid::from_u128(9);
+        let status = json!({
+            "gaps":[{"code":"CODE_REVIEWS_OFF", "scope":{"kind":"organization"},
+                     "sentence":"Enable code reviews.", "command":"proofline config get"}],
+            "blockers":[], "first_pull_request_review_complete":false,
+            "stopped_first_review":{"review_id":review, "outcome":"FAILED"},
+        });
+        let lines = status_command_lines(&status, "proofline ", Layout::Blocks)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lines,
+            [
+                format!("First review {review}  FAILED"),
+                "  Proofline could not finish reviewing the first pull request. It reviews the next pull request in a repository the GitHub App can read.".to_owned(),
+                format!("    proofline findings --review {review}"),
+                String::new(),
+                "Organization  CODE_REVIEWS_OFF".to_owned(),
+                "  Enable code reviews.".to_owned(),
+                "    proofline config get".to_owned(),
+            ]
+        );
+    }
 
     #[test]
     fn copied_commands_name_only_a_service_other_than_the_default() {

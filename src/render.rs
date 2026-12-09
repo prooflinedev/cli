@@ -752,7 +752,7 @@ pub(crate) fn reviews(document: &serde_json::Value) -> anyhow::Result<Vec<String
                     review.status(),
                     review.head(),
                     if review.audit_mode.is_some() {
-                        "in audit report".to_owned()
+                        "in report".to_owned()
                     } else {
                         review
                             .finding_count
@@ -2843,7 +2843,7 @@ mod table_tests {
                 "REVIEW  SUBJECT     STATUS     HEAD          FINDINGS",
                 "r-1     acme/api#7  COMPLETED  4b825dc642cb  2",
                 "r-22    COMMIT      RUNNING    -             0",
-                "r-3     acme/api    COMPLETED  4b825dc642cb  in audit report",
+                "r-3     acme/api    COMPLETED  4b825dc642cb  in report",
                 "r-4     acme/api    COMPLETED  4b825dc642cb  0",
                 "More: --cursor next",
             ]
