@@ -136,9 +136,9 @@ impl PlanMethod {
 /// The commands that call a hosted MCP tool.
 #[derive(Debug, Subcommand)]
 pub(crate) enum Tool {
-    /// Read effective configuration and setup problems as JSON. With
-    /// `--enterprise`, read an enterprise's saved settings, effective
-    /// settings and body revision instead.
+    /// Read effective configuration and setup problems: a summary in a
+    /// terminal, else JSON. With `--enterprise`, read an enterprise's saved
+    /// settings, effective settings and body revision instead.
     Get {
         /// Read this enterprise's configuration with the enterprise read
         /// grant in `PROOFLINE_TOKEN`. Takes no organization, repository or
@@ -179,9 +179,9 @@ pub(crate) enum Tool {
         /// value: a layer, its revision and author, or a file, commit and line.
         #[arg(long, conflicts_with_all = ["environment", "gcp_installer", "namespaces"])]
         explain: bool,
-        /// Print the JSON document instead of the `--explain` table or the
-        /// enterprise view. Output that is not a terminal, and an
-        /// organization read without `--explain`, is always JSON.
+        /// Print the JSON document instead of the summary, the enterprise
+        /// view or the `--explain` table. Output that is not a terminal and a
+        /// `--gcp-installer` read are always JSON.
         #[arg(long)]
         json: bool,
     },
@@ -295,7 +295,7 @@ pub(crate) async fn run(
     command: Command,
     style: Style,
 ) -> anyhow::Result<Verdict> {
-    let command = match command {
+    let (command, summarize) = match command {
         Command::Tool(Tool::Get {
             enterprise: Some(enterprise),
             explain,
@@ -437,7 +437,14 @@ pub(crate) async fn run(
             }
             return Ok(verdict);
         }
-        Command::Tool(command) => command,
+        // An installer read is a script to save, so it stays JSON.
+        Command::Tool(
+            command @ Tool::Get {
+                json,
+                gcp_installer,
+                ..
+            },
+        ) => (command, !json && gcp_installer.is_none()),
         Command::Approval {
             approval_id,
             enterprise,
@@ -493,7 +500,12 @@ pub(crate) async fn run(
     };
     let (name, arguments) = command.request().await?;
     let (result, verdict, _) = call(origin, token, org, name, arguments).await?;
-    tools::json(&result)?;
+    // A refusal keeps its JSON document on stdout.
+    if summarize && result.get("isError").and_then(Value::as_bool) != Some(true) {
+        print_view(&result, false, || render::config_summary(&result, style))?;
+    } else {
+        tools::json(&result)?;
+    }
     Ok(verdict)
 }
 

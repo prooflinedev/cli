@@ -3557,3 +3557,374 @@ mod recheck_tests {
         );
     }
 }
+
+/// Text the server sends as a string or wrapped as `{"untrusted_text": ...}`,
+/// made safe for one terminal line.
+fn served_text(value: &serde_json::Value) -> Option<String> {
+    value
+        .as_str()
+        .or_else(|| value.get("untrusted_text")?.as_str())
+        .filter(|text| !text.trim().is_empty())
+        .map(one_line)
+}
+
+/// An enum value such as `SETUP_REQUIRED` as words: `setup required`.
+fn served_word(value: &serde_json::Value) -> Option<String> {
+    value
+        .as_str()
+        .map(|word| one_line(&word.to_ascii_lowercase().replace('_', " ")))
+}
+
+/// `proofline config get` at a terminal: the target it read, its
+/// environments, each problem with its repair, and the pending changes.
+/// The JSON document stays one `--json` away.
+pub(crate) fn config_summary(
+    document: &serde_json::Value,
+    style: Style,
+) -> anyhow::Result<Vec<String>> {
+    let data = document
+        .pointer("/structuredContent/data")
+        .filter(|data| data.is_object())
+        .ok_or_else(|| anyhow::anyhow!("the service's configuration read has no data"))?;
+    let configuration = &data["configuration"];
+    let kind = data
+        .pointer("/target/kind")
+        .and_then(serde_json::Value::as_str);
+    let (target, environments) = match kind {
+        Some("ENVIRONMENT") => {
+            let name = served_text(&configuration["display_name"])
+                .or_else(|| served_text(&configuration["external_key"]))
+                .unwrap_or_else(|| "-".to_owned());
+            (
+                format!("Environment {name}"),
+                std::slice::from_ref(configuration),
+            )
+        }
+        Some("REPOSITORY") => {
+            let name = served_text(&configuration["repository"]["full_name"])
+                .unwrap_or_else(|| "-".to_owned());
+            (
+                format!("Repository {name}"),
+                configuration["environments"]
+                    .as_array()
+                    .map_or(&[][..], Vec::as_slice),
+            )
+        }
+        Some("ORGANIZATION") => {
+            let id = served_text(&data["organization_id"]).unwrap_or_else(|| "-".to_owned());
+            (
+                format!("Organization {id}"),
+                configuration["environments"]
+                    .as_array()
+                    .map_or(&[][..], Vec::as_slice),
+            )
+        }
+        _ => anyhow::bail!("the service's configuration read names no target"),
+    };
+    let mut out = vec![style.paint(Sgr::Bold, &target).to_string()];
+    if let Some(reason) = served_word(&configuration["configuration_unavailable"]) {
+        out.push(format!("Configuration unavailable: {reason}"));
+    }
+    out.push(String::new());
+    if environments.is_empty() {
+        out.push("No environments.".to_owned());
+    } else {
+        out.push(style.paint(Sgr::Bold, "Environments").to_string());
+        for environment in environments {
+            out.push(summary_environment(environment, style));
+        }
+    }
+    out.push(String::new());
+    let problems = data["problems"].as_array().map_or(&[][..], Vec::as_slice);
+    if problems.is_empty() {
+        out.push("No setup problems.".to_owned());
+    } else {
+        out.push(style.paint(Sgr::Bold, "Problems").to_string());
+        out.extend(problems.iter().map(summary_problem));
+    }
+    out.push(String::new());
+    let pending = &configuration["pending_changes"];
+    let list = |key: &str| pending[key].as_array().map_or(&[][..], Vec::as_slice);
+    let (sensitive, ordinary) = (list("sensitive"), list("ordinary"));
+    if sensitive.is_empty() && ordinary.is_empty() {
+        out.push("No pending changes.".to_owned());
+    } else {
+        out.push(style.paint(Sgr::Bold, "Pending changes").to_string());
+        for change in sensitive {
+            let link = served_text(&change["approval_url"]).unwrap_or_else(|| "-".to_owned());
+            out.push(format!(
+                "  {}  approve at {link}",
+                summary_operation(change)
+            ));
+        }
+        for change in ordinary {
+            let id = served_text(&change["change_id"]).unwrap_or_else(|| "-".to_owned());
+            out.push(format!(
+                "  {}  apply with `proofline config apply {id}`",
+                summary_operation(change)
+            ));
+        }
+    }
+    out.push(String::new());
+    out.push(format!(
+        "{} prints the complete document.",
+        style.paint(Sgr::Bold, "--json")
+    ));
+    Ok(out)
+}
+
+fn summary_operation(change: &serde_json::Value) -> String {
+    served_text(&change["operation"]).unwrap_or_else(|| "-".to_owned())
+}
+
+/// One environment: its name, status and delivery mechanism. A repository's
+/// linked environment carries its participation instead.
+fn summary_environment(environment: &serde_json::Value, style: Style) -> String {
+    let name = served_text(&environment["display_name"])
+        .or_else(|| served_text(&environment["external_key"]))
+        .unwrap_or_else(|| "-".to_owned());
+    let mut parts = vec![name];
+    if let Some(status) = environment["status"].as_str() {
+        let sgr = match status {
+            "READY" => Sgr::Green,
+            "DEGRADED" => Sgr::Red,
+            _ => Sgr::Yellow,
+        };
+        let word = served_word(&environment["status"]).unwrap_or_default();
+        parts.push(style.paint(sgr, &word).to_string());
+    }
+    parts.extend(
+        ["delivery_mechanism", "participation"]
+            .into_iter()
+            .filter_map(|key| served_word(&environment[key])),
+    );
+    format!("  {}", parts.join("  "))
+}
+
+/// One problem on one line: where it is, what is wrong and how it clears.
+/// Some kinds carry a server sentence in `reason` or `detail`; the rest are
+/// named by their kind and their most specific setup step.
+fn summary_problem(problem: &serde_json::Value) -> String {
+    let mut parts = Vec::new();
+    let scope = served_text(&problem["environment"]["display_name"])
+        .or_else(|| served_text(&problem["environment"]["external_key"]))
+        .or_else(|| served_text(&problem["repository"]["full_name"]));
+    parts.extend(scope);
+    let sentence = served_text(&problem["reason"])
+        // A reason without a space is a code, such as `TRIGGER_DISABLED`.
+        .filter(|reason| reason.contains(' '))
+        .or_else(|| served_text(&problem["detail"]))
+        .unwrap_or_else(|| {
+            let kind = served_word(&problem["kind"]).unwrap_or_else(|| "problem".to_owned());
+            let step = ["setup", "gap", "outcome", "condition", "reason"]
+                .into_iter()
+                .find_map(|key| served_word(&problem[key]));
+            let mut sentence = capitalized(&kind);
+            if let Some(step) = step {
+                sentence = format!("{sentence}: {step}");
+            }
+            sentence
+        });
+    parts.push(sentence);
+    parts.extend(summary_repair(problem));
+    format!("  {}", parts.join("  "))
+}
+
+fn capitalized(text: &str) -> String {
+    let mut characters = text.chars();
+    characters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(characters).collect()
+    })
+}
+
+/// How a problem clears: the configuration command for its catalog
+/// operation, the link the server recorded, or who must act.
+fn summary_repair(problem: &serde_json::Value) -> Option<String> {
+    let repair = &problem["repair"];
+    if let Some(operation) = served_text(&repair["operation"]) {
+        let parameters: String = repair["parameters"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, value)| {
+                Some(format!(
+                    " --param {}={}",
+                    one_line(name),
+                    served_text(value)?
+                ))
+            })
+            .collect();
+        return Some(format!(
+            "run `proofline config describe {operation}{parameters}`"
+        ));
+    }
+    let link = served_text(&problem["console_url"])
+        .or_else(|| served_text(&problem["help_url"]))
+        .or_else(|| served_text(&problem["action"]["external_url"]));
+    if let Some(link) = link {
+        return Some(format!("open {link}"));
+    }
+    if let Some(action) =
+        served_text(&problem["action"]).or_else(|| served_text(&repair["aws_action"]))
+    {
+        return Some(action);
+    }
+    let who = match problem["cleared_by"].as_str()? {
+        "GITHUB" => "cleared at the code host",
+        "CLOUD_ACCOUNT" => "cleared in the cloud account",
+        "CONSOLE" => "cleared in the console",
+        "WAITING_ON_PROOFLINE" => "waiting on Proofline",
+        _ => return None,
+    };
+    Some(who.to_owned())
+}
+
+#[cfg(test)]
+mod config_summary_tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
+    const ENVIRONMENT: &str = "0190f3a0-0000-7000-8000-0000000000e1";
+    const CHANGE: &str = "0190f3a0-0000-7000-8000-0000000000c1";
+
+    fn result(target: Value, configuration: Value, problems: Value) -> Value {
+        json!({"isError": false, "structuredContent": {"ok": true, "data": {
+            "organization_id": ORG,
+            "target": target,
+            "configuration": configuration,
+            "problems": problems,
+            "operations": [],
+        }}})
+    }
+
+    fn summary(document: &Value) -> Vec<String> {
+        config_summary(document, Style::default()).unwrap()
+    }
+
+    #[test]
+    fn an_organization_lists_environments_problems_and_pending_changes() {
+        let approval =
+            format!("https://proofline.sh/orgs/by-id/{ORG}/configuration-changes/{CHANGE}");
+        let document = result(
+            json!({"kind": "ORGANIZATION"}),
+            json!({
+                "environments": [
+                    {"id": ENVIRONMENT, "external_key": "prod",
+                     "display_name": {"untrusted_text": "Production\u{1b}[31m"},
+                     "status": "SETUP_REQUIRED", "delivery_mechanism": "GITHUB_ACTIONS"},
+                    {"id": ENVIRONMENT, "external_key": "staging", "display_name": null,
+                     "status": "READY", "delivery_mechanism": "CLOUD_BUILD"},
+                ],
+                "pending_changes": {
+                    "sensitive": [{"change_id": CHANGE, "operation": "security_policy.update",
+                                   "approval_url": approval}],
+                    "ordinary": [{"change_id": CHANGE, "operation": "repository.review_settings.update"}],
+                },
+            }),
+            json!([
+                {"kind": "SETUP_BLOCKER", "detail": "Install the GitHub App.",
+                 "cleared_by": "GITHUB", "repair": null,
+                 "action": {"label": "Install", "external_url": "https://ghe.example.com/apps/proofline/installations/new"}},
+                {"kind": "ENVIRONMENT_SETUP", "gap": "NOT_READY",
+                 "reason": "The environment is not ready.",
+                 "environment": {"id": ENVIRONMENT, "external_key": "prod", "display_name": {"untrusted_text": "Production"}},
+                 "cleared_by": "OPERATION",
+                 "repair": {"operation": "environment.update", "sensitivity": "ordinary", "parameters": {"env_id": ENVIRONMENT}}},
+                {"kind": "UNREVIEWED_PULL_REQUESTS", "reason": "TRIGGER_DISABLED", "cleared_by": "CONSOLE", "repair": null},
+                {"kind": "GATE_REQUIREMENT_SETUP", "cleared_by": "CONSOLE", "repair": null,
+                 "console_url": "https://proofline.sh/gates"},
+            ]),
+        );
+        assert_eq!(
+            summary(&document),
+            [
+                format!("Organization {ORG}"),
+                String::new(),
+                "Environments".to_owned(),
+                "  Production\u{fffd}[31m  setup required  github actions".to_owned(),
+                "  staging  ready  cloud build".to_owned(),
+                String::new(),
+                "Problems".to_owned(),
+                "  Install the GitHub App.  open https://ghe.example.com/apps/proofline/installations/new".to_owned(),
+                format!("  Production  The environment is not ready.  run `proofline config describe environment.update --param env_id={ENVIRONMENT}`"),
+                "  Unreviewed pull requests: trigger disabled  cleared in the console".to_owned(),
+                "  Gate requirement setup  open https://proofline.sh/gates".to_owned(),
+                String::new(),
+                "Pending changes".to_owned(),
+                format!("  security_policy.update  approve at {approval}"),
+                format!("  repository.review_settings.update  apply with `proofline config apply {CHANGE}`"),
+                String::new(),
+                "--json prints the complete document.".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_environment_with_nothing_pending_and_no_problems_says_so() {
+        let document = result(
+            json!({"kind": "ENVIRONMENT", "environment_id": ENVIRONMENT}),
+            json!({"id": ENVIRONMENT, "external_key": "prod",
+                   "display_name": {"untrusted_text": "Production"},
+                   "status": "DEGRADED", "delivery_mechanism": "AWS_CODEPIPELINE",
+                   "pending_changes": {"sensitive": [], "ordinary": []}}),
+            json!([]),
+        );
+        assert_eq!(
+            summary(&document),
+            [
+                "Environment Production",
+                "",
+                "Environments",
+                "  Production  degraded  aws codepipeline",
+                "",
+                "No setup problems.",
+                "",
+                "No pending changes.",
+                "",
+                "--json prints the complete document.",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_repository_names_its_linked_environments_and_who_clears_a_problem() {
+        let document = result(
+            json!({"kind": "REPOSITORY", "repository_id": CHANGE}),
+            json!({
+                "repository": {"full_name": {"untrusted_text": "acme/web"}},
+                "environments": [{"id": ENVIRONMENT, "external_key": "prod",
+                                  "display_name": {"untrusted_text": "Production"},
+                                  "participation": "DEPLOYS"}],
+                "pending_changes": {"sensitive": [], "ordinary": []},
+            }),
+            json!([{"kind": "UNREPORTED_DEPLOYMENTS",
+                    "environment": {"id": ENVIRONMENT, "external_key": "prod", "display_name": null},
+                    "cleared_by": "GITHUB", "repair": null}]),
+        );
+        assert_eq!(
+            summary(&document),
+            [
+                "Repository acme/web",
+                "",
+                "Environments",
+                "  Production  deploys",
+                "",
+                "Problems",
+                "  prod  Unreported deployments  cleared at the code host",
+                "",
+                "No pending changes.",
+                "",
+                "--json prints the complete document.",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_read_without_data_or_target_is_an_error() {
+        assert!(config_summary(&json!({"isError": false}), Style::default()).is_err());
+        let untargeted = result(json!({}), json!({}), json!([]));
+        assert!(config_summary(&untargeted, Style::default()).is_err());
+    }
+}

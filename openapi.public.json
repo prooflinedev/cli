@@ -11236,7 +11236,7 @@
             "type": "object"
           },
           {
-            "description": "No environment links this repository: the repository's setup.",
+            "description": "No environment links this repository and code review is off for it,\n so no review can run: the repository's code review settings, or its\n setup to link an environment.",
             "properties": {
               "reason": {
                 "const": "NO_LINKED_ENVIRONMENT",
