@@ -15,7 +15,7 @@
 set -eu
 
 PROOFLINE_CLI=https://proofline.sh/cli
-PROOFLINE_INSTALLER_VERSION=0.34.0
+PROOFLINE_INSTALLER_VERSION=0.34.1
 
 say() {
   printf 'proofline install: %s\n' "$*" >&2
