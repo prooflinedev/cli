@@ -4141,20 +4141,25 @@ async fn config_apply_prints_the_route_result_or_sensitive_approval_and_exits_wh
                 "previous_revision":"a".repeat(64),"revision":"b".repeat(64),"change_id":SELECTED_REVIEW,"replayed":false})
         };
         let result = configuration_result(data);
-        let server = ConfigServer::start(result.clone()).await;
-        let output = cli(&server.origin, &["config", "apply", SELECTED_REVIEW]).await;
-        assert_eq!(output.status.code(), Some(i32::from(sensitive)));
-        assert_eq!(
-            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-            result
-        );
-        assert_eq!(
-            server.requests(),
-            vec![
-                json!({"name":"apply_change","arguments":{"organization_id":ORG,"change_id":SELECTED_REVIEW}})
-            ]
-        );
-        assert_eq!(server.frames.load(Ordering::SeqCst), 3);
+        // Piped and `--json` output both print the result unchanged.
+        for flags in [&[][..], &["--json"]] {
+            let server = ConfigServer::start(result.clone()).await;
+            let mut args = vec!["config", "apply", SELECTED_REVIEW];
+            args.extend(flags);
+            let output = cli(&server.origin, &args).await;
+            assert_eq!(output.status.code(), Some(i32::from(sensitive)));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                result
+            );
+            assert_eq!(
+                server.requests(),
+                vec![
+                    json!({"name":"apply_change","arguments":{"organization_id":ORG,"change_id":SELECTED_REVIEW}})
+                ]
+            );
+            assert_eq!(server.frames.load(Ordering::SeqCst), 3);
+        }
     }
 }
 

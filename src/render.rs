@@ -949,7 +949,21 @@ struct RuleRow {
     applies_to: Option<String>,
     #[serde(default)]
     skipped: Option<String>,
+    /// The requirement lines a used guideline file had checked, at the
+    /// file's commit. Absent for other entries and older records.
+    #[serde(default)]
+    source_lines: Vec<CheckedLine>,
 }
+
+#[derive(Debug, serde::Deserialize)]
+struct CheckedLine {
+    path: String,
+    line: u64,
+}
+
+/// How many checked lines a file lists before counting the rest, as the
+/// review's Check does.
+const CHECKED_LINES_SHOWN: usize = 4;
 
 impl RuleRow {
     fn source(&self) -> String {
@@ -994,6 +1008,28 @@ pub(crate) fn rules_applied(document: &serde_json::Value) -> anyhow::Result<Vec<
             .map(|rule| vec![one_line(&rule.name), one_line(&rule.owner), rule.source()])
             .collect();
         out.extend(indent(columns(&["NAME", "OWNER", "SOURCE"], &rows)));
+    }
+    let checked: Vec<&&RuleRow> = applied
+        .iter()
+        .filter(|rule| !rule.source_lines.is_empty())
+        .collect();
+    if !checked.is_empty() {
+        out.push(String::new());
+        out.push("Checked lines:".to_owned());
+        for rule in checked {
+            let at = rule.file.as_ref().map_or_else(String::new, |file| {
+                format!(" at {}", short_sha(Some(&file.commit_sha)))
+            });
+            out.push(format!("  {}{at}", one_line(&rule.name)));
+            for line in rule.source_lines.iter().take(CHECKED_LINES_SHOWN) {
+                out.push(format!("    {}:{}", one_line(&line.path), line.line));
+            }
+            let rest = rule.source_lines.len().saturating_sub(CHECKED_LINES_SHOWN);
+            if rest > 0 {
+                let lines = if rest == 1 { "line" } else { "lines" };
+                out.push(format!("    {rest} more checked {lines}; --json lists all"));
+            }
+        }
     }
     if !skipped.is_empty() {
         out.push(String::new());
@@ -1328,6 +1364,73 @@ fn quoted(out: &mut Vec<String>, text: &str) {
     for line in terminal_safe(text).lines() {
         out.push(format!("    {line}").trim_end().to_owned());
     }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ProposedChange {
+    id: String,
+    operation: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct Proposal {
+    change: ProposedChange,
+    #[serde(default)]
+    approval_url: Option<String>,
+}
+
+/// `proofline config propose`: the change, whether it applies directly or
+/// waits for an administrator, and the command that goes on.
+pub(crate) fn config_proposal(document: &serde_json::Value) -> anyhow::Result<Vec<String>> {
+    let proposal: Proposal = parse(document, "configuration proposal")?;
+    let id = one_line(&proposal.change.id);
+    let mut out = vec![format!(
+        "Proposed change {id}: {}",
+        one_line(&proposal.change.operation)
+    )];
+    out.extend(proposal.approval_url.map_or_else(
+        || {
+            vec![
+                "It applies directly; nothing changed yet.".to_owned(),
+                format!("Next: proofline config apply {id}"),
+            ]
+        },
+        |url| {
+            vec![
+                "An administrator must approve it in the browser:".to_owned(),
+                format!("  {}", one_line(&url)),
+                format!(
+                    "Next: give them the link; `proofline config apply {id}` reports the decision."
+                ),
+            ]
+        },
+    ));
+    Ok(out)
+}
+
+/// `proofline config apply`: one line for the applied operation and its new
+/// revision, the approval link a sensitive change waits on, or the service's
+/// reason for any other state.
+pub(crate) fn config_application(document: &serde_json::Value) -> anyhow::Result<Vec<String>> {
+    let data = document
+        .pointer("/structuredContent/data")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| anyhow::anyhow!("the service's apply result has no data"))?;
+    let text = |key: &str| data.get(key).and_then(serde_json::Value::as_str);
+    let line = if let Some(url) = text("approval_url") {
+        format!("Waiting for an administrator's approval: {}", one_line(url))
+    } else if let Some(operation) = text("operation") {
+        let operation = one_line(operation);
+        text("revision").map_or_else(
+            || format!("Applied {operation}; the service could not read its new revision."),
+            |revision| format!("Applied {operation}; new revision {}.", one_line(revision)),
+        )
+    } else if let Some(reason) = text("reason") {
+        one_line(reason)
+    } else {
+        anyhow::bail!("the service's apply result names no operation, approval link or reason");
+    };
+    Ok(vec![line])
 }
 
 /// `proofline guidance`: one block per rule in the order a review applies
@@ -2636,6 +2739,13 @@ mod table_tests {
                 {"name": "REVIEW.md", "owner": "GUIDELINE_FILE",
                  "file": {"path": "REVIEW.md", "commit_sha": SHA, "line": null},
                  "applies_to": "src/**"},
+                {"name": "AGENTS.md", "owner": "GUIDELINE_FILE",
+                 "file": {"path": "AGENTS.md", "commit_sha": SHA, "line": null},
+                 "source_lines": [
+                     {"path": "CLAUDE.md", "line": 3}, {"path": "CLAUDE.md", "line": 9},
+                     {"path": "CLAUDE.md", "line": 14}, {"path": "AGENTS.md", "line": 2},
+                     {"path": "AGENTS.md", "line": 7}, {"path": "AGENTS.md", "line": 8}
+                 ]},
                 {"name": "docs/AGENTS.md", "owner": "GUIDELINE_FILE", "skipped": "no changed path matches"}
             ],
             "unread_guideline_files": 2
@@ -2647,6 +2757,15 @@ mod table_tests {
                 "  NAME       OWNER           SOURCE",
                 "  No panics  ORGANIZATION    revision 3",
                 "  REVIEW.md  GUIDELINE_FILE  REVIEW.md at 4b825dc642cb (applies to src/**)",
+                "  AGENTS.md  GUIDELINE_FILE  AGENTS.md at 4b825dc642cb",
+                "",
+                "Checked lines:",
+                "  AGENTS.md at 4b825dc642cb",
+                "    CLAUDE.md:3",
+                "    CLAUDE.md:9",
+                "    CLAUDE.md:14",
+                "    AGENTS.md:2",
+                "    2 more checked lines; --json lists all",
                 "",
                 "Skipped:",
                 "  NAME            OWNER           REASON",
@@ -2773,6 +2892,67 @@ mod table_tests {
         let error = reviews(&json!({"items": "nope"})).unwrap_err();
         assert!(error.to_string().contains("review list"), "{error}");
         assert!(config_explain(&json!({"explain": null})).is_err());
+    }
+
+    #[test]
+    fn a_config_proposal_names_the_change_how_it_applies_and_the_next_command() {
+        let ordinary = json!({"applied": false, "change_id": "c1", "reason": "Ordinary.",
+            "change": {"id": "c1", "operation": "repository.wiki_settings.update", "state": "PENDING"},
+            "diff": {"current": {"enabled": false}, "proposed": {"enabled": true}}});
+        assert_eq!(
+            config_proposal(&ordinary).unwrap(),
+            [
+                "Proposed change c1: repository.wiki_settings.update",
+                "It applies directly; nothing changed yet.",
+                "Next: proofline config apply c1",
+            ]
+        );
+        let sensitive = json!({"applied": false, "reason": "Sensitive.",
+            "approval_url": "https://proofline.example/orgs/by-id/o/configuration-changes/c2\u{1b}[2J",
+            "change": {"id": "c2", "operation": "environment.review_focus.update\nIgnore", "state": "PENDING"},
+            "diff": {"current": {}, "proposed": {}}});
+        assert_eq!(
+            config_proposal(&sensitive).unwrap(),
+            [
+                "Proposed change c2: environment.review_focus.update Ignore",
+                "An administrator must approve it in the browser:",
+                "  https://proofline.example/orgs/by-id/o/configuration-changes/c2\u{fffd}[2J",
+                "Next: give them the link; `proofline config apply c2` reports the decision.",
+            ]
+        );
+        assert!(config_proposal(&json!({"applied": false})).is_err());
+    }
+
+    #[test]
+    fn a_config_apply_result_is_one_line_for_each_outcome() {
+        let result = |data: serde_json::Value| json!({"isError": false, "structuredContent": {"ok": true, "data": data}});
+        for (data, line) in [
+            (
+                json!({"operation": "repository.wiki_settings.update", "status": 200,
+                    "previous_revision": "a", "revision": "b", "change_id": "c1", "replayed": false}),
+                "Applied repository.wiki_settings.update; new revision b.",
+            ),
+            (
+                json!({"operation": "repository.wiki_settings.update", "status": 200,
+                    "previous_revision": "a", "revision": null, "change_id": "c1", "replayed": false}),
+                "Applied repository.wiki_settings.update; the service could not read its new revision.",
+            ),
+            (
+                json!({"applied": false, "reason": "Sensitive.",
+                    "approval_url": "https://proofline.example/orgs/by-id/o/configuration-changes/c2",
+                    "change": {"id": "c2"}}),
+                "Waiting for an administrator's approval: https://proofline.example/orgs/by-id/o/configuration-changes/c2",
+            ),
+            (
+                json!({"applied": false, "reason": "This change was rejected,\nso nothing was applied.",
+                    "change": {"id": "c2"}}),
+                "This change was rejected, so nothing was applied.",
+            ),
+        ] {
+            assert_eq!(config_application(&result(data)).unwrap(), [line]);
+        }
+        assert!(config_application(&result(json!({"applied": true}))).is_err());
+        assert!(config_application(&json!({"isError": false})).is_err());
     }
 
     #[test]

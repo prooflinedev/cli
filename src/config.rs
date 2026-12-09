@@ -216,9 +216,21 @@ pub(crate) enum Tool {
     },
     /// Propose a JSON change file without applying it.
     /// A file `organization_id` must match the selected organization.
-    Propose { file: PathBuf },
+    Propose {
+        file: PathBuf,
+        /// Print the proposal's JSON document instead of its summary. Output
+        /// that is not a terminal is always JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Apply an ordinary proposal, or print its browser approval link.
-    Apply { change_id: Uuid },
+    Apply {
+        change_id: Uuid,
+        /// Print the apply result's JSON document instead of its summary.
+        /// Output that is not a terminal is always JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// How an agent reaches a catalog operation, named as the server names it.
@@ -270,7 +282,7 @@ impl Tool {
             Self::Operations { .. } => bail!("`config operations` reads through API v2, not MCP"),
             Self::Describe { .. } => bail!("`config describe` reads through API v2, not MCP"),
             Self::Propose { .. } => bail!("`config propose` writes through API v2, not MCP"),
-            Self::Apply { change_id } => Ok(("apply_change", json!({"change_id": change_id}))),
+            Self::Apply { change_id, .. } => Ok(("apply_change", json!({"change_id": change_id}))),
         }
     }
 }
@@ -371,7 +383,7 @@ pub(crate) async fn run(
                 render::config_operation(&document, style)
             });
         }
-        Command::Tool(Tool::Propose { file }) => {
+        Command::Tool(Tool::Propose { file, json }) => {
             let bytes = tokio::fs::read(&file)
                 .await
                 .with_context(|| format!("could not read {}", file.display()))?;
@@ -394,7 +406,7 @@ pub(crate) async fn run(
             }
             // Every invocation is a new proposal.
             change.insert("request_id".to_owned(), json!(Uuid::now_v7()));
-            return organization_call(
+            let document = organization_document(
                 origin,
                 token,
                 org,
@@ -404,7 +416,19 @@ pub(crate) async fn run(
                 &[],
                 Some(Value::Object(change)),
             )
-            .await;
+            .await?;
+            return tools::read(&document, json, render::config_proposal);
+        }
+        Command::Tool(command @ Tool::Apply { json, .. }) => {
+            let (name, arguments) = command.request().await?;
+            let (result, verdict, _) = call(origin, token, org, name, arguments).await?;
+            // A refusal keeps its JSON document on stdout.
+            if result.get("isError").and_then(Value::as_bool) == Some(true) {
+                tools::json(&result)?;
+            } else {
+                tools::read(&result, json, render::config_application)?;
+            }
+            return Ok(verdict);
         }
         Command::Tool(command) => command,
         Command::Approval {
@@ -1124,22 +1148,6 @@ async fn organization_config(
         plan,
     )
     .await
-}
-
-/// Send one generated organization binding and print its JSON response.
-async fn organization_call(
-    origin: Origin,
-    token: Option<SecretString>,
-    org: Option<Uuid>,
-    command: &str,
-    target: &str,
-    parameters: &[(&str, &str)],
-    query: &[(&str, &str)],
-    body: Option<Value>,
-) -> anyhow::Result<Verdict> {
-    let document =
-        organization_document(origin, token, org, command, target, parameters, query, body).await?;
-    tools::json(&document)
 }
 
 /// Send one generated organization binding using the selected organization's
