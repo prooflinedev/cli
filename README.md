@@ -194,7 +194,9 @@ proofline fix verify --review REVIEW_ID --findings FINDING_ID --commit FULL_PUSH
 proofline fix status REQUEST_ID
 ```
 
-`fix list` returns the open findings at the live pull-request head that Proofline can re-verify: ENV findings, migration compatibility findings and code findings whose reproduction kept its test as a check, including availability, assessment gaps, and truncation. `fix context` reads captured source excerpts and untrusted remediation. `fix verify` requests re-verification of 1 to 20 distinct findings from one review at the exact commit you pushed. The server confirms that the commit is the live head, and optional `--note` accepts 1 to 2,000 characters. The command makes one attempt; after an ambiguous failure, inspect the review before requesting again.
+At a terminal, `fix list` shows the live head and one row per open finding that Proofline can re-verify. Rows show each finding's severity, kind, title and ID. The list also reports availability, assessment gaps and truncation. Use `--json` for the full tool result. Piped output is always JSON.
+
+`fix context` reads captured source excerpts and untrusted remediation. `fix verify` requests re-verification of 1 to 20 distinct findings from one review at the exact commit you pushed. The server confirms that the commit is the live head, and optional `--note` accepts 1 to 2,000 characters. The command makes one attempt; after an ambiguous failure, inspect the review before requesting again.
 
 `review --verify` names findings in a patch review that runs no assessment. Each local outcome is `PENDING` until the review ends, then `NOT_VERIFIED`. If a finding has a kept check, `fix context` and `review --verify` give its command and last result. Read the command from `fix context` to run the check against your fix before pushing.
 

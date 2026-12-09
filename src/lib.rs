@@ -1136,6 +1136,20 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                 })?;
             secret::set(&api, &args, &value).await
         }
+        Command::Fix(command @ fixes::FixCommand::List { pr, json, .. }) => {
+            knowledge::read(
+                origin,
+                token,
+                cli.org,
+                command.request()?,
+                (
+                    |value, style| render::open_fixable_findings(value, pr, style),
+                    json,
+                    color.stdout(),
+                ),
+            )
+            .await
+        }
         Command::Fix(command) => knowledge::run(origin, token, cli.org, command.request()?).await,
         Command::Wiki(command) => {
             let (view, json) = command.view();

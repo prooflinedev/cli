@@ -197,9 +197,14 @@ fn private_beta(denial: &ApiError) -> bool {
 /// A terminal view of a tool result.
 pub(crate) type View = fn(&Value, Style) -> anyhow::Result<Vec<String>>;
 
+pub(crate) const FIX_LIST_SOURCE: &str = "proofline.sh/fix-list-source";
+
 /// Prints a tool result: at a terminal through `view` when the tool
 /// succeeded and `--json` was not given, and otherwise as JSON.
-fn print(value: &Value, view: Option<(View, bool, Style)>) -> anyhow::Result<Verdict> {
+fn print<F>(value: &Value, view: Option<(F, bool, Style)>) -> anyhow::Result<Verdict>
+where
+    F: FnOnce(&Value, Style) -> anyhow::Result<Vec<String>>,
+{
     let refused = value.get("isError").and_then(Value::as_bool) == Some(true);
     match view {
         Some((view, json, style))
@@ -258,19 +263,31 @@ pub(crate) async fn run(
 ) -> anyhow::Result<Verdict> {
     let credential = credentials::mcp_credential(&origin, token, org).await?;
     let value = mcp::call(&Http::new(origin)?, &credential, name, arguments).await?;
-    print(&value, None)
+    print(&value, None::<(View, bool, Style)>)
 }
 
 /// As [`run`], with a terminal view of the tool result.
-pub(crate) async fn read(
+pub(crate) async fn read<F>(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
     (name, arguments): Request,
-    view: (View, bool, Style),
-) -> anyhow::Result<Verdict> {
+    view: (F, bool, Style),
+) -> anyhow::Result<Verdict>
+where
+    F: FnOnce(&Value, Style) -> anyhow::Result<Vec<String>>,
+{
     let credential = credentials::mcp_credential(&origin, token, org).await?;
-    let value = mcp::call(&Http::new(origin)?, &credential, name, arguments).await?;
+    let mut value = mcp::call(&Http::new(origin)?, &credential, name, arguments).await?;
+    if name == "list_open_findings"
+        && tools::prints_json(view.1, std::io::stdout().is_terminal())
+        && value["isError"] != true
+        && let Some(meta) = value.get_mut("_meta").and_then(Value::as_object_mut)
+    {
+        // The source link is terminal presentation metadata. Preserve the
+        // tool document this command has always printed for scripts.
+        meta.shift_remove(FIX_LIST_SOURCE);
+    }
     print(&value, Some(view))
 }
 

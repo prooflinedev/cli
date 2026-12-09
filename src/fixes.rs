@@ -14,6 +14,9 @@ pub(crate) enum FixCommand {
         /// Pull request number.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         pr: u64,
+        /// Print the JSON tool result. Piped output is always JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Read captured source excerpts and untrusted remediation for one finding.
     Context { finding_id: Uuid },
@@ -39,7 +42,7 @@ pub(crate) enum FixCommand {
 impl FixCommand {
     pub fn request(self) -> anyhow::Result<(&'static str, Value)> {
         Ok(match self {
-            Self::List { repo, pr } => (
+            Self::List { repo, pr, .. } => (
                 "list_open_findings",
                 json!({"repository": repo, "pull_request_number": pr}),
             ),

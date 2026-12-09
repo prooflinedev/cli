@@ -1836,6 +1836,237 @@ fn tool_data<'a>(
     }
 }
 
+/// Open findings eligible for re-verification at the live head.
+pub(crate) fn open_fixable_findings(
+    result: &serde_json::Value,
+    pr: u64,
+    style: Style,
+) -> anyhow::Result<Vec<String>> {
+    let Ok(data) = tool_data(result, "open findings list") else {
+        return Ok(vec![serde_json::to_string_pretty(result)?]);
+    };
+    let sha = data["head_commit_sha"].as_str();
+    let source = &result["_meta"][crate::knowledge::FIX_LIST_SOURCE];
+    let head = fix_list_head(sha, source, style);
+    let mut out = match data["items"].as_array() {
+        Some(items) if items.is_empty() => {
+            let change = match source["provider"].as_str() {
+                Some("github") => crate::SourceProvider::Github.change_request(),
+                Some("gitlab") => crate::SourceProvider::Gitlab.change_request(),
+                _ => "change",
+            };
+            vec![format!(
+                "No open fixable findings for {change} #{pr} at {head}."
+            )]
+        }
+        items => {
+            let mut out = vec![format!("Live head {head}")];
+            out.extend(items.into_iter().flatten().map(|item| {
+                let severity = one_line(item["severity"].as_str().unwrap_or("Unknown severity"));
+                let finding = &item["finding"];
+                let kind = match item["lane"].as_str() {
+                    Some("ENVIRONMENT") => "ENV",
+                    Some("CODE")
+                        if finding["risk_domain"]["untrusted_text"]
+                            == "migration_compatibility" =>
+                    {
+                        "Migration compatibility"
+                    }
+                    Some("CODE") => "Code with a kept check",
+                    _ => "Unknown kind",
+                };
+                let title = one_line(
+                    finding["claim"]["untrusted_text"]
+                        .as_str()
+                        .unwrap_or("Title unavailable"),
+                );
+                let id = one_line(item["finding_id"].as_str().unwrap_or("ID unavailable"));
+                format!(
+                    "  {:<8}  {kind}  {title}  {id}",
+                    style.paint_if(severity_sgr(&severity), &severity)
+                )
+            }));
+            out
+        }
+    };
+    match (data["status"].as_str(), data["reason"].as_str()) {
+        (Some("PENDING"), _) => out.push("The review of this head is pending.".to_owned()),
+        (Some("UNAVAILABLE"), Some("NO_ENV_REVIEW_AT_HEAD")) => {
+            out.push("No review with an assessment is available at this head.".to_owned());
+        }
+        (Some("UNAVAILABLE"), _) => {
+            out.push("Open fixable findings are unavailable at this head.".to_owned());
+        }
+        _ => {}
+    }
+    let review = &data["review"];
+    if let Some(assessments) = review["assessments"].as_array() {
+        for assessment in assessments {
+            let environment = one_line(assessment["environment"].as_str().unwrap_or("Environment"));
+            fix_assessment_gaps(&mut out, &environment, assessment);
+        }
+    }
+    fix_assessment_gaps(&mut out, "Code assessment", &review["code_assessment"]);
+    if data["truncated"] == true {
+        out.push("More open fixable findings were omitted.".to_owned());
+    }
+    Ok(out)
+}
+
+fn fix_list_head(sha: Option<&str>, source: &serde_json::Value, style: Style) -> String {
+    let short = short_sha(sha);
+    if let Some(sha) = sha
+        && let Some(target) = source["commit_url"].as_str()
+        && let Ok(url) = Url::parse(target)
+        && matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path_segments().and_then(Iterator::last) == Some(sha)
+    {
+        let target = terminal_safe(url.as_str());
+        if style == Style::default() {
+            return format!("{short} ({target})");
+        }
+        return format!("\x1b]8;;{target}\x1b\\{short}\x1b]8;;\x1b\\");
+    }
+    style.paint(Sgr::Bold, &short).to_string()
+}
+
+fn fix_assessment_gaps(out: &mut Vec<String>, name: &str, assessment: &serde_json::Value) {
+    let reason_codes = assessment["reason_codes"].as_array().into_iter().flatten();
+    let reasons = assessment["incompleteness_kind"]
+        .as_str()
+        .into_iter()
+        .chain(reason_codes.filter_map(serde_json::Value::as_str))
+        .map(|code| match code {
+            "WORLD_UNAVAILABLE" => "infrastructure evidence unavailable".to_owned(),
+            code => one_line(code).replace('_', " ").to_lowercase(),
+        });
+    for reason in reasons {
+        out.push(format!("{name} · {reason}"));
+    }
+    if assessment["incompleteness_kind"].is_null()
+        && assessment["reason_codes"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+        && let Some(status) = assessment["status"]
+            .as_str()
+            .filter(|status| *status != "COMPLETED")
+    {
+        out.push(format!("{name} · {}", one_line(status).to_lowercase()));
+    }
+    if let Some(checks) = assessment["checks"]["families"].as_array() {
+        for check in checks {
+            if let Some(reason) = check["unresolved_reason"].as_str() {
+                let check_name = one_line(check["name"].as_str().unwrap_or("Check"));
+                out.push(format!("{name} · {check_name} · {}", one_line(reason)));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod fix_list_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const HEAD: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+    #[test]
+    fn open_findings_show_each_kind_then_the_gaps_and_truncation() {
+        let response = json!({"structuredContent": {"ok": true, "data": {
+            "status": "AVAILABLE", "head_commit_sha": HEAD, "truncated": true,
+            "items": [
+                {"finding_id": "00000000-0000-4000-8000-000000000001", "severity": "SERIOUS",
+                    "lane": "ENVIRONMENT", "finding": {"claim": {"untrusted_text": "Old\nlistener"}}},
+                {"finding_id": "00000000-0000-4000-8000-000000000002", "severity": "WARNING",
+                    "lane": "CODE", "finding": {"claim": {"untrusted_text": "Renamed column"},
+                    "risk_domain": {"untrusted_text": "migration_compatibility"}}},
+                {"finding_id": "00000000-0000-4000-8000-000000000003", "severity": "NOTE",
+                    "lane": "CODE", "finding": {"claim": {"untrusted_text": "Stale lookup\u{1b}[2J"}}},
+            ],
+            "review": {
+                "code_assessment": {"status": "INCOMPLETE", "incompleteness_kind": "MODEL_BUDGET_EXHAUSTED"},
+                "assessments": [{"environment": "Production\tEU", "status": "INCOMPLETE",
+                    "incompleteness_kind": "EVIDENCE_UNAVAILABLE", "reason_codes": ["WORLD_UNAVAILABLE"],
+                    "checks": {"families": [{"name": "Traffic", "outcome": "UNRESOLVED",
+                        "unresolved_reason": "Missing\nreceipt\u{202e}"}]}}],
+            },
+        }}});
+        assert_eq!(
+            open_fixable_findings(&response, 7, Style::default()).unwrap(),
+            [
+                "Live head 4b825dc642cb",
+                "  SERIOUS   ENV  Old listener  00000000-0000-4000-8000-000000000001",
+                "  WARNING   Migration compatibility  Renamed column  00000000-0000-4000-8000-000000000002",
+                "  NOTE      Code with a kept check  Stale lookup�[2J  00000000-0000-4000-8000-000000000003",
+                "Production EU · evidence unavailable",
+                "Production EU · infrastructure evidence unavailable",
+                "Production EU · Traffic · Missing receipt�",
+                "Code assessment · model budget exhausted",
+                "More open fixable findings were omitted.",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_list_and_unavailable_findings_have_distinct_messages() {
+        let mut response = json!({"structuredContent": {"ok": true, "data": {
+            "status": "AVAILABLE", "head_commit_sha": HEAD, "items": [], "truncated": false,
+        }}});
+        assert_eq!(
+            open_fixable_findings(&response, 7, Style::default()).unwrap(),
+            ["No open fixable findings for change #7 at 4b825dc642cb.",]
+        );
+        response["structuredContent"]["data"] = json!({"status": "UNAVAILABLE",
+            "reason": "NO_ENV_REVIEW_AT_HEAD", "head_commit_sha": HEAD, "items": null});
+        assert_eq!(
+            open_fixable_findings(&response, 7, Style::default()).unwrap(),
+            [
+                "Live head 4b825dc642cb",
+                "No review with an assessment is available at this head.",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_recorded_provider_supplies_the_change_noun_and_exact_head_link() {
+        for (provider, noun, base) in [
+            (
+                "github",
+                "pull request",
+                "https://github.enterprise.example:8443/owner/name/commit",
+            ),
+            (
+                "gitlab",
+                "merge request",
+                "https://gitlab.example/group/team/name/-/commit",
+            ),
+        ] {
+            let target = format!("{base}/{HEAD}");
+            let response = json!({
+                "_meta": {(crate::knowledge::FIX_LIST_SOURCE): {"provider": provider, "commit_url": target}},
+                "structuredContent": {"ok": true, "data": {
+                    "status": "AVAILABLE", "head_commit_sha": HEAD, "items": [], "truncated": false,
+                }},
+            });
+            assert_eq!(
+                open_fixable_findings(&response, 7, Style::default()).unwrap(),
+                [format!(
+                    "No open fixable findings for {noun} #7 at 4b825dc642cb ({target})."
+                ),]
+            );
+            assert_eq!(
+                open_fixable_findings(&response, 7, crate::style::Color::Always.stdout()).unwrap(),
+                [format!(
+                    "No open fixable findings for {noun} #7 at \x1b]8;;{target}\x1b\\4b825dc642cb\x1b]8;;\x1b\\."
+                ),]
+            );
+        }
+    }
+}
+
 /// An `Untrusted` value's text, made terminal-safe.
 fn untrusted(value: &serde_json::Value) -> Option<String> {
     value["untrusted_text"].as_str().map(terminal_safe)
