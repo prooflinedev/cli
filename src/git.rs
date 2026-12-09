@@ -591,13 +591,17 @@ pub(crate) async fn ssh_host(host: &str) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    ssh_destination(name, &String::from_utf8_lossy(&output.stdout))
+    ssh_destination(
+        name,
+        url.port().is_some(),
+        &String::from_utf8_lossy(&output.stdout),
+    )
 }
 
 /// The `hostname` and `port` in `ssh -G` output, as `parse` writes a host,
-/// when they name a different host than `name`. GitHub's SSH over port 443
-/// (`ssh.github.com`) is github.com.
-fn ssh_destination(name: &str, config: &str) -> Option<String> {
+/// when they name another lookup than `name` with its port, if `named_port`.
+/// GitHub's SSH over port 443 (`ssh.github.com`) is github.com.
+fn ssh_destination(name: &str, named_port: bool, config: &str) -> Option<String> {
     let value = |key: &str| {
         config
             .lines()
@@ -623,13 +627,13 @@ fn ssh_destination(name: &str, config: &str) -> Option<String> {
         hostname = "github.com".to_owned();
         port = None;
     }
-    if hostname.eq_ignore_ascii_case(name) {
-        return None;
-    }
-    Some(match port {
+    let same_host = hostname.eq_ignore_ascii_case(name);
+    let destination = match port {
         Some(22) | None => hostname,
         Some(port) => format!("{hostname}:{port}"),
-    })
+    };
+    // The same host is a new lookup only without the port the remote named.
+    (!same_host || (named_port && !destination.contains(':'))).then_some(destination)
 }
 
 /// The checkout's `HEAD` commit.
@@ -760,29 +764,39 @@ mod tests {
         let config =
             |hostname: &str, port: &str| format!("user git\nhostname {hostname}\nport {port}\n");
         assert_eq!(
-            ssh_destination("github-work", &config("github.com", "22")).as_deref(),
+            ssh_destination("github-work", false, &config("github.com", "22")).as_deref(),
             Some("github.com")
         );
         assert_eq!(
-            ssh_destination("ghe-work", &config("GHE.example.com", "2222")).as_deref(),
+            ssh_destination("ghe-work", false, &config("GHE.example.com", "2222")).as_deref(),
             Some("ghe.example.com:2222")
         );
         // GitHub's SSH over port 443 reaches github.com, so it is github.com.
         assert_eq!(
-            ssh_destination("github-work", &config("ssh.github.com", "443")).as_deref(),
+            ssh_destination("github-work", false, &config("ssh.github.com", "443")).as_deref(),
             Some("github.com")
         );
         assert_eq!(
-            ssh_destination("github.com", &config("ssh.github.com", "443")),
+            ssh_destination("github.com", false, &config("ssh.github.com", "443")),
+            None
+        );
+        // `ssh://git@github.com:443/` reaches ssh.github.com, so its lookup
+        // as `github.com:443` is tried again as github.com.
+        assert_eq!(
+            ssh_destination("github.com", true, &config("ssh.github.com", "443")).as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            ssh_destination("github.com", true, &config("github.com", "443")),
             None
         );
         // A host that is no alias keeps its lookup, whatever port SSH uses.
         assert_eq!(
-            ssh_destination("github.com", &config("github.com", "2222")),
+            ssh_destination("github.com", false, &config("github.com", "2222")),
             None
         );
         assert_eq!(
-            ssh_destination("GitHub.com", &config("github.com", "22")),
+            ssh_destination("GitHub.com", false, &config("github.com", "22")),
             None
         );
         // Output that names no usable host leaves the remote's host.
@@ -793,7 +807,11 @@ mod tests {
             config("a b", "22"),
             config("evil.example/acme", "22"),
         ] {
-            assert_eq!(ssh_destination("github-work", &output), None, "{output:?}");
+            assert_eq!(
+                ssh_destination("github-work", false, &output),
+                None,
+                "{output:?}"
+            );
         }
     }
 
