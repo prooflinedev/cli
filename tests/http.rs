@@ -3464,6 +3464,11 @@ fn status_routes() -> Router {
 
 #[tokio::test]
 async fn setup_status_prints_each_scoped_gap_or_the_empty_set_and_preserves_json() {
+    // The server's sentence names the status field where the address belongs.
+    const ACCESS_LOST: &str = "The Proofline GitHub App can no longer read this repository, \
+        which an environment reads, and a GitHub organization owner adds it again in the \
+        installation settings at github_repository_access_url.";
+    const ACCESS_URL: &str = "https://github.com/organizations/acme/settings/installations/42";
     let gaps = json!([
         {"code":"GITHUB_APP_NOT_INSTALLED", "scope":{"kind":"organization"},
          "sentence":"Install the GitHub App.", "command":"proofline setup --print"},
@@ -3472,7 +3477,7 @@ async fn setup_status_prints_each_scoped_gap_or_the_empty_set_and_preserves_json
          "sentence":"Enable code reviews.", "command":"proofline config get --repo OWNER/REPO"},
         {"code":"REPOSITORY_ACCESS_LOST",
          "scope":{"kind":"repository","repository_id":REPOSITORY,"full_name":"acme/web"},
-         "sentence":"Restore GitHub App access.", "command":"proofline setup status --json"},
+         "sentence":ACCESS_LOST, "command":"proofline setup status --json"},
         {"code":"REPOSITORY_DISABLED",
          "scope":{"kind":"repository","repository_id":REPOSITORY,"full_name":"acme/web;extra\u{1b}[2J"},
          "sentence":"Check repository settings.", "command":"proofline config get --repo OWNER/REPO"}
@@ -3480,14 +3485,17 @@ async fn setup_status_prints_each_scoped_gap_or_the_empty_set_and_preserves_json
     let expected_gaps = format!(
         "Organization  Install the GitHub App.  proofline setup --print\n\
          acme/web  Enable code reviews.  proofline --org {ORG} config get --repo acme/web\n\
-         acme/web  Restore GitHub App access.  proofline --org {ORG} setup status --json\n\
-         acme/web;extra\u{fffd}[2J  Check repository settings.  proofline --org {ORG} config get --repo OWNER/REPO\n"
+         acme/web  {}  proofline --org {ORG} setup status --json\n\
+         acme/web;extra\u{fffd}[2J  Check repository settings.  proofline --org {ORG} config get --repo OWNER/REPO\n",
+        ACCESS_LOST.replace("github_repository_access_url", ACCESS_URL)
     );
     for (gaps, expected) in [
         (gaps, expected_gaps.as_str()),
         (json!([]), "Setup has no gaps.\n"),
     ] {
-        let result = configuration_result(json!({"gaps":gaps, "blockers":[], "revision":7}));
+        let result = configuration_result(json!({
+            "gaps":gaps, "blockers":[], "revision":7, "github_repository_access_url":ACCESS_URL
+        }));
         let server = ConfigServer::with_routes(result.clone(), status_routes()).await;
         let output = cli(&server.origin, &["status"]).await;
         let stdout = String::from_utf8_lossy(&output.stdout);

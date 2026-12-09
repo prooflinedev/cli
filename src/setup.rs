@@ -149,7 +149,11 @@ pub(crate) fn status_lines(
     let Some(gaps) = status.get("gaps") else {
         return Ok(None);
     };
-    let mut gaps = gap_list_lines(gaps, prefix, layout)?;
+    let access_url = status
+        .get(ACCESS_URL_FIELD)
+        .and_then(Value::as_str)
+        .filter(|url| url.starts_with("https://"));
+    let mut gaps = gap_lines(gaps, access_url, prefix, layout)?;
     let Some(import) = status
         .get("blockers")
         .and_then(Value::as_array)
@@ -240,6 +244,22 @@ pub(crate) fn gap_list_lines(
     prefix: &str,
     layout: Layout,
 ) -> anyhow::Result<Vec<String>> {
+    gap_lines(gaps, None, prefix, layout)
+}
+
+/// The status field that holds the GitHub App installation settings address.
+/// The server sentences of the gaps a GitHub organization owner closes name
+/// this field where the address belongs.
+const ACCESS_URL_FIELD: &str = "github_repository_access_url";
+
+/// [`gap_list_lines`], with the field name in each sentence replaced by
+/// `access_url` when the same read carries the address.
+fn gap_lines(
+    gaps: &Value,
+    access_url: Option<&str>,
+    prefix: &str,
+    layout: Layout,
+) -> anyhow::Result<Vec<String>> {
     let gaps = Vec::<Gap>::deserialize(gaps).context("could not read setup gaps")?;
     if gaps.is_empty() {
         return Ok(vec!["Setup has no gaps.".to_owned()]);
@@ -272,7 +292,11 @@ pub(crate) fn gap_list_lines(
                 one_line(&full_name)
             }
         };
-        let (sentence, command) = (one_line(&gap.sentence), one_line(&command));
+        let sentence = match access_url {
+            Some(url) => gap.sentence.replace(ACCESS_URL_FIELD, url),
+            None => gap.sentence,
+        };
+        let (sentence, command) = (one_line(&sentence), one_line(&command));
         match layout {
             Layout::Lines => lines.push(format!("{scope}  {sentence}  {command}")),
             Layout::Blocks => {
@@ -402,6 +426,40 @@ mod tests {
         assert_eq!(
             lines[1],
             "Action  Retry the import  https://a.example/retry"
+        );
+    }
+
+    #[test]
+    fn owner_gaps_print_the_installation_settings_address_from_the_same_read() {
+        let gaps = json!(["GITHUB_APP_SUSPENDED", "GITHUB_PERMISSIONS_PENDING",
+            "NO_REPOSITORY_ACCESS", "REPOSITORY_ACCESS_LOST"].map(|code| json!({
+            "code": code, "scope": {"kind": "organization"}, "command": "proofline setup status",
+            "sentence": "An owner fixes it in the installation settings at github_repository_access_url.",
+        })));
+        let url = "https://github.com/organizations/acme/settings/installations/42";
+        let read = |address: &str| {
+            let data = json!({"gaps": gaps, "github_repository_access_url": address});
+            status_lines(&data, "proofline ", Layout::Blocks)
+                .unwrap()
+                .unwrap()
+        };
+        let lines = read(url);
+        let sentences: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("settings at"))
+            .collect();
+        assert_eq!(sentences.len(), 4, "{lines:?}");
+        for line in sentences {
+            assert_eq!(
+                line,
+                &format!("  An owner fixes it in the installation settings at {url}.")
+            );
+        }
+        // Only an HTTPS address replaces the field name.
+        assert!(
+            read("javascript:alert(1)")
+                .iter()
+                .any(|line| line.ends_with("settings at github_repository_access_url.")),
         );
     }
 
