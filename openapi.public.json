@@ -3508,6 +3508,13 @@
               "null"
             ]
           },
+          "canonical_run_address_matches": {
+            "description": "Whether the review's numbered run address (`repository_name`,\n `pull_request_number` and `run_number`) names this review, as the run\n read resolves it. A client that read the review by its identifier can\n then open the run's address without reading the run to compare. False\n when the address names another review, several or none. Null on every\n read but the one by review identifier, and for a review with no\n numbered run address.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "change_diagram": {
             "anyOf": [
               {
@@ -10420,7 +10427,7 @@
                 "$ref": "#/components/schemas/ReviewFilters"
               }
             ],
-            "description": "The values the review list can be filtered by, drawn from reviews the\n caller can see and independent of the current filters."
+            "description": "The values the review list can be filtered by, drawn from reviews the\n caller can see and independent of the current filters. Every list is\n empty when the request set `include_filters=false`."
           },
           "items": {
             "description": "The reviews on this page, newest first.",
@@ -14265,6 +14272,19 @@
             "style": "form"
           },
           {
+            "description": "`false` leaves the filter choices unread and answers `filters` with\n empty lists, for a caller that already holds them, such as one reading\n a further page. Defaults to `true`.",
+            "in": "query",
+            "name": "include_filters",
+            "schema": {
+              "description": "`false` leaves the filter choices unread and answers `filters` with\n empty lists, for a caller that already holds them, such as one reading\n a further page. Defaults to `true`.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
             "description": "One review kind: `PULL_REQUEST`, `DEPLOYMENT`, `PATCH`, `COMMIT`,\n `FILES`, `MERGE_GROUP` or `REVISION_SCAN`.",
             "in": "query",
             "name": "kind",
@@ -14570,6 +14590,19 @@
               "description": "`present` lists reviews with at least one finding; `none` lists reviews\n with no finding.",
               "type": [
                 "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "`false` leaves the filter choices unread and answers `filters` with\n empty lists, for a caller that already holds them, such as one reading\n a further page. Defaults to `true`.",
+            "in": "query",
+            "name": "include_filters",
+            "schema": {
+              "description": "`false` leaves the filter choices unread and answers `filters` with\n empty lists, for a caller that already holds them, such as one reading\n a further page. Defaults to `true`.",
+              "type": [
+                "boolean",
                 "null"
               ]
             },
