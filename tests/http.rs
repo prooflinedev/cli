@@ -735,6 +735,58 @@ async fn a_refused_sign_in_shows_the_servers_oauth_error() {
 }
 
 #[tokio::test]
+async fn a_sign_in_refusal_never_prints_the_device_code() {
+    let device_code = "d".repeat(52);
+    let http = refusing_sign_in(json!({
+        "error": format!("unknown_{device_code}"),
+        "error_description": format!("No sign-in waits for {device_code}."),
+    }))
+    .await;
+    let challenge = device::start(&http, &[], None).await.unwrap();
+    let error = device::finish(&http, &challenge, None).await.unwrap_err();
+    let text = error.to_string();
+    assert!(!text.contains(&device_code), "{text}");
+    assert!(
+        text.ends_with("HTTP 400: No sign-in waits for [device code]."),
+        "{text}"
+    );
+    let DeviceError::Api(ApiError::Problem { code, .. }) = error else {
+        panic!("expected the server's refusal, got {text}");
+    };
+    assert_eq!(code.as_deref(), Some("unknown_[device code]"));
+}
+
+/// `authorization_pending` keeps the poll going whatever the server puts in
+/// its description; the next refusal ends it.
+#[tokio::test]
+async fn a_pending_sign_in_keeps_polling_past_a_description_that_is_not_text() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let counted = polls.clone();
+    let app = Router::new().route("/auth/device/code", post(code)).route(
+        "/auth/device/token",
+        post(move || {
+            let polls = counted.clone();
+            async move {
+                let body = if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    json!({ "error": "authorization_pending", "error_description": 5 })
+                } else {
+                    json!({ "error": "access_denied", "error_description": "Denied." })
+                };
+                (StatusCode::BAD_REQUEST, Json(body))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = Http::new(Origin::parse(&format!("http://{address}")).unwrap()).unwrap();
+    let challenge = device::start(&http, &[], None).await.unwrap();
+    let error = device::finish(&http, &challenge, None).await.unwrap_err();
+    assert_eq!(polls.load(Ordering::SeqCst), 2, "{error}");
+    assert!(matches!(error, DeviceError::Refused(_)), "{error}");
+}
+
+#[tokio::test]
 async fn a_review_reads_with_unknown_fields_and_keeps_its_gap() {
     let published = json!({
         "head_sha": "89abcdef0123456789abcdef0123456789abcdef",
