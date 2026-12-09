@@ -192,6 +192,25 @@ async fn doctor_json_lists_the_same_diagnostics() {
 }
 
 #[tokio::test]
+async fn doctor_json_escapes_terminal_controls_and_keeps_the_values() {
+    let reason = "unknown variant \u{202e}`deepest`\u{1b}[2J";
+    let (origin, _) = serve(refused(json!([
+        {"key": "review.depth", "line": 3, "reason": reason},
+    ])))
+    .await;
+    let output = doctor(&origin, Some(YAML), &["--json"]).await;
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(
+        !stdout.contains('\u{202e}') && !stdout.contains('\u{1b}'),
+        "{stdout:?}"
+    );
+    assert!(stdout.contains(r"\u202e"), "{stdout}");
+    let printed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(printed["errors"][0]["message"], reason);
+}
+
+#[tokio::test]
 async fn doctor_accepts_a_valid_file() {
     let (origin, fake) = serve(answer(json!({"status": "VALID", "notices": []}))).await;
     let mut yaml = "version: 3\n#".to_owned();

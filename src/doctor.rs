@@ -246,7 +246,7 @@ fn print(report: &Report, json: bool, style: Style) -> anyhow::Result<Verdict> {
     let invalid = report.status == "INVALID" || !report.errors.is_empty();
     let mut stdout = std::io::stdout().lock();
     if json {
-        writeln!(stdout, "{}", serde_json::to_string(report)?)?;
+        writeln!(stdout, "{}", crate::tools::compact(report)?)?;
     } else if let Some(file) = &report.file {
         for error in &report.errors {
             writeln!(stdout, "{}", line(error, false, style))?;

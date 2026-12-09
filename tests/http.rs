@@ -3981,6 +3981,24 @@ async fn status_json_reports_the_account_server_and_setup_gaps() {
     assert!(!String::from_utf8_lossy(&output.stdout).contains(TOKEN));
 }
 
+#[tokio::test]
+async fn status_json_escapes_terminal_controls_and_keeps_the_values() {
+    let gaps = json!([
+        {"code":"GITHUB_APP_NOT_INSTALLED", "scope":{"kind":"organization"},
+         "sentence": SPOOF, "command":"proofline init"}
+    ]);
+    let result = configuration_result(json!({"gaps":gaps, "blockers":[], "revision":7}));
+    let server = ConfigServer::with_routes(result, status_routes()).await;
+    let output = cli(&server.origin, &["status", "--json"]).await;
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let raw = raw_terminal_controls(&stdout);
+    assert!(raw.is_empty(), "{raw:?} reached stdout");
+    assert!(stdout.contains(r"\u202e"), "{stdout}");
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["setup"]["gaps"], gaps);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn signed_out_status_keeps_the_pipe_empty_and_answers_json() {

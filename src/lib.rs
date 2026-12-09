@@ -2002,11 +2002,9 @@ async fn status(
         {
             let mut stdout = std::io::stdout().lock();
             if json {
-                serde_json::to_writer_pretty(
-                    &mut stdout,
-                    &serde_json::json!({ "signed_in": false, "console": http.origin().to_string() }),
-                )?;
-                writeln!(stdout)?;
+                let signed_out =
+                    serde_json::json!({ "signed_in": false, "console": http.origin().to_string() });
+                writeln!(stdout, "{}", tools::pretty(&signed_out)?)?;
             } else {
                 writeln!(stdout, "{}", signed_out_lines(http.origin()).join("\n"))?;
             }
@@ -2018,8 +2016,7 @@ async fn status(
     let mut stdout = std::io::stdout().lock();
     match view {
         StatusView::Json => {
-            serde_json::to_writer_pretty(&mut stdout, &report)?;
-            writeln!(stdout)?;
+            writeln!(stdout, "{}", tools::pretty(&report)?)?;
         }
         StatusView::Terminal => writeln!(stdout, "{}", status_lines(&report).join("\n"))?,
         StatusView::Pipe => writeln!(stdout, "{}", piped_status_lines(&report).join("\n"))?,
