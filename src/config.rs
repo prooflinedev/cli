@@ -17,7 +17,7 @@ use crate::{
     api::{ApiError, Http, McpHttpError},
     credentials, mcp,
     origin::Origin,
-    progress, tools,
+    progress, render, tools,
 };
 
 /// The one sign-in that the installer, the skills and the documentation name.
@@ -166,6 +166,11 @@ pub(crate) enum Tool {
         /// value: a layer, its revision and author, or a file, commit and line.
         #[arg(long, conflicts_with_all = ["environment", "gcp_installer", "namespaces"])]
         explain: bool,
+        /// Print the JSON document instead of the `--explain` table. Output
+        /// that is not a terminal, and a read without `--explain`, is always
+        /// JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// List configuration operations and their sensitivity as JSON.
     Operations {
@@ -259,10 +264,11 @@ pub(crate) async fn run(
         Command::Tool(Tool::Get {
             enterprise: Some(enterprise),
             explain,
+            json,
             ..
         }) => {
             let query = explain.then_some(("explain", "true"));
-            return enterprise_call(
+            let document = enterprise_document(
                 origin,
                 token,
                 org,
@@ -271,14 +277,20 @@ pub(crate) async fn run(
                 query.as_slice(),
                 None,
             )
-            .await;
+            .await?;
+            if !explain {
+                return tools::json(&document);
+            }
+            return tools::read(&document, json, render::config_explain);
         }
         Command::Tool(Tool::Get {
             explain: true,
             repo,
+            json,
             ..
         }) => {
-            return organization_config(origin, token, org, repo.as_deref(), None).await;
+            let document = organization_config(origin, token, org, repo.as_deref(), None).await?;
+            return tools::read(&document, json, render::config_explain);
         }
         Command::Tool(Tool::Operations {
             area,
@@ -404,7 +416,9 @@ pub(crate) async fn run(
                 .await
             } else {
                 let repo = repo.map(|id| id.to_string());
-                organization_config(origin, token, org, repo.as_deref(), Some(body)).await
+                tools::json(
+                    &organization_config(origin, token, org, repo.as_deref(), Some(body)).await?,
+                )
             };
         }
     };
@@ -778,6 +792,10 @@ pub(crate) enum LearningsCommand {
         /// The preceding page's `next_cursor`.
         #[arg(long)]
         cursor: Option<String>,
+        /// Print the JSON page instead of the table. Output that is not a
+        /// terminal is always JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -810,6 +828,7 @@ pub(crate) async fn learnings(
             limit,
             status,
             cursor,
+            json,
         } => {
             let repository = repository.map(|id| id.to_string());
             let limit = limit.map(|limit| limit.to_string());
@@ -822,7 +841,7 @@ pub(crate) async fn learnings(
             .into_iter()
             .filter_map(|(name, value)| Some((name, value?)))
             .collect();
-            return organization_call(
+            let document = organization_document(
                 origin,
                 token,
                 org,
@@ -832,7 +851,8 @@ pub(crate) async fn learnings(
                 &query,
                 None,
             )
-            .await;
+            .await?;
+            return tools::read(&document, json, render::learnings);
         }
     };
     let (_, answer) = organization_request(
@@ -891,10 +911,24 @@ async fn enterprise_call(
     query: &[(&str, &str)],
     body: Option<Value>,
 ) -> anyhow::Result<Verdict> {
+    tools::json(&enterprise_document(origin, token, org, command, parameters, query, body).await?)
+}
+
+/// Execute one generated enterprise binding with the explicit grant and
+/// return its JSON response.
+async fn enterprise_document(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    parameters: &[(&str, &str)],
+    query: &[(&str, &str)],
+    body: Option<Value>,
+) -> anyhow::Result<Value> {
     let expected = if body.is_some() { "POST" } else { "GET" };
     let (token, segments) = enterprise_request(token, org, command, parameters, expected)?;
     let http = Http::new(origin)?;
-    let document = send(
+    send(
         &http,
         &token,
         &segments,
@@ -902,8 +936,7 @@ async fn enterprise_call(
         JsonRequest::read_or_post(body, None),
     )
     .await
-    .map_err(|error| refused(error, &format!("`{command} --enterprise`")))?;
-    tools::json(&document)
+    .map_err(|error| refused(error, &format!("`{command} --enterprise`")))
 }
 
 /// Resolve one enterprise route and its explicit grant before any request.
@@ -940,7 +973,7 @@ async fn organization_config(
     org: Option<Uuid>,
     repository: Option<&str>,
     plan: Option<Value>,
-) -> anyhow::Result<Verdict> {
+) -> anyhow::Result<Value> {
     let (command, mut query) = if plan.is_some() {
         ("config plan", Vec::new())
     } else {
@@ -957,7 +990,7 @@ async fn organization_config(
         }
         (None, None) => ("organization", None),
     };
-    organization_call(
+    organization_document(
         origin,
         token,
         org,

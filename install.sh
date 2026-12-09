@@ -15,7 +15,7 @@
 set -eu
 
 PROOFLINE_CLI=https://proofline.sh/cli
-PROOFLINE_INSTALLER_VERSION=0.28.0
+PROOFLINE_INSTALLER_VERSION=0.29.0
 
 say() {
   printf 'proofline install: %s\n' "$*" >&2
@@ -215,12 +215,14 @@ main() {
     # agent this machine does not have is left alone.
     absent=
     skipped=
+    configured=false
     for client in claude-code cursor codex; do
       if [ "$concise" = true ]; then
         # The quiet install prints one line when it writes or finds an entry
         # and nothing when the agent is absent.
         if result=$(PROOFLINE_NO_UPDATE_CHECK=1 "$directory/proofline" agent install "$client" --yes --if-present --quiet 2>&1); then
           if [ -n "$result" ]; then
+            configured=true
             say "$client: $result"
           else
             absent="$absent $client"
@@ -229,10 +231,12 @@ main() {
         fi
         [ -z "$result" ] || printf '%s\n' "$result" >&2
       elif "$directory/proofline" agent install "$client" --yes; then
+        configured=true
         continue
       fi
       skipped="$skipped $client"
-      say "skipped $client; to add its MCP entry yourself, run '$binary agent install $client --print' and follow what it prints"
+      say "skipped $client; to add its MCP entry yourself, run this and follow what it prints:"
+      say "  $binary agent install $client --print"
     done
     [ -z "$absent" ] || say "not found on this machine, so not configured:$absent"
     # init signs in, prints the GitHub App install address and waits for the
@@ -244,10 +248,22 @@ main() {
     "$directory/proofline" init "$@" || status=$?
     case "$status" in
       0)
-        say "init finished; restart your coding agent or reload MCP to use Proofline's tools"
+        # Restart advice only helps an agent that now has an entry; with every
+        # agent absent or refused, the lines above already say what happened.
+        if [ "$configured" = true ]; then
+          say "init finished; restart your coding agent or reload MCP to use Proofline's tools"
+        else
+          say "init finished"
+        fi
         if [ "$binary" != proofline ]; then
           say "$path_issue; run the export PATH line above, or use the full path:"
-          say "  $binary setup status"
+          # Name the organization init set up; --organization only selects
+          # the sign-in, so status takes --org alone.
+          if [ "${1:-}" = --org ]; then
+            say "  $binary --org $(shell_word "$2") setup status"
+          else
+            say "  $binary setup status"
+          fi
         fi
         ;;
       2) say "the GitHub App installation was not recorded in time; finish it as init said, then run:" ;;

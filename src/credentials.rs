@@ -20,10 +20,10 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::api::Http;
+use crate::api::{Http, McpHttpError};
 use crate::clerk_sign_in;
 use crate::device;
-use crate::mcp;
+use crate::mcp::{self, McpError};
 use crate::origin::Origin;
 
 #[cfg(unix)]
@@ -83,6 +83,9 @@ struct Stored {
     organization_id: Uuid,
     scope: Option<String>,
     expires_at: Option<u64>,
+    /// The organization's display name, when the sign-in learned it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    organization_name: Option<String>,
     /// Only a Clerk record without `--scope` has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     renewal: Option<StoredRenewal>,
@@ -112,6 +115,7 @@ impl From<&Credential> for Stored {
             organization_id: credential.organization_id,
             scope: credential.scope.clone(),
             expires_at: credential.expires_at,
+            organization_name: None,
             renewal: None,
         }
     }
@@ -129,6 +133,11 @@ pub enum CredentialError {
         "could not read PROOFLINE_TOKEN's organization ({0}); name it with --org or PROOFLINE_ORGANIZATION_ID"
     )]
     OrganizationUnknown(String),
+    /// Proofline could not answer the organization lookup: the request did
+    /// not arrive, or the service answered HTTP 429 or 5xx. A later retry
+    /// can succeed.
+    #[error("could not read PROOFLINE_TOKEN's organization: {0}; try again later")]
+    OrganizationUnavailable(String),
     #[error(
         "this sign-in works in organization {0}; run `proofline login` and choose the other organization"
     )]
@@ -294,6 +303,8 @@ impl Slot {
 pub(crate) struct ApiCredential {
     pub credential: Credential,
     pub from_clerk: bool,
+    /// The organization's display name the stored sign-in recorded.
+    pub organization_name: Option<String>,
 }
 
 /// An explicit token wins. Only an absent Clerk API entry permits using the
@@ -303,21 +314,40 @@ pub(crate) async fn load_api(
     environment_token: Option<SecretString>,
     organization: Option<Uuid>,
 ) -> anyhow::Result<ApiCredential> {
+    let stores = Stores::platform();
     if environment_token.is_none() {
-        match load_clerk(origin, Resource::Api, None, organization).await {
-            Ok(credential) => {
+        match load_named(
+            &stores,
+            origin,
+            Slot::Clerk(Resource::Api),
+            None,
+            organization,
+        )
+        .await
+        {
+            Ok((credential, organization_name)) => {
                 return Ok(ApiCredential {
                     credential,
                     from_clerk: true,
+                    organization_name,
                 });
             }
             Err(CredentialError::Missing(_)) => {}
             Err(error) => return Err(error.into()),
         }
     }
+    let (credential, organization_name) = load_named(
+        &stores,
+        origin,
+        Slot::Device,
+        environment_token,
+        organization,
+    )
+    .await?;
     Ok(ApiCredential {
-        credential: load(origin, environment_token, organization).await?,
+        credential,
         from_clerk: false,
+        organization_name,
     })
 }
 
@@ -337,21 +367,6 @@ pub async fn load(
         organization,
     )
     .await
-}
-
-/// Resolves the Clerk credential stored for exactly `resource` at `origin`,
-/// with the environment override of [`load`]. A missing or expired credential,
-/// or one approved for another organization, is refused: the credential for
-/// the other resource and the device sign-in are never used in its place.
-pub async fn load_clerk(
-    origin: &Origin,
-    resource: Resource,
-    environment_token: Option<SecretString>,
-    organization: Option<Uuid>,
-) -> Result<Credential, CredentialError> {
-    let stores = Stores::platform();
-    let slot = Slot::Clerk(resource);
-    load_slot(&stores, origin, slot, environment_token, organization).await
 }
 
 /// Native MCP commands resolve the organization of an explicit token as usual.
@@ -456,27 +471,42 @@ async fn load_slot(
     environment_token: Option<SecretString>,
     organization: Option<Uuid>,
 ) -> Result<Credential, CredentialError> {
+    load_named(stores, origin, slot, environment_token, organization)
+        .await
+        .map(|(credential, _)| credential)
+}
+
+/// [`load_slot`], with the organization name a stored record kept.
+async fn load_named(
+    stores: &Stores,
+    origin: &Origin,
+    slot: Slot,
+    environment_token: Option<SecretString>,
+    organization: Option<Uuid>,
+) -> Result<(Credential, Option<String>), CredentialError> {
     if let Some(token) = environment_token {
         let organization_id = match organization {
             Some(organization) => organization,
             None => sole_organization(origin, &token).await?,
         };
-        return Ok(Credential {
+        let credential = Credential {
             token,
             organization_id,
             scope: None,
             expires_at: None,
             source: Source::Environment,
-        });
+        };
+        return Ok((credential, None));
     }
     let (stored, source) = stored_for(stores, origin, slot, organization).await?;
-    Ok(Credential {
+    let credential = Credential {
         token: SecretString::from(stored.token),
         organization_id: stored.organization_id,
         scope: stored.scope,
         expires_at: stored.expires_at,
         source,
-    })
+    };
+    Ok((credential, stored.organization_name))
 }
 
 /// Resolves only the token for `origin`, with no request. The raw MCP bridge
@@ -501,8 +531,10 @@ pub async fn load_token(
 }
 
 /// Resolves only the token of the Clerk credential for exactly `resource`,
-/// with no request, as [`load_token`] does for the device sign-in. It refuses
-/// what [`load_clerk`] refuses.
+/// with no request, as [`load_token`] does for the device sign-in. A missing
+/// or expired credential, or one approved for another organization, is
+/// refused: the credential for the other resource and the device sign-in are
+/// never used in its place.
 pub async fn load_clerk_token(
     origin: &Origin,
     resource: Resource,
@@ -629,6 +661,7 @@ async fn renewed(
         organization_id: stored.organization_id,
         scope: stored.scope,
         expires_at: tokens.expires_at,
+        organization_name: stored.organization_name,
         renewal: Some(StoredRenewal::from(&Renewal {
             refresh_token: tokens.refresh_token.unwrap_or(renewal.refresh_token),
             ..renewal
@@ -664,7 +697,14 @@ async fn sole_organization(origin: &Origin, token: &SecretString) -> Result<Uuid
         .map_err(|error| CredentialError::OrganizationUnknown(error.to_string()))?;
     mcp::sole_organization(&http, token)
         .await
-        .map_err(|error| CredentialError::OrganizationUnknown(error.to_string()))?
+        .map_err(|error| match &error {
+            McpError::Http(
+                McpHttpError::Transport
+                | McpHttpError::Timeout
+                | McpHttpError::Http(429 | 500..=599),
+            ) => CredentialError::OrganizationUnavailable(error.to_string()),
+            _ => CredentialError::OrganizationUnknown(error.to_string()),
+        })?
         .ok_or(CredentialError::OrganizationRequired)
 }
 
@@ -717,16 +757,18 @@ pub async fn store(origin: &Origin, credential: &Credential) -> Result<Source, C
 }
 
 /// Keeps a Clerk credential for exactly `resource` at `origin`, where [`store`]
-/// would keep a sign-in, with what renews it. It replaces only that
-/// resource's credential.
+/// would keep a sign-in, with what renews it and the organization's name when
+/// the sign-in learned it. It replaces only that resource's credential.
 pub async fn store_clerk(
     origin: &Origin,
     resource: Resource,
     credential: &Credential,
     renewal: Option<&Renewal>,
+    organization_name: Option<&str>,
 ) -> Result<Source, CredentialError> {
     let stored = Stored {
         renewal: renewal.map(StoredRenewal::from),
+        organization_name: organization_name.map(str::to_owned),
         ..Stored::from(credential)
     };
     store_stored(&Stores::platform(), origin, Slot::Clerk(resource), &stored).await
@@ -1068,6 +1110,7 @@ mod organization_tests {
             organization_id,
             scope: None,
             expires_at: None,
+            organization_name: None,
             renewal: None,
         }
     }
@@ -1397,6 +1440,35 @@ mod resource_tests {
         let file = std::fs::read_to_string(fixture.file().path()).unwrap();
         assert!(!file.contains("fixture-refresh-token"), "{file}");
         assert!(!file.contains("renewal"), "{file}");
+    }
+
+    #[tokio::test]
+    async fn a_clerk_record_keeps_its_organization_name_and_a_device_record_has_none() {
+        let fixture = Fixture::new();
+        let stores = fixture.stores(Keychain::Answers);
+        let origin = origin("a.example");
+        let named = Stored {
+            organization_name: Some("Acme".to_owned()),
+            ..Stored::from(&credential("clerk", "", device::now() + 3600))
+        };
+        store_stored(&stores, &origin, Slot::Clerk(Resource::Api), &named)
+            .await
+            .unwrap();
+        stores
+            .keychain(&origin, Slot::Device, |entry| entry.set_password(LEGACY))
+            .await
+            .unwrap();
+
+        let (_, name) = load_named(&stores, &origin, Slot::Clerk(Resource::Api), None, None)
+            .await
+            .unwrap();
+        assert_eq!(name.as_deref(), Some("Acme"));
+        // A record written before names were kept reads with none.
+        let (read, name) = load_named(&stores, &origin, Slot::Device, None, None)
+            .await
+            .unwrap();
+        assert_eq!(read.token.expose_secret(), "legacy-token");
+        assert_eq!(name, None);
     }
 
     #[tokio::test]

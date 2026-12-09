@@ -13,9 +13,10 @@ use uuid::Uuid;
 
 use crate::api::{ApiError, Http, McpHttpError};
 use crate::clerk_pkce::AuthorizationRefused;
-use crate::credentials::{self, Credential};
+use crate::credentials::{self, Credential, CredentialError};
 use crate::device::{self, DeviceError};
 use crate::mcp::{self, McpError};
+use crate::origin::Origin;
 use crate::{LoginArgs, StorageRefused, Verdict, config, login, progress, say, setup};
 
 /// The blocker for an organization with no GitHub App installation.
@@ -113,7 +114,7 @@ pub(crate) async fn run(
                 say("The GitHub App is installed. The setup brief follows.");
                 write!(stdout, "{}", setup::GUIDE)?;
             } else {
-                for line in summary(&status, organization) {
+                for line in summary(&status, http.origin(), organization) {
                     writeln!(stdout, "{line}")?;
                 }
             }
@@ -167,7 +168,10 @@ async fn sign_in(
         return Ok(credentials::load(http.origin(), token, org)
             .await
             .map(|credential| (credential, false))
-            .map_err(|error| Stop::Refused(error.to_string())));
+            .map_err(|error| match error {
+                CredentialError::OrganizationUnavailable(_) => Stop::Unavailable(error.to_string()),
+                _ => Stop::Refused(error.to_string()),
+            }));
     }
     if let Ok(stored) = credentials::load(http.origin(), None, org).await
         && reusable(&stored, device::now())
@@ -219,6 +223,13 @@ fn sign_in_stop(error: anyhow::Error) -> anyhow::Result<Stop> {
     }
     if let Some(StorageRefused(message)) = error.downcast_ref::<StorageRefused>() {
         return Ok(Stop::Refused(message.clone()));
+    }
+    // A sign-in configuration read, such as Clerk discovery, fails with a
+    // bare API error before any device request.
+    if let Some(api) = error.downcast_ref::<ApiError>()
+        && unavailable(api)
+    {
+        return Ok(Stop::Unavailable(format!("{error:#}")));
     }
     let Some(device) = error.downcast_ref::<DeviceError>() else {
         return Err(error);
@@ -294,13 +305,16 @@ async fn wait_for_installation(
 /// The terminal summary of an installed organization: the sign-in, the App,
 /// the setup gaps of the status read that confirmed the installation, and
 /// the next commands. Setup status carries no organization name, so the
-/// summary names the organization by its ID.
-fn summary(status: &Value, organization: Uuid) -> Vec<String> {
+/// summary names the organization by its ID. Each command that reads the
+/// organization names it and a non-default origin, so a copy run from the same
+/// shell keeps a target given only on init's command line.
+fn summary(status: &Value, origin: &Origin, organization: Uuid) -> Vec<String> {
+    let prefix = setup::command_prefix(Some(origin), Some(organization));
     let mut lines = vec![
         format!("Signed in to Proofline organization {organization}."),
         "The GitHub App is installed.".to_owned(),
     ];
-    match setup::status_lines(status, organization) {
+    match setup::status_lines(status, &prefix, setup::Layout::Lines) {
         Ok(Some(gaps)) if gaps.len() == 1 && gaps[0] == "Setup has no gaps." => {
             lines.extend(gaps);
         }
@@ -320,15 +334,31 @@ fn summary(status: &Value, organization: Uuid) -> Vec<String> {
         Ok(None) => {}
         Err(error) => lines.push(format!("Setup gaps could not be read: {error:#}.")),
     }
+    // The guide is offline and needs no target.
+    let steps = [
+        (
+            format!("{prefix}review"),
+            "review this checkout's changes; add --repo OWNER/REPO --pr N for a pull request",
+        ),
+        (
+            format!("{prefix}setup status"),
+            "list setup gaps and the commands that close them",
+        ),
+        (
+            "proofline setup guide".to_owned(),
+            "print the full setup brief for a coding agent",
+        ),
+    ];
+    let width = steps
+        .iter()
+        .map(|(command, _)| command.len())
+        .max()
+        .unwrap_or(0);
+    lines.extend([String::new(), "Next steps:".to_owned()]);
     lines.extend(
-        [
-            "",
-            "Next steps:",
-            "  proofline review         review this checkout's changes; add --repo OWNER/REPO --pr N for a pull request",
-            "  proofline setup status   list setup gaps and the commands that close them",
-            "  proofline setup guide    print the full setup brief for a coding agent",
-        ]
-        .map(str::to_owned),
+        steps
+            .iter()
+            .map(|(command, purpose)| format!("  {command:width$}   {purpose}")),
     );
     lines
 }
@@ -474,6 +504,7 @@ mod tests {
     use crate::api::ApiError;
     use crate::credentials::{Credential, Source};
     use crate::device::DeviceError;
+    use crate::origin::{DEFAULT_ORIGIN, Origin};
 
     const INSTALL: &str = "https://github.com/apps/proofline/installations/new";
 
@@ -574,7 +605,11 @@ mod tests {
     #[test]
     fn the_terminal_summary_names_the_organization_gaps_and_next_steps() {
         let organization = Uuid::from_u128(42);
-        let ready = summary(&json!({"gaps": [], "blockers": []}), organization);
+        let ready = summary(
+            &json!({"gaps": [], "blockers": []}),
+            &default(),
+            organization,
+        );
         assert_eq!(
             ready[..3],
             [
@@ -584,19 +619,20 @@ mod tests {
             ]
         );
         assert_eq!(ready[4], "Next steps:");
-        for command in [
-            "proofline review ",
-            "proofline setup status ",
-            "proofline setup guide ",
-        ] {
-            assert!(
-                ready
-                    .iter()
-                    .any(|line| line.trim_start().starts_with(command))
-            );
+        let steps: Vec<_> = ready[5..].iter().map(|line| line.trim_start()).collect();
+        for (step, command) in steps.iter().zip([
+            format!("proofline --org {organization} review "),
+            format!("proofline --org {organization} setup status "),
+            "proofline setup guide ".to_owned(),
+        ]) {
+            assert!(step.starts_with(&command), "{steps:#?}");
         }
 
-        let open = summary(&json!({"gaps": [gap("acme/api")]}), organization);
+        let open = summary(
+            &json!({"gaps": [gap("acme/api")]}),
+            &default(),
+            organization,
+        );
         assert_eq!(
             open[2..4],
             [
@@ -609,9 +645,58 @@ mod tests {
     }
 
     #[test]
+    fn the_terminal_summary_keeps_a_custom_origin_in_its_commands() {
+        let organization = Uuid::from_u128(42);
+        let origin = Origin::parse("https://proofline.example:8443").unwrap();
+        let lines = summary(&json!({"gaps": [gap("acme/api")]}), &origin, organization);
+        let prefix =
+            format!("proofline --base-url https://proofline.example:8443 --org {organization} ");
+        assert_eq!(
+            lines[3],
+            format!(
+                "  acme/api  Code reviews are off. Turn them on.  {prefix}config get --repo acme/api"
+            )
+        );
+        let steps: Vec<_> = lines[6..].iter().map(|line| line.trim_start()).collect();
+        assert!(
+            steps[0].starts_with(&format!("{prefix}review   ")),
+            "{steps:#?}"
+        );
+        assert!(
+            steps[1].starts_with(&format!("{prefix}setup status   ")),
+            "{steps:#?}"
+        );
+        assert!(steps[2].starts_with("proofline setup guide "), "{steps:#?}");
+        // The purposes line up after the longest command.
+        let column = |line: &str| {
+            line.find("  review this")
+                .or_else(|| line.find("  list setup"))
+                .or_else(|| line.find("  print the"))
+        };
+        assert_eq!(
+            column(&lines[6]),
+            Some(lines[7].find("  list setup").unwrap())
+        );
+        assert_eq!(column(&lines[6]), lines[8].find("  print the"));
+
+        let loopback = Origin::parse("http://[::1]:8080").unwrap();
+        let lines = summary(&json!({"gaps": []}), &loopback, organization);
+        assert!(
+            lines[5].trim_start().starts_with(&format!(
+                "proofline --base-url 'http://[::1]:8080' --org {organization} review "
+            )),
+            "{lines:#?}"
+        );
+    }
+
+    fn default() -> Origin {
+        Origin::parse(DEFAULT_ORIGIN).unwrap()
+    }
+
+    #[test]
     fn the_terminal_summary_stays_short_with_many_gaps() {
         let gaps: Vec<_> = (0..20).map(|n| gap(&format!("acme/repo{n}"))).collect();
-        let lines = summary(&json!({"gaps": gaps}), Uuid::nil());
+        let lines = summary(&json!({"gaps": gaps}), &default(), Uuid::nil());
         assert!(lines.len() <= 15, "{lines:#?}");
         assert!(lines.contains(&"  and 14 more.".to_owned()), "{lines:#?}");
         assert!(lines.iter().all(|line| !line.contains("acme/repo6 ")));
@@ -621,14 +706,15 @@ mod tests {
     fn the_terminal_summary_reports_an_import_and_an_older_or_unreadable_status() {
         let importing = summary(
             &json!({"gaps": [], "blockers": [{"code": "GITHUB_IMPORT_RUNNING"}]}),
+            &default(),
             Uuid::nil(),
         );
         assert_eq!(importing[2], "Setup gaps:");
         assert_eq!(importing[3], "  GitHub repository import is running");
         // An older server sends no gap list: no gap line, the next steps remain.
-        let older = summary(&json!({"blockers": []}), Uuid::nil());
+        let older = summary(&json!({"blockers": []}), &default(), Uuid::nil());
         assert_eq!(older[2], "");
-        let unreadable = summary(&json!({"gaps": [{"scope": "?"}]}), Uuid::nil());
+        let unreadable = summary(&json!({"gaps": [{"scope": "?"}]}), &default(), Uuid::nil());
         assert!(unreadable[2].starts_with("Setup gaps could not be read"));
     }
 

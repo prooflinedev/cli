@@ -5711,20 +5711,20 @@
         "type": "object"
       },
       "FindingOutcomesFixedEvidence": {
-        "description": "A `FIXED` count split by the strongest evidence that the code changed.\n Each series is in exactly one field, so the fields sum to the\n count. Derived on each read from the latest re-verification, the latest\n merge evaluation and the pull request's state; nothing is rewritten.",
+        "description": "A `FIXED` count split by the strongest evidence that the code changed.\n Each series is in exactly one field, so the fields sum to the\n count. Derived on each read from the latest re-check, the latest\n merge evaluation and the pull request's state; nothing is rewritten.",
         "properties": {
           "code_changed": {
-            "description": "Not re-verified as resolved, but the merge evaluation recorded that the pull request's\n own commits changed the finding's anchored line.",
+            "description": "The re-check evidence does not establish resolution. The merge evaluation\n recorded that the pull request's own commits changed the finding's anchored line.",
             "format": "int64",
             "type": "integer"
           },
           "reply_only": {
-            "description": "Only a person's word: the pull request closed without merge, the latest conclusive\n re-verification found the finding still present, or no record shows the code changed.",
+            "description": "Only a person's word: the pull request closed without merge, the latest conclusive\n re-check found the finding still present, or no record shows the code changed.",
             "format": "int64",
             "type": "integer"
           },
           "verified": {
-            "description": "The latest conclusive re-verification found the finding resolved.",
+            "description": "The latest conclusive re-check showed that the finding was resolved.",
             "format": "int64",
             "type": "integer"
           }
@@ -7083,7 +7083,7 @@
                 "$ref": "#/components/schemas/LocalReverificationOutcome"
               }
             ],
-            "description": "The local re-verification result; it does not change the original finding."
+            "description": "The local re-check result. The original finding keeps its status."
           },
           "stored_check": {
             "anyOf": [
@@ -8229,7 +8229,7 @@
           },
           "verify_finding_ids": {
             "default": [],
-            "description": "Up to 20 open findings of one pull request in this repository to list\n in `local_reverifications`. The patch review runs no assessment.\n Each outcome is `PENDING` while the review runs and `NOT_VERIFIED`\n when it ends. If a finding has a kept check, `stored_check` gives\n its command and last result. The field requires a personal API token.\n Each finding series allows 3 requests per patch, and each pull request\n allows 10 per hour, shared with pushed-head re-verification.",
+            "description": "Up to 20 open findings of one pull request in this repository to list\n in `local_reverifications`. The patch review runs no assessment.\n Each outcome is `PENDING` while the review runs and `NOT_VERIFIED`\n when it ends. If a finding has a kept check, `stored_check` gives\n its command and last result. The field requires a personal API token.\n Each finding series allows 3 requests per patch, and each pull request\n allows 10 per hour, shared with re-checks on pushed heads.",
             "items": {
               "format": "uuid",
               "type": "string"
@@ -9134,7 +9134,7 @@
         "oneOf": [
           {
             "const": "review",
-            "description": "The review of the newer head, whose finding re-verification answers.",
+            "description": "The review that records the finding's re-check result at the newer pull request head.",
             "type": "string"
           },
           {
@@ -11112,11 +11112,36 @@
               "string",
               "null"
             ]
+          },
+          "source_lines": {
+            "description": "The requirement lines the review checked in a used guideline file,\n each a path and line at the file's commit. The path can be a resolved\n file rather than the scoped alias. Absent for every other entry. Named\n to sort after the earlier fields, so the SDKs' positional parameters\n keep their order.",
+            "items": {
+              "$ref": "#/components/schemas/RuleCheckedLine"
+            },
+            "type": "array"
           }
         },
         "required": [
           "name",
           "owner"
+        ],
+        "type": "object"
+      },
+      "RuleCheckedLine": {
+        "description": "A requirement line of a guideline file at the file's pinned commit.",
+        "properties": {
+          "line": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "line"
         ],
         "type": "object"
       },

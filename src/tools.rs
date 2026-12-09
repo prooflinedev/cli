@@ -60,6 +60,10 @@ pub(crate) struct HistoryArgs {
     pub pr: u64,
     #[command(flatten)]
     pub repository: RepositoryArgs,
+    /// Print the JSON document instead of the table. Output that is not a
+    /// terminal is always JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -127,6 +131,31 @@ pub(crate) fn json(value: &serde_json::Value) -> anyhow::Result<Verdict> {
         "{}",
         serde_json::to_string_pretty(value)?
     )?;
+    Ok(Verdict::Done)
+}
+
+/// Whether a read prints its JSON document: when `--json` asks, or when
+/// stdout is not a terminal, so pipes, scripts and coding agents keep the
+/// document unchanged.
+pub(crate) const fn prints_json(json: bool, terminal: bool) -> bool {
+    json || !terminal
+}
+
+/// Prints a read's document as JSON, or on a terminal as the lines `table`
+/// makes of it.
+pub(crate) fn read(
+    document: &serde_json::Value,
+    json_flag: bool,
+    table: fn(&serde_json::Value) -> anyhow::Result<Vec<String>>,
+) -> anyhow::Result<Verdict> {
+    if prints_json(json_flag, std::io::stdout().is_terminal()) {
+        return json(document);
+    }
+    let lines = table(document)?;
+    let mut out = std::io::stdout().lock();
+    for line in lines {
+        writeln!(out, "{line}")?;
+    }
     Ok(Verdict::Done)
 }
 
@@ -284,6 +313,10 @@ pub(crate) struct ListArgs {
     /// `--pr` is.
     #[arg(long, requires = "repository_id", conflicts_with_all = ["search", "cursor"])]
     pub head_sha: Option<String>,
+    /// Print the JSON document instead of the table. Output that is not a
+    /// terminal is always JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -295,6 +328,10 @@ pub(crate) enum ReviewsCommand {
         /// this text, or whose number it is.
         #[arg(long)]
         search: Option<String>,
+        /// Print the JSON document instead of the table. Output that is not
+        /// a terminal is always JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -308,6 +345,9 @@ pub(crate) struct RunArgs {
     pub run: u64,
     #[command(flatten)]
     pub repository: RepositoryArgs,
+    /// Print the service's JSON document instead of the summary.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -363,4 +403,17 @@ pub(crate) async fn session(api: &Api, command: SessionCommand) -> anyhow::Resul
         }
     };
     json(&value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prints_json;
+
+    #[test]
+    fn json_on_request_or_when_stdout_is_not_a_terminal() {
+        assert!(!prints_json(false, true));
+        assert!(prints_json(true, true));
+        assert!(prints_json(false, false));
+        assert!(prints_json(true, false));
+    }
 }

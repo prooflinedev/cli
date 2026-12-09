@@ -238,22 +238,26 @@ async fn a_terminal_gets_a_short_summary_unless_brief_is_set() {
     .await;
     let (code, shown) = init_in_terminal(&origin, "").await;
     assert_eq!(code, Some(0), "{shown}");
+    // The test service is a non-default origin given only on the command
+    // line, so each copied command names it and the organization.
+    let target = format!("proofline --base-url {origin} --org {ORG} ");
     let summary = format!(
         "Signed in to Proofline organization {ORG}.\n\
          The GitHub App is installed.\n\
          Setup gaps:\n  \
-         Organization  No repository is enabled for review.  proofline --org {ORG} setup status --json\n\
+         Organization  No repository is enabled for review.  {target}setup status --json\n\
          \n\
          Next steps:\n"
     );
     assert!(shown.contains(&summary), "{shown}");
     for command in [
-        "proofline review ",
-        "proofline setup status ",
-        "proofline setup guide ",
+        format!("{target}review "),
+        format!("{target}setup status "),
+        "proofline setup guide ".to_owned(),
     ] {
         assert!(shown.contains(&format!("  {command}")), "{shown}");
     }
+    assert!(!shown.contains(TOKEN), "{shown}");
     assert!(!shown.contains("Brief version"), "{shown}");
 
     let (code, shown) = init_in_terminal(&origin, "--brief").await;
@@ -319,12 +323,87 @@ async fn an_api_failure_exits_four() {
         assert!(output.stdout.is_empty());
     }
 
-    // Nothing listens on a port the listener released.
+    let output = init(&closed_origin(), &[]).await;
+    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+}
+
+/// Nothing listens on a port the listener released.
+fn closed_origin() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let closed = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
-    let output = init(&closed, &[]).await;
-    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+    closed
+}
+
+/// A token without an organization ID asks the server for its organization;
+/// an outage there is a retry, not a refusal.
+#[tokio::test]
+async fn an_unavailable_organization_lookup_exits_four() {
+    let run = |origin: String| async move {
+        let home = tempfile::tempdir().unwrap();
+        let mut command = init_command(&origin, home.path());
+        command.env("PROOFLINE_TOKEN", TOKEN);
+        run_init(command).await
+    };
+    let mut origins = Vec::new();
+    for status in [
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        origins.push(serve(vec![Answer::Http(status)]).await.0);
+    }
+    origins.push(closed_origin());
+    for origin in origins {
+        let output = run(origin).await;
+        let stderr = stderr(&output);
+        assert_eq!(output.status.code(), Some(4), "{stderr}");
+        assert!(output.stdout.is_empty());
+        assert!(stderr.contains("try again later"), "{stderr}");
+        assert!(!stderr.contains(TOKEN));
+    }
+
+    let (origin, _) = serve(vec![Answer::Http(StatusCode::UNAUTHORIZED)]).await;
+    let output = run(origin).await;
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+}
+
+/// A fresh sign-in reads the deployment's sign-in configuration first; an
+/// outage there is a retry, while a 404 still selects the device flow.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_unavailable_sign_in_configuration_exits_four() {
+    let mut origins = Vec::new();
+    for status in [
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        let challenges = Arc::new(Mutex::new(Vec::new()));
+        let routes = device_routes(ORG, &challenges).route(
+            "/auth/clerk/cli-config",
+            axum::routing::get(move || async move { status }),
+        );
+        origins.push(serve_with(routes, vec![installed()]).await.0);
+    }
+    origins.push(closed_origin());
+    for origin in origins {
+        let home = tempfile::tempdir().unwrap();
+        let mut command = init_command(&origin, home.path());
+        command.args(["--org", ORG]);
+        let output = run_init(command).await;
+        assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+        assert!(output.stdout.is_empty());
+    }
+
+    // An older deployment without Clerk discovery answers 404 and signs in
+    // through the device flow.
+    let challenges = Arc::new(Mutex::new(Vec::new()));
+    let (origin, _) = serve_with(device_routes(ORG, &challenges), vec![installed()]).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut command = init_command(&origin, home.path());
+    command.args(["--org", ORG]);
+    let output = run_init(command).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(challenges.lock().unwrap().len(), 1);
 }
 
 fn device_routes(approved_org: &'static str, challenges: &Arc<Mutex<Vec<Value>>>) -> Router {

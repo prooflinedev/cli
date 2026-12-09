@@ -1,6 +1,6 @@
 //! Read provider connections and propose verification or removal through the public API.
 
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 
 use anyhow::{Context as _, bail};
 use clap::{Args, Subcommand, ValueEnum};
@@ -49,6 +49,9 @@ pub(crate) struct DisconnectArgs {
     /// Reuse a previous request's UUID with the same connection and inputs.
     #[arg(long)]
     idempotency_key: Option<Uuid>,
+    /// Print the service's JSON receipt instead of the one-line summary.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize, Serialize)]
@@ -59,6 +62,28 @@ enum DisconnectProvider {
     Azure,
     Slack,
     Sentry,
+}
+
+impl DisconnectProvider {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Aws => "AWS",
+            Self::Gcp => "Google Cloud",
+            Self::Azure => "Azure",
+            Self::Slack => "Slack",
+            Self::Sentry => "Sentry",
+        }
+    }
+}
+
+/// The terminal view of a disconnect receipt. Both values are typed, so no
+/// service text reaches the terminal.
+fn disconnected_line(provider: DisconnectProvider, connection_id: Uuid, style: Style) -> String {
+    format!(
+        "{} {} connection {connection_id}",
+        style.paint(Sgr::Green, "Disconnected"),
+        provider.name()
+    )
 }
 
 #[derive(Deserialize)]
@@ -100,6 +125,7 @@ pub(crate) async fn disconnect(
     token: Option<SecretString>,
     org: Option<Uuid>,
     args: DisconnectArgs,
+    style: Style,
 ) -> anyhow::Result<Verdict> {
     let body = args.body()?;
     let key = args.idempotency_key.unwrap_or_else(Uuid::now_v7);
@@ -113,7 +139,15 @@ pub(crate) async fn disconnect(
             if connection_id != args.connection_id || provider != args.provider {
                 bail!("the disconnect receipt names a different connection or provider");
             }
-            tools::json(&document)
+            if tools::prints_json(args.json, std::io::stdout().is_terminal()) {
+                return tools::json(&document);
+            }
+            writeln!(
+                std::io::stdout().lock(),
+                "{}",
+                disconnected_line(provider, connection_id, style)
+            )?;
+            Ok(Verdict::Done)
         }
         Err(error) => {
             let Some(ConfigurationProblem::ApprovalRequired {
@@ -482,6 +516,23 @@ mod tests {
         assert!(styled[1].contains("\x1b[32mconnected      \x1b[0m  "));
         assert!(styled[2].contains("\x1b[33mneeds_attention\x1b[0m  prod\u{fffd}[2J"));
         assert!(styled[4].ends_with("\x1b[2m-\x1b[0m"));
+    }
+
+    #[test]
+    fn a_disconnect_receipt_is_one_line_naming_provider_and_connection() {
+        let id = Uuid::parse_str("0190f3a4-5b6c-7d8e-9f00-112233445566").unwrap();
+        assert_eq!(
+            disconnected_line(DisconnectProvider::Gcp, id, Style::default()),
+            "Disconnected Google Cloud connection 0190f3a4-5b6c-7d8e-9f00-112233445566"
+        );
+        assert_eq!(
+            disconnected_line(
+                DisconnectProvider::Slack,
+                id,
+                crate::style::Color::Always.stdout()
+            ),
+            "\x1b[32mDisconnected\x1b[0m Slack connection 0190f3a4-5b6c-7d8e-9f00-112233445566"
+        );
     }
 
     #[test]

@@ -360,6 +360,8 @@ async fn status(
     org: Option<Uuid>,
     json: bool,
 ) -> anyhow::Result<Verdict> {
+    // A stored sign-in selects its own organization, so its commands need no --org.
+    let stored = token.is_none();
     let (org, answer) = crate::config::organization_request(
         origin,
         token,
@@ -397,10 +399,15 @@ async fn status(
             "No setup gaps were reported. This view does not show waits such as the GitHub repository import. Run `proofline setup status --org {org}` for details."
         )?;
     } else {
-        for line in crate::setup::gap_list_lines(gaps, org)? {
+        let layout = crate::setup::Layout::for_stdout();
+        let prefix = crate::setup::command_prefix(None, (!stored).then_some(org));
+        for line in crate::setup::gap_list_lines(gaps, &prefix, layout)? {
             writeln!(stdout, "{line}")?;
         }
         if let Some(url) = status["github_repository_access_url"].as_str() {
+            if layout == crate::setup::Layout::Blocks {
+                writeln!(stdout)?;
+            }
             writeln!(
                 stdout,
                 "Manage GitHub access at {}",

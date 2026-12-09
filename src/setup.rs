@@ -1,6 +1,6 @@
 //! Setup from a shell: the hosted setup reads, and the setup instructions.
 
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 
 use anyhow::Context as _;
 use clap::Subcommand;
@@ -13,6 +13,7 @@ use crate::{
     api::Http,
     credentials::{self, Credential, Source},
     mcp,
+    origin::{DEFAULT_ORIGIN, Origin},
     text::one_line,
     tools,
 };
@@ -55,15 +56,22 @@ impl Command {
         }
     }
 
+    /// Prints a read's answer. `target` is the organization a printed
+    /// command must name with `--org`: `None` when a stored sign-in already
+    /// selects it.
     pub(crate) fn print_result(
         &self,
         result: &Value,
         verdict: Verdict,
-        organization: Uuid,
+        target: Option<Uuid>,
     ) -> anyhow::Result<Verdict> {
         if matches!(self, Self::Status { json: false })
             && verdict == Verdict::Done
-            && let Some(lines) = status_lines(status_data(result), organization)?
+            && let Some(lines) = status_lines(
+                status_data(result),
+                &command_prefix(None, target),
+                Layout::for_stdout(),
+            )?
         {
             let mut stdout = std::io::stdout().lock();
             for line in lines {
@@ -77,13 +85,29 @@ impl Command {
     }
 }
 
-/// Read gaps, after any GitHub repository import state, for the already
-/// resolved sign-in. The hosted tool authorizes the read again, even if the
-/// earlier delegation check reported an active grant.
-pub(crate) async fn read_gap_lines(
-    http: &Http,
-    credential: &Credential,
-) -> anyhow::Result<Vec<String>> {
+/// How a gap list is laid out on standard output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// One line per gap, for scripts and pipes.
+    Lines,
+    /// A block per gap, for a person at a terminal.
+    Blocks,
+}
+
+impl Layout {
+    pub(crate) fn for_stdout() -> Self {
+        if std::io::stdout().is_terminal() {
+            Self::Blocks
+        } else {
+            Self::Lines
+        }
+    }
+}
+
+/// Read the hosted setup status for the already resolved sign-in. The hosted
+/// tool authorizes the read again, even if the earlier delegation check
+/// reported an active grant.
+pub(crate) async fn read_status(http: &Http, credential: &Credential) -> anyhow::Result<Value> {
     let token = (credential.source == Source::Environment).then(|| credential.token.clone());
     let credential =
         credentials::mcp_credential(http.origin(), token, Some(credential.organization_id)).await?;
@@ -98,11 +122,15 @@ pub(crate) async fn read_gap_lines(
             == Some(true),
         "the server did not confirm setup status"
     );
-    status_lines(status_data(&result), credential.organization_id)?
-        .context("the server returned no setup gap list")
+    anyhow::ensure!(
+        status_data(&result).get("gaps").is_some(),
+        "the server returned no setup gap list"
+    );
+    Ok(result)
 }
 
-fn status_data(result: &Value) -> &Value {
+/// The `data` object of a setup status read, or `null` when it has none.
+pub(crate) fn status_data(result: &Value) -> &Value {
     result
         .pointer("/structuredContent/data")
         .unwrap_or(&Value::Null)
@@ -111,15 +139,17 @@ fn status_data(result: &Value) -> &Value {
 /// The gaps of a status read's data, after the GitHub repository import when
 /// one is running or failed. The server emits no gap for either, so an empty
 /// gap list then means "wait" or "relay the failure", never "ready". `None`
-/// when an older server sends no gap list.
+/// when an older server sends no gap list. `prefix` starts each printed
+/// command, from [`command_prefix`].
 pub(crate) fn status_lines(
     status: &Value,
-    organization: Uuid,
+    prefix: &str,
+    layout: Layout,
 ) -> anyhow::Result<Option<Vec<String>>> {
     let Some(gaps) = status.get("gaps") else {
         return Ok(None);
     };
-    let mut gaps = gap_list_lines(gaps, organization)?;
+    let mut gaps = gap_list_lines(gaps, prefix, layout)?;
     let Some(import) = status
         .get("blockers")
         .and_then(Value::as_array)
@@ -143,11 +173,16 @@ pub(crate) fn status_lines(
     let mut lines = vec![heading];
     if let Some(label) = import.pointer("/action/label").and_then(Value::as_str) {
         let mut line = format!("Action  {}", one_line(label));
-        if let Some(url) = import
+        let url = import
             .pointer("/action/external_url")
-            .and_then(Value::as_str)
-        {
-            line = format!("{line}  {}", one_line(url));
+            .and_then(Value::as_str);
+        match (url, layout) {
+            (Some(url), Layout::Lines) => line = format!("{line}  {}", one_line(url)),
+            (Some(url), Layout::Blocks) => {
+                lines.push(line);
+                line = format!("    {}", one_line(url));
+            }
+            (None, _) => {}
         }
         lines.push(line);
     } else if !failed {
@@ -158,61 +193,107 @@ pub(crate) fn status_lines(
         .and_then(Value::as_array)
         .is_some_and(Vec::is_empty);
     if !no_gaps {
+        if layout == Layout::Blocks {
+            lines.push(String::new());
+        }
         lines.append(&mut gaps);
     }
     Ok(Some(lines))
 }
 
-/// One line per gap with its scope, sentence and closing command, or the
-/// empty-set line for a confirmed empty list.
-pub(crate) fn gap_list_lines(gaps: &Value, organization: Uuid) -> anyhow::Result<Vec<String>> {
+/// The start of a printed command, `proofline ` with the global options that
+/// make it reach the same service and organization when it runs from the same
+/// shell: `--base-url` when `origin` is not the default service, and `--org`
+/// when `organization` is given. Pass `None` for what the environment or a
+/// stored sign-in already selects. The prefix carries no credential.
+pub(crate) fn command_prefix(origin: Option<&Origin>, organization: Option<Uuid>) -> String {
+    let mut parts = vec!["proofline".to_owned()];
+    if let Some(origin) = origin.map(Origin::as_key)
+        && origin != DEFAULT_ORIGIN
+    {
+        // An origin is ASCII; quote one that a shell would not read literally,
+        // such as an IPv6 host in brackets.
+        let literal = origin
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'/' | b'.' | b'-'));
+        parts.push("--base-url".to_owned());
+        parts.push(if literal {
+            origin
+        } else {
+            format!("'{}'", origin.replace('\'', r"'\''"))
+        });
+    }
+    if let Some(organization) = organization {
+        parts.extend(["--org".to_owned(), organization.to_string()]);
+    }
+    parts.push(String::new());
+    parts.join(" ")
+}
+
+/// Each gap's scope, sentence and closing command, or the empty-set line for
+/// a confirmed empty list. [`Layout::Lines`] puts a gap on one line;
+/// [`Layout::Blocks`] puts the scope and gap code on the item line, the
+/// sentence below it and the command on its own indented line. A command
+/// that reads the organization starts with `prefix`, from [`command_prefix`].
+pub(crate) fn gap_list_lines(
+    gaps: &Value,
+    prefix: &str,
+    layout: Layout,
+) -> anyhow::Result<Vec<String>> {
     let gaps = Vec::<Gap>::deserialize(gaps).context("could not read setup gaps")?;
     if gaps.is_empty() {
         return Ok(vec!["Setup has no gaps.".to_owned()]);
     }
-    let target = format!("proofline --org {organization} ");
-    let lines = gaps
-        .into_iter()
-        .map(|gap| {
-            let mut command = match gap.command.as_str() {
-                "proofline init"
-                | "proofline setup status --json"
-                | "proofline doctor --status"
-                | "proofline config get"
-                | "proofline config get --repo OWNER/REPO" => {
-                    gap.command.replacen("proofline ", &target, 1)
+    let mut lines = Vec::new();
+    for gap in gaps {
+        let mut command = match gap.command.as_str() {
+            "proofline init"
+            | "proofline setup status --json"
+            | "proofline doctor --status"
+            | "proofline config get"
+            | "proofline config get --repo OWNER/REPO" => {
+                gap.command.replacen("proofline ", prefix, 1)
+            }
+            _ => gap.command,
+        };
+        let scope = match gap.scope {
+            Scope::Organization => "Organization".to_owned(),
+            Scope::Repository { full_name } => {
+                // Only insert a name that will be one literal shell argument.
+                if command.contains("OWNER/REPO")
+                    && full_name.contains('/')
+                    && !full_name.starts_with('-')
+                    && full_name.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.')
+                    })
+                {
+                    command = command.replace("OWNER/REPO", &full_name);
                 }
-                _ => gap.command,
-            };
-            let scope = match gap.scope {
-                Scope::Organization => "Organization".to_owned(),
-                Scope::Repository { full_name } => {
-                    // Only insert a name that will be one literal shell argument.
-                    if command.contains("OWNER/REPO")
-                        && full_name.contains('/')
-                        && !full_name.starts_with('-')
-                        && full_name.bytes().all(|byte| {
-                            byte.is_ascii_alphanumeric()
-                                || matches!(byte, b'/' | b'-' | b'_' | b'.')
-                        })
-                    {
-                        command = command.replace("OWNER/REPO", &full_name);
-                    }
-                    one_line(&full_name)
+                one_line(&full_name)
+            }
+        };
+        let (sentence, command) = (one_line(&gap.sentence), one_line(&command));
+        match layout {
+            Layout::Lines => lines.push(format!("{scope}  {sentence}  {command}")),
+            Layout::Blocks => {
+                if !lines.is_empty() {
+                    lines.push(String::new());
                 }
-            };
-            format!(
-                "{scope}  {}  {}",
-                one_line(&gap.sentence),
-                one_line(&command)
-            )
-        })
-        .collect();
+                lines.push(match &gap.code {
+                    Some(code) => format!("{scope}  {}", one_line(code)),
+                    None => scope,
+                });
+                lines.push(format!("  {sentence}"));
+                lines.push(format!("    {command}"));
+            }
+        }
+    }
     Ok(lines)
 }
 
 #[derive(Deserialize)]
 struct Gap {
+    code: Option<String>,
     scope: Scope,
     sentence: String,
     command: String,
@@ -229,8 +310,100 @@ enum Scope {
 mod tests {
     use clap::Parser as _;
 
-    use super::GUIDE;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use super::{GUIDE, Layout, command_prefix, gap_list_lines, status_data, status_lines};
     use crate::Cli;
+
+    const ORG: Uuid = Uuid::from_u128(1);
+
+    fn gaps() -> serde_json::Value {
+        json!([
+            {"code":"GITHUB_APP_NOT_INSTALLED", "scope":{"kind":"organization"},
+             "sentence":"Install the GitHub App.", "command":"proofline init"},
+            {"code":"CODE_REVIEWS_OFF",
+             "scope":{"kind":"repository","full_name":"acme/web"},
+             "sentence":"Enable code reviews.", "command":"proofline config get --repo OWNER/REPO"}
+        ])
+    }
+
+    #[test]
+    fn a_terminal_gets_a_block_per_gap_and_a_pipe_one_line() {
+        assert_eq!(
+            gap_list_lines(&gaps(), "proofline ", Layout::Blocks).unwrap(),
+            [
+                "Organization  GITHUB_APP_NOT_INSTALLED",
+                "  Install the GitHub App.",
+                "    proofline init",
+                "",
+                "acme/web  CODE_REVIEWS_OFF",
+                "  Enable code reviews.",
+                "    proofline config get --repo acme/web",
+            ]
+        );
+        assert_eq!(
+            gap_list_lines(&gaps(), "proofline ", Layout::Lines).unwrap(),
+            [
+                "Organization  Install the GitHub App.  proofline init",
+                "acme/web  Enable code reviews.  proofline config get --repo acme/web",
+            ]
+        );
+    }
+
+    #[test]
+    fn copied_commands_name_the_organization_only_when_the_sign_in_does_not() {
+        let org = ORG.to_string();
+        for layout in [Layout::Lines, Layout::Blocks] {
+            let named = gap_list_lines(&gaps(), &command_prefix(None, Some(ORG)), layout).unwrap();
+            assert!(
+                named
+                    .iter()
+                    .any(|line| line.ends_with(&format!("proofline --org {org} init"))),
+                "{named:?}"
+            );
+            let stored = gap_list_lines(&gaps(), "proofline ", layout).unwrap();
+            assert!(
+                !stored.iter().any(|line| line.contains("--org")),
+                "{stored:?}"
+            );
+        }
+        // A gap without a code still gets its scope line.
+        let uncoded = json!([{"scope":{"kind":"organization"},
+            "sentence":"Install the GitHub App.", "command":"proofline init"}]);
+        assert_eq!(
+            gap_list_lines(&uncoded, "proofline ", Layout::Blocks).unwrap()[0],
+            "Organization"
+        );
+    }
+
+    #[test]
+    fn a_block_layout_puts_the_import_link_on_its_own_line() {
+        let result = json!({"structuredContent": {"data": {
+            "gaps": gaps(),
+            "blockers": [{"code":"GITHUB_IMPORT_FAILED", "detail":"GitHub refused.",
+                "action":{"label":"Retry the import", "external_url":"https://a.example/retry"}}],
+        }}});
+        let lines = status_lines(status_data(&result), "proofline ", Layout::Blocks)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lines[..4],
+            [
+                "GitHub repository import failed: GitHub refused.",
+                "Action  Retry the import",
+                "    https://a.example/retry",
+                "",
+            ]
+        );
+        let lines = status_lines(status_data(&result), "proofline ", Layout::Lines)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lines[1],
+            "Action  Retry the import  https://a.example/retry"
+        );
+    }
 
     #[test]
     fn setup_brief_commands_are_available_in_this_release() {
