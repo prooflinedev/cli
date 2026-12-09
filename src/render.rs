@@ -1139,6 +1139,71 @@ pub(crate) fn config_explain(document: &serde_json::Value) -> anyhow::Result<Vec
 }
 
 #[derive(Debug, serde::Deserialize)]
+struct EnterpriseConfiguration {
+    revision: String,
+    overrides: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    explain: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// `proofline config get --enterprise` at a terminal: the revision, then one
+/// row per setting the enterprise saves or locks, read from the document
+/// with `explain`, which alone names the locks.
+pub(crate) fn config_enterprise(
+    document: &serde_json::Value,
+    style: Style,
+) -> anyhow::Result<Vec<String>> {
+    let config: EnterpriseConfiguration = parse(document, "enterprise configuration")?;
+    let explain = config.explain.unwrap_or_default();
+    let locked = |key: &str| {
+        explain
+            .get(key)
+            .is_some_and(|setting| setting["lock_owner"].is_object())
+    };
+    let mut keys: Vec<&String> = config.overrides.keys().collect();
+    keys.extend(
+        explain
+            .keys()
+            .filter(|key| !config.overrides.contains_key(*key) && locked(key)),
+    );
+    keys.sort_unstable();
+    let mut out = vec![format!("Revision {}", one_line(&config.revision))];
+    if keys.is_empty() {
+        out.push("This enterprise sets no settings.".to_owned());
+    } else {
+        let rows: Vec<Vec<String>> = keys
+            .iter()
+            .map(|key| {
+                let value = config
+                    .overrides
+                    .get(*key)
+                    .or_else(|| explain.get(*key).map(|setting| &setting["value"]));
+                let value = match value {
+                    Some(serde_json::Value::String(text)) => text.clone(),
+                    Some(other) => other.to_string(),
+                    None => String::new(),
+                };
+                let lock = if locked(key) { "yes" } else { "no" };
+                vec![one_line(key), clip(&value, 60), lock.to_owned()]
+            })
+            .collect();
+        let mut table = columns(&["SETTING", "VALUE", "LOCKED"], &rows);
+        let header = style.paint(Sgr::Bold, &table[0]).to_string();
+        table[0] = header;
+        out.extend(table);
+    }
+    out.push(
+        style
+            .paint(
+                Sgr::Dim,
+                "Run with --explain for each setting's source, or --json for the document.",
+            )
+            .to_string(),
+    );
+    Ok(out)
+}
+
+#[derive(Debug, serde::Deserialize)]
 struct OperationList {
     operations: Vec<OperationSummary>,
 }
@@ -1854,6 +1919,82 @@ pub(crate) fn wiki_page(result: &serde_json::Value, style: Style) -> anyhow::Res
     Ok(out)
 }
 
+/// A repository or environment a setup answer may name.
+#[derive(Debug, serde::Deserialize)]
+struct SetupCandidate {
+    id: String,
+    name: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SetupCandidates {
+    repositories: Vec<SetupCandidate>,
+    #[serde(default)]
+    repositories_truncated: bool,
+    deployments: Vec<SetupCandidate>,
+    #[serde(default)]
+    deployments_truncated: bool,
+}
+
+/// `proofline setup candidates`: the repositories, then the environments,
+/// each under its heading with the name and the ID an answer takes. An empty
+/// answer to a `--query` names it, since other candidates can exist.
+pub(crate) fn setup_candidates(
+    result: &serde_json::Value,
+    query: Option<&str>,
+    style: Style,
+) -> anyhow::Result<Vec<String>> {
+    let what = "setup candidate list";
+    let list: SetupCandidates = parse(tool_data(result, what)?, what)?;
+    if list.repositories.is_empty() && list.deployments.is_empty() {
+        return Ok(vec![query.map_or_else(
+            || "No repositories or environments to name yet.".to_owned(),
+            |query| {
+                format!(
+                    "No repositories or environments match \"{}\".",
+                    one_line(query)
+                )
+            },
+        )]);
+    }
+    let mut out = Vec::new();
+    for (heading, candidates) in [
+        ("Repositories", &list.repositories),
+        ("Environments", &list.deployments),
+    ] {
+        if !out.is_empty() {
+            out.push(String::new());
+        }
+        out.push(style.paint(Sgr::Bold, heading).to_string());
+        if candidates.is_empty() {
+            out.push(
+                if query.is_some() {
+                    "None match."
+                } else {
+                    "None."
+                }
+                .to_owned(),
+            );
+            continue;
+        }
+        let rows: Vec<Vec<String>> = candidates
+            .iter()
+            .map(|candidate| vec![one_line(&candidate.name), one_line(&candidate.id)])
+            .collect();
+        let mut table = columns(&["NAME", "ID"], &rows);
+        let header = style.paint(Sgr::Dim, &table[0]).to_string();
+        table[0] = header;
+        out.extend(table);
+    }
+    if list.repositories_truncated || list.deployments_truncated {
+        out.push(String::new());
+        out.push(
+            "More candidates match than this list shows; narrow it with --query NAME.".to_owned(),
+        );
+    }
+    Ok(out)
+}
+
 /// `proofline architecture`: the document's status, each section's
 /// Markdown as plain text, then the record and commits it was published from.
 pub(crate) fn architecture(
@@ -2280,6 +2421,79 @@ mod table_tests {
 
     fn build() -> serde_json::Value {
         json!({"id": "b-1", "commit_sha": SHA, "generator_version": "1", "finished_at": null})
+    }
+
+    fn setup_candidates_result(truncated: bool) -> serde_json::Value {
+        tool_result(json!({
+            "repositories": [
+                {"id": "0190f3a0-0000-7000-8000-000000000022", "name": "acme/web",
+                 "commit_sha": SHA, "selected": true},
+                {"id": "0190f3a0-0000-7000-8000-000000000023", "name": "acme/api\u{1b}[2J",
+                 "commit_sha": null, "selected": false}
+            ],
+            "repositories_truncated": truncated,
+            "deployments": [
+                {"id": "prod-eu", "name": "Production EU", "repository_ids": [], "configured": true}
+            ],
+            "deployments_truncated": false
+        }))
+    }
+
+    #[test]
+    fn setup_candidates_list_repositories_then_environments_with_their_ids() {
+        let lines =
+            setup_candidates(&setup_candidates_result(false), None, Style::default()).unwrap();
+        assert_eq!(
+            lines,
+            [
+                "Repositories",
+                "NAME          ID",
+                "acme/web      0190f3a0-0000-7000-8000-000000000022",
+                "acme/api\u{fffd}[2J  0190f3a0-0000-7000-8000-000000000023",
+                "",
+                "Environments",
+                "NAME           ID",
+                "Production EU  prod-eu",
+            ]
+        );
+        let styled = setup_candidates(
+            &setup_candidates_result(false),
+            None,
+            crate::style::Color::Always.stdout(),
+        )
+        .unwrap();
+        assert_eq!(styled[0], "\x1b[1mRepositories\x1b[0m");
+        assert!(styled[1].starts_with("\x1b[2mNAME"), "{styled:?}");
+    }
+
+    #[test]
+    fn truncated_setup_candidates_end_with_how_to_narrow_them() {
+        let lines = setup_candidates(
+            &setup_candidates_result(true),
+            Some("acme"),
+            Style::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            lines.last().unwrap(),
+            "More candidates match than this list shows; narrow it with --query NAME."
+        );
+    }
+
+    #[test]
+    fn empty_setup_candidates_print_one_line_naming_the_query() {
+        let empty = tool_result(json!({
+            "repositories": [], "repositories_truncated": false,
+            "deployments": [], "deployments_truncated": false
+        }));
+        assert_eq!(
+            setup_candidates(&empty, Some("pay\u{1b}[2J"), Style::default()).unwrap(),
+            ["No repositories or environments match \"pay\u{fffd}[2J\"."]
+        );
+        assert_eq!(
+            setup_candidates(&empty, None, Style::default()).unwrap(),
+            ["No repositories or environments to name yet."]
+        );
     }
 
     #[test]
@@ -2935,6 +3149,72 @@ mod table_tests {
         let error = reviews(&json!({"items": "nope"})).unwrap_err();
         assert!(error.to_string().contains("review list"), "{error}");
         assert!(config_explain(&json!({"explain": null})).is_err());
+    }
+
+    /// An `EnterpriseConfiguration` read with `explain`, checked against the
+    /// bundled public contract so a schema change fails here first.
+    fn enterprise_configuration(document: serde_json::Value) -> serde_json::Value {
+        let contract: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/openapi.public.json"
+        )))
+        .unwrap();
+        let schema = &contract["components"]["schemas"]["EnterpriseConfiguration"];
+        let validator = jsonschema::validator_for(schema).unwrap();
+        assert!(validator.is_valid(&document), "{document}");
+        document
+    }
+
+    #[test]
+    fn the_enterprise_view_lists_saved_and_locked_settings_with_the_revision() {
+        let owner =
+            json!({"kind": "document", "layer": "enterprise", "resource_id": "e1", "revision": 7});
+        let defaults = json!({"kind": "defaults", "revision": "schema-v1", "author": "Proofline"});
+        let document = enterprise_configuration(json!({
+            "revision": "rev\u{1b}[31m7",
+            "overrides": {"strictness": "HIGH", "review.depth": {"files": 3}},
+            "effective": {"strictness": "HIGH", "review.depth": {"files": 3}, "review_drafts": false, "language": "en"},
+            "explain": {
+                "strictness": {"value": "HIGH", "source": owner},
+                "review.depth": {"value": {"files": 3}, "source": owner, "lock_owner": owner},
+                "review_drafts": {"value": false, "source": defaults, "lock_owner": owner},
+                "language": {"value": "en", "source": defaults}
+            }
+        }));
+        assert_eq!(
+            config_enterprise(&document, Style::default()).unwrap(),
+            [
+                "Revision rev\u{FFFD}[31m7",
+                "SETTING        VALUE        LOCKED",
+                "review.depth   {\"files\":3}  yes",
+                "review_drafts  false        yes",
+                "strictness     HIGH         no",
+                "Run with --explain for each setting's source, or --json for the document.",
+            ]
+        );
+        let styled = config_enterprise(&document, crate::style::Color::Always.stdout()).unwrap();
+        assert!(styled[1].starts_with("\u{1b}[1mSETTING"), "{styled:?}");
+        assert!(styled[5].starts_with("\u{1b}[2mRun"), "{styled:?}");
+    }
+
+    #[test]
+    fn an_enterprise_with_no_settings_says_so() {
+        let source = json!({"kind": "defaults", "revision": "schema-v1", "author": "Proofline"});
+        let document = enterprise_configuration(json!({
+            "revision": "1",
+            "overrides": {},
+            "effective": {"language": "en"},
+            "explain": {"language": {"value": "en", "source": source}}
+        }));
+        assert_eq!(
+            config_enterprise(&document, Style::default()).unwrap(),
+            [
+                "Revision 1",
+                "This enterprise sets no settings.",
+                "Run with --explain for each setting's source, or --json for the document.",
+            ]
+        );
+        assert!(config_enterprise(&json!({"revision": 1}), Style::default()).is_err());
     }
 
     #[test]

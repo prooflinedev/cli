@@ -14,6 +14,8 @@ use crate::{
     credentials::{self, Credential, Source},
     mcp,
     origin::{DEFAULT_ORIGIN, Origin},
+    render,
+    style::Style,
     text::one_line,
     tools,
 };
@@ -30,11 +32,15 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// List the repositories and environments a setup answer may name, as JSON.
+    /// List the repositories and environments a setup answer may name.
     Candidates {
         /// Keep the candidates whose name matches, 1 to 100 characters.
         #[arg(long)]
         query: Option<String>,
+        /// Print the JSON tool result instead of the list. Output that is not
+        /// a terminal is always JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Print this release's setup brief for a coding agent. Needs no sign-in.
     Guide,
@@ -45,7 +51,7 @@ impl Command {
     pub(crate) fn request(&self) -> Option<(&'static str, Value)> {
         match self {
             Self::Status { .. } => Some((STATUS_TOOL, json!({}))),
-            Self::Candidates { query } => {
+            Self::Candidates { query, .. } => {
                 let mut arguments = json!({});
                 if let Some(query) = query {
                     arguments["query"] = json!(query);
@@ -58,15 +64,25 @@ impl Command {
 
     /// Prints a read's answer. `target` is the organization a printed
     /// command must name with `--org`: `None` when a stored sign-in already
-    /// selects it.
+    /// selects it. `style` paints the candidate list.
     pub(crate) fn print_result(
         &self,
         result: &Value,
         verdict: Verdict,
         origin: &Origin,
         target: Option<Uuid>,
+        style: Style,
     ) -> anyhow::Result<Verdict> {
-        if matches!(self, Self::Status { json: false })
+        if let Self::Candidates { query, json } = self
+            && verdict == Verdict::Done
+            && !tools::prints_json(*json, std::io::stdout().is_terminal())
+        {
+            let lines = render::setup_candidates(result, query.as_deref(), style)?;
+            let mut stdout = std::io::stdout().lock();
+            for line in lines {
+                writeln!(stdout, "{line}")?;
+            }
+        } else if matches!(self, Self::Status { json: false })
             && verdict == Verdict::Done
             && let Some(lines) = status_lines(
                 status_data(result),
@@ -286,6 +302,31 @@ pub(crate) fn gap_list_lines(
 /// this field where the address belongs.
 const ACCESS_URL_FIELD: &str = "github_repository_access_url";
 
+/// A server gap command that reads the organization, so it takes the
+/// sign-in's prefix. The server fills a repository gap's `OWNER/REPO` with the
+/// repository's full name when that name is one shell word.
+fn reads_the_organization(command: &str) -> bool {
+    matches!(
+        command,
+        "proofline init"
+            | "proofline setup status --json"
+            | "proofline doctor --status"
+            | "proofline config get"
+            | "proofline config get --repo OWNER/REPO"
+    ) || command
+        .strip_prefix("proofline config get --repo ")
+        .is_some_and(is_shell_word)
+}
+
+/// A repository full name that a shell reads as one literal argument.
+fn is_shell_word(full_name: &str) -> bool {
+    full_name.contains('/')
+        && !full_name.starts_with('-')
+        && full_name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.'))
+}
+
 /// [`gap_list_lines`], with the field name in each sentence replaced by
 /// `access_url` when the same read carries the address.
 fn gap_lines(
@@ -300,27 +341,16 @@ fn gap_lines(
     }
     let mut lines = Vec::new();
     for gap in gaps {
-        let mut command = match gap.command.as_str() {
-            "proofline init"
-            | "proofline setup status --json"
-            | "proofline doctor --status"
-            | "proofline config get"
-            | "proofline config get --repo OWNER/REPO" => {
-                gap.command.replacen("proofline ", prefix, 1)
-            }
-            _ => gap.command,
+        let mut command = if reads_the_organization(&gap.command) {
+            gap.command.replacen("proofline ", prefix, 1)
+        } else {
+            gap.command
         };
         let scope = match gap.scope {
             Scope::Organization => "Organization".to_owned(),
             Scope::Repository { full_name } => {
                 // Only insert a name that will be one literal shell argument.
-                if command.contains("OWNER/REPO")
-                    && full_name.contains('/')
-                    && !full_name.starts_with('-')
-                    && full_name.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.')
-                    })
-                {
+                if command.contains("OWNER/REPO") && is_shell_word(&full_name) {
                     command = command.replace("OWNER/REPO", &full_name);
                 }
                 one_line(&full_name)
@@ -451,6 +481,43 @@ mod tests {
             gap_list_lines(&uncoded, "proofline ", Layout::Blocks).unwrap()[0],
             "Organization"
         );
+    }
+
+    /// A server that fills `OWNER/REPO` itself prints the same lines as one
+    /// that sends the placeholder, including the sign-in's prefix. A command
+    /// with more than one repository word is not a known command.
+    #[test]
+    fn a_filled_repository_command_prints_like_the_placeholder() {
+        let prefix = command_prefix(None, Some(ORG));
+        let mut filled = gaps();
+        for (full_name, command) in [
+            ("acme/web", "proofline config get --repo acme/web"),
+            (
+                "group/sub/tools",
+                "proofline config get --repo group/sub/tools",
+            ),
+        ] {
+            filled[1]["scope"]["full_name"] = json!(full_name);
+            filled[1]["command"] = json!(command);
+            let mut placeholder = filled.clone();
+            placeholder[1]["command"] = json!("proofline config get --repo OWNER/REPO");
+            for layout in [Layout::Lines, Layout::Blocks] {
+                let lines = gap_list_lines(&filled, &prefix, layout).unwrap();
+                assert_eq!(
+                    lines,
+                    gap_list_lines(&placeholder, &prefix, layout).unwrap()
+                );
+                assert!(
+                    lines.iter().any(|line| line.ends_with(&format!(
+                        "proofline --org {ORG} config get --repo {full_name}"
+                    ))),
+                    "{lines:?}"
+                );
+            }
+        }
+        filled[1]["command"] = json!("proofline config get --repo acme/web --json");
+        let lines = gap_list_lines(&filled, &prefix, Layout::Lines).unwrap();
+        assert!(!lines[1].contains("--org"), "{lines:?}");
     }
 
     #[test]

@@ -1067,7 +1067,13 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                 let stored = token.is_none();
                 let (result, verdict, organization) =
                     config::call(origin.clone(), token, cli.org, name, arguments).await?;
-                command.print_result(&result, verdict, &origin, (!stored).then_some(organization))
+                command.print_result(
+                    &result,
+                    verdict,
+                    &origin,
+                    (!stored).then_some(organization),
+                    color.stdout(),
+                )
             } else {
                 write!(std::io::stdout().lock(), "{}", setup::GUIDE)?;
                 Ok(Verdict::Done)

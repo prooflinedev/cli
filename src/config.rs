@@ -142,8 +142,9 @@ pub(crate) enum Tool {
     Get {
         /// Read this enterprise's configuration with the enterprise read
         /// grant in `PROOFLINE_TOKEN`. Takes no organization, repository or
-        /// environment; with `--explain`, each setting names its source and
-        /// the owner of any lock.
+        /// environment. At a terminal, prints each setting the enterprise
+        /// saves or locks; with `--explain`, each setting names its source
+        /// and the owner of any lock.
         #[arg(
             long,
             value_name = "ENTERPRISE_ID",
@@ -178,9 +179,9 @@ pub(crate) enum Tool {
         /// value: a layer, its revision and author, or a file, commit and line.
         #[arg(long, conflicts_with_all = ["environment", "gcp_installer", "namespaces"])]
         explain: bool,
-        /// Print the JSON document instead of the `--explain` table. Output
-        /// that is not a terminal, and a read without `--explain`, is always
-        /// JSON.
+        /// Print the JSON document instead of the `--explain` table or the
+        /// enterprise view. Output that is not a terminal, and an
+        /// organization read without `--explain`, is always JSON.
         #[arg(long)]
         json: bool,
     },
@@ -301,7 +302,10 @@ pub(crate) async fn run(
             json,
             ..
         }) => {
-            let query = explain.then_some(("explain", "true"));
+            // The terminal view reads with `explain`, the only form that
+            // names locks; JSON output keeps the plain read.
+            let table = !tools::prints_json(json, std::io::stdout().is_terminal());
+            let query = (explain || table).then_some(("explain", "true"));
             let document = enterprise_document(
                 origin,
                 token,
@@ -312,10 +316,13 @@ pub(crate) async fn run(
                 None,
             )
             .await?;
-            if !explain {
-                return tools::json(&document);
+            if explain {
+                return tools::read(&document, json, render::config_explain);
             }
-            return tools::read(&document, json, render::config_explain);
+            print_view(&document, json, || {
+                render::config_enterprise(&document, style)
+            })?;
+            return Ok(Verdict::Done);
         }
         Command::Tool(Tool::Get {
             explain: true,
