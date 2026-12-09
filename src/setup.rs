@@ -154,19 +154,26 @@ pub(crate) fn status_lines(
         .get(ACCESS_URL_FIELD)
         .and_then(Value::as_str)
         .filter(|url| url.starts_with("https://"));
-    let mut gaps = gap_lines(gaps, access_url, prefix, layout)?;
-    let Some(import) = status
+    let blockers = status
         .get("blockers")
         .and_then(Value::as_array)
-        .and_then(|blockers| {
-            blockers.iter().find(|blocker| {
-                matches!(
-                    blocker["code"].as_str(),
-                    Some("GITHUB_IMPORT_RUNNING" | "GITHUB_IMPORT_FAILED")
-                )
-            })
-        })
-    else {
+        .map_or(&[][..], Vec::as_slice);
+    let approval = blockers
+        .iter()
+        .find(|blocker| blocker["code"] == "GITHUB_APPROVAL_PENDING");
+    let pending_gaps = approval.map(|blocker| awaiting_approval(gaps, blocker));
+    let mut gaps = gap_lines(
+        pending_gaps.as_ref().unwrap_or(gaps),
+        access_url,
+        prefix,
+        layout,
+    )?;
+    let Some(import) = blockers.iter().find(|blocker| {
+        matches!(
+            blocker["code"].as_str(),
+            Some("GITHUB_IMPORT_RUNNING" | "GITHUB_IMPORT_FAILED")
+        )
+    }) else {
         return Ok(Some(gaps));
     };
     let failed = import["code"] == "GITHUB_IMPORT_FAILED";
@@ -204,6 +211,32 @@ pub(crate) fn status_lines(
         lines.append(&mut gaps);
     }
     Ok(Some(lines))
+}
+
+/// The gaps with the missing-App gap turned into the owner's step while a
+/// GitHub App request waits for approval. The status keeps reporting the
+/// missing App until an owner approves, and running `proofline init` again
+/// does not replace the request (#64369). The recorded request address, HTTPS
+/// only, takes the command's place; without one the gap names the owner's
+/// action alone.
+fn awaiting_approval(gaps: &Value, approval: &Value) -> Value {
+    let request = approval
+        .pointer("/action/external_url")
+        .and_then(Value::as_str)
+        .filter(|address| address.starts_with("https://"));
+    let mut gaps = gaps.clone();
+    for gap in gaps.as_array_mut().into_iter().flatten() {
+        if gap["code"] != "GITHUB_APP_NOT_INSTALLED" {
+            continue;
+        }
+        gap["sentence"] = json!(
+            "A GitHub organization owner must approve the existing GitHub App request. Installing it again does not replace that approval."
+        );
+        gap["command"] = json!(
+            request.unwrap_or("Ask a GitHub organization owner to approve the request on GitHub.")
+        );
+    }
+    gaps
 }
 
 /// The start of a printed command, `proofline ` with the global options that
@@ -479,6 +512,45 @@ mod tests {
             read("javascript:alert(1)")
                 .iter()
                 .any(|line| line.ends_with("settings at github_repository_access_url.")),
+        );
+    }
+
+    #[test]
+    fn a_pending_app_request_shows_the_owner_step_in_both_layouts() {
+        let pending = |action: serde_json::Value| {
+            json!({"structuredContent": {"data": {
+                "gaps": gaps(),
+                "blockers": [{"code":"GITHUB_APPROVAL_PENDING", "action": action}],
+            }}})
+        };
+        let sentence = "A GitHub organization owner must approve the existing GitHub App request. \
+                        Installing it again does not replace that approval.";
+        let linked = pending(json!({"external_url":"https://github.com/requests/1"}));
+        let lines = status_lines(status_data(&linked), "proofline ", Layout::Blocks)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lines[..3],
+            [
+                "Organization  GITHUB_APP_NOT_INSTALLED".to_owned(),
+                format!("  {sentence}"),
+                "    https://github.com/requests/1".to_owned(),
+            ]
+        );
+        assert_eq!(lines[4], "acme/web  CODE_REVIEWS_OFF");
+        // A non-HTTPS address is never printed; the owner's action stands alone.
+        let unsafe_link = pending(json!({"external_url":"javascript:alert(1)"}));
+        let lines = status_lines(status_data(&unsafe_link), "proofline ", Layout::Lines)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lines,
+            [
+                format!(
+                    "Organization  {sentence}  Ask a GitHub organization owner to approve the request on GitHub."
+                ),
+                "acme/web  Enable code reviews.  proofline config get --repo acme/web".to_owned(),
+            ]
         );
     }
 

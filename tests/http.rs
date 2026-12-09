@@ -3692,6 +3692,81 @@ async fn setup_gaps_keep_the_explicit_organization_in_copied_commands() {
     );
 }
 
+// #64369: a member's App request waits on a GitHub organization owner. The
+// status keeps the missing-App gap, so text status names the owner's step
+// in its place rather than another `proofline init`.
+#[tokio::test]
+async fn setup_status_names_the_owner_approval_in_place_of_a_pending_app_install() {
+    let missing = json!({
+        "code":"GITHUB_APP_NOT_INSTALLED", "scope":{"kind":"organization"},
+        "sentence":"Install the GitHub App.", "command":"proofline init",
+    });
+    let other = json!({
+        "code":"CODE_REVIEWS_OFF", "scope":{"kind":"repository","full_name":"acme/web"},
+        "sentence":"Enable code reviews.", "command":"proofline config get --repo OWNER/REPO",
+    });
+    let request = "https://github.com/organizations/acme/settings/installations/requests";
+    let pending = json!({
+        "code":"GITHUB_APPROVAL_PENDING", "lane":"GITHUB", "owner":"CUSTOMER",
+        "subject":{"kind":"ORGANIZATION","id":ORG},
+        "detail":"An approval request is out.",
+        "action":{"label":"Review the request", "external_url":request},
+    });
+    let mut unlinked = pending.clone();
+    unlinked["action"] = Value::Null;
+    let owner = "Organization  A GitHub organization owner must approve the existing GitHub App request. \
+                 Installing it again does not replace that approval.";
+    let other_line = format!(
+        "acme/web  Enable code reviews.  proofline --org {ORG} config get --repo acme/web\n"
+    );
+    for (blockers, expected) in [
+        (
+            json!([pending]),
+            format!("{owner}  {request}\n{other_line}"),
+        ),
+        (
+            json!([unlinked]),
+            format!(
+                "{owner}  Ask a GitHub organization owner to approve the request on GitHub.\n{other_line}"
+            ),
+        ),
+        // A genuinely missing App, with no request out, keeps its install command.
+        (
+            json!([]),
+            format!(
+                "Organization  Install the GitHub App.  proofline --org {ORG} init\n{other_line}"
+            ),
+        ),
+    ] {
+        let result = configuration_result(json!({
+            "gaps":[missing.clone(), other.clone()], "blockers":blockers, "revision":7,
+        }));
+        let server = ConfigServer::with_routes(result.clone(), status_routes()).await;
+        let expected = on(&server.origin, &expected);
+        let output = cli(&server.origin, &["setup", "status"]).await;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+
+        // Piped status prints the same gap lines after the delegation.
+        let output = cli(&server.origin, &["status"]).await;
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.ends_with(&format!(
+                "setup delegation: active for setup:write\n{expected}"
+            )),
+            "{stdout}"
+        );
+
+        let output = cli(&server.origin, &["setup", "status", "--json"]).await;
+        assert!(output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            result
+        );
+    }
+}
+
 #[tokio::test]
 async fn setup_and_plain_status_report_the_github_import_instead_of_an_empty_gap_list() {
     let running = json!({
