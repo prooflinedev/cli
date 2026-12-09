@@ -697,6 +697,65 @@ async fn only_a_complete_review_prints_no_findings() {
     }
 }
 
+/// A credential a hook names is removed by amending, not by a later commit:
+/// Git pushes every commit, so the one that added it still carries it.
+#[tokio::test]
+async fn a_credential_a_hook_names_says_a_later_deletion_still_pushes_it() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "SERIOUS", false).await;
+    let token = format!("ghp_{}", "A".repeat(36));
+    let settings = format!("TOKEN = \"{token}\"\n");
+    let found = "local patch contains a GitHub token at \"settings.py\":1 (new line); \
+                 remove it before upload, or pass --allow-path for that exact path";
+
+    tokio::fs::write(checkout.root().join("settings.py"), &settings)
+        .await
+        .unwrap();
+    checkout.git(&["add", "settings.py"]).await;
+    let commit = checkout
+        .proofline(&origin, &["hook", "run", "pre-commit"], "")
+        .await;
+    assert_eq!(commit.status.code(), Some(0), "{}", stderr(&commit));
+    assert!(
+        stderr(&commit).contains(&format!(
+            "Proofline could not review the staged changes: {found}; if it is committed, \
+             a later commit that deletes it still pushes it, so amend that commit instead\n"
+        )),
+        "{}",
+        stderr(&commit)
+    );
+
+    let head = checkout.commit("settings.py", &settings).await;
+    let input = format!("refs/heads/main {head} refs/heads/main {}\n", checkout.base);
+    let push = checkout
+        .proofline(
+            &origin,
+            &[
+                "hook",
+                "run",
+                "pre-push",
+                "origin",
+                "https://github.com/acme/web.git",
+            ],
+            &input,
+        )
+        .await;
+    assert_eq!(push.status.code(), Some(0), "{}", stderr(&push));
+    assert!(
+        stderr(&push).contains(&format!(
+            "Proofline could not review main: {found}; it is already committed, and a later \
+             commit that deletes it still pushes it, so amend or rebase the commit that added it\n"
+        )),
+        "{}",
+        stderr(&push)
+    );
+    for output in [&commit, &push] {
+        assert!(!stderr(output).contains(&token));
+    }
+    assert!(uploads.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn each_pushed_branch_is_reviewed_against_the_commit_the_remote_has() {
     let checkout = Checkout::new().await;

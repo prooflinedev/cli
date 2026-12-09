@@ -452,7 +452,7 @@ pub(crate) async fn run(
     let mut reports = Vec::new();
     let mut api: Option<Result<Api, String>> = None;
     for subject in subjects {
-        let report = match ready(subject.changes) {
+        let report = match ready(hook, subject.changes) {
             Err(report) => report,
             Ok(changes) => {
                 // Connect once, and only when something needs a review.
@@ -480,13 +480,30 @@ pub(crate) async fn run(
 
 /// The changes, once they are known to need a review and pass the local
 /// refusals that run before any upload.
-fn ready(changes: Result<LocalChanges, git::GitError>) -> Result<LocalChanges, Report> {
+fn ready(hook: Hook, changes: Result<LocalChanges, git::GitError>) -> Result<LocalChanges, Report> {
     let changes = changes.map_err(|error| Report::Unreviewed(error.to_string()))?;
     if changes.files() == 0 {
         return Err(Report::Nothing);
     }
-    preflight::check(&changes, &[]).map_err(|error| Report::Unreviewed(error.to_string()))?;
+    preflight::check(&changes, &[]).map_err(|error| refused(hook, &error))?;
     Ok(changes)
+}
+
+/// A local refusal. A named credential also says that deleting it in a later
+/// commit doesn't remove it, because Git pushes every commit.
+fn refused(hook: Hook, error: &preflight::PreflightError) -> Report {
+    let history = match hook {
+        Hook::PreCommit => {
+            "if it is committed, a later commit that deletes it still pushes it, so amend that commit instead"
+        }
+        Hook::PrePush => {
+            "it is already committed, and a later commit that deletes it still pushes it, so amend or rebase the commit that added it"
+        }
+    };
+    Report::Unreviewed(match error {
+        preflight::PreflightError::Secret { .. } => format!("{error}; {history}"),
+        _ => error.to_string(),
+    })
 }
 
 async fn request(
@@ -881,5 +898,16 @@ mod tests {
             ]
         );
         assert!(pushed_refs("refs/heads/main abc\n").is_err());
+    }
+
+    #[test]
+    fn only_a_named_credential_gets_the_history_clause() {
+        let path = preflight::PreflightError::EnvironmentPath(".env".to_owned());
+        for hook in Hook::ALL {
+            let Report::Unreviewed(reason) = refused(hook, &path) else {
+                panic!("a refusal is unreviewed");
+            };
+            assert_eq!(reason, path.to_string());
+        }
     }
 }
