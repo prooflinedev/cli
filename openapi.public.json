@@ -11138,11 +11138,13 @@
         "description": "A requirement line of a guideline file at the file's pinned commit.",
         "properties": {
           "line": {
+            "description": "The 1-based line at the file's commit.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
           },
           "path": {
+            "description": "The file holding the line, which can be the resolved file rather\n than the scoped alias.",
             "type": "string"
           }
         },
@@ -11535,10 +11537,10 @@
       },
       "ScanRequestBody": {
         "additionalProperties": false,
-        "description": "One request to scan a ref or an exact commit of the repository.",
+        "description": "One request for a whole-repository review of a ref or an exact commit.",
         "properties": {
           "budget_credits": {
-            "description": "The credits the whole scan may spend, at most the organization's\n on-demand ceiling.",
+            "description": "The credits the whole-repository review may spend, at most the\n organization's whole-repository review limit.",
             "format": "int64",
             "type": "integer"
           },
@@ -11557,7 +11559,7 @@
             ]
           },
           "request_id": {
-            "description": "The caller's identity for this request. Sending it again returns the\n first resolution instead of scanning again.",
+            "description": "The caller's identity for this request. Sending it again returns the\n first resolution instead of reviewing again.",
             "format": "uuid",
             "type": "string"
           }
@@ -11569,7 +11571,7 @@
         "type": "object"
       },
       "ScanResponse": {
-        "description": "What a scan request resolved to.",
+        "description": "What a whole-repository review request resolved to.",
         "properties": {
           "outcome": {
             "description": "`CREATED`, `EXISTING` when this request id was already resolved, or\n `REPOSITORY_UNAVAILABLE` when GitHub could not resolve it.",
@@ -11581,7 +11583,7 @@
             "type": "string"
           },
           "review_id": {
-            "description": "The scan review, readable through the review routes. Absent when\n GitHub could not resolve the request.",
+            "description": "The whole-repository review, readable through the review routes.\n Absent when GitHub could not resolve the request.",
             "format": "uuid",
             "type": [
               "string",
@@ -14085,7 +14087,7 @@
               }
             }
           },
-          "description": "One request to scan a ref or an exact commit of the repository.",
+          "description": "One request for a whole-repository review of a ref or an exact commit.",
           "required": true
         },
         "responses": {
@@ -14097,7 +14099,7 @@
                 }
               }
             },
-            "description": "What a scan request resolved to."
+            "description": "What a whole-repository review request resolved to."
           },
           "400": {
             "content": {
@@ -15045,7 +15047,7 @@
     },
     "/api/v1/organizations/{org_id}/reviews/{review_id}/rules-applied": {
       "get": {
-        "description": "Returns every rule and guideline file the review used or skipped, with its owner, revision and the repository file and commit it was read from. The Proofline check lists at most 20 of them. It names console, document and configuration rules without their text. It names a learned rule, including a legacy suppression that held one of the review's findings, by its approved text.",
+        "description": "Returns every rule and guideline file the review used or skipped, with its owner, revision and the repository file and commit it was read from. For a used guideline file it lists the requirement lines the review checked, each a path and line at the file's commit. The Proofline check lists at most 20 of them. It names console, document and configuration rules without their text. It names a learned rule, including a legacy suppression that held one of the review's findings, by its approved text.",
         "operationId": "get_review_rules_applied",
         "parameters": [
           {
