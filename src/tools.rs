@@ -51,6 +51,10 @@ pub(crate) struct RecheckArgs {
     /// List the subject's re-checks, newest first, instead of asking for one.
     #[arg(long)]
     list: bool,
+    /// Print the JSON document instead of the summary. Output that is not a
+    /// terminal is always JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -150,7 +154,7 @@ pub(crate) const fn prints_json(json: bool, terminal: bool) -> bool {
 pub(crate) fn read(
     document: &serde_json::Value,
     json_flag: bool,
-    table: fn(&serde_json::Value) -> anyhow::Result<Vec<String>>,
+    table: impl FnOnce(&serde_json::Value) -> anyhow::Result<Vec<String>>,
 ) -> anyhow::Result<Verdict> {
     if prints_json(json_flag, std::io::stdout().is_terminal()) {
         return json(document);
@@ -204,8 +208,13 @@ impl RecheckArgs {
     }
 }
 
-/// Prints the re-check's one result, or the subject's re-checks, as JSON.
-pub(crate) async fn recheck(api: &Api, args: &RecheckArgs) -> anyhow::Result<Verdict> {
+/// Prints the re-check's one result, or the subject's re-checks: as JSON
+/// with `--json` or off a terminal, otherwise as a summary or a table.
+pub(crate) async fn recheck(
+    api: &Api,
+    args: &RecheckArgs,
+    style: crate::style::Style,
+) -> anyhow::Result<Verdict> {
     let subject = args.subject.name();
     let (command, method) = args.binding();
     let route = crate::config::bound_route(
@@ -220,7 +229,20 @@ pub(crate) async fn recheck(api: &Api, args: &RecheckArgs) -> anyhow::Result<Ver
         api.recheck(&route, subject, args.id, args.commit_sha.as_deref())
             .await
     };
-    json(&reply.map_err(|error| recheck_error(error, subject, args.id))?)
+    let document = reply.map_err(|error| recheck_error(error, subject, args.id))?;
+    if prints_json(args.json, std::io::stdout().is_terminal()) {
+        return json(&document);
+    }
+    let lines = if args.list {
+        crate::render::rechecks(&document, subject, args.id, style)?
+    } else {
+        crate::render::recheck(&document, subject, |id| api.review_url(id), style)?
+    };
+    let mut out = std::io::stdout().lock();
+    for line in lines {
+        writeln!(out, "{line}")?;
+    }
+    Ok(Verdict::Done)
 }
 
 /// The server answers 404 both for a subject it cannot find and for an

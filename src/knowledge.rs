@@ -86,6 +86,10 @@ pub(crate) struct AskArgs {
     question: String,
     #[command(flatten)]
     repository: Repository,
+    /// Print the JSON tool result of a code question instead of its answer
+    /// and sources. Output that is not a terminal is always JSON.
+    #[arg(long)]
+    json: bool,
 }
 impl AskArgs {
     pub fn request(&self) -> anyhow::Result<Request> {
@@ -118,7 +122,9 @@ pub(crate) async fn ask(
     token: Option<SecretString>,
     org: Option<Uuid>,
     args: AskArgs,
+    style: Style,
 ) -> anyhow::Result<Verdict> {
+    let view: Option<(View, bool, Style)> = Some((render::code_answer, args.json, style));
     let credential = credentials::mcp_credential(&origin, token, org).await?;
     let http = Http::new(origin)?;
     let (name, arguments) = args.request()?;
@@ -154,7 +160,7 @@ pub(crate) async fn ask(
                     tools::json(&value)?;
                     return Err(denial.into());
                 }
-                return print(&value, None);
+                return print(&value, view);
             }
             Err(error) => {
                 if let ApiError::Problem { detail, .. } = &error
@@ -167,7 +173,7 @@ pub(crate) async fn ask(
         }
     }
     let value = mcp::call(&http, &credential, name, arguments).await?;
-    print(&value, None)
+    print(&value, view)
 }
 
 /// Whether the environment-question refusal says the organization is

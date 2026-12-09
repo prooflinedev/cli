@@ -551,7 +551,11 @@ async fn doctor_status_prints_the_v2_setup_gaps_without_a_checkout() {
         let (origin, reads) = serve_status(answer(body.clone())).await;
         let output = doctor_status(&origin, &[]).await;
         assert!(output.status.success(), "{}", text(&output.stderr));
-        assert_eq!(text(&output.stdout), expected);
+        // Each printed command names the service the command selected.
+        assert_eq!(
+            text(&output.stdout),
+            expected.replace("proofline ", &format!("proofline --base-url {origin} "))
+        );
         let output = doctor_status(&origin, &["--json"]).await;
         assert!(output.status.success(), "{}", text(&output.stderr));
         assert_eq!(
@@ -591,7 +595,7 @@ async fn doctor_status_names_the_scope_a_refused_credential_lacks() {
     assert!(stderr.contains("needs the org:read scope"), "{stderr}");
     assert!(
         stderr.contains(&format!(
-            "proofline setup status --org {ORG}`, or add `--json` for the recorded blocker details"
+            "proofline --base-url {origin} setup status --org {ORG}`, or add `--json` for the recorded blocker details"
         )),
         "{stderr}"
     );

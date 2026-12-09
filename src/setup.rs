@@ -63,13 +63,14 @@ impl Command {
         &self,
         result: &Value,
         verdict: Verdict,
+        origin: &Origin,
         target: Option<Uuid>,
     ) -> anyhow::Result<Verdict> {
         if matches!(self, Self::Status { json: false })
             && verdict == Verdict::Done
             && let Some(lines) = status_lines(
                 status_data(result),
-                &command_prefix(None, target),
+                &command_prefix(Some(origin), target),
                 Layout::for_stdout(),
             )?
         {
@@ -337,10 +338,28 @@ mod tests {
     use serde_json::json;
     use uuid::Uuid;
 
-    use super::{GUIDE, Layout, command_prefix, gap_list_lines, status_data, status_lines};
+    use super::{
+        DEFAULT_ORIGIN, GUIDE, Layout, Origin, command_prefix, gap_list_lines, status_data,
+        status_lines,
+    };
     use crate::Cli;
 
     const ORG: Uuid = Uuid::from_u128(1);
+
+    #[test]
+    fn copied_commands_name_only_a_service_other_than_the_default() {
+        let default = Origin::parse(DEFAULT_ORIGIN).unwrap();
+        assert_eq!(
+            command_prefix(Some(&default), Some(ORG)),
+            format!("proofline --org {ORG} ")
+        );
+        assert_eq!(command_prefix(Some(&default), None), "proofline ");
+        let development = Origin::parse("https://dev.example").unwrap();
+        assert_eq!(
+            command_prefix(Some(&development), None),
+            "proofline --base-url https://dev.example "
+        );
+    }
 
     fn gaps() -> serde_json::Value {
         json!([

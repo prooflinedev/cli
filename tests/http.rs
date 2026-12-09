@@ -3032,6 +3032,20 @@ async fn history_and_run_send_the_matched_name_without_its_owner() {
     server.abort();
 }
 
+/// A review page with an audit beside an ordinary review.
+fn reviews_page() -> Value {
+    json!({
+        "items": [
+            {"id": SELECTED_REVIEW, "kind": "REVISION_SCAN", "audit_mode": "CODE_ONLY",
+             "status": "COMPLETED", "finding_count": 0},
+            {"id": REPOSITORY, "kind": "PULL_REQUEST", "audit_mode": null,
+             "status": "COMPLETED", "finding_count": 0}
+        ],
+        "truncated": true,
+        "next_cursor": "next"
+    })
+}
+
 /// The continuation that page one of a pull request's history prints reads
 /// page two through the same command, scoped to the named repository when
 /// another owner's repository has the same name, without reading page one
@@ -3147,7 +3161,7 @@ async fn native_session_and_collection_keep_scope_cursor_and_single_start() {
             &format!("/api/v1/organizations/{ORG}/reviews"),
             get(|uri: axum::http::Uri| async move {
                 assert!(uri.query().unwrap().contains("cursor=a%2Fb%2B"));
-                Json(json!({"items":[], "truncated":true, "next_cursor":"next"}))
+                Json(reviews_page())
             }),
         )
         .route(
@@ -3187,9 +3201,10 @@ async fn native_session_and_collection_keep_scope_cursor_and_single_start() {
             "{}",
             String::from_utf8_lossy(&listed.stderr)
         );
+        // An audit row keeps its `audit_mode` and zero `finding_count`.
         assert_eq!(
-            serde_json::from_slice::<Value>(&listed.stdout).unwrap()["next_cursor"],
-            "next"
+            serde_json::from_slice::<Value>(&listed.stdout).unwrap(),
+            reviews_page()
         );
     }
     let started = cli(
@@ -3568,7 +3583,7 @@ async fn setup_status_prints_each_scoped_gap_or_the_empty_set_and_preserves_json
             stdout.contains("setup delegation: active for setup:write"),
             "{stdout}"
         );
-        assert!(stdout.ends_with(expected), "{stdout}");
+        assert!(stdout.ends_with(&on(&server.origin, expected)), "{stdout}");
         assert_eq!(
             server.requests(),
             [json!({"name":"get_setup_status", "arguments":{"organization_id":ORG}})]
@@ -3576,7 +3591,10 @@ async fn setup_status_prints_each_scoped_gap_or_the_empty_set_and_preserves_json
 
         let output = cli(&server.origin, &["setup", "status"]).await;
         assert!(output.status.success());
-        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            on(&server.origin, expected)
+        );
         let output = cli(&server.origin, &["setup", "status", "--json"]).await;
         assert!(output.status.success());
         assert_eq!(
@@ -3609,11 +3627,13 @@ async fn setup_gaps_keep_the_explicit_organization_in_copied_commands() {
         "blockers": []
     }));
     let server = ConfigServer::with_routes(result.clone(), status_routes()).await;
-    let invoke = |args: &[&str]| {
+    // `copied` runs a printed command as is, so it reaches the test service
+    // only through the `--base-url` the command names.
+    let copied = |args: &[&str]| {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
         command
-            .args(["--base-url", &server.origin])
             .args(args)
+            .env_remove("PROOFLINE_BASE_URL")
             .env("PROOFLINE_TOKEN", TOKEN)
             .env_remove("PROOFLINE_ORGANIZATION_ID")
             .env("PROOFLINE_NO_UPDATE_CHECK", "1")
@@ -3625,16 +3645,24 @@ async fn setup_gaps_keep_the_explicit_organization_in_copied_commands() {
                 .unwrap()
         }
     };
-    let without_org = invoke(&["setup", "status"]).await;
+    let without_org = copied(&["--base-url", &server.origin, "setup", "status"]).await;
     assert!(!without_org.status.success());
     assert!(
         String::from_utf8_lossy(&without_org.stderr)
             .contains("does not name a single organization")
     );
-    let output = invoke(&["--org", ORG, "setup", "status"]).await;
+    let output = copied(&[
+        "--base-url",
+        &server.origin,
+        "--org",
+        ORG,
+        "setup",
+        "status",
+    ])
+    .await;
     assert!(output.status.success(), "{output:?}");
     let setup = String::from_utf8(output.stdout).unwrap();
-    let output = invoke(&["--org", ORG, "status"]).await;
+    let output = copied(&["--base-url", &server.origin, "--org", ORG, "status"]).await;
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).ends_with(&setup));
     for (line, expected) in setup.lines().zip([
@@ -3642,9 +3670,9 @@ async fn setup_gaps_keep_the_explicit_organization_in_copied_commands() {
         format!("proofline --org {ORG} config get --repo acme/web"),
     ]) {
         let (_, command) = line.rsplit_once("  ").unwrap();
-        assert_eq!(command, expected);
+        assert_eq!(command, on(&server.origin, &expected));
         let args = command.split_ascii_whitespace().skip(1).collect::<Vec<_>>();
-        let output = invoke(&args).await;
+        let output = copied(&args).await;
         assert!(output.status.success(), "{output:?}");
         assert_eq!(
             serde_json::from_slice::<Value>(&output.stdout).unwrap(),
@@ -3718,7 +3746,7 @@ async fn setup_and_plain_status_report_the_github_import_instead_of_an_empty_gap
         let output = cli(&server.origin, &["setup", "status"]).await;
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert_eq!(stdout, expected);
+        assert_eq!(stdout, on(&server.origin, &expected));
         assert!(!stdout.contains("no gaps"), "{stdout}");
         let read = json!({"name":"get_setup_status", "arguments":{"organization_id":ORG}});
         assert_eq!(server.requests(), std::slice::from_ref(&read));
@@ -3731,7 +3759,10 @@ async fn setup_and_plain_status_report_the_github_import_instead_of_an_empty_gap
             stdout.contains("setup delegation: active for setup:write\n"),
             "{stdout}"
         );
-        assert!(stdout.ends_with(&expected), "{stdout}");
+        assert!(
+            stdout.ends_with(&on(&server.origin, &expected)),
+            "{stdout}"
+        );
         assert!(!stdout.contains("no gaps"), "{stdout}");
         assert_eq!(server.requests(), [read.clone(), read]);
 
@@ -4198,7 +4229,7 @@ async fn config_input_and_credential_failures_make_no_tool_call() {
 /// Piped stdout and `--json` keep the tool result that the wiki and
 /// architecture reads printed before they had a terminal view.
 #[tokio::test]
-async fn wiki_and_architecture_reads_keep_the_tool_result_off_a_terminal() {
+async fn wiki_architecture_and_ask_reads_keep_the_tool_result_off_a_terminal() {
     let directory = tempfile::tempdir().unwrap();
     let result = configuration_result(json!({
         "repository_id": REPOSITORY,
@@ -4212,6 +4243,7 @@ async fn wiki_and_architecture_reads_keep_the_tool_result_off_a_terminal() {
         vec!["wiki", "list", "--repo", "owner/name"],
         vec!["wiki", "get", "index", "--repo", "owner/name"],
         vec!["architecture", REPOSITORY],
+        vec!["ask", "--repo", "owner/name", "Where is auth?"],
     ] {
         for json_flag in [false, true] {
             let mut args = args.clone();
@@ -4689,10 +4721,20 @@ fn approval_receipt(status: &str) -> Value {
 #[tokio::test]
 async fn config_approval_prints_the_receipt_from_one_v2_read() {
     // `approved` stands for a terminal status this CLI does not know yet.
-    for status in ["pending", "expired", "approved"] {
+    // Piped stdout and `--json` print the same receipt.
+    for (status, json_flag) in [
+        ("pending", false),
+        ("expired", false),
+        ("approved", false),
+        ("pending", true),
+    ] {
         let receipt = approval_receipt(status);
         let (origin, seen) = approval_server(StatusCode::OK, receipt.clone()).await;
-        let output = cli(&origin.to_string(), &["config", "approval", APPROVAL]).await;
+        let mut args = vec!["config", "approval", APPROVAL];
+        if json_flag {
+            args.push("--json");
+        }
+        let output = cli(&origin.to_string(), &args).await;
         assert!(output.status.success(), "{output:?}");
         let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(printed, receipt);
@@ -5346,4 +5388,13 @@ async fn guidance_off_a_terminal_and_with_json_prints_the_unchanged_document() {
         assert_eq!(reads, std::slice::from_ref(&path), "{args:?}");
     }
     server.abort();
+}
+
+/// `text` with each printed command naming the test service at `origin`, as
+/// a command copied from a session that selected it with `--base-url` must.
+fn on(origin: &str, text: &str) -> String {
+    text.replace(
+        "proofline --org",
+        &format!("proofline --base-url {origin} --org"),
+    )
 }

@@ -717,11 +717,73 @@ impl SourceProvider {
             Self::Git => "git",
         }
     }
+
+    /// The provider of a remote on `host`: the one `--source-provider`
+    /// chose, else GitLab on gitlab.com and GitHub on any other host.
+    fn for_host(chosen: Option<Self>, host: &str) -> Self {
+        match (chosen, host) {
+            (Some(provider), _) => provider,
+            (None, "gitlab.com") => Self::Gitlab,
+            (None, _) => Self::Github,
+        }
+    }
+
+    /// What this provider calls a proposed change. A plain Git server has
+    /// no change requests, so its reviews are of a change.
+    const fn change_request(self) -> &'static str {
+        match self {
+            Self::Github => "pull request",
+            Self::Gitlab => "merge request",
+            Self::Git => "change",
+        }
+    }
+
+    /// Why `proofline findings` found no review whose head is `sha`, and how
+    /// to get one.
+    fn no_head_review(self, name: &str, sha: &str) -> String {
+        match self {
+            Self::Git => format!(
+                "no review of {name} has head commit {sha}; request one with `proofline review --commit {sha}`"
+            ),
+            Self::Github | Self::Gitlab => format!(
+                "no review of {name} has head commit {sha}; push it and open a {}, or name one with --pr",
+                self.change_request()
+            ),
+        }
+    }
+
+    /// What `proofline ci review` says when no review of `commit` appeared
+    /// within `minutes`.
+    fn no_ci_review(self, name: &str, commit: &str, minutes: u64) -> String {
+        match self {
+            Self::Git => format!(
+                "No review of {name} has head commit {commit} after {minutes} minutes. Proofline reviews a commit on its own only as the head of an open pull or merge request, which a plain Git server does not have."
+            ),
+            Self::Github | Self::Gitlab => {
+                let change = self.change_request();
+                format!(
+                    "No {} review of {name} has head commit {commit} after {minutes} minutes. Proofline reviews a commit once it is the head of an open {change}.",
+                    change.replace(' ', "-")
+                )
+            }
+        }
+    }
 }
 
 enum RepositorySelector {
     Name(String),
     Remote(SourceProvider, git::RemoteRepository),
+}
+
+impl RepositorySelector {
+    /// The provider whose nouns the command's messages use. A bare name
+    /// takes GitHub, as a remote on any host but gitlab.com does.
+    const fn provider(&self) -> SourceProvider {
+        match self {
+            Self::Name(_) => SourceProvider::Github,
+            Self::Remote(provider, _) => *provider,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -1003,8 +1065,8 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                 // commands need no --org.
                 let stored = token.is_none();
                 let (result, verdict, organization) =
-                    config::call(origin, token, cli.org, name, arguments).await?;
-                command.print_result(&result, verdict, (!stored).then_some(organization))
+                    config::call(origin.clone(), token, cli.org, name, arguments).await?;
+                command.print_result(&result, verdict, &origin, (!stored).then_some(organization))
             } else {
                 write!(std::io::stdout().lock(), "{}", setup::GUIDE)?;
                 Ok(Verdict::Done)
@@ -1045,7 +1107,9 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         Command::Follows(command) => {
             notifications::follows(origin, token, cli.org, command, color.stdout()).await
         }
-        Command::Config(command) => config::run(origin, token, cli.org, command).await,
+        Command::Config(command) => {
+            config::run(origin, token, cli.org, command, color.stdout()).await
+        }
         Command::Secret(secret::Command::Set(args)) => {
             let value = secret::value(&args)?;
             if token.is_some() && cli.org.is_none() {
@@ -1078,7 +1142,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             )
             .await
         }
-        Command::Ask(args) => knowledge::ask(origin, token, cli.org, args).await,
+        Command::Ask(args) => knowledge::ask(origin, token, cli.org, args, color.stdout()).await,
         Command::Architecture {
             environment_id,
             json,
@@ -1104,7 +1168,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             tools::read(
                 &api.list_review_candidates(search.as_deref()).await?,
                 json,
-                render::candidates,
+                |document| render::candidates(document, search.as_deref()),
             )
         }
         Command::Reviews { list: args, .. } => {
@@ -1212,7 +1276,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                         &format!("proofline login --add-scope {scope}"),
                     )
                 })?;
-            tools::recheck(&api, &args).await
+            tools::recheck(&api, &args, color.stdout()).await
         }
         Command::Scan(args) => {
             let request = scan::request(&args)?;
@@ -1221,13 +1285,11 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         }
         Command::History(args) => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
-            tools::read(
-                &pull_request_runs(&api, &args.repository, args.pr, args.cursor.as_deref())
-                    .await?
-                    .raw,
-                args.json,
-                render::history,
-            )
+            let runs =
+                pull_request_runs(&api, &args.repository, args.pr, args.cursor.as_deref()).await?;
+            tools::read(&runs.raw, args.json, |document| {
+                render::history(document, runs.provider.change_request())
+            })
         }
         Command::Doctor(args) => {
             doctor::run(Http::new(origin)?, token, cli.org, &args, color.stdout()).await
@@ -2251,7 +2313,7 @@ async fn setup_diagnostics(
                 };
                 let gaps = setup::status_lines(
                     setup::status_data(&result),
-                    &setup::command_prefix(None, target),
+                    &setup::command_prefix(Some(http.origin()), target),
                     layout,
                 )?
                 .context("the server returned no setup gap list")?;
@@ -2293,11 +2355,7 @@ async fn repository_selector(args: &RepositoryArgs) -> anyhow::Result<Repository
         }
         None => git::remote_repository(&args.remote).await?,
     };
-    let provider = match (args.source_provider, remote.host.as_str()) {
-        (Some(provider), _) => provider,
-        (None, "gitlab.com") => SourceProvider::Gitlab,
-        (None, _) => SourceProvider::Github,
-    };
+    let provider = SourceProvider::for_host(args.source_provider, &remote.host);
     Ok(RepositorySelector::Remote(provider, remote))
 }
 
@@ -2338,16 +2396,29 @@ async fn resolve_repository(
     args: &RepositoryArgs,
     read: RepositoryRead,
 ) -> anyhow::Result<(String, Uuid)> {
-    match repository_selector(args).await? {
+    let (name, id, _) = locate_repository(api, args, read).await?;
+    Ok((name, id))
+}
+
+/// [`resolve_repository`], with the provider whose nouns its messages use.
+async fn locate_repository(
+    api: &Api,
+    args: &RepositoryArgs,
+    read: RepositoryRead,
+) -> anyhow::Result<(String, Uuid, SourceProvider)> {
+    let selector = repository_selector(args).await?;
+    let provider = selector.provider();
+    let (name, id) = match selector {
         RepositorySelector::Remote(provider, remote) => {
-            Ok(api.resolve_source(provider.as_str(), &remote, read).await?)
+            api.resolve_source(provider.as_str(), &remote, read).await?
         }
         RepositorySelector::Name(name) => match read {
-            RepositoryRead::Connected => connected(api, name, api.repository_names().await?),
-            RepositoryRead::Scan => connected(api, name, api.scan_repository_names().await?),
-            RepositoryRead::History => reviewed(api, &name, api.review_filters().await?),
+            RepositoryRead::Connected => connected(api, name, api.repository_names().await?)?,
+            RepositoryRead::Scan => connected(api, name, api.scan_repository_names().await?)?,
+            RepositoryRead::History => reviewed(api, &name, api.review_filters().await?)?,
         },
-    }
+    };
+    Ok((name, id, provider))
 }
 
 fn connected(api: &Api, name: String, names: RepositoryNames) -> anyhow::Result<(String, Uuid)> {
@@ -2384,6 +2455,7 @@ fn reviewed(api: &Api, name: &str, filters: ReviewFilters) -> anyhow::Result<(St
 struct PullRequestRuns {
     full_name: String,
     repository_id: Uuid,
+    provider: SourceProvider,
     raw: serde_json::Value,
     scoped: bool,
 }
@@ -2399,7 +2471,9 @@ async fn pull_request_runs(
     number: u64,
     cursor: Option<&str>,
 ) -> anyhow::Result<PullRequestRuns> {
-    let (full_name, repository_id) = match repository_selector(args).await? {
+    let selector = repository_selector(args).await?;
+    let provider = selector.provider();
+    let (full_name, repository_id) = match selector {
         RepositorySelector::Remote(provider, remote) => {
             api.resolve_source(provider.as_str(), &remote, RepositoryRead::History)
                 .await?
@@ -2419,6 +2493,7 @@ async fn pull_request_runs(
                 return Ok(PullRequestRuns {
                     full_name,
                     repository_id,
+                    provider,
                     raw,
                     scoped: false,
                 });
@@ -2443,6 +2518,7 @@ async fn pull_request_runs(
     Ok(PullRequestRuns {
         full_name,
         repository_id,
+        provider,
         raw,
         scoped: true,
     })
@@ -2544,7 +2620,8 @@ async fn review(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
         }
         return review_local(api, args).await;
     };
-    let (name, repository_id) = connected_repository(api, &args.repository).await?;
+    let (name, repository_id, provider) =
+        locate_repository(api, &args.repository, RepositoryRead::Connected).await?;
     let request = if args.full {
         api.request_full_review(repository_id, number).await
     } else {
@@ -2559,6 +2636,10 @@ async fn review(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
         }
         Err(error) => return Err(error.into()),
     };
+    let paused = format!(
+        "; automatic reviews are stopped on this {}",
+        provider.change_request()
+    );
     say(&format!(
         "{} review run {} of {name} #{}{}.",
         match (requested.existing, args.full) {
@@ -2569,7 +2650,7 @@ async fn review(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
         requested.run_number,
         number,
         if requested.automatic_reviews_paused {
-            "; automatic reviews are stopped on this pull request"
+            paused.as_str()
         } else {
             ""
         }
@@ -2751,15 +2832,15 @@ async fn findings(api: &Api, args: &FindingsArgs) -> anyhow::Result<Verdict> {
                 Some(raw) => git::commit_sha(raw)?,
                 None => git::head().await?,
             };
-            let (name, repository_id) =
-                resolve_repository(api, &args.repository, RepositoryRead::History).await?;
+            let (name, repository_id, provider) =
+                locate_repository(api, &args.repository, RepositoryRead::History).await?;
             // An audit is a revision scan of this commit too, but its
             // findings are in its report, so it never answers for the head.
             latest(api, repository_id, &sha, |item| {
                 item.audit_mode.is_none() && item.head_commit_sha.as_deref() == Some(sha.as_str())
             })
-                .await?
-                .with_context(|| format!("no review of {name} has head commit {sha}; push it and open a pull request, or name one with --pr"))?
+            .await?
+            .with_context(|| provider.no_head_review(&name, &sha))?
         }
     };
     let format = if args.sarif {
@@ -3085,10 +3166,12 @@ async fn ci_review(
 ) -> anyhow::Result<Verdict> {
     let started = tokio::time::Instant::now();
     let deadline = poll_deadline(args.timeout)?;
-    let (name, repository_id) = connected_repository(api, &args.repository).await?;
+    let (name, repository_id, provider) =
+        locate_repository(api, &args.repository, RepositoryRead::Connected).await?;
     let Some(review_id) = wait_for_head_review(
         api,
         &name,
+        provider,
         repository_id,
         commit,
         args.timeout,
@@ -3142,6 +3225,7 @@ async fn ci_review(
 async fn wait_for_head_review(
     api: &Api,
     name: &str,
+    provider: SourceProvider,
     repository_id: Uuid,
     commit: &str,
     timeout_minutes: u64,
@@ -3165,9 +3249,7 @@ async fn wait_for_head_review(
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            say(&format!(
-                "No pull-request review of {name} has head commit {commit} after {timeout_minutes} minutes. Proofline reviews a commit once it is the head of an open pull request."
-            ));
+            say(&provider.no_ci_review(name, commit, timeout_minutes));
             return Ok(None);
         }
         if now >= request_at
@@ -3416,6 +3498,101 @@ mod tests {
     use super::*;
 
     const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
+
+    /// The provider of a remote on gitlab.com, on an Enterprise Server host,
+    /// on github.com, and of a plain Git server chosen with
+    /// `--source-provider git`.
+    fn providers() -> [(&'static str, SourceProvider); 4] {
+        [
+            ("gitlab.com", SourceProvider::for_host(None, "gitlab.com")),
+            ("ghe", SourceProvider::for_host(None, "github.example.com")),
+            ("github.com", SourceProvider::for_host(None, "github.com")),
+            (
+                "git",
+                SourceProvider::for_host(Some(SourceProvider::Git), "git.example.com"),
+            ),
+        ]
+    }
+
+    #[test]
+    fn review_request_names_the_providers_change_request() {
+        let said: Vec<_> = providers()
+            .map(|(host, provider)| (host, provider.change_request()))
+            .into();
+        assert_eq!(
+            said,
+            [
+                ("gitlab.com", "merge request"),
+                ("ghe", "pull request"),
+                ("github.com", "pull request"),
+                ("git", "change"),
+            ]
+        );
+    }
+
+    #[test]
+    fn findings_for_an_unreviewed_head_names_the_providers_change_request() {
+        let sha = "a".repeat(40);
+        let said = providers().map(|(_, provider)| provider.no_head_review("acme/api", &sha));
+        assert_eq!(
+            said[0],
+            format!(
+                "no review of acme/api has head commit {sha}; push it and open a merge request, or name one with --pr"
+            )
+        );
+        for github in &said[1..3] {
+            assert_eq!(
+                *github,
+                format!(
+                    "no review of acme/api has head commit {sha}; push it and open a pull request, or name one with --pr"
+                )
+            );
+        }
+        assert_eq!(
+            said[3],
+            format!(
+                "no review of acme/api has head commit {sha}; request one with `proofline review --commit {sha}`"
+            )
+        );
+    }
+
+    #[test]
+    fn ci_review_timeout_names_the_providers_change_request() {
+        let said = providers().map(|(_, provider)| provider.no_ci_review("acme/api", "abc", 20));
+        assert_eq!(
+            said[0],
+            "No merge-request review of acme/api has head commit abc after 20 minutes. Proofline reviews a commit once it is the head of an open merge request."
+        );
+        for github in &said[1..3] {
+            assert_eq!(
+                github,
+                "No pull-request review of acme/api has head commit abc after 20 minutes. Proofline reviews a commit once it is the head of an open pull request."
+            );
+        }
+        assert!(!said[3].contains("open a"), "{}", said[3]);
+        assert!(said[3].starts_with("No review of acme/api has head commit abc after 20 minutes."));
+    }
+
+    #[test]
+    fn empty_history_names_the_providers_change_request() {
+        let empty = json!({"items": [], "truncated": false});
+        let said = providers()
+            .map(|(_, provider)| render::history(&empty, provider.change_request()).unwrap());
+        assert_eq!(said[0], ["No runs recorded for this merge request."]);
+        assert_eq!(said[1], ["No runs recorded for this pull request."]);
+        assert_eq!(said[2], ["No runs recorded for this pull request."]);
+        assert_eq!(said[3], ["No runs recorded for this change."]);
+    }
+
+    #[test]
+    fn a_bare_repository_name_takes_githubs_nouns() {
+        assert_eq!(
+            RepositorySelector::Name("acme/api".to_owned())
+                .provider()
+                .change_request(),
+            "pull request"
+        );
+    }
 
     #[test]
     fn add_scope_keeps_the_stored_scopes_and_adds_only_new_ones() {

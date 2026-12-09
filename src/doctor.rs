@@ -367,6 +367,10 @@ async fn status(
 ) -> anyhow::Result<Verdict> {
     // A stored sign-in selects its own organization, so its commands need no --org.
     let stored = token.is_none();
+    // Each printed command names the selected service, so it reaches the same
+    // one when copied into the same shell.
+    let service = crate::setup::command_prefix(Some(&origin), None);
+    let selected = origin.clone();
     let (org, answer) = crate::config::organization_request(
         origin,
         token,
@@ -387,7 +391,7 @@ async fn status(
             code,
             ..
         }) if code.as_deref() != Some("private_beta_required") => anyhow::bail!(
-            "Proofline refused the setup status (HTTP {status}): {detail}. `proofline doctor --status` needs the org:read scope on a sign-in that reaches every repository. With your setup sign-in, run `proofline setup status --org {org}`, or add `--json` for the recorded blocker details."
+            "Proofline refused the setup status (HTTP {status}): {detail}. `proofline doctor --status` needs the org:read scope on a sign-in that reaches every repository. With your setup sign-in, run `{service}setup status --org {org}`, or add `--json` for the recorded blocker details."
         ),
         Err(error) => return Err(error.into()),
     };
@@ -401,11 +405,11 @@ async fn status(
     if gaps.as_array().is_some_and(Vec::is_empty) {
         writeln!(
             stdout,
-            "No setup gaps were reported. This view does not show waits such as the GitHub repository import. Run `proofline setup status --org {org}` for details."
+            "No setup gaps were reported. This view does not show waits such as the GitHub repository import. Run `{service}setup status --org {org}` for details."
         )?;
     } else {
         let layout = crate::setup::Layout::for_stdout();
-        let prefix = crate::setup::command_prefix(None, (!stored).then_some(org));
+        let prefix = crate::setup::command_prefix(Some(&selected), (!stored).then_some(org));
         for line in crate::setup::gap_list_lines(gaps, &prefix, layout)? {
             writeln!(stdout, "{line}")?;
         }
@@ -439,7 +443,7 @@ async fn status(
             }
             writeln!(
                 stdout,
-                "The setup blockers hold the model and cloud details these gaps name. With your setup sign-in, run `proofline setup status --org {org} --json` to read them."
+                "The setup blockers hold the model and cloud details these gaps name. With your setup sign-in, run `{service}setup status --org {org} --json` to read them."
             )?;
         }
     }

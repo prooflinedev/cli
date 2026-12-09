@@ -85,6 +85,10 @@ pub(crate) enum Command {
             value_parser = clap::value_parser!(u64).range(1..=300)
         )]
         interval: u64,
+        /// Print the JSON receipt instead of the summary. Output that is not
+        /// a terminal is always JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Preview a settings change for the selected organization, repository or
     /// enterprise. Prints the server's plan as JSON and writes nothing.
@@ -106,6 +110,10 @@ pub(crate) enum Command {
         /// PUT previews a replacement. PATCH previews changes to listed keys.
         #[arg(long, value_enum, default_value_t = PlanMethod::Patch)]
         method: PlanMethod,
+        /// Print the JSON plan instead of the summary. Output that is not a
+        /// terminal is always JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -176,7 +184,7 @@ pub(crate) enum Tool {
         #[arg(long)]
         json: bool,
     },
-    /// List configuration operations and their sensitivity as JSON.
+    /// List configuration operations: a table in a terminal, else JSON.
     Operations {
         /// Only operations in this area, such as `REPOSITORY_REVIEW_SETTINGS`.
         #[arg(long)]
@@ -189,13 +197,22 @@ pub(crate) enum Tool {
         /// `console_only` for those a person makes in the console.
         #[arg(long, value_enum)]
         agent_access: Option<AgentAccess>,
+        /// Print the JSON document instead of the table. Output that is not
+        /// a terminal is always JSON.
+        #[arg(long)]
+        json: bool,
     },
-    /// Read an operation's schema, current value and revision as JSON.
+    /// Read an operation's schema, current value and revision: readable in
+    /// a terminal, else JSON.
     Describe {
         operation: String,
         /// Route parameter; repeat for several parameters.
         #[arg(long = "param", value_name = "NAME=VALUE", value_parser = parameter)]
         parameters: Vec<(String, String)>,
+        /// Print the JSON document instead of the readable view. Output that
+        /// is not a terminal is always JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Propose a JSON change file without applying it.
     /// A file `organization_id` must match the selected organization.
@@ -263,6 +280,7 @@ pub(crate) async fn run(
     token: Option<SecretString>,
     org: Option<Uuid>,
     command: Command,
+    style: Style,
 ) -> anyhow::Result<Verdict> {
     let command = match command {
         Command::Tool(Tool::Get {
@@ -300,6 +318,7 @@ pub(crate) async fn run(
             area,
             subject,
             agent_access,
+            json,
         }) => {
             let access = agent_access.and_then(|access| access.to_possible_value());
             let query: Vec<(&str, &str)> = [
@@ -313,7 +332,7 @@ pub(crate) async fn run(
             .into_iter()
             .filter_map(|(name, value)| Some((name, value?)))
             .collect();
-            return organization_call(
+            let document = organization_document(
                 origin,
                 token,
                 org,
@@ -323,17 +342,21 @@ pub(crate) async fn run(
                 &query,
                 None,
             )
-            .await;
+            .await?;
+            return readable(&document, json, || {
+                render::config_operations(&document, &query, style)
+            });
         }
         Command::Tool(Tool::Describe {
             operation,
             parameters,
+            json,
         }) => {
             let query: Vec<(&str, &str)> = parameters
                 .iter()
                 .map(|(name, value)| (name.as_str(), value.as_str()))
                 .collect();
-            return organization_call(
+            let document = organization_document(
                 origin,
                 token,
                 org,
@@ -343,7 +366,10 @@ pub(crate) async fn run(
                 &query,
                 None,
             )
-            .await;
+            .await?;
+            return readable(&document, json, || {
+                render::config_operation(&document, style)
+            });
         }
         Command::Tool(Tool::Propose { file }) => {
             let bytes = tokio::fs::read(&file)
@@ -386,16 +412,23 @@ pub(crate) async fn run(
             enterprise,
             wait,
             interval,
+            json,
         } => {
             let wait = wait.map(|seconds| ApprovalWait {
                 seconds,
                 interval: Duration::from_secs(interval),
             });
+            let view = ApprovalView {
+                json,
+                style,
+                console: None,
+            };
             return match enterprise {
                 Some(enterprise) => {
-                    enterprise_approval(origin, token, org, enterprise, approval_id, wait).await
+                    enterprise_approval(origin, token, org, enterprise, approval_id, wait, view)
+                        .await
                 }
-                None => approval(origin, token, org, approval_id, wait).await,
+                None => approval(origin, token, org, approval_id, wait, view).await,
             };
         }
         Command::Plan {
@@ -403,12 +436,13 @@ pub(crate) async fn run(
             repo,
             file,
             method,
+            json,
         } => {
             let enterprise_put = enterprise.is_some() && method == PlanMethod::Put;
             let input = plan_input(&file, enterprise_put).await?;
             let body = json!({"method": method.wire(), "input": input});
-            return if let Some(enterprise) = enterprise {
-                enterprise_call(
+            let plan = if let Some(enterprise) = enterprise {
+                enterprise_document(
                     origin,
                     token,
                     org,
@@ -417,19 +451,54 @@ pub(crate) async fn run(
                     &[],
                     Some(body),
                 )
-                .await
+                .await?
             } else {
                 let repo = repo.map(|id| id.to_string());
-                tools::json(
-                    &organization_config(origin, token, org, repo.as_deref(), Some(body)).await?,
-                )
+                organization_config(origin, token, org, repo.as_deref(), Some(body)).await?
             };
+            print_view(&plan, json, || render::config_plan(&plan, style))?;
+            return Ok(Verdict::Done);
         }
     };
     let (name, arguments) = command.request().await?;
     let (result, verdict, _) = call(origin, token, org, name, arguments).await?;
     tools::json(&result)?;
     Ok(verdict)
+}
+
+/// How `config approval` prints a receipt: as JSON, or at a terminal as a
+/// summary with the approval's console link when the CLI knows its route.
+struct ApprovalView {
+    json: bool,
+    style: Style,
+    console: Option<String>,
+}
+
+impl ApprovalView {
+    fn print(&self, receipt: &Value) -> anyhow::Result<()> {
+        print_view(receipt, self.json, || {
+            render::config_approval(receipt, self.console.as_deref(), self.style)
+        })
+    }
+}
+
+/// Prints a document as JSON when `--json` asks or stdout is not a
+/// terminal, and otherwise the lines `view` makes of it.
+fn print_view(
+    document: &Value,
+    json: bool,
+    view: impl FnOnce() -> anyhow::Result<Vec<String>>,
+) -> anyhow::Result<()> {
+    if tools::prints_json(json, std::io::stdout().is_terminal()) {
+        tools::json(document)?;
+        return Ok(());
+    }
+    let lines = view()?;
+    let mut out = std::io::stdout().lock();
+    for line in lines {
+        writeln!(out, "{line}")?;
+    }
+    Ok(())
 }
 
 /// How long `config approval --wait` keeps reading, and how often.
@@ -446,6 +515,7 @@ async fn approval(
     org: Option<Uuid>,
     approval_id: Uuid,
     wait: Option<ApprovalWait>,
+    mut view: ApprovalView,
 ) -> anyhow::Result<Verdict> {
     // Naming an environment token's organization takes an MCP call. This
     // command sends only the approval read, so it asks the caller instead.
@@ -469,8 +539,19 @@ async fn approval(
             ("approval_id", &approval_id.to_string()),
         ],
     )?;
+    view.console = Some(
+        origin
+            .join([
+                "orgs",
+                "by-id",
+                &credential.organization_id.to_string(),
+                "configuration-proposals",
+                &approval_id.to_string(),
+            ])
+            .to_string(),
+    );
     let http = Http::new(origin)?;
-    read_approval(wait, async || {
+    read_approval(wait, view, async || {
         send(&http, &credential.token, &segments, &[], JsonRequest::Get)
             .await
             .map_err(approval_refusal)
@@ -486,6 +567,7 @@ async fn enterprise_approval(
     enterprise: Uuid,
     approval_id: Uuid,
     wait: Option<ApprovalWait>,
+    view: ApprovalView,
 ) -> anyhow::Result<Verdict> {
     let (token, segments) = enterprise_request(
         token,
@@ -498,7 +580,7 @@ async fn enterprise_approval(
         "GET",
     )?;
     let http = Http::new(origin)?;
-    read_approval(wait, async || {
+    read_approval(wait, view, async || {
         send(&http, &token, &segments, &[], JsonRequest::Get)
             .await
             .map_err(|error| refused(error, "`config approval --enterprise`"))
@@ -510,10 +592,11 @@ async fn enterprise_approval(
 /// it says `pending` and print the last one received before the deadline.
 async fn read_approval(
     wait: Option<ApprovalWait>,
+    view: ApprovalView,
     read: impl AsyncFn() -> anyhow::Result<Value>,
 ) -> anyhow::Result<Verdict> {
     let Some(wait) = wait else {
-        tools::json(&read().await?)?;
+        view.print(&read().await?)?;
         return Ok(Verdict::Done);
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait.seconds);
@@ -550,7 +633,7 @@ async fn read_approval(
             wait.seconds
         )
     })?;
-    tools::json(&receipt)?;
+    view.print(&receipt)?;
     Ok(match receipt.get("status").and_then(Value::as_str) {
         Some("applied") => Verdict::Done,
         Some("pending") => {
@@ -700,6 +783,23 @@ pub(crate) enum RulesCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// Prints `document` as JSON with `--json` or when stdout is not a
+/// terminal, and otherwise the lines `view` renders from it.
+fn readable(
+    document: &Value,
+    json: bool,
+    view: impl FnOnce() -> anyhow::Result<Vec<String>>,
+) -> anyhow::Result<Verdict> {
+    if tools::prints_json(json, std::io::stdout().is_terminal()) {
+        return tools::json(document);
+    }
+    let mut out = std::io::stdout().lock();
+    for line in view()? {
+        writeln!(out, "{line}")?;
+    }
+    Ok(Verdict::Done)
 }
 
 pub(crate) async fn read_rules(
@@ -935,19 +1035,6 @@ fn handoff_notes(handoff: &Value, decision: &str) -> Vec<&'static str> {
         notes.push("Reviews read no REVIEW.md until an administrator turns guideline reads on.");
     }
     notes
-}
-
-/// Execute one generated enterprise binding with the explicit grant and print its JSON response.
-async fn enterprise_call(
-    origin: Origin,
-    token: Option<SecretString>,
-    org: Option<Uuid>,
-    command: &str,
-    parameters: &[(&str, &str)],
-    query: &[(&str, &str)],
-    body: Option<Value>,
-) -> anyhow::Result<Verdict> {
-    tools::json(&enterprise_document(origin, token, org, command, parameters, query, body).await?)
 }
 
 /// Execute one generated enterprise binding with the explicit grant and

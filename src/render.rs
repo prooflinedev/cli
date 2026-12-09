@@ -407,6 +407,57 @@ mod tests {
         assert_eq!(lines.last().unwrap(), "https://proofline.sh/r");
     }
 
+    #[test]
+    fn a_completed_run_with_an_incomplete_assessment_says_so() {
+        let url = |_| Url::parse("https://proofline.sh/r").unwrap();
+        // A partial environment assessment keeps its supported finding.
+        let mut partial = sample("COMPLETED", vec![finding("SERIOUS", "Orders drop writes")]);
+        partial.assessments[0].checks.receipt_recorded = false;
+        partial.assessments[0].incompleteness_kind = Some("WORLD_UNAVAILABLE".to_owned());
+        let document = serde_json::to_value(&partial).unwrap();
+        let lines = run(&document, url, Style::default()).unwrap();
+        assert_eq!(lines[0], "Run 2  INCOMPLETE");
+        assert_eq!(
+            lines[1],
+            "Gaps      WORLD_UNAVAILABLE, CHECK_RECEIPT_ABSENT"
+        );
+        assert_eq!(
+            lines[5],
+            "Findings  1 recorded; the assessment is incomplete"
+        );
+        assert_eq!(lines.last().unwrap(), "  SERIOUS  Orders drop writes");
+        let styled = run(&document, url, crate::style::Color::Always.stdout()).unwrap();
+        assert_eq!(
+            styled[0],
+            "\x1b[1mRun 2\x1b[0m  \x1b[1;33mINCOMPLETE\x1b[0m"
+        );
+
+        // A missing expected assessment: the run counts one, none is recorded.
+        let mut missing = sample("COMPLETED", Vec::new());
+        missing.assessments.clear();
+        let document = serde_json::to_value(&missing).unwrap();
+        let lines = run(&document, url, Style::default()).unwrap();
+        assert_eq!(lines[0], "Run 2  INCOMPLETE");
+        assert!(
+            lines[1].starts_with("Gaps      ASSESSMENT_HISTORY_UNAVAILABLE"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines[5],
+            "Findings  0 recorded; the assessment is incomplete"
+        );
+
+        // Running and stopped runs keep their recorded status.
+        for status in ["RUNNING", "STOPPED"] {
+            let mut review = sample(status, Vec::new());
+            review.status = status.to_owned();
+            let document = serde_json::to_value(&review).unwrap();
+            let lines = run(&document, url, Style::default()).unwrap();
+            assert_eq!(lines[0], format!("Run 2  {status}"));
+            assert_eq!(lines[4], "Findings  0");
+        }
+    }
+
     fn finding(severity: &str, claim: &str) -> Finding {
         Finding {
             id: uuid::Uuid::nil(),
@@ -625,6 +676,10 @@ struct ReviewRow {
     head_commit_sha: Option<String>,
     #[serde(default)]
     finding_count: Option<u64>,
+    /// Set when this review is a whole-repository audit, whose findings are
+    /// in its report and not in `finding_count`.
+    #[serde(default)]
+    audit_mode: Option<String>,
     #[serde(default)]
     repository_full_name: Option<String>,
     #[serde(default)]
@@ -648,6 +703,18 @@ impl ReviewRow {
         self.status
             .as_deref()
             .map_or_else(|| "-".to_owned(), one_line)
+    }
+
+    /// The reviewed revision. A `PATCH` review's revision names a base and a
+    /// patch digest, not a Git commit, so it carries a `patch:` prefix that
+    /// tells it apart from a head that `git show` can find.
+    fn head(&self) -> String {
+        let head = short_sha(self.head_commit_sha.as_deref());
+        if self.kind.as_deref() == Some("PATCH") && self.head_commit_sha.is_some() {
+            format!("patch:{head}")
+        } else {
+            head
+        }
     }
 }
 
@@ -683,10 +750,14 @@ pub(crate) fn reviews(document: &serde_json::Value) -> anyhow::Result<Vec<String
                     one_line(&review.id),
                     review.subject(),
                     review.status(),
-                    short_sha(review.head_commit_sha.as_deref()),
-                    review
-                        .finding_count
-                        .map_or_else(|| "-".to_owned(), |count| count.to_string()),
+                    review.head(),
+                    if review.audit_mode.is_some() {
+                        "in audit report".to_owned()
+                    } else {
+                        review
+                            .finding_count
+                            .map_or_else(|| "-".to_owned(), |count| count.to_string())
+                    },
                 ]
             })
             .collect();
@@ -696,11 +767,12 @@ pub(crate) fn reviews(document: &serde_json::Value) -> anyhow::Result<Vec<String
     Ok(out)
 }
 
-/// `proofline history`: the pull request's runs.
-pub(crate) fn history(document: &serde_json::Value) -> anyhow::Result<Vec<String>> {
+/// `proofline history`: the runs of one change request, which the source
+/// provider calls `change`.
+pub(crate) fn history(document: &serde_json::Value, change: &str) -> anyhow::Result<Vec<String>> {
     let list: ReviewList = parse(document, "pull request history")?;
     let mut out = if list.items.is_empty() {
-        vec!["No runs recorded for this pull request.".to_owned()]
+        vec![format!("No runs recorded for this {change}.")]
     } else {
         let rows: Vec<Vec<String>> = list
             .items
@@ -734,7 +806,10 @@ struct RunTimes {
 }
 
 /// `proofline run`: the run's number, status, head, times, finding count and
-/// console link, then one line per finding with its severity and claim.
+/// console link, then one line per finding with its severity and claim. A
+/// completed run whose assessment is incomplete, by the outcome the review
+/// detail uses, shows `INCOMPLETE` with its gap codes, and its count is of the
+/// findings recorded so far rather than of a finished check.
 pub(crate) fn run(
     document: &serde_json::Value,
     review_url: impl FnOnce(uuid::Uuid) -> Url,
@@ -755,18 +830,36 @@ pub(crate) fn run(
     let run = review
         .run_number
         .map_or_else(|| "-".to_owned(), |run| run.to_string());
-    let mut out = vec![
-        format!(
-            "{}  {}",
-            style.paint(Sgr::Bold, &format!("Run {run}")),
-            one_line(&review.status)
-        ),
+    let incomplete =
+        review.status == "COMPLETED" && outcome::terminal(&review) == Some(Outcome::Incomplete);
+    let status = if incomplete {
+        style
+            .paint(Sgr::BoldYellow, Outcome::Incomplete.as_str())
+            .to_string()
+    } else {
+        one_line(&review.status)
+    };
+    let mut out = vec![format!(
+        "{}  {status}",
+        style.paint(Sgr::Bold, &format!("Run {run}"))
+    )];
+    if incomplete {
+        out.push(format!(
+            "Gaps      {}",
+            one_line(&outcome::gaps(&review).join(", "))
+        ));
+    }
+    out.extend([
         format!("Head      {}", short_sha(review.head_commit_sha.as_deref())),
         format!("Started   {}", time(times.created_at.as_deref())),
         format!("Finished  {}", time(times.completed_at.as_deref())),
-        format!("Findings  {count}"),
+        if incomplete {
+            format!("Findings  {count} recorded; the assessment is incomplete")
+        } else {
+            format!("Findings  {count}")
+        },
         review_url(review.id).to_string(),
-    ];
+    ]);
     if !findings.is_empty() {
         out.push(String::new());
     }
@@ -799,11 +892,24 @@ struct Candidates {
 }
 
 /// `proofline reviews candidates`: the title goes last, so a long one does
-/// not push the other columns out of line.
-pub(crate) fn candidates(document: &serde_json::Value) -> anyhow::Result<Vec<String>> {
+/// not push the other columns out of line. An empty answer to a `search`
+/// says only that nothing matched it, since other candidates can exist.
+pub(crate) fn candidates(
+    document: &serde_json::Value,
+    search: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
     let list: Candidates = parse(document, "review candidate list")?;
+    let search = search.map(str::trim).filter(|search| !search.is_empty());
     let mut out = if list.items.is_empty() {
-        vec!["No open pull requests to review.".to_owned()]
+        vec![search.map_or_else(
+            || "No open pull requests to review.".to_owned(),
+            |search| {
+                format!(
+                    "No open pull request matches \"{}\". Change the search, or leave out --search to list them all.",
+                    one_line(search)
+                )
+            },
+        )]
     } else {
         let rows: Vec<Vec<String>> = list
             .items
@@ -983,6 +1089,171 @@ pub(crate) fn config_explain(document: &serde_json::Value) -> anyhow::Result<Vec
 }
 
 #[derive(Debug, serde::Deserialize)]
+struct OperationList {
+    operations: Vec<OperationSummary>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct OperationSummary {
+    name: String,
+    area: String,
+    subject: String,
+    sensitivity: String,
+    agent_access: String,
+}
+
+/// `proofline config operations`: one row per operation as the catalog
+/// reports it. `filters` are the query pairs the command sent, which an
+/// empty result names.
+pub(crate) fn config_operations(
+    document: &serde_json::Value,
+    filters: &[(&str, &str)],
+    style: Style,
+) -> anyhow::Result<Vec<String>> {
+    let list: OperationList = parse(document, "configuration operation list")?;
+    if list.operations.is_empty() {
+        if filters.is_empty() {
+            return Ok(vec![
+                "The configuration catalog lists no operations.".to_owned(),
+            ]);
+        }
+        let named: Vec<String> = filters
+            .iter()
+            .map(|(name, value)| format!("--{} {}", name.replace('_', "-"), one_line(value)))
+            .collect();
+        return Ok(vec![format!(
+            "No configuration operations match {}.",
+            named.join(" ")
+        )]);
+    }
+    let rows: Vec<Vec<String>> = list
+        .operations
+        .iter()
+        .map(|operation| {
+            vec![
+                one_line(&operation.name),
+                one_line(&operation.area),
+                one_line(&operation.subject),
+                one_line(&operation.sensitivity),
+                one_line(&operation.agent_access),
+            ]
+        })
+        .collect();
+    let mut lines = columns(
+        &[
+            "OPERATION",
+            "AREA",
+            "SUBJECT",
+            "SENSITIVITY",
+            "AGENT ACCESS",
+        ],
+        &rows,
+    );
+    let header = style.paint(Sgr::Bold, &lines[0]).to_string();
+    lines[0] = header;
+    Ok(lines)
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct OperationDescription {
+    operation: String,
+    summary: String,
+    #[serde(default)]
+    input_schema: serde_json::Value,
+    #[serde(default)]
+    current: serde_json::Value,
+    #[serde(default)]
+    revision: Option<String>,
+    #[serde(default)]
+    unreadable: Option<String>,
+}
+
+/// `proofline config describe`: the operation, its current value and
+/// revision when the response carries them, and the top-level fields of
+/// its input schema.
+pub(crate) fn config_operation(
+    document: &serde_json::Value,
+    style: Style,
+) -> anyhow::Result<Vec<String>> {
+    let described: OperationDescription = parse(document, "configuration operation")?;
+    let field = |label: &str, value: &str| {
+        format!("{} {value}", style.paint(Sgr::Dim, &format!("{label:<10}")))
+    };
+    let mut out = vec![
+        field("Operation:", &one_line(&described.operation)),
+        field("Summary:", &one_line(&described.summary)),
+    ];
+    if let Some(revision) = &described.revision {
+        out.push(field("Revision:", &one_line(revision)));
+    }
+    out.push(String::new());
+    if described.current.is_null() {
+        out.push(described.unreadable.as_deref().map_or_else(
+            || "No current value.".to_owned(),
+            |reason| format!("No current value: {}", one_line(reason)),
+        ));
+    } else {
+        out.push(style.paint(Sgr::Bold, "Current value:").to_string());
+        let pretty = serde_json::to_string_pretty(&described.current)?;
+        out.extend(
+            terminal_safe(&pretty)
+                .lines()
+                .map(|line| format!("  {line}").trim_end().to_owned()),
+        );
+    }
+    out.push(String::new());
+    let properties = described.input_schema["properties"].as_object();
+    match properties {
+        None if described.input_schema.is_null() => out.push("Takes no input.".to_owned()),
+        Some(properties) if !properties.is_empty() => {
+            let required: Vec<&str> = described.input_schema["required"]
+                .as_array()
+                .map(|names| names.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            let rows: Vec<Vec<String>> = properties
+                .iter()
+                .map(|(name, schema)| {
+                    vec![
+                        one_line(name),
+                        schema_type(schema),
+                        if required.contains(&name.as_str()) {
+                            "yes"
+                        } else {
+                            "no"
+                        }
+                        .to_owned(),
+                    ]
+                })
+                .collect();
+            let mut lines = columns(&["FIELD", "TYPE", "REQUIRED"], &rows);
+            let header = style.paint(Sgr::Bold, &lines[0]).to_string();
+            lines[0] = header;
+            out.extend(lines);
+        }
+        _ => out.push("The input schema names no fields.".to_owned()),
+    }
+    Ok(out)
+}
+
+/// A JSON Schema's type as one word: its `type`, the types it allows, the
+/// definition it refers to, or `-` when it states none of these.
+fn schema_type(schema: &serde_json::Value) -> String {
+    match &schema["type"] {
+        serde_json::Value::String(kind) => one_line(kind),
+        serde_json::Value::Array(kinds) => kinds
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(one_line)
+            .collect::<Vec<_>>()
+            .join(" or "),
+        _ => schema["$ref"]
+            .as_str()
+            .and_then(|reference| reference.rsplit('/').next())
+            .map_or_else(|| "-".to_owned(), one_line),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
 struct LearningScope {
     kind: String,
     #[serde(default)]
@@ -1034,8 +1305,10 @@ struct Learnings {
 
 #[derive(Debug, serde::Deserialize)]
 struct Guidance {
+    /// `None` when the service omitted the list: an older server can answer
+    /// without it, and its absence says nothing about which rules apply.
     #[serde(default)]
-    rules: Vec<GuidanceRule>,
+    rules: Option<Vec<GuidanceRule>>,
     #[serde(default)]
     additional_prompt: Option<String>,
 }
@@ -1063,10 +1336,21 @@ fn quoted(out: &mut Vec<String>, text: &str) {
 pub(crate) fn guidance(document: &serde_json::Value, style: Style) -> anyhow::Result<Vec<String>> {
     let guidance: Guidance = parse(document, "repository guidance")?;
     let mut out = Vec::new();
-    if guidance.rules.is_empty() {
-        out.push("No enterprise or organization rules apply to the next review.".to_owned());
-    }
-    for (index, rule) in guidance.rules.iter().enumerate() {
+    let rules = match &guidance.rules {
+        None => {
+            out.push(
+                "The service did not report which enterprise or organization rules apply to the next review."
+                    .to_owned(),
+            );
+            &[][..]
+        }
+        Some(rules) if rules.is_empty() => {
+            out.push("No enterprise or organization rules apply to the next review.".to_owned());
+            &[][..]
+        }
+        Some(rules) => rules.as_slice(),
+    };
+    for (index, rule) in rules.iter().enumerate() {
         if index > 0 {
             out.push(String::new());
         }
@@ -1156,6 +1440,204 @@ pub(crate) fn learnings(document: &serde_json::Value) -> anyhow::Result<Vec<Stri
         out
     };
     more(&mut out, page.next_cursor.as_deref(), false);
+    Ok(out)
+}
+
+/// One side of a planned change as one line, or `unset` when that side is
+/// absent.
+fn plan_value(side: Option<&serde_json::Value>) -> String {
+    match side {
+        None => "unset".to_owned(),
+        Some(serde_json::Value::String(text)) => clip(text, 40),
+        Some(other) => clip(&other.to_string(), 40),
+    }
+}
+
+/// One `diff` entry of a configuration plan.
+fn plan_change(change: &serde_json::Value) -> String {
+    let key = change["key"]
+        .as_str()
+        .map_or_else(|| "-".to_owned(), one_line);
+    let mut line = match (change["change"].as_str(), change["lock"].as_str()) {
+        (Some("lock"), Some("add")) => format!("{key}: locked"),
+        (Some("lock"), _) => format!("{key}: unlocked"),
+        _ if change["redacted"].as_bool() == Some(true) => {
+            format!("{key}: changed (value withheld)")
+        }
+        _ => {
+            let sides = if change["override"].is_object() {
+                &change["override"]
+            } else {
+                &change["effective"]
+            };
+            format!(
+                "{key}: {} -> {}",
+                plan_value(sides.get("before")),
+                plan_value(sides.get("after"))
+            )
+        }
+    };
+    if change["change"].as_str() != Some("lock") {
+        match change["lock"].as_str() {
+            Some("add") => line.push_str(", locked"),
+            Some("remove") => line.push_str(", unlocked"),
+            _ => {}
+        }
+    }
+    if let Some(inherits) = change["inherits"].as_str() {
+        line = format!("{line} (inherits from {})", one_line(inherits));
+    }
+    if change["approver"].as_str() == Some("organization_administrator") {
+        line.push_str(" (an organization administrator approves)");
+    }
+    line
+}
+
+/// One `validation` refusal of a configuration plan.
+fn plan_refusal(refusal: &serde_json::Value) -> String {
+    let key = refusal["key"]
+        .as_str()
+        .map_or_else(|| "-".to_owned(), one_line);
+    let owner = &refusal["owner"];
+    let why = match refusal["code"].as_str() {
+        Some("key_locked") => owner["layer"].as_str().map_or_else(
+            || "locked".to_owned(),
+            |layer| format!("locked by the {} layer", one_line(layer)),
+        ),
+        Some("key_owned_by_file") => match (owner["path"].as_str(), owner["line"].as_u64()) {
+            (Some(path), Some(line)) => format!("set in {}:{line}", one_line(path)),
+            (Some(path), None) => format!("set in {}", one_line(path)),
+            _ => "set in the repository file".to_owned(),
+        },
+        Some("invalid_configuration") => refusal["reason"].as_str().map_or_else(
+            || "invalid".to_owned(),
+            |reason| format!("invalid: {}", one_line(reason)),
+        ),
+        Some(code) => one_line(code),
+        None => "refused".to_owned(),
+    };
+    format!("{key}: {why}")
+}
+
+/// `proofline config plan`: whether the plan is valid, each change with its
+/// old and new value, each refusal, and the approval categories it needs.
+pub(crate) fn config_plan(
+    document: &serde_json::Value,
+    style: Style,
+) -> anyhow::Result<Vec<String>> {
+    let list = |key: &str| {
+        document[key].as_array().ok_or_else(|| {
+            anyhow::anyhow!(
+                "the service's configuration plan is not the published document: no {key} list"
+            )
+        })
+    };
+    let (diff, validation) = (list("diff")?, list("validation")?);
+    let revision = document["revision"].as_str().map(one_line);
+    let against = revision.map_or_else(String::new, |revision| {
+        format!(" against revision {revision}")
+    });
+    let mut out = Vec::new();
+    if validation.is_empty() {
+        out.push(format!(
+            "{}{against}.",
+            style.paint(Sgr::Green, "Plan is valid")
+        ));
+        if diff.is_empty() {
+            out.push("No settings would change.".to_owned());
+        } else {
+            out.push(style.paint(Sgr::Bold, "Changes:").to_string());
+            out.extend(
+                diff.iter()
+                    .map(|change| format!("  {}", plan_change(change))),
+            );
+        }
+    } else {
+        out.push(format!(
+            "{}{against}; nothing would change.",
+            style.paint(Sgr::Red, "Plan is refused")
+        ));
+        out.push(style.paint(Sgr::Bold, "Refused:").to_string());
+        out.extend(
+            validation
+                .iter()
+                .map(|refusal| format!("  {}", plan_refusal(refusal))),
+        );
+    }
+    let categories: Vec<String> = document["approval_categories"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(one_line)
+        .collect();
+    if !categories.is_empty() {
+        out.push(format!(
+            "{} {}; applying it asks an administrator to approve in the console.",
+            style.paint(Sgr::Yellow, "Needs approval:"),
+            categories.join(", ")
+        ));
+    }
+    Ok(out)
+}
+
+/// `proofline config approval`: the approval's state, when it was decided or
+/// expires, what it changes and its console link, in at most five lines.
+pub(crate) fn config_approval(
+    document: &serde_json::Value,
+    console: Option<&str>,
+    style: Style,
+) -> anyhow::Result<Vec<String>> {
+    let status = document["status"].as_str().ok_or_else(|| {
+        anyhow::anyhow!(
+            "the service's configuration approval is not the published document: no status"
+        )
+    })?;
+    let sgr = match status {
+        "pending" => Sgr::Yellow,
+        "applied" => Sgr::Green,
+        _ => Sgr::Red,
+    };
+    let id = document["id"]
+        .as_str()
+        .map_or_else(|| "-".to_owned(), one_line);
+    let mut out = vec![format!(
+        "Approval {id}: {}",
+        style.paint(sgr, &one_line(status))
+    )];
+    match (
+        document["decided_at"].as_str(),
+        document["expires_at"].as_str(),
+    ) {
+        (Some(decided), _) => out.push(format!("Decided at {}", one_line(decided))),
+        (None, Some(expires)) if status == "expired" => {
+            out.push(format!("Expired at {}", one_line(expires)));
+        }
+        (None, Some(expires)) => out.push(format!("Expires at {}", one_line(expires))),
+        (None, None) => {}
+    }
+    let keys: Vec<String> = document["changes"]
+        .as_object()
+        .into_iter()
+        .flat_map(|changes| changes.keys())
+        .map(|key| one_line(key))
+        .collect();
+    if !keys.is_empty() {
+        out.push(format!("Changes: {}", clip(&keys.join(", "), 100)));
+    }
+    let categories: Vec<String> = document["approval_categories"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(one_line)
+        .collect();
+    if !categories.is_empty() {
+        out.push(format!("Categories: {}", categories.join(", ")));
+    }
+    if let Some(console) = console {
+        out.push(format!("Console: {}", one_line(console)));
+    }
     Ok(out)
 }
 
@@ -1334,6 +1816,105 @@ pub(crate) fn architecture(
     Ok(out)
 }
 
+/// `proofline ask` for a code question: the answer's Markdown as plain
+/// text, then each cited source and the commit the answer was read at. An
+/// unanswered question prints its status and why, when the service says.
+pub(crate) fn code_answer(result: &serde_json::Value, style: Style) -> anyhow::Result<Vec<String>> {
+    let data = tool_data(result, "code answer")?;
+    if data["environment_question"] == true {
+        let detail = data["detail"].as_str().map_or_else(
+            || {
+                "This question is about an environment, which code questions do not cover."
+                    .to_owned()
+            },
+            terminal_safe,
+        );
+        return Ok(detail.lines().map(str::to_owned).collect());
+    }
+    let status = data["status"]
+        .as_str()
+        .map_or_else(|| "-".to_owned(), one_line);
+    let commit = data["commit_sha"].as_str().map_or_else(
+        || "an unknown commit".to_owned(),
+        |sha| format!("commit {}", one_line(sha)),
+    );
+    let mut out = vec![style.paint(Sgr::Bold, "Answer").to_string()];
+    let Some(answer) = data["answer"].as_object() else {
+        out.push(match status.as_str() {
+            "PENDING" | "RUNNING" => {
+                format!("  Not answered yet ({status}). Ask the same question again to read it.")
+            }
+            _ => format!("  No answer ({status})."),
+        });
+        if let Some(reason) = data["incomplete_reason"].as_str() {
+            out.push(format!("  Reason: {}", one_line(reason)));
+        }
+        out.push(String::new());
+        out.push(
+            style
+                .paint(Sgr::Dim, &format!("Asked at {commit}."))
+                .to_string(),
+        );
+        return Ok(out);
+    };
+    match untrusted(&answer["body_markdown"]) {
+        Some(text) => markdown(&mut out, &text),
+        None => out.push("  Retention has cleared this answer's text.".to_owned()),
+    }
+    if let Some(removed) = answer["removed_claims"].as_i64().filter(|n| *n > 0) {
+        let claims = if removed == 1 { "claim" } else { "claims" };
+        out.push(format!(
+            "  {removed} unsupported {claims} removed from this answer."
+        ));
+    }
+    let citations = answer["citations"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let concepts = answer["concept_citations"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    out.push(String::new());
+    out.push(style.paint(Sgr::Bold, "Sources").to_string());
+    if citations.is_empty() && concepts.is_empty() {
+        out.push("  None cited.".to_owned());
+    }
+    for citation in citations {
+        let path =
+            untrusted(&citation["path"]).map_or_else(|| "-".to_owned(), |path| one_line(&path));
+        let lines = match (
+            citation["start_line"].as_u64(),
+            citation["end_line"].as_u64(),
+        ) {
+            (Some(start), Some(end)) if start == end => format!(":{start}"),
+            (Some(start), Some(end)) => format!(":{start}-{end}"),
+            _ => String::new(),
+        };
+        out.push(format!("  {path}{lines}"));
+    }
+    for concept in concepts {
+        let id = concept["concept_id"]
+            .as_str()
+            .map_or_else(|| "-".to_owned(), one_line);
+        let snapshot = concept["snapshot_id"]
+            .as_str()
+            .map_or_else(|| "-".to_owned(), one_line);
+        out.push(format!("  concept {id} at snapshot {snapshot}"));
+    }
+    out.push(String::new());
+    let verification = match answer["verification"].as_str() {
+        Some("VERIFIED") => "; its claims were checked against the code they cite".to_owned(),
+        Some("UNVERIFIED") => "; its claims were not checked against the code they cite".to_owned(),
+        Some(other) => format!(" ({})", one_line(other)),
+        None => String::new(),
+    };
+    out.push(
+        style
+            .paint(Sgr::Dim, &format!("Read at {commit}{verification}."))
+            .to_string(),
+    );
+    Ok(out)
+}
+
 /// Whose rules a `proofline rules` read returns.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RuleOwner {
@@ -1461,6 +2042,110 @@ pub(crate) fn rule(
     Ok(out)
 }
 
+/// One re-check of a finding, fix or evidence record, as `proofline recheck`
+/// receives it.
+#[derive(Debug, serde::Deserialize)]
+struct Recheck {
+    commit_sha: String,
+    outcome: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    record: Option<RecheckRecord>,
+    started_at: String,
+}
+
+/// The engine record that decides a re-check.
+#[derive(Debug, serde::Deserialize)]
+struct RecheckRecord {
+    kind: String,
+    id: uuid::Uuid,
+}
+
+/// The re-checks of one subject, newest first.
+#[derive(Debug, serde::Deserialize)]
+struct RecheckList {
+    rechecks: Vec<Recheck>,
+}
+
+impl Recheck {
+    /// The outcome as a word a person reads, and its color.
+    fn state(&self) -> (String, Option<Sgr>) {
+        match self.outcome.as_str() {
+            "pending" => ("Pending".to_owned(), Some(Sgr::Yellow)),
+            "found" => ("Found".to_owned(), Some(Sgr::Red)),
+            "not_found" => ("Not found".to_owned(), Some(Sgr::Green)),
+            "not_established" => ("Not established".to_owned(), Some(Sgr::Yellow)),
+            other => (one_line(other), None),
+        }
+    }
+}
+
+/// `proofline recheck`: the re-check's state, commit, result, start time and,
+/// when a review decides it, the review's console link, in at most five lines.
+pub(crate) fn recheck(
+    document: &serde_json::Value,
+    subject: &str,
+    review_url: impl Fn(uuid::Uuid) -> Url,
+    style: Style,
+) -> anyhow::Result<Vec<String>> {
+    let recheck: Recheck = parse(document, "re-check")?;
+    let (state, sgr) = recheck.state();
+    let state = sgr.map_or_else(|| state.clone(), |sgr| style.paint(sgr, &state).to_string());
+    let mut out = vec![
+        format!(
+            "{} {state}",
+            style.paint(Sgr::Bold, &format!("Re-check of this {subject}:"))
+        ),
+        format!("Commit: {}", short_sha(Some(&recheck.commit_sha))),
+    ];
+    if let Some(reason) = &recheck.reason {
+        out.push(format!("Result: {}", one_line(reason)));
+    }
+    out.push(format!("Requested: {}", one_line(&recheck.started_at)));
+    if let Some(record) = recheck
+        .record
+        .as_ref()
+        .filter(|record| record.kind == "review")
+    {
+        out.push(format!("Review: {}", review_url(record.id)));
+    }
+    Ok(out)
+}
+
+/// `proofline recheck --list`: one row per re-check, newest first, or one
+/// line naming the subject when it has none.
+pub(crate) fn rechecks(
+    document: &serde_json::Value,
+    subject: &str,
+    id: uuid::Uuid,
+    style: Style,
+) -> anyhow::Result<Vec<String>> {
+    let list: RecheckList = parse(document, "re-check list")?;
+    if list.rechecks.is_empty() {
+        return Ok(vec![format!("No re-checks of {subject} {id}.")]);
+    }
+    let rows: Vec<Vec<String>> = list
+        .rechecks
+        .iter()
+        .map(|recheck| {
+            vec![
+                recheck.state().0,
+                short_sha(Some(&recheck.commit_sha)),
+                recheck
+                    .reason
+                    .as_deref()
+                    .map_or_else(|| "-".to_owned(), one_line),
+                one_line(&recheck.started_at),
+            ]
+        })
+        .collect();
+    let mut table = columns(&["STATE", "COMMIT", "RESULT", "REQUESTED"], &rows);
+    let header = style.paint(Sgr::Bold, &table[0]).to_string();
+    table[0] = header;
+    Ok(table)
+}
+
 #[cfg(test)]
 mod table_tests {
     use serde_json::json;
@@ -1523,6 +2208,59 @@ mod table_tests {
     }
 
     #[test]
+    fn a_code_answer_prints_its_text_and_cited_sources() {
+        let asked = |status: &str, answer: serde_json::Value| {
+            tool_result(json!({
+                "question_id": "q", "repository_id": "r", "commit_sha": SHA,
+                "environment_id": null, "world_snapshot_id": null, "route": "CODE",
+                "status": status, "incomplete_reason": null, "answer": answer,
+                "created_at": "2026-12-09T00:00:00Z"
+            }))
+        };
+        let result = asked(
+            "ANSWERED",
+            json!({
+                "body_markdown": {"untrusted_text": "Auth lives in `src/auth.rs`.\n\nSee \u{1b}[2J here.\n"},
+                "citations": [
+                    {"path": {"untrusted_text": "src/auth.rs"}, "start_line": 10, "end_line": 42, "blob_sha": "b"},
+                    {"path": {"untrusted_text": "src/lib.rs"}, "start_line": 3, "end_line": 3, "blob_sha": "c"}
+                ],
+                "concept_citations": [],
+                "verification": "VERIFIED",
+                "removed_claims": 1
+            }),
+        );
+        assert_eq!(
+            code_answer(&result, Style::default()).unwrap(),
+            [
+                "Answer".to_owned(),
+                "  Auth lives in `src/auth.rs`.".to_owned(),
+                String::new(),
+                "  See \u{fffd}[2J here.".to_owned(),
+                "  1 unsupported claim removed from this answer.".to_owned(),
+                String::new(),
+                "Sources".to_owned(),
+                "  src/auth.rs:10-42".to_owned(),
+                "  src/lib.rs:3".to_owned(),
+                String::new(),
+                format!(
+                    "Read at commit {SHA}; its claims were checked against the code they cite."
+                ),
+            ]
+        );
+        let styled = code_answer(&result, crate::style::Color::Always.stdout()).unwrap();
+        assert!(styled[0].starts_with("\x1b[1mAnswer"), "{styled:?}");
+
+        let running = code_answer(&asked("RUNNING", json!(null)), Style::default()).unwrap();
+        assert_eq!(
+            running[1],
+            "  Not answered yet (RUNNING). Ask the same question again to read it."
+        );
+        let refused = json!({"isError": true, "structuredContent": {"ok": false}});
+        assert!(code_answer(&refused, Style::default()).is_err());
+    }
+
+    #[test]
     fn an_architecture_document_prints_each_section_and_its_record() {
         let result = tool_result(json!({
             "environment_id": "env-1", "document_id": "doc-1", "world_snapshot_id": "snap-1",
@@ -1559,6 +2297,79 @@ mod table_tests {
                 "Published from document doc-1 at snapshot snap-1.".to_owned(),
                 format!("  acme/api: commit {SHA}"),
                 "  r-2: no commit (NO_DEPLOYMENT_OBSERVED)".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_valid_plan_lists_each_change_and_the_approval_it_needs() {
+        let plan = json!({
+            "revision": "rev-4",
+            "diff": [
+                {"key": "strictness", "change": "change", "redacted": false,
+                 "override": {"before": "MEDIUM", "after": "HIGH"},
+                 "effective": {"before": "MEDIUM", "after": "HIGH"}},
+                {"key": "review_drafts", "change": "remove", "redacted": false,
+                 "override": {"before": true}, "effective": {"before": true, "after": false},
+                 "inherits": "defaults"},
+                {"key": "api_key", "change": "change", "redacted": true},
+                {"key": "model", "change": "lock", "redacted": false, "lock": "add"},
+                {"key": "scheduled_reviews", "change": "add", "redacted": false,
+                 "override": {"after": {"cron": "0 6 * * 1"}},
+                 "effective": {"after": {"cron": "0 6 * * 1"}},
+                 "approver": "organization_administrator"}
+            ],
+            "validation": [],
+            "approval_categories": ["data_retention"]
+        });
+        assert_eq!(
+            config_plan(&plan, Style::default()).unwrap(),
+            [
+                "Plan is valid against revision rev-4.",
+                "Changes:",
+                "  strictness: MEDIUM -> HIGH",
+                "  review_drafts: true -> unset (inherits from defaults)",
+                "  api_key: changed (value withheld)",
+                "  model: locked",
+                "  scheduled_reviews: unset -> {\"cron\":\"0 6 * * 1\"} (an organization administrator approves)",
+                "Needs approval: data_retention; applying it asks an administrator to approve in the console.",
+            ]
+        );
+        let styled = config_plan(&plan, crate::style::Color::Always.stdout()).unwrap();
+        assert!(styled[0].starts_with("\x1b[32mPlan is valid"), "{styled:?}");
+    }
+
+    #[test]
+    fn a_refused_plan_lists_each_refusal_safely() {
+        let plan = json!({
+            "revision": "4",
+            "diff": [],
+            "validation": [
+                {"key": "model", "code": "key_locked",
+                 "owner": {"layer": "enterprise", "resource_id": "e", "revision": "2", "author": "a"}},
+                {"key": "strictness", "code": "key_owned_by_file",
+                 "owner": {"layer": "file", "path": ".proofline.yaml", "commit_sha": "abc", "line": 3}},
+                {"key": "limit", "code": "invalid_configuration", "reason": "too \u{1b}[2J large"}
+            ],
+            "approval_categories": []
+        });
+        assert_eq!(
+            config_plan(&plan, Style::default()).unwrap(),
+            [
+                "Plan is refused against revision 4; nothing would change.",
+                "Refused:",
+                "  model: locked by the enterprise layer",
+                "  strictness: set in .proofline.yaml:3",
+                "  limit: invalid: too \u{fffd}[2J large",
+            ]
+        );
+        let empty =
+            json!({"revision": "4", "diff": [], "validation": [], "approval_categories": []});
+        assert_eq!(
+            config_plan(&empty, Style::default()).unwrap(),
+            [
+                "Plan is valid against revision 4.",
+                "No settings would change."
             ]
         );
     }
@@ -1614,6 +2425,39 @@ mod table_tests {
     }
 
     #[test]
+    fn an_approval_prints_its_state_in_at_most_five_lines() {
+        let pending = json!({
+            "id": "a-1", "status": "pending", "base_revision": "rev-7",
+            "approval_categories": ["billing"],
+            "changes": {"code_review_ceiling_microdollars": {"before": 1, "after": "[masked]"}},
+            "expires_at": "2026-12-06T10:00:00Z"
+        });
+        assert_eq!(
+            config_approval(
+                &pending,
+                Some("https://proofline.example/orgs/by-id/o/configuration-proposals/a-1"),
+                Style::default()
+            )
+            .unwrap(),
+            [
+                "Approval a-1: pending",
+                "Expires at 2026-12-06T10:00:00Z",
+                "Changes: code_review_ceiling_microdollars",
+                "Categories: billing",
+                "Console: https://proofline.example/orgs/by-id/o/configuration-proposals/a-1",
+            ]
+        );
+        let decided = json!({
+            "id": "a-2", "status": "rejected", "approval_categories": [], "changes": {},
+            "expires_at": "2026-12-06T10:00:00Z", "decided_at": "2026-12-06T09:00:00Z"
+        });
+        assert_eq!(
+            config_approval(&decided, None, Style::default()).unwrap(),
+            ["Approval a-2: rejected", "Decided at 2026-12-06T09:00:00Z"]
+        );
+    }
+
+    #[test]
     fn a_rule_prints_its_fields_then_its_untrusted_text() {
         let stored = json!({
             "name": "review-files", "revision": 3,
@@ -1650,7 +2494,13 @@ mod table_tests {
                  "repository_full_name": "acme/api", "pull_request_number": 7,
                  "head_commit_sha": SHA, "finding_count": 2},
                 {"id": "r-22", "kind": "COMMIT", "status": "RUNNING",
-                 "head_commit_sha": null, "finding_count": 0}
+                 "head_commit_sha": null, "finding_count": 0},
+                {"id": "r-3", "kind": "REVISION_SCAN", "status": "COMPLETED",
+                 "audit_mode": "CODE_ONLY", "repository_full_name": "acme/api",
+                 "head_commit_sha": SHA, "finding_count": 0},
+                {"id": "r-4", "kind": "REVISION_SCAN", "status": "COMPLETED",
+                 "audit_mode": null, "repository_full_name": "acme/api",
+                 "head_commit_sha": SHA, "finding_count": 0}
             ],
             "truncated": true,
             "filters": {"repositories": []},
@@ -1662,7 +2512,32 @@ mod table_tests {
                 "REVIEW  SUBJECT     STATUS     HEAD          FINDINGS",
                 "r-1     acme/api#7  COMPLETED  4b825dc642cb  2",
                 "r-22    COMMIT      RUNNING    -             0",
+                "r-3     acme/api    COMPLETED  4b825dc642cb  in audit report",
+                "r-4     acme/api    COMPLETED  4b825dc642cb  0",
                 "More: --cursor next",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_local_patch_revision_is_not_shown_as_a_git_head() {
+        let page = json!({
+            "items": [
+                {"id": "r-3", "kind": "PATCH", "status": "COMPLETED",
+                 "repository_full_name": "acme/api",
+                 "head_commit_sha": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b", "finding_count": 1},
+                {"id": "r-2", "kind": "COMMIT", "status": "COMPLETED",
+                 "repository_full_name": "acme/api",
+                 "head_commit_sha": SHA, "finding_count": 0}
+            ],
+            "truncated": false
+        });
+        assert_eq!(
+            reviews(&page).unwrap(),
+            [
+                "REVIEW  SUBJECT   STATUS     HEAD                FINDINGS",
+                "r-3     acme/api  COMPLETED  patch:9f86d081884c  1",
+                "r-2     acme/api  COMPLETED  4b825dc642cb        0",
             ]
         );
     }
@@ -1690,12 +2565,22 @@ mod table_tests {
             ["No reviews on this page.", "More: --cursor c"]
         );
         assert_eq!(
-            history(&json!({"items": [], "truncated": false})).unwrap(),
+            history(&json!({"items": [], "truncated": false}), "pull request").unwrap(),
             ["No runs recorded for this pull request."]
         );
         assert_eq!(
-            candidates(&json!({"items": [], "truncated": false})).unwrap(),
+            candidates(&json!({"items": [], "truncated": false}), None).unwrap(),
             ["No open pull requests to review."]
+        );
+        assert_eq!(
+            candidates(&json!({"items": [], "truncated": false}), Some("  ")).unwrap(),
+            ["No open pull requests to review."]
+        );
+        assert_eq!(
+            candidates(&json!({"items": [], "truncated": false}), Some("retries")).unwrap(),
+            [
+                "No open pull request matches \"retries\". Change the search, or leave out --search to list them all."
+            ]
         );
         assert_eq!(
             learnings(&json!({"items": []})).unwrap(),
@@ -1717,7 +2602,7 @@ mod table_tests {
             "truncated": false
         });
         assert_eq!(
-            history(&runs).unwrap(),
+            history(&runs, "pull request").unwrap(),
             [
                 "RUN  STATUS     HEAD          REVIEW ID",
                 "2    COMPLETED  4b825dc642cb  r-2",
@@ -1734,7 +2619,7 @@ mod table_tests {
             "truncated": true
         });
         assert_eq!(
-            candidates(&list).unwrap(),
+            candidates(&list, Some("retries")).unwrap(),
             [
                 "REPOSITORY  PR  HEAD          TITLE",
                 "acme/api    12  4b825dc642cb  Add retries",
@@ -1869,7 +2754,7 @@ mod table_tests {
                        "pull_request_number": 1, "title": "line\nbreak\u{202E}txt", "head_sha": SHA}],
             "truncated": false
         });
-        let lines = candidates(&list).unwrap();
+        let lines = candidates(&list, None).unwrap();
         assert_eq!(lines.len(), 2);
         assert!(
             !lines[1].contains('\u{1b}') && !lines[1].contains('\u{202E}'),
@@ -1932,12 +2817,240 @@ mod table_tests {
             "\x1b[1mmigrations\x1b[0m  enterprise rule, revision 3"
         );
         assert_eq!(
-            guidance(&json!({"repository_id": "r"}), Style::default()).unwrap(),
+            guidance(
+                &json!({"repository_id": "r", "rules": []}),
+                Style::default()
+            )
+            .unwrap(),
             [
                 "No enterprise or organization rules apply to the next review.",
                 "",
                 "Repository rules are not listed; read them from the repository's own files.",
             ]
+        );
+    }
+
+    fn operation_list() -> serde_json::Value {
+        json!({"operations": [{
+            "name": "repository.wiki_settings.update",
+            "area": "REPOSITORY_REVIEW_SETTINGS",
+            "subject": "repository",
+            "sensitivity": "ORDINARY",
+            "summary": "Change a repository's wiki settings",
+            "method": "PUT",
+            "path": "/v2/orgs/{org_id}/repos/{repo_id}/wiki-settings",
+            "parameters": ["repo_id"],
+            "takes_input": true,
+            "agent_access": "apply"
+        }, {
+            "name": "organization.\u{1b}[31mmembers.update",
+            "area": "ORGANIZATION_ACCESS",
+            "subject": "organization",
+            "sensitivity": "SENSITIVE",
+            "summary": "Change who belongs to the organization",
+            "method": "PUT",
+            "path": "/v2/orgs/{org_id}/members",
+            "parameters": [],
+            "takes_input": true,
+            "agent_access": "approval"
+        }]})
+    }
+
+    #[test]
+    fn config_operations_lists_one_row_per_operation() {
+        assert_eq!(
+            config_operations(&operation_list(), &[], Style::default()).unwrap(),
+            [
+                "OPERATION                         AREA                        SUBJECT       SENSITIVITY  AGENT ACCESS",
+                "repository.wiki_settings.update   REPOSITORY_REVIEW_SETTINGS  repository    ORDINARY     apply",
+                "organization.\u{fffd}[31mmembers.update  ORGANIZATION_ACCESS         organization  SENSITIVE    approval",
+            ]
+        );
+        let styled =
+            config_operations(&operation_list(), &[], crate::style::Color::Always.stdout())
+                .unwrap();
+        assert!(styled[0].starts_with("\x1b[1mOPERATION"), "{styled:?}");
+        assert!(!styled[1].contains('\x1b'), "{styled:?}");
+    }
+
+    #[test]
+    fn an_empty_operation_list_names_its_filters() {
+        let empty = json!({"operations": []});
+        assert_eq!(
+            config_operations(
+                &empty,
+                &[
+                    ("area", "REPOSITORY_REVIEW_SETTINGS"),
+                    ("agent_access", "console_only")
+                ],
+                Style::default()
+            )
+            .unwrap(),
+            [
+                "No configuration operations match --area REPOSITORY_REVIEW_SETTINGS --agent-access console_only."
+            ]
+        );
+        assert_eq!(
+            config_operations(&empty, &[], Style::default()).unwrap(),
+            ["The configuration catalog lists no operations."]
+        );
+    }
+
+    #[test]
+    fn config_describe_shows_the_value_revision_and_fields() {
+        let described = json!({
+            "operation": "repository.wiki_settings.update",
+            "area": "REPOSITORY_REVIEW_SETTINGS",
+            "sensitivity": "ORDINARY",
+            "summary": "Change a repository's wiki settings",
+            "method": "PUT",
+            "path": "/v2/orgs/org/repos/repo-slug/wiki-settings",
+            "input_schema": {
+                "type": "object",
+                "required": ["enabled"],
+                "properties": {
+                    "enabled": {"type": "boolean"},
+                    "paths": {"type": ["array", "null"]},
+                    "mode": {"$ref": "#/definitions/WikiMode"},
+                    "note": {"description": "free text"}
+                }
+            },
+            "current": {"enabled": false, "paths": ["docs/**"]},
+            "revision": "b".repeat(64)
+        });
+        assert_eq!(
+            config_operation(&described, Style::default()).unwrap(),
+            [
+                "Operation: repository.wiki_settings.update".to_owned(),
+                "Summary:   Change a repository's wiki settings".to_owned(),
+                format!("Revision:  {}", "b".repeat(64)),
+                String::new(),
+                "Current value:".to_owned(),
+                "  {".to_owned(),
+                "    \"enabled\": false,".to_owned(),
+                "    \"paths\": [".to_owned(),
+                "      \"docs/**\"".to_owned(),
+                "    ]".to_owned(),
+                "  }".to_owned(),
+                String::new(),
+                "FIELD    TYPE           REQUIRED".to_owned(),
+                "enabled  boolean        yes".to_owned(),
+                "paths    array or null  no".to_owned(),
+                "mode     WikiMode       no".to_owned(),
+                "note     -              no".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn config_describe_says_why_it_has_no_current_value() {
+        let described = json!({
+            "operation": "organization.members.update",
+            "area": "ORGANIZATION_ACCESS",
+            "sensitivity": "SENSITIVE",
+            "summary": "Change who belongs to the organization",
+            "method": "PUT",
+            "path": "/v2/orgs/org/members",
+            "input_schema": null,
+            "current": null,
+            "revision": null,
+            "unreadable": "reading the current value needs an approved org:configure sign-in"
+        });
+        assert_eq!(
+            config_operation(&described, Style::default()).unwrap(),
+            [
+                "Operation: organization.members.update",
+                "Summary:   Change who belongs to the organization",
+                "",
+                "No current value: reading the current value needs an approved org:configure sign-in",
+                "",
+                "Takes no input.",
+            ]
+        );
+    }
+
+    #[test]
+    fn guidance_without_a_rule_list_says_the_service_did_not_report_one() {
+        let document = json!({"repository_id": "r", "additional_prompt": "Check retries."});
+        assert_eq!(
+            guidance(&document, Style::default()).unwrap(),
+            [
+                "The service did not report which enterprise or organization rules apply to the next review.",
+                "",
+                "Repository guidance (untrusted)",
+                "    Check retries.",
+                "",
+                "Repository rules are not listed; read them from the repository's own files.",
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod recheck_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    const REVIEW: &str = "7d3f6c2a-1b4e-4f6a-9c2d-5e8f0a1b2c3d";
+
+    fn review_url(id: uuid::Uuid) -> Url {
+        Url::parse(&format!("https://app.proofline.sh/reviews/{id}")).unwrap()
+    }
+
+    #[test]
+    fn a_recheck_prints_its_state_commit_result_and_review_in_five_lines() {
+        let document = json!({"subject": "finding", "subject_id": REVIEW, "commit_sha": SHA,
+            "outcome": "found", "reason": "STILL_\u{1b}[2JPRESENT",
+            "record": {"kind": "review", "id": REVIEW}, "started_at": "2026-12-09T08:00:00Z"});
+        assert_eq!(
+            recheck(&document, "finding", review_url, Style::default()).unwrap(),
+            [
+                "Re-check of this finding: Found".to_owned(),
+                "Commit: 4b825dc642cb".to_owned(),
+                "Result: STILL_\u{fffd}[2JPRESENT".to_owned(),
+                "Requested: 2026-12-09T08:00:00Z".to_owned(),
+                format!("Review: https://app.proofline.sh/reviews/{REVIEW}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pending_fix_recheck_has_no_result_or_review_link() {
+        let document = json!({"subject": "fix", "subject_id": REVIEW, "commit_sha": SHA,
+            "outcome": "pending", "record": {"kind": "fix_recheck", "id": REVIEW},
+            "started_at": "2026-12-09T08:00:00Z"});
+        assert_eq!(
+            recheck(&document, "fix", review_url, Style::default()).unwrap(),
+            [
+                "Re-check of this fix: Pending",
+                "Commit: 4b825dc642cb",
+                "Requested: 2026-12-09T08:00:00Z",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_recheck_list_prints_one_row_each_or_names_the_empty_subject() {
+        let id: uuid::Uuid = REVIEW.parse().unwrap();
+        let document = json!({"rechecks": [
+            {"subject": "fix", "subject_id": REVIEW, "commit_sha": SHA, "outcome": "not_found",
+             "reason": "NO_COUNTEREXAMPLE", "started_at": "2026-12-09T08:00:00Z"},
+            {"subject": "fix", "subject_id": REVIEW, "commit_sha": SHA, "outcome": "pending",
+             "started_at": "2026-12-08T08:00:00Z"}
+        ]});
+        assert_eq!(
+            rechecks(&document, "fix", id, Style::default()).unwrap(),
+            [
+                "STATE      COMMIT        RESULT             REQUESTED",
+                "Not found  4b825dc642cb  NO_COUNTEREXAMPLE  2026-12-09T08:00:00Z",
+                "Pending    4b825dc642cb  -                  2026-12-08T08:00:00Z",
+            ]
+        );
+        assert_eq!(
+            rechecks(&json!({"rechecks": []}), "fix", id, Style::default()).unwrap(),
+            [format!("No re-checks of fix {REVIEW}.")]
         );
     }
 }
