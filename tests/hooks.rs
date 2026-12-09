@@ -697,7 +697,7 @@ async fn only_a_complete_review_prints_no_findings() {
     }
 }
 
-/// A credential a hook names on an added line is removed by amending, not by a
+/// A credential a hook names on an added line is removed by rewriting, not by a
 /// later commit: Git pushes every commit, so the one that added it carries it.
 #[tokio::test]
 async fn a_credential_a_hook_names_says_a_later_deletion_still_pushes_it() {
@@ -713,20 +713,33 @@ async fn a_credential_a_hook_names_says_a_later_deletion_still_pushes_it() {
         .await
         .unwrap();
     checkout.git(&["add", "settings.py"]).await;
-    let commit = checkout
+    let staged = checkout
         .proofline(&origin, &["hook", "run", "pre-commit"], "")
         .await;
-    assert_eq!(commit.status.code(), Some(0), "{}", stderr(&commit));
-    assert!(
-        stderr(&commit).contains(&format!(
-            "Proofline could not review the staged changes: {found}; if it is committed, \
-             a later commit that deletes it still pushes it, so amend that commit instead\n"
-        )),
-        "{}",
-        stderr(&commit)
-    );
-
+    // Pre-commit reads from the upstream merge base, so a token an earlier
+    // local commit added is still an added line at the next commit.
     let head = checkout.commit("settings.py", &settings).await;
+    tokio::fs::write(checkout.root().join("notes.txt"), "later\n")
+        .await
+        .unwrap();
+    checkout.git(&["add", "notes.txt"]).await;
+    let earlier = checkout
+        .proofline(&origin, &["hook", "run", "pre-commit"], "")
+        .await;
+    checkout.git(&["reset", "-q", "notes.txt"]).await;
+    for commit in [&staged, &earlier] {
+        assert_eq!(commit.status.code(), Some(0), "{}", stderr(commit));
+        assert!(
+            stderr(commit).contains(&format!(
+                "Proofline could not review the staged changes: {found}; a later commit that \
+                 deletes it still pushes it, so remove it from the commit that adds it: this \
+                 one (amend it) or an earlier one (rebase)\n"
+            )),
+            "{}",
+            stderr(commit)
+        );
+    }
+
     let input = format!("refs/heads/main {head} refs/heads/main {}\n", checkout.base);
     let push = checkout
         .proofline(
@@ -757,7 +770,7 @@ async fn a_credential_a_hook_names_says_a_later_deletion_still_pushes_it() {
         .commit("settings.py", &format!("{settings}DEBUG = 1\n"))
         .await;
     let deleted = checkout.commit("settings.py", "DEBUG = 1\n").await;
-    let mut outputs = vec![commit, push];
+    let mut outputs = vec![staged, earlier, push];
     for (old, new, coordinate) in [
         (&head, &beside, "new line"),
         (&beside, &deleted, "base line"),

@@ -494,7 +494,7 @@ fn ready(hook: Hook, changes: Result<LocalChanges, git::GitError>) -> Result<Loc
 fn refused(hook: Hook, error: &preflight::PreflightError) -> Report {
     let history = match hook {
         Hook::PreCommit => {
-            "if it is committed, a later commit that deletes it still pushes it, so amend that commit instead"
+            "a later commit that deletes it still pushes it, so remove it from the commit that adds it: this one (amend it) or an earlier one (rebase)"
         }
         Hook::PrePush => {
             "it is already committed, and a later commit that deletes it still pushes it, so amend or rebase the commit that added it"
