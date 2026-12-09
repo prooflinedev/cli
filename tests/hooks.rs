@@ -697,8 +697,8 @@ async fn only_a_complete_review_prints_no_findings() {
     }
 }
 
-/// A credential a hook names is removed by amending, not by a later commit:
-/// Git pushes every commit, so the one that added it still carries it.
+/// A credential a hook names on an added line is removed by amending, not by a
+/// later commit: Git pushes every commit, so the one that added it carries it.
 #[tokio::test]
 async fn a_credential_a_hook_names_says_a_later_deletion_still_pushes_it() {
     let checkout = Checkout::new().await;
@@ -750,7 +750,43 @@ async fn a_credential_a_hook_names_says_a_later_deletion_still_pushes_it() {
         "{}",
         stderr(&push)
     );
-    for output in [&commit, &push] {
+
+    // Once the remote has it, only an added line gets the advice: a push that
+    // keeps it beside a change, or deletes it, has nothing to rewrite.
+    let beside = checkout
+        .commit("settings.py", &format!("{settings}DEBUG = 1\n"))
+        .await;
+    let deleted = checkout.commit("settings.py", "DEBUG = 1\n").await;
+    let mut outputs = vec![commit, push];
+    for (old, new, coordinate) in [
+        (&head, &beside, "new line"),
+        (&beside, &deleted, "base line"),
+    ] {
+        let output = checkout
+            .proofline(
+                &origin,
+                &[
+                    "hook",
+                    "run",
+                    "pre-push",
+                    "origin",
+                    "https://github.com/acme/web.git",
+                ],
+                &format!("refs/heads/main {new} refs/heads/main {old}\n"),
+            )
+            .await;
+        assert!(
+            stderr(&output).contains(&format!(
+                "Proofline could not review main: local patch contains a GitHub token at \
+                 \"settings.py\":1 ({coordinate}); remove it before upload, or pass \
+                 --allow-path for that exact path\n"
+            )),
+            "{}",
+            stderr(&output)
+        );
+        outputs.push(output);
+    }
+    for output in &outputs {
         assert!(!stderr(output).contains(&token));
     }
     assert!(uploads.lock().unwrap().is_empty());

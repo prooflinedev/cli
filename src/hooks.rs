@@ -489,8 +489,8 @@ fn ready(hook: Hook, changes: Result<LocalChanges, git::GitError>) -> Result<Loc
     Ok(changes)
 }
 
-/// A local refusal. A named credential also says that deleting it in a later
-/// commit doesn't remove it, because Git pushes every commit.
+/// A local refusal. A credential on an added line also says that deleting it
+/// in a later commit doesn't remove it, because Git pushes every commit.
 fn refused(hook: Hook, error: &preflight::PreflightError) -> Report {
     let history = match hook {
         Hook::PreCommit => {
@@ -501,7 +501,7 @@ fn refused(hook: Hook, error: &preflight::PreflightError) -> Report {
         }
     };
     Report::Unreviewed(match error {
-        preflight::PreflightError::Secret { .. } => format!("{error}; {history}"),
+        preflight::PreflightError::Secret { added: true, .. } => format!("{error}; {history}"),
         _ => error.to_string(),
     })
 }
@@ -901,13 +901,23 @@ mod tests {
     }
 
     #[test]
-    fn only_a_named_credential_gets_the_history_clause() {
+    fn only_a_credential_on_an_added_line_gets_the_history_clause() {
+        let kept = preflight::PreflightError::Secret {
+            path: "settings.py".to_owned(),
+            line: 1,
+            coordinate: "base line",
+            kind: "a GitHub token",
+            added: false,
+        };
         let path = preflight::PreflightError::EnvironmentPath(".env".to_owned());
-        for hook in Hook::ALL {
-            let Report::Unreviewed(reason) = refused(hook, &path) else {
+        for (hook, error) in Hook::ALL
+            .into_iter()
+            .flat_map(|hook| [(hook, &kept), (hook, &path)])
+        {
+            let Report::Unreviewed(reason) = refused(hook, error) else {
                 panic!("a refusal is unreviewed");
             };
-            assert_eq!(reason, path.to_string());
+            assert_eq!(reason, error.to_string());
         }
     }
 }
