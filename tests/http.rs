@@ -1974,6 +1974,324 @@ async fn ci_review_on_a_pull_request_event_reviews_the_head_not_the_merge_commit
     }
 }
 
+/// `proofline ci COMMAND` as an Atlantis `run` step starts it: no other
+/// runner's variables, then `environment`. Atlantis sets
+/// `ATLANTIS_TERRAFORM_VERSION` and `HEAD_COMMIT` for every such step.
+async fn atlantis_run_step<V: AsRef<std::ffi::OsStr> + Copy>(
+    origin: &str,
+    command: &str,
+    flags: &[&str],
+    environment: &[(&str, V)],
+) -> std::process::Output {
+    let directory = tempfile::tempdir().unwrap();
+    let mut step = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    step.args(["--base-url", origin, "--org", ORG, "ci", command])
+        .args(["--repo", "acme/app", "--timeout", "0"])
+        .args(flags)
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env("PATH", "")
+        .current_dir(directory.path())
+        .kill_on_drop(true);
+    for name in [
+        "COMMIT_SHA",
+        "HEAD_COMMIT",
+        "ATLANTIS_TERRAFORM_VERSION",
+        "GITHUB_SHA",
+        "GITHUB_ACTIONS",
+        "GITHUB_EVENT_NAME",
+        "GITHUB_EVENT_PATH",
+        "GITHUB_RUN_ID",
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+    ] {
+        step.env_remove(name);
+    }
+    step.envs(environment.iter().copied());
+    tokio::time::timeout(std::time::Duration::from_secs(15), step.output())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// The merge commit Atlantis's `merge` checkout strategy makes locally and
+/// never pushes, so no review has it as its head.
+const ATLANTIS_LOCAL_MERGE: &str = "0123456789abcdef0123456789abcdef01234567";
+/// `CI_HEAD` as Bitbucket Cloud truncates it.
+const TRUNCATED_HEAD: &str = "89abcdef0123";
+const NO_COMMIT_FOR_REVIEW: &str = "name the commit under test with --commit, COMMIT_SHA, HEAD_COMMIT in an \
+     Atlantis run step, or GITHUB_SHA";
+
+#[tokio::test]
+async fn ci_review_in_an_atlantis_run_step_reviews_the_pull_request_head() {
+    let (origin, _) = ci_console("PULL_REQUEST", StatusCode::OK, "COMPLETED", None, None).await;
+    let output = atlantis_run_step(
+        &origin,
+        "review",
+        &[],
+        &[
+            ("ATLANTIS_TERRAFORM_VERSION", "1.9.8"),
+            ("HEAD_COMMIT", CI_HEAD),
+        ],
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+
+    let unreviewed = atlantis_run_step(
+        &origin,
+        "review",
+        &[],
+        &[
+            ("ATLANTIS_TERRAFORM_VERSION", "1.9.8"),
+            ("HEAD_COMMIT", ATLANTIS_LOCAL_MERGE),
+        ],
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&unreviewed.stderr);
+    assert_eq!(unreviewed.status.code(), Some(4), "{stderr}");
+    assert!(stderr.contains(ATLANTIS_LOCAL_MERGE), "{stderr}");
+}
+
+#[tokio::test]
+async fn ci_review_in_an_atlantis_run_step_ignores_a_stray_github_sha() {
+    let (origin, _) = ci_console("PULL_REQUEST", StatusCode::OK, "COMPLETED", None, None).await;
+    let output = atlantis_run_step(
+        &origin,
+        "review",
+        &[],
+        &[
+            ("ATLANTIS_TERRAFORM_VERSION", "1.9.8"),
+            ("HEAD_COMMIT", CI_HEAD),
+            ("GITHUB_SHA", ATLANTIS_LOCAL_MERGE),
+        ],
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+}
+
+#[tokio::test]
+async fn ci_review_commit_flag_and_commit_sha_win_over_atlantis() {
+    let (origin, _) = ci_console("PULL_REQUEST", StatusCode::OK, "COMPLETED", None, None).await;
+    // An unreviewed head would find no review, and a truncated one would be
+    // refused, if either were read at all.
+    for head in [ATLANTIS_LOCAL_MERGE, TRUNCATED_HEAD] {
+        let atlantis = [
+            ("ATLANTIS_TERRAFORM_VERSION", "1.9.8"),
+            ("HEAD_COMMIT", head),
+        ];
+        let by_flag = atlantis_run_step(&origin, "review", &["--commit", CI_HEAD], &atlantis);
+        let cloud_build = [atlantis[0], atlantis[1], ("COMMIT_SHA", CI_HEAD)];
+        let by_variable = atlantis_run_step(&origin, "review", &[], &cloud_build);
+        for output in [by_flag.await, by_variable.await] {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(0), "{head}: {stderr}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ci_review_ignores_head_commit_without_the_atlantis_run_step_variable() {
+    let (origin, requests) =
+        ci_console("PULL_REQUEST", StatusCode::OK, "COMPLETED", None, None).await;
+    let cases: [&[(&str, &str)]; 3] = [
+        &[("HEAD_COMMIT", CI_HEAD)],
+        &[("HEAD_COMMIT", CI_HEAD), ("ATLANTIS_TERRAFORM_VERSION", "")],
+        // Atlantis does not document this variable for workflow steps.
+        &[("HEAD_COMMIT", CI_HEAD), ("ATLANTIS_COMMIT", CI_HEAD)],
+    ];
+    for environment in cases {
+        let output = atlantis_run_step(&origin, "review", &[], environment).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{environment:?}: {stderr}");
+        assert!(
+            stderr.contains(NO_COMMIT_FOR_REVIEW),
+            "{environment:?}: {stderr}"
+        );
+    }
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ci_review_refuses_a_truncated_atlantis_head_commit_and_names_the_flag() {
+    let (origin, requests) =
+        ci_console("PULL_REQUEST", StatusCode::OK, "COMPLETED", None, None).await;
+    // Only 12 hexadecimal characters are what Bitbucket Cloud leaves. The last
+    // value would start a GitHub Actions workflow command on its own line and
+    // an escape sequence if it reached the terminal as it is.
+    let hostile = "89ab\n::add-mask::x\u{1b}[31m";
+    let truncation = " (Bitbucket Cloud truncates it to 12 characters)";
+    for (head, truncated) in [
+        (TRUNCATED_HEAD, truncation),
+        ("main", ""),
+        ("89abcdef012", ""),
+        (hostile, ""),
+    ] {
+        let output = atlantis_run_step(
+            &origin,
+            "review",
+            &[],
+            &[
+                ("ATLANTIS_TERRAFORM_VERSION", "1.9.8"),
+                ("HEAD_COMMIT", head),
+                ("GITHUB_SHA", CI_HEAD),
+            ],
+        )
+        .await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{head:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "Atlantis set HEAD_COMMIT to {head:?}, which is not a full commit SHA{truncated}; \
+                 name the pull request's full head commit SHA with --commit"
+            )),
+            "{head:?}: {stderr}"
+        );
+        assert_eq!(
+            stderr.contains("Bitbucket"),
+            !truncated.is_empty(),
+            "{stderr}"
+        );
+        assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+        assert!(!stderr.contains("\n::add-mask::"), "{stderr:?}");
+        assert_eq!(stderr.trim_end().lines().count(), 1, "{stderr:?}");
+    }
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ci_review_refuses_an_atlantis_step_whose_head_commit_names_no_commit() {
+    let (origin, requests) =
+        ci_console("PULL_REQUEST", StatusCode::OK, "COMPLETED", None, None).await;
+    // A reviewed `GITHUB_SHA` would pass the step if it were read instead.
+    let cases: [&[(&str, &str)]; 2] = [
+        &[
+            ("ATLANTIS_TERRAFORM_VERSION", "1.9.8"),
+            ("HEAD_COMMIT", "  "),
+            ("GITHUB_SHA", CI_HEAD),
+        ],
+        &[
+            ("ATLANTIS_TERRAFORM_VERSION", "1.9.8"),
+            ("GITHUB_SHA", CI_HEAD),
+        ],
+    ];
+    for environment in cases {
+        let output = atlantis_run_step(&origin, "review", &[], environment).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{environment:?}: {stderr}");
+        assert!(
+            stderr.contains(
+                "ATLANTIS_TERRAFORM_VERSION is set, so this is an Atlantis workflow step, but \
+                 HEAD_COMMIT names no commit; name the pull request's full head commit SHA \
+                 with --commit"
+            ),
+            "{environment:?}: {stderr}"
+        );
+    }
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ci_review_refuses_atlantis_variables_that_are_not_unicode() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let (origin, requests) =
+        ci_console("PULL_REQUEST", StatusCode::OK, "COMPLETED", None, None).await;
+    let not_unicode = OsStr::from_bytes(b"\xff");
+    // A reviewed `GITHUB_SHA` would pass the step if it were read instead.
+    let cases = [
+        [
+            ("ATLANTIS_TERRAFORM_VERSION", not_unicode),
+            ("HEAD_COMMIT", OsStr::new("main")),
+            ("GITHUB_SHA", OsStr::new(CI_HEAD)),
+        ],
+        [
+            ("ATLANTIS_TERRAFORM_VERSION", OsStr::new("1.9.8")),
+            ("HEAD_COMMIT", not_unicode),
+            ("GITHUB_SHA", OsStr::new(CI_HEAD)),
+        ],
+    ];
+    for environment in cases {
+        let output = atlantis_run_step(&origin, "review", &[], &environment).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{environment:?}: {stderr}");
+        assert!(
+            stderr.contains("Atlantis set HEAD_COMMIT to ")
+                && stderr.contains("which is not a full commit SHA; name the pull request's"),
+            "{environment:?}: {stderr}"
+        );
+    }
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ci_review_in_a_github_actions_job_never_reads_the_atlantis_variables() {
+    let (origin, _) = ci_console("PULL_REQUEST", StatusCode::OK, "COMPLETED", None, None).await;
+    // The job reviews the head its event payload names, whatever the
+    // Atlantis variables in its environment say.
+    let cases = [
+        (CI_HEAD, ATLANTIS_LOCAL_MERGE, 0),
+        (CI_HEAD, TRUNCATED_HEAD, 0),
+        (CI_HEAD, "  ", 0),
+        (ATLANTIS_LOCAL_MERGE, CI_HEAD, 4),
+    ];
+    for (payload_head, atlantis_head, code) in cases {
+        let directory = tempfile::tempdir().unwrap();
+        let event = directory.path().join("event.json");
+        let payload = json!({ "pull_request": { "head": { "sha": payload_head } } });
+        std::fs::write(&event, payload.to_string()).unwrap();
+        let output = atlantis_run_step(
+            &origin,
+            "review",
+            &[],
+            &[
+                ("GITHUB_ACTIONS", "true"),
+                ("GITHUB_EVENT_NAME", "pull_request"),
+                ("GITHUB_EVENT_PATH", event.to_str().unwrap()),
+                ("GITHUB_SHA", ATLANTIS_LOCAL_MERGE),
+                ("ATLANTIS_TERRAFORM_VERSION", "1.9.8"),
+                ("HEAD_COMMIT", atlantis_head),
+            ],
+        )
+        .await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{payload_head} {atlantis_head:?}: {stderr}"
+        );
+        if code != 0 {
+            assert!(stderr.contains(payload_head), "{stderr}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ci_deploy_ignores_the_atlantis_variables() {
+    let (origin, requests) =
+        ci_console("PULL_REQUEST", StatusCode::OK, "COMPLETED", None, None).await;
+    let output = atlantis_run_step(
+        &origin,
+        "deploy",
+        &["--run", "8"],
+        &[
+            ("ATLANTIS_TERRAFORM_VERSION", "1.9.8"),
+            ("HEAD_COMMIT", CI_HEAD),
+        ],
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("name the commit under test with --commit, COMMIT_SHA or GITHUB_SHA"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Atlantis"), "{stderr}");
+    assert!(requests.lock().unwrap().is_empty());
+}
+
 /// A runner that issues the job's token, and a console whose credential
 /// exchange answers `status`.
 async fn failing_exchange(status: StatusCode) -> String {

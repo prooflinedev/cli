@@ -5,6 +5,7 @@
 mod agent;
 mod annotations;
 pub mod api;
+mod atlantis;
 pub mod clerk_pkce;
 pub mod clerk_sign_in;
 mod config;
@@ -635,8 +636,9 @@ enum CiCommand {
 
 #[derive(Debug, Args)]
 struct CiReviewArgs {
-    /// Full commit SHA under test. Defaults to `COMMIT_SHA`, then the pull
-    /// request's head on a GitHub Actions pull-request event, then `GITHUB_SHA`.
+    /// Full commit SHA under test. Defaults to `COMMIT_SHA`, then `HEAD_COMMIT`
+    /// in an Atlantis run step outside GitHub Actions, then the pull request's
+    /// head on a GitHub Actions pull-request event, then `GITHUB_SHA`.
     #[arg(long, value_name = "SHA")]
     commit: Option<String>,
     /// Also write the review as SARIF 2.1.0 to this file.
@@ -1337,7 +1339,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             Ok(Verdict::Done)
         }
         Command::Ci(CiCommand::Review(args)) => {
-            let commit = ci_commit(args.commit.as_deref())?;
+            let commit = ci_review_commit(args.commit.as_deref())?;
             let http = Http::new(origin)?;
             let event = std::env::var(github_actions::EVENT_NAME).unwrap_or_default();
             let issuer = github_actions::Issuer::from_environment();
@@ -3049,14 +3051,48 @@ fn say_not_complete(ended: Outcome, style: Style) {
 /// on a pull-request event, `GITHUB_SHA` otherwise. Only a full SHA is
 /// accepted, never a ref.
 fn ci_commit(flag: Option<&str>) -> anyhow::Result<String> {
+    ci_commit_with(
+        flag,
+        github_actions::commit_under_test,
+        "name the commit under test with --commit, COMMIT_SHA or GITHUB_SHA",
+    )
+}
+
+/// The commit `ci review` waits on: as [`ci_commit`], but outside a GitHub
+/// Actions job an Atlantis `run` step's `HEAD_COMMIT` comes first. A GitHub
+/// Actions job never reads the Atlantis variables, so they cannot turn it
+/// from the commit its runner names. `ci deploy` does not read them: an
+/// Atlantis apply under the `merge` checkout strategy deploys the local merge
+/// commit, not the pull request's head.
+fn ci_review_commit(flag: Option<&str>) -> anyhow::Result<String> {
+    ci_commit_with(
+        flag,
+        || {
+            if github_actions::running() {
+                return github_actions::commit_under_test();
+            }
+            atlantis::commit_under_test()?
+                .map_or_else(github_actions::commit_under_test, |head| Ok(Some(head)))
+        },
+        "name the commit under test with --commit, COMMIT_SHA, HEAD_COMMIT in an Atlantis run \
+         step, or GITHUB_SHA",
+    )
+}
+
+/// `--commit`, else `COMMIT_SHA`, else the commit `runner_commit` reads from
+/// the runner's own variables; `missing` is the error when none names one.
+fn ci_commit_with(
+    flag: Option<&str>,
+    runner_commit: impl FnOnce() -> anyhow::Result<Option<String>>,
+    missing: &'static str,
+) -> anyhow::Result<String> {
     let cloud_build = std::env::var("COMMIT_SHA")
         .ok()
         .filter(|value| !value.trim().is_empty());
     let raw = match (flag, cloud_build) {
         (Some(raw), _) => raw.to_owned(),
         (None, Some(raw)) => raw,
-        (None, None) => github_actions::commit_under_test()?
-            .context("name the commit under test with --commit, COMMIT_SHA or GITHUB_SHA")?,
+        (None, None) => runner_commit()?.context(missing)?,
     };
     Ok(git::commit_sha(&raw)?)
 }
