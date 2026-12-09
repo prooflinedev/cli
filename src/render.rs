@@ -1087,8 +1087,10 @@ fn setting_source(source: &serde_json::Value) -> String {
 /// `proofline config get --explain`: each setting's effective value and
 /// source, with the owner of any lock, and the pinned file line that owns
 /// edits when it is not the source itself: a key the file names inherits its
-/// value from a layer, but is changed in the file. A value longer than a line
-/// is cut; `--json` prints it whole.
+/// value from a layer, but is changed in the file. A setting that follows
+/// another key names it, and an object whose members come from other layers
+/// adds one indented row per member pointer with that member's source. A
+/// value longer than a line is cut; `--json` prints it whole.
 pub(crate) fn config_explain(document: &serde_json::Value) -> anyhow::Result<Vec<String>> {
     let settings = document["explain"]
         .as_object()
@@ -1098,12 +1100,15 @@ pub(crate) fn config_explain(document: &serde_json::Value) -> anyhow::Result<Vec
     }
     let rows: Vec<Vec<String>> = settings
         .iter()
-        .map(|(key, setting)| {
+        .flat_map(|(key, setting)| {
             let value = match &setting["value"] {
                 serde_json::Value::String(text) => text.clone(),
                 other => other.to_string(),
             };
             let mut source = setting_source(&setting["source"]);
+            if let Some(followed) = setting["inherited_from"].as_str() {
+                source = format!("{source} (follows {})", one_line(followed));
+            }
             if setting["lock_owner"].is_object() {
                 source = format!(
                     "{source} (locked by {})",
@@ -1118,7 +1123,16 @@ pub(crate) fn config_explain(document: &serde_json::Value) -> anyhow::Result<Vec
                     short_sha(file["commit_sha"].as_str())
                 );
             }
-            vec![one_line(key), clip(&value, 60), source]
+            let members = setting["member_sources"].as_object().into_iter().flatten();
+            std::iter::once(vec![one_line(key), clip(&value, 60), source]).chain(members.map(
+                |(pointer, member)| {
+                    vec![
+                        format!("  {}", one_line(pointer)),
+                        String::new(),
+                        setting_source(member),
+                    ]
+                },
+            ))
         })
         .collect();
     Ok(columns(&["SETTING", "VALUE", "SOURCE"], &rows))
@@ -2818,6 +2832,35 @@ mod table_tests {
                 "review.depth     deep           .proofline.yaml:3 (locked by enterprise revision 4)",
                 "review.language  en             default",
                 "review.paths     [\"src\",\"lib\"]  organization revision 9",
+            ]
+        );
+    }
+
+    #[test]
+    fn explained_settings_name_the_key_they_follow_and_their_members_sources() {
+        let document = json!({"explain": {
+            "models.task": {
+                "source": {"kind": "document", "layer": "organization", "revision": 9},
+                "inherited_from": "models.proof",
+                "value": "m"
+            },
+            "review.paths": {
+                "source": {"kind": "document", "layer": "organization", "revision": 9},
+                "member_sources": {
+                    "/exclude": {"kind": "file", "path": ".proofline.yaml", "commit_sha": SHA, "line": 4},
+                    "/include": {"kind": "document", "layer": "enterprise", "revision": 2}
+                },
+                "value": {"exclude": ["x"], "include": ["src"]}
+            }
+        }});
+        assert_eq!(
+            config_explain(&document).unwrap(),
+            [
+                "SETTING       VALUE                                SOURCE",
+                "models.task   m                                    organization revision 9 (follows models.proof)",
+                "review.paths  {\"exclude\":[\"x\"],\"include\":[\"src\"]}  organization revision 9",
+                "  /exclude                                         .proofline.yaml:4",
+                "  /include                                         enterprise revision 2",
             ]
         );
     }

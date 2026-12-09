@@ -17,6 +17,13 @@ fn command(binary: &Path, home: &Path) -> Command {
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        // Sign-ins come from the credential file under `home`, never the
+        // keychain of the person running the tests.
+        .env("XDG_CONFIG_HOME", home)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/proofline-test-unavailable-bus",
+        )
         .stdin(Stdio::null());
     command
 }
@@ -252,4 +259,80 @@ fn setup_flags_skip_absent_agents_and_report_one_line() {
             .unwrap();
         assert!(!output.status.success(), "{refused:?}");
     }
+}
+
+/// Installs into a fresh home for `origin`, with a device sign-in stored in
+/// the credential file for the console `stored` names, and returns the install
+/// message.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn install_message(origin: Option<&str>, stored: Option<&str>) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = TempDir::new().unwrap();
+    let home = root.path();
+    if let Some(key) = stored {
+        let directory = home.join("proofline");
+        fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("credentials.json");
+        let record = json!({"token": "pl_test_token",
+            "organization_id": "00000000-0000-4000-8000-000000000001",
+            "scope": "reviews:read"});
+        fs::write(&file, json!({ key: record }).to_string()).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut install = command(Path::new(env!("CARGO_BIN_EXE_proofline")), home);
+    if let Some(origin) = origin {
+        install.args(["--base-url", origin]);
+    }
+    let output = install
+        .args(["agent", "install", "claude-code", "--yes"])
+        .output()
+        .unwrap();
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{message}");
+    message
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[test]
+fn without_a_sign_in_install_names_login_for_members_and_init_for_administrators() {
+    let message = install_message(None, None);
+    assert!(
+        message.contains(
+            "Run `proofline login` for review access, or `proofline init` if you are an administrator setting up the organization."
+        ),
+        "{message}"
+    );
+
+    let message = install_message(Some("https://staging.proofline.example"), None);
+    assert!(
+        message.contains(
+            "Run `proofline --base-url https://staging.proofline.example login` for review access, or `proofline --base-url https://staging.proofline.example init` if you are an administrator"
+        ),
+        "{message}"
+    );
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[test]
+fn with_a_stored_sign_in_install_names_no_sign_in_command() {
+    for origin in [None, Some("https://staging.proofline.example")] {
+        let console = origin.unwrap_or("https://proofline.sh");
+        let message = install_message(origin, Some(console));
+        assert!(
+            message.contains(&format!(
+                "The coding agent uses this CLI's sign-in to {console}.\n"
+            )),
+            "{message}"
+        );
+        assert!(!message.contains(" login"), "{message}");
+        assert!(!message.contains(" init"), "{message}");
+    }
+
+    // A sign-in to another console is not the agent's.
+    let message = install_message(
+        Some("https://staging.proofline.example"),
+        Some("https://proofline.sh"),
+    );
+    assert!(message.contains("none is stored yet"), "{message}");
 }

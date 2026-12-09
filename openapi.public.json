@@ -7407,7 +7407,7 @@
           },
           {
             "const": "DEPLOY_REGRESSION",
-            "description": "A deploy that regressed after it landed, or after it failed\n once its rollout began. Its source is the deploy\n verification.",
+            "description": "A deploy that regressed after it landed, or after it failed\n once its rollout began. Its source is Verify's check of that\n deploy.",
             "type": "string"
           },
           {
@@ -7457,7 +7457,7 @@
           },
           {
             "const": "LATENT_RISK_FOUND",
-            "description": "A latent-risk scan recorded problems no earlier scan of the\n environment reported. Its source is the scan, which examines\n an environment and no change, so the notice names no repository.",
+            "description": "An environment's scheduled review recorded problems no earlier\n review of the environment reported. Its source is that review, which\n examines an environment and no change, so the notice names no repository.",
             "type": "string"
           },
           {

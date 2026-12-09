@@ -176,7 +176,16 @@ async fn a_ref_scan_sends_exactly_the_named_fields_and_prints_the_link() {
             .unwrap()
             .ends_with(&format!("/orgs/by-id/{ORG}/reviews/{REVIEW}"))
     );
-    assert!(stderr(&output).contains(REQUEST), "{}", stderr(&output));
+    let message = stderr(&output);
+    assert!(message.contains(REQUEST), "{message}");
+    assert!(
+        message.contains("Requesting a whole-repository review of "),
+        "{message}"
+    );
+    assert!(
+        message.contains("Started a whole-repository review"),
+        "{message}"
+    );
 }
 
 #[tokio::test]
@@ -198,7 +207,7 @@ async fn a_commit_scan_waits_for_the_scan_review() {
             "commit_sha": sha.to_ascii_lowercase(),
         })]
     );
-    assert!(stderr(&output).contains("Found the existing scan"));
+    assert!(stderr(&output).contains("Found the existing whole-repository review"));
 }
 
 /// CLI 0.4.1 refused a `scans:request` sign-in before it asked for the scan
@@ -246,6 +255,10 @@ async fn a_server_failure_exits_4_and_names_the_fresh_request_id_that_retries_sa
     id.parse::<Uuid>().unwrap();
     let message = stderr(&output);
     assert!(message.contains(&format!("--request-id {id}")), "{message}");
+    assert!(
+        message.contains("The whole-repository review may have started."),
+        "{message}"
+    );
 }
 
 #[tokio::test]
@@ -274,7 +287,10 @@ async fn a_repository_github_cannot_resolve_starts_nothing_and_says_how_to_ask_a
     assert_eq!(printed["outcome"], "REPOSITORY_UNAVAILABLE");
     assert_eq!(printed["resolution_id"], RESOLUTION);
     let message = stderr(&output);
-    assert!(message.contains("nothing was spent"), "{message}");
+    assert!(
+        message.contains("no whole-repository review started and nothing was spent"),
+        "{message}"
+    );
     assert!(message.contains("omit --request-id"), "{message}");
     assert_eq!(fake.bodies.lock().unwrap().len(), 1);
 }
@@ -331,7 +347,7 @@ async fn private_beta_advice(origin: &str) {
     let output = cli(origin, &["--ref", "main", "--budget", "5"]).await;
     assert_eq!(output.status.code(), Some(1));
     let message = stderr(&output);
-    let expected = "Scans are part of the Scheduled scans private beta. An organization administrator can request access in Settings → Organization → Private beta.";
+    let expected = "Whole-repository reviews are part of the Scheduled scans private beta. An organization administrator can request access in Settings → Organization → Private beta.";
     let advice_lines = message
         .lines()
         .filter(|line| line.contains(expected))
@@ -368,7 +384,10 @@ async fn an_unknown_outcome_is_not_followed_and_cannot_drive_the_terminal() {
     let output = cli(&origin, &["--ref", "main", "--budget", "5"]).await;
     assert_eq!(output.status.code(), Some(1));
     let message = stderr(&output);
-    assert!(message.contains("unknown scan outcome"), "{message}");
+    assert!(
+        message.contains("unknown whole-repository review outcome"),
+        "{message}"
+    );
     assert!(!message.contains('\u{1b}'), "{message:?}");
 }
 
@@ -377,10 +396,14 @@ async fn a_token_without_the_scan_scope_is_told_which_login_to_run() {
     let (origin, _) = serve(refused(StatusCode::FORBIDDEN, "missing scope")).await;
     let output = cli(&origin, &["--ref", "main", "--budget", "5"]).await;
     assert_eq!(output.status.code(), Some(1));
+    let message = stderr(&output);
     assert!(
-        stderr(&output).contains("\nhint: run `proofline login --add-scope scans:request`"),
-        "{}",
-        stderr(&output)
+        message.contains("this sign-in cannot request whole-repository reviews"),
+        "{message}"
+    );
+    assert!(
+        message.contains("\nhint: run `proofline login --add-scope scans:request`"),
+        "{message}"
     );
 }
 

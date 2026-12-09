@@ -203,11 +203,20 @@ pub(crate) async fn run(args: AgentArgs, origin: Origin) -> anyhow::Result<()> {
         let stdin = io::stdin();
         let stdout = io::stdout();
         let stderr = io::stderr();
+        let runtime = tokio::runtime::Handle::current();
+        let signed_in = || {
+            // The hint only chooses which sign-in to name, so an unreadable
+            // store names the commands rather than failing the saved install.
+            runtime
+                .block_on(crate::credentials::has_mcp_sign_in(&origin))
+                .unwrap_or(false)
+        };
         install(
             &home,
             codex_home.as_deref(),
             &args,
             &origin,
+            &signed_in,
             &mut stdin.lock(),
             &mut stdout.lock(),
             &mut stderr.lock(),
@@ -223,6 +232,7 @@ fn install(
     codex_home: Option<&OsStr>,
     args: &InstallArgs,
     origin: &Origin,
+    signed_in: &dyn Fn() -> bool,
     input: &mut impl BufRead,
     output: &mut impl Write,
     diagnostics: &mut impl Write,
@@ -305,8 +315,22 @@ fn install(
             Ok(Outcome::Installed)
         }
         store::Saved::Installed => {
-            writeln!(diagnostics, "Added Proofline to {}. Sign in to the same console with `{}`, using the same `--base-url`; the coding agent uses the CLI's existing credential.", layout.target().display(), crate::config::LOGIN)
-                .map_err(|error| InstallError::console("report the saved configuration", error))?;
+            let target = layout.target().display();
+            if signed_in() {
+                writeln!(
+                    diagnostics,
+                    "Added Proofline to {target}. The coding agent uses this CLI's sign-in to {origin}."
+                )
+            } else {
+                // `init` asks for the administrator's setup scopes and replaces
+                // a sign-in without them, so a member signs in with `login`.
+                let proofline = crate::setup::command_prefix(Some(origin), None);
+                writeln!(
+                    diagnostics,
+                    "Added Proofline to {target}. The coding agent uses this CLI's sign-in to {origin}, and none is stored yet. Run `{proofline}login` for review access, or `{proofline}init` if you are an administrator setting up the organization."
+                )
+            }
+            .map_err(|error| InstallError::console("report the saved configuration", error))?;
             Ok(Outcome::Installed)
         }
     }

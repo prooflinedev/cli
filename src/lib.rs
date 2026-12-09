@@ -438,9 +438,10 @@ enum Command {
     /// server answers as if the finding or fix were not found. Evidence is
     /// re-checked from the console, not with this command.
     Recheck(tools::RecheckArgs),
-    /// Scan the whole repository at one ref or commit, within a credit budget.
+    /// Request a whole-repository review at one ref or commit, within a credit
+    /// budget.
     ///
-    /// Whole-repository scans are in private beta. An organization
+    /// Whole-repository reviews are in private beta. An organization
     /// administrator asks for access on the Private beta page of the
     /// organization's settings in the Proofline console.
     Scan(scan::ScanArgs),

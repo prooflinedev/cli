@@ -55,6 +55,7 @@ fn invoke(
             quiet: false,
         },
         origin,
+        &|| false,
         input,
         &mut output,
         &mut diagnostics,

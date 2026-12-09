@@ -480,6 +480,26 @@ pub(crate) async fn mcp_token(
     })
 }
 
+/// Whether a sign-in the MCP bridge would select is stored for `origin`, read
+/// as [`stored_mcp`] selects it but with no renewal or request: an expired
+/// Clerk sign-in still counts, since the bridge renews it.
+pub(crate) async fn has_mcp_sign_in(origin: &Origin) -> Result<bool, CredentialError> {
+    let stores = Stores::platform();
+    if read(&stores, origin, Slot::Clerk(Resource::Mcp))
+        .await?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    if read(&stores, origin, Slot::Clerk(Resource::Api))
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    Ok(read(&stores, origin, Slot::Device).await?.is_some())
+}
+
 /// The stored MCP sign-in, and whether it is the Clerk record.
 async fn stored_mcp(origin: &Origin, org: Option<Uuid>) -> anyhow::Result<(Credential, bool)> {
     let stores = Stores::platform();
