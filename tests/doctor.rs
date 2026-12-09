@@ -486,7 +486,31 @@ async fn doctor_status_prints_the_v2_setup_gaps_without_a_checkout() {
         "Organization  Install the GitHub App.  proofline --org {ORG} init\n\
          acme/web\u{FFFD}[2J  Enable code reviews.  proofline --org {ORG} config get --repo OWNER/REPO\n"
     );
+    // The model and cloud gap sentences point to the setup blockers, so the
+    // text names the setup read that carries them, once for any number.
+    let blocker_gaps = json!({"gaps": [
+        {"code": "REVIEW_MODEL_UNAVAILABLE", "scope": {"kind": "organization"},
+         "sentence": "Read the model blocker.", "command": "proofline setup status --json"},
+        {"code": "CLOUD_ACCESS_FAILING", "scope": {"kind": "organization"},
+         "sentence": "Read the cloud blockers.", "command": "proofline setup status --json"},
+    ]});
+    let environment_gap = json!({"gaps": [
+        {"code": "ENVIRONMENT_NOT_CONNECTED", "scope": {"kind": "organization"},
+         "sentence": "Connect the environment.", "command": "proofline setup status --json"},
+    ]});
+    let details = format!(
+        "The setup blockers hold the model and cloud details these gaps name. With your setup sign-in, run `proofline setup status --org {ORG} --json` to read them.\n"
+    );
+    let blocker_lines = format!(
+        "Organization  Read the model blocker.  proofline --org {ORG} setup status --json\n\
+         Organization  Read the cloud blockers.  proofline --org {ORG} setup status --json\n{details}"
+    );
+    let environment_lines = format!(
+        "Organization  Connect the environment.  proofline --org {ORG} setup status --json\n{details}"
+    );
     for (body, expected) in [
+        (blocker_gaps, blocker_lines.as_str()),
+        (environment_gap, environment_lines.as_str()),
         (status.clone(), expected_gaps.as_str()),
         (owner_gaps, owner_lines.as_str()),
         (linked, linked_lines.as_str()),
@@ -535,7 +559,9 @@ async fn doctor_status_names_the_scope_a_refused_credential_lacks() {
     let stderr = text(&output.stderr);
     assert!(stderr.contains("needs the org:read scope"), "{stderr}");
     assert!(
-        stderr.contains(&format!("proofline setup status --org {ORG}")),
+        stderr.contains(&format!(
+            "proofline setup status --org {ORG}`, or add `--json` for the recorded blocker details"
+        )),
         "{stderr}"
     );
     assert!(!stderr.contains("proofline login"), "{stderr}");

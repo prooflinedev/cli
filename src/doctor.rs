@@ -382,7 +382,7 @@ async fn status(
             code,
             ..
         }) if code.as_deref() != Some("private_beta_required") => anyhow::bail!(
-            "Proofline refused the setup status (HTTP {status}): {detail}. `proofline doctor --status` needs the org:read scope on a sign-in that reaches every repository. With your setup sign-in, run `proofline setup status --org {org}`."
+            "Proofline refused the setup status (HTTP {status}): {detail}. `proofline doctor --status` needs the org:read scope on a sign-in that reaches every repository. With your setup sign-in, run `proofline setup status --org {org}`, or add `--json` for the recorded blocker details."
         ),
         Err(error) => return Err(error.into()),
     };
@@ -412,6 +412,29 @@ async fn status(
                 stdout,
                 "Manage GitHub access at {}",
                 crate::text::one_line(url)
+            )?;
+        }
+        // These gap sentences send the reader to the recorded setup blockers,
+        // which only the setup status carries.
+        let blocker_details = gaps.as_array().is_some_and(|gaps| {
+            gaps.iter().any(|gap| {
+                matches!(
+                    gap["code"].as_str(),
+                    Some(
+                        "REVIEW_MODEL_UNAVAILABLE"
+                            | "CLOUD_ACCESS_FAILING"
+                            | "ENVIRONMENT_NOT_CONNECTED"
+                    )
+                )
+            })
+        });
+        if blocker_details {
+            if layout == crate::setup::Layout::Blocks {
+                writeln!(stdout)?;
+            }
+            writeln!(
+                stdout,
+                "The setup blockers hold the model and cloud details these gaps name. With your setup sign-in, run `proofline setup status --org {org} --json` to read them."
             )?;
         }
     }

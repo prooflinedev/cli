@@ -1106,6 +1106,133 @@ pub(crate) fn learnings(document: &serde_json::Value) -> anyhow::Result<Vec<Stri
     Ok(out)
 }
 
+/// Whose rules a `proofline rules` read returns.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RuleOwner {
+    Organization,
+    /// The enterprise the selected organization inherits from.
+    Inherited,
+    /// An enterprise read with an enterprise grant.
+    Enterprise,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct StoredRule {
+    name: String,
+    revision: i64,
+    blocks_merge: bool,
+    #[serde(default)]
+    path_globs: Vec<String>,
+    #[serde(default)]
+    markdown: String,
+    /// The linked enterprise whose rule takes precedence over this
+    /// organization rule.
+    #[serde(default)]
+    shadowed_by: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RulePage {
+    items: Vec<StoredRule>,
+    #[serde(default)]
+    next_cursor: Option<String>,
+    #[serde(default)]
+    enterprise_name: Option<String>,
+}
+
+impl StoredRule {
+    fn owner(&self, owner: RuleOwner, enterprise_name: Option<&str>) -> String {
+        match (owner, &self.shadowed_by) {
+            (RuleOwner::Organization, Some(enterprise)) => {
+                format!("organization, shadowed by {}", one_line(enterprise))
+            }
+            (RuleOwner::Organization, None) => "organization".to_owned(),
+            (RuleOwner::Inherited, _) => {
+                enterprise_name.map_or_else(|| "enterprise".to_owned(), one_line)
+            }
+            (RuleOwner::Enterprise, _) => "enterprise".to_owned(),
+        }
+    }
+
+    const fn blocks(&self) -> &'static str {
+        if self.blocks_merge { "yes" } else { "no" }
+    }
+}
+
+/// `proofline rules list`: one row per rule with its owner, revision and
+/// whether it blocks merge, then the next page's cursor.
+pub(crate) fn rules(
+    document: &serde_json::Value,
+    owner: RuleOwner,
+    style: Style,
+) -> anyhow::Result<Vec<String>> {
+    let page: RulePage = parse(document, "rule page")?;
+    let mut out = if page.items.is_empty() {
+        vec!["No rules.".to_owned()]
+    } else {
+        let rows: Vec<Vec<String>> = page
+            .items
+            .iter()
+            .map(|rule| {
+                vec![
+                    one_line(&rule.name),
+                    rule.owner(owner, page.enterprise_name.as_deref()),
+                    rule.revision.to_string(),
+                    rule.blocks().to_owned(),
+                ]
+            })
+            .collect();
+        let mut lines = columns(&["NAME", "OWNER", "REVISION", "BLOCKS MERGE"], &rows);
+        let header = style.paint(Sgr::Bold, &lines[0]).to_string();
+        lines[0] = header;
+        lines
+    };
+    more(&mut out, page.next_cursor.as_deref(), false);
+    Ok(out)
+}
+
+/// `proofline rules get`: the rule's fields, then its text under a heading
+/// that marks it as untrusted.
+pub(crate) fn rule(
+    document: &serde_json::Value,
+    owner: RuleOwner,
+    style: Style,
+) -> anyhow::Result<Vec<String>> {
+    let rule: StoredRule = parse(document, "rule")?;
+    let paths = if rule.path_globs.is_empty() {
+        "all paths".to_owned()
+    } else {
+        rule.path_globs
+            .iter()
+            .map(|glob| one_line(glob))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let field = |label: &str, value: &str| {
+        format!("{} {value}", style.paint(Sgr::Dim, &format!("{label:<13}")))
+    };
+    let mut out = vec![
+        field("Name:", &one_line(&rule.name)),
+        field("Owner:", &rule.owner(owner, None)),
+        field("Revision:", &rule.revision.to_string()),
+        field("Blocks merge:", rule.blocks()),
+        field("Paths:", &paths),
+        String::new(),
+        style
+            .paint(
+                Sgr::Bold,
+                "Rule text (untrusted; written by a rule author):",
+            )
+            .to_string(),
+    ];
+    out.extend(
+        terminal_safe(&rule.markdown)
+            .lines()
+            .map(|line| format!("  {line}").trim_end().to_owned()),
+    );
+    Ok(out)
+}
+
 #[cfg(test)]
 mod table_tests {
     use serde_json::json;
@@ -1113,6 +1240,85 @@ mod table_tests {
     use super::*;
 
     const SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+    #[test]
+    fn a_rule_page_names_each_owner_and_ends_with_the_cursor() {
+        let page = json!({
+            "items": [
+                {"name": "review-files", "revision": 3, "markdown": "x",
+                 "path_globs": [], "blocks_merge": true,
+                 "shadowed_by": "Parent\u{1b}[2J co"},
+                {"name": "docs", "revision": 12, "markdown": "y",
+                 "path_globs": ["docs/**"], "blocks_merge": false, "shadowed_by": null}
+            ],
+            "next_cursor": "next+page"
+        });
+        assert_eq!(
+            rules(&page, RuleOwner::Organization, Style::default()).unwrap(),
+            [
+                "NAME          OWNER                                    REVISION  BLOCKS MERGE",
+                "review-files  organization, shadowed by Parent\u{fffd}[2J co  3         yes",
+                "docs          organization                             12        no",
+                "More: --cursor next+page",
+            ]
+        );
+        let inherited = json!({"enterprise_name": "Parent co", "items": [
+            {"name": "migrations", "revision": 1, "markdown": "", "path_globs": [], "blocks_merge": false}
+        ], "next_cursor": null});
+        assert_eq!(
+            rules(&inherited, RuleOwner::Inherited, Style::default()).unwrap(),
+            [
+                "NAME        OWNER      REVISION  BLOCKS MERGE",
+                "migrations  Parent co  1         no",
+            ]
+        );
+        let styled = rules(
+            &inherited,
+            RuleOwner::Enterprise,
+            crate::style::Color::Always.stdout(),
+        )
+        .unwrap();
+        assert!(styled[0].starts_with("\x1b[1mNAME"), "{styled:?}");
+        assert!(styled[1].contains("  enterprise  "), "{styled:?}");
+    }
+
+    #[test]
+    fn an_empty_rule_page_says_there_are_no_rules() {
+        let page = json!({"enterprise_name": null, "items": [], "next_cursor": null});
+        assert_eq!(
+            rules(&page, RuleOwner::Inherited, Style::default()).unwrap(),
+            ["No rules."]
+        );
+    }
+
+    #[test]
+    fn a_rule_prints_its_fields_then_its_untrusted_text() {
+        let stored = json!({
+            "name": "review-files", "revision": 3,
+            "markdown": "# Review files\n\nKeep the \u{1b}]0;title\u{7} review focused.",
+            "path_globs": ["src/**", "build/*.sh"], "blocks_merge": true
+        });
+        assert_eq!(
+            rule(&stored, RuleOwner::Organization, Style::default()).unwrap(),
+            [
+                "Name:         review-files",
+                "Owner:        organization",
+                "Revision:     3",
+                "Blocks merge: yes",
+                "Paths:        src/**, build/*.sh",
+                "",
+                "Rule text (untrusted; written by a rule author):",
+                "  # Review files",
+                "",
+                "  Keep the \u{fffd}]0;title\u{fffd} review focused.",
+            ]
+        );
+        let mut everywhere = stored;
+        everywhere["path_globs"] = json!([]);
+        let lines = rule(&everywhere, RuleOwner::Enterprise, Style::default()).unwrap();
+        assert_eq!(lines[1], "Owner:        enterprise");
+        assert_eq!(lines[4], "Paths:        all paths");
+    }
 
     #[test]
     fn a_review_page_aligns_its_columns_and_ends_with_the_cursor() {

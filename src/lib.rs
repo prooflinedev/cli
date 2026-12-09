@@ -886,7 +886,9 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             }
             Ok(Verdict::Done)
         }
-        Command::Rules(command) => config::read_rules(origin, token, cli.org, command).await,
+        Command::Rules(command) => {
+            config::read_rules(origin, token, cli.org, command, color.stdout()).await
+        }
         Command::Learnings(command) => config::learnings(origin, token, cli.org, command).await,
         Command::Connections(command) => {
             connections::run(origin, token, cli.org, command, color.stdout()).await

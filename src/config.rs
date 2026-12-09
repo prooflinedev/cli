@@ -1,6 +1,6 @@
 //! Hosted configuration catalog commands and public API reads and plans.
 
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -17,7 +17,10 @@ use crate::{
     api::{ApiError, Http, McpHttpError},
     credentials, mcp,
     origin::Origin,
-    progress, render, tools,
+    progress,
+    render::{self, RuleOwner},
+    style::Style,
+    tools,
 };
 
 /// The one sign-in that the installer, the skills and the documentation name.
@@ -675,6 +678,10 @@ pub(crate) enum RulesCommand {
         /// The preceding page's `next_cursor`.
         #[arg(long)]
         cursor: Option<String>,
+        /// Print the JSON page instead of the table. Output that is not a
+        /// terminal is always JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Read the latest revision of an organization or enterprise rule.
     ///
@@ -685,6 +692,10 @@ pub(crate) enum RulesCommand {
         /// Enterprise ID covered by the `org:read` grant in `PROOFLINE_TOKEN`.
         #[arg(long, value_name = "ENTERPRISE_ID")]
         enterprise: Option<Uuid>,
+        /// Print the JSON rule instead of its fields and text. Output that
+        /// is not a terminal is always JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -693,16 +704,18 @@ pub(crate) async fn read_rules(
     token: Option<SecretString>,
     org: Option<Uuid>,
     command: RulesCommand,
+    style: Style,
 ) -> anyhow::Result<Verdict> {
     let mut parameters = Vec::new();
     let mut query = Vec::new();
     let limit_value;
-    let (command, enterprise, inherited) = match &command {
+    let (command, enterprise, inherited, json) = match &command {
         RulesCommand::List {
             enterprise,
             inherited,
             limit,
             cursor,
+            json,
         } => {
             if let Some(limit) = limit {
                 limit_value = limit.to_string();
@@ -711,21 +724,27 @@ pub(crate) async fn read_rules(
             if let Some(cursor) = cursor {
                 query.push(("cursor", cursor.as_str()));
             }
-            ("rules list", enterprise, *inherited)
+            ("rules list", enterprise, *inherited, *json)
         }
-        RulesCommand::Get { enterprise, name } => {
+        RulesCommand::Get {
+            enterprise,
+            name,
+            json,
+        } => {
             anyhow::ensure!(
                 !matches!(name.as_str(), "" | "." | ".."),
                 "supply a rule name"
             );
             parameters.push(("name", name.as_str()));
-            ("rules get", enterprise, false)
+            ("rules get", enterprise, false, *json)
         }
     };
-    if let Some(enterprise) = enterprise {
+    let (owner, document) = if let Some(enterprise) = enterprise {
         let enterprise = enterprise.to_string();
         parameters.push(("enterprise", &enterprise));
-        enterprise_call(origin, token, org, command, &parameters, &query, None).await
+        let document =
+            enterprise_document(origin, token, org, command, &parameters, &query, None).await?;
+        (RuleOwner::Enterprise, document)
     } else if inherited {
         let document = organization_document(
             origin,
@@ -741,9 +760,9 @@ pub(crate) async fn read_rules(
         if document.get("enterprise_name").is_some_and(Value::is_null) {
             eprintln!("This organization has no accepted enterprise link.");
         }
-        tools::json(&document)
+        (RuleOwner::Inherited, document)
     } else {
-        organization_call(
+        let document = organization_document(
             origin,
             token,
             org,
@@ -753,8 +772,22 @@ pub(crate) async fn read_rules(
             &query,
             None,
         )
-        .await
+        .await?;
+        (RuleOwner::Organization, document)
+    };
+    if tools::prints_json(json, std::io::stdout().is_terminal()) {
+        return tools::json(&document);
     }
+    let lines = if command == "rules list" {
+        render::rules(&document, owner, style)?
+    } else {
+        render::rule(&document, owner, style)?
+    };
+    let mut out = std::io::stdout().lock();
+    for line in lines {
+        writeln!(out, "{line}")?;
+    }
+    Ok(Verdict::Done)
 }
 
 #[derive(Debug, Subcommand)]

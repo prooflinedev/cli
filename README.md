@@ -19,7 +19,7 @@ If you started on the signup page, use the `proofline init` command it gives you
 
 `proofline init` requests the `setup:write` and `org:configure` scopes when it needs a new sign-in. It waits up to 15 minutes by default. Change the wait with `--timeout MINUTES`, or use `--no-browser` to print the install address without opening it. When standard output is not a terminal, as when a coding agent runs `init`, or with `--brief`, the CLI prints the full setup brief for a coding agent instead of the summary. Exit code 0 means the summary or brief is printed, 2 that the installation was not recorded in time, 3 that the sign-in or token was refused, and 4 that Proofline could not be reached, including while init reads the sign-in configuration or looks up the token's organization. Retry after exit 4. `proofline setup guide` prints the same brief and needs no sign-in. When a token in `PROOFLINE_TOKEN` works in more than one organization, add `--org ORGANIZATION_ID` to `init` and every later setup command, so each reads the organization you authorized.
 
-`proofline setup status` refreshes the gap list. At a terminal, each gap is a block: its scope (`Organization` or the repository's full name) and gap code, then a sentence naming what is missing, then the command to run on its own indented line. When standard output is a pipe or file, each gap is one line with its scope, sentence and command. A command names `--org` only when the sign-in is `PROOFLINE_TOKEN`; a stored sign-in already selects its organization. `proofline doctor --status` and `proofline status` print gaps the same way. For a cloud trust or connection gap, follow its command and use the recorded repair link when someone needs to act in a browser. While the GitHub repository import runs, or after it fails, the import's state, detail and any recovery link come first. An empty list prints `Setup has no gaps.`, which does not mean an environment was checked. `proofline setup status --json` prints the complete hosted status, including gap codes, readiness, blockers, links and first-review candidates. `proofline setup candidates [--query NAME]` prints, as JSON, the repositories and environments an answer may name. Both need `setup:write`, like `proofline config get`. The agent saves answers with the [configuration commands](#configuration).
+`proofline setup status` refreshes the gap list. At a terminal, each gap is a block: its scope (`Organization` or the repository's full name) and gap code, then a sentence naming what is missing, then the command to run on its own indented line. When standard output is a pipe or file, each gap is one line with its scope, sentence and command. A command names `--org` only when the sign-in is `PROOFLINE_TOKEN`; a stored sign-in already selects its organization. `proofline doctor --status` and `proofline status` print gaps the same way; for a review model or cloud gap, `doctor --status` also names `proofline setup status --json`, whose blockers hold the details. For a cloud trust or connection gap, follow its command and use the recorded repair link when someone needs to act in a browser. While the GitHub repository import runs, or after it fails, the import's state, detail and any recovery link come first. An empty list prints `Setup has no gaps.`, which does not mean an environment was checked. `proofline setup status --json` prints the complete hosted status, including gap codes, readiness, blockers, links and first-review candidates. `proofline setup candidates [--query NAME]` prints, as JSON, the repositories and environments an answer may name. Both need `setup:write`, like `proofline config get`. The agent saves answers with the [configuration commands](#configuration).
 
 To sign in outside setup, run `proofline login`. To open the organization selector in your browser, run `proofline setup`. Pass `--organization NAME` to open that GitHub organization's installation page, or `--print` to print the address.
 
@@ -454,11 +454,15 @@ proofline rules list --enterprise ENTERPRISE_ID --limit 10 --cursor NEXT_CURSOR
 proofline rules get RULE_NAME --enterprise ENTERPRISE_ID
 ```
 
-The list prints one JSON page in name order. Pass its `next_cursor` on the
-next call until the value is null. Each rule includes its name, revision,
-markdown, path patterns and `blocks_merge`. The named read prints the
-latest saved revision. Both commands send one request. A refusal prints the
-API problem type and exits nonzero.
+On a terminal, the list prints one row per rule in name order with its owner,
+revision and whether it blocks merge, and ends with `More: --cursor CURSOR`
+when another page follows. The named read prints the latest saved revision's
+name, owner, revision, merge blocking and path patterns, then its markdown under
+a heading that marks it as untrusted rule text. `--json` prints the API
+document instead, and so does any run whose output is not a terminal: one page
+with each rule's name, revision, markdown, path patterns and `blocks_merge`,
+whose `next_cursor` you pass on the next call until it is null. Both commands
+send one request. A refusal prints the API problem type and exits nonzero.
 
 ## Learnings
 

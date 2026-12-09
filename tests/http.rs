@@ -4290,10 +4290,9 @@ async fn foreign_native_targets_preserve_server_refusals_without_fallback_or_ret
 
 #[tokio::test]
 async fn ci_deploy_with_a_commit_and_selector_needs_no_workflow_run_event_file() {
-    // Nothing listens here, so a read that starts fails in transport with exit 4.
-    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
+    // Keep ownership of the endpoint and close connections without an HTTP response.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
     let directory = tempfile::tempdir().unwrap();
     let missing = directory.path().join("event.json");
     let cases: [(&[&str], i32); 6] = [
@@ -4306,29 +4305,42 @@ async fn ci_deploy_with_a_commit_and_selector_needs_no_workflow_run_event_file()
         (&["--run", "8", "--attempt", "2"], 1),
     ];
     for (flags, code) in cases {
-        let output = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
-                .args(["--base-url", &origin, "--org", ORG, "ci", "deploy"])
-                .args(["--repo", "acme/app", "--timeout", "0"])
-                .args(flags)
-                .env("PROOFLINE_TOKEN", TOKEN)
-                .env_remove("COMMIT_SHA")
-                .env_remove("GITHUB_RUN_ID")
-                .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
-                .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
-                .env("GITHUB_EVENT_NAME", "workflow_run")
-                .env("GITHUB_EVENT_PATH", &missing)
-                .env("PATH", "")
-                .current_dir(directory.path())
-                .kill_on_drop(true)
-                .output(),
-        )
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command
+            .args(["--base-url", &origin, "--org", ORG, "ci", "deploy"])
+            .args(["--repo", "acme/app", "--timeout", "0"])
+            .args(flags)
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("COMMIT_SHA")
+            .env_remove("GITHUB_RUN_ID")
+            .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
+            .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+            .env("GITHUB_EVENT_NAME", "workflow_run")
+            .env("GITHUB_EVENT_PATH", &missing)
+            .env("PATH", "")
+            .current_dir(directory.path())
+            .kill_on_drop(true);
+        let mut connected = false;
+        let output = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let output = command.output();
+            tokio::pin!(output);
+            loop {
+                tokio::select! {
+                    biased;
+                    connection = listener.accept() => {
+                        connected = true;
+                        drop(connection.unwrap());
+                    }
+                    result = &mut output => break result,
+                }
+            }
+        })
         .await
         .unwrap()
         .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(code), "{flags:?}: {stderr}");
+        assert_eq!(connected, code == 4, "{flags:?}: {stderr}");
         if code == 1 {
             assert!(
                 stderr.contains(
