@@ -943,8 +943,10 @@ fn setting_source(source: &serde_json::Value) -> String {
 }
 
 /// `proofline config get --explain`: each setting's effective value and
-/// source, with the owner of any lock. A value longer than a line is cut;
-/// `--json` prints it whole.
+/// source, with the owner of any lock, and the pinned file line that owns
+/// edits when it is not the source itself: a key the file names inherits its
+/// value from a layer, but is changed in the file. A value longer than a line
+/// is cut; `--json` prints it whole.
 pub(crate) fn config_explain(document: &serde_json::Value) -> anyhow::Result<Vec<String>> {
     let settings = document["explain"]
         .as_object()
@@ -966,6 +968,14 @@ pub(crate) fn config_explain(document: &serde_json::Value) -> anyhow::Result<Vec
                     setting_source(&setting["lock_owner"])
                 );
             }
+            let file = &setting["file_owner"];
+            if file.is_object() && *file != setting["source"] {
+                source = format!(
+                    "{source} (edit {} at {})",
+                    setting_source(file),
+                    short_sha(file["commit_sha"].as_str())
+                );
+            }
             vec![one_line(key), clip(&value, 60), source]
         })
         .collect();
@@ -985,6 +995,34 @@ struct Learning {
     sentence: String,
     scope: LearningScope,
     status: String,
+    /// Why a proposed repository learning is offered again. Absent for a
+    /// new proposal and in older records.
+    #[serde(default)]
+    returned: Option<LearningReturn>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct LearningReturn {
+    reason: String,
+    /// What the writer can fix before approving again, when recorded.
+    #[serde(default)]
+    failure: Option<String>,
+}
+
+impl Learning {
+    fn status(&self) -> String {
+        let status = one_line(&self.status);
+        match self
+            .returned
+            .as_ref()
+            .map(|returned| returned.reason.as_str())
+        {
+            None => status,
+            Some("pull_request_closed") => format!("{status} (REVIEW.md change closed unmerged)"),
+            Some("not_opened") => format!("{status} (REVIEW.md change not opened)"),
+            Some(other) => format!("{status} (returned: {})", one_line(other)),
+        }
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1093,16 +1131,206 @@ pub(crate) fn learnings(document: &serde_json::Value) -> anyhow::Result<Vec<Stri
                     _ => one_line(&learning.scope.kind),
                 };
                 vec![
-                    one_line(&learning.status),
+                    learning.status(),
                     repository,
                     one_line(&learning.id),
                     one_line(&learning.sentence),
                 ]
             })
             .collect();
-        columns(&["STATUS", "REPOSITORY", "ID", "SUMMARY"], &rows)
+        let mut table = columns(&["STATUS", "REPOSITORY", "ID", "SUMMARY"], &rows).into_iter();
+        let mut out: Vec<String> = table.next().into_iter().collect();
+        for (row, learning) in table.zip(&page.items) {
+            out.push(row);
+            if let Some(failure) = learning
+                .returned
+                .as_ref()
+                .and_then(|returned| returned.failure.as_deref())
+            {
+                out.push(format!(
+                    "  Fix before approving again: {}",
+                    one_line(failure)
+                ));
+            }
+        }
+        out
     };
     more(&mut out, page.next_cursor.as_deref(), false);
+    Ok(out)
+}
+
+/// The `data` of a successful MCP tool result, or an error naming the tool's
+/// document when the result has another shape.
+fn tool_data<'a>(
+    result: &'a serde_json::Value,
+    what: &str,
+) -> anyhow::Result<&'a serde_json::Value> {
+    let body = &result["structuredContent"];
+    match (body["ok"].as_bool(), body["data"].is_object()) {
+        (Some(true), true) => Ok(&body["data"]),
+        _ => anyhow::bail!("the service's {what} is not the published document"),
+    }
+}
+
+/// An `Untrusted` value's text, made terminal-safe.
+fn untrusted(value: &serde_json::Value) -> Option<String> {
+    value["untrusted_text"].as_str().map(terminal_safe)
+}
+
+/// Markdown as plain lines, indented under its heading.
+fn markdown(out: &mut Vec<String>, text: &str) {
+    out.extend(
+        text.lines()
+            .map(|line| format!("  {line}").trim_end().to_owned()),
+    );
+}
+
+/// The commit a wiki build was made from.
+fn wiki_commit(data: &serde_json::Value) -> String {
+    data["build"]["commit_sha"].as_str().map_or_else(
+        || "an unknown commit".to_owned(),
+        |sha| format!("commit {}", one_line(sha)),
+    )
+}
+
+/// `proofline wiki list`: the commit the wiki was built from, then one row
+/// per page with its key, module path and verification.
+pub(crate) fn wiki_pages(result: &serde_json::Value, style: Style) -> anyhow::Result<Vec<String>> {
+    let data = tool_data(result, "wiki page list")?;
+    let pages = data["pages"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("the service's wiki page list has no pages"))?;
+    let mut out = vec![format!("Wiki built from {}.", wiki_commit(data))];
+    if pages.is_empty() {
+        out.push("No pages.".to_owned());
+        return Ok(out);
+    }
+    let rows: Vec<Vec<String>> = pages
+        .iter()
+        .map(|page| {
+            let path = untrusted(&page["module_path"])
+                .map(|path| one_line(&path))
+                .filter(|path| !path.is_empty())
+                .unwrap_or_else(|| "(repository root)".to_owned());
+            vec![
+                page["page_key"]
+                    .as_str()
+                    .map_or_else(|| "-".to_owned(), one_line),
+                path,
+                page["verification"]
+                    .as_str()
+                    .map_or_else(|| "-".to_owned(), one_line),
+            ]
+        })
+        .collect();
+    let mut table = columns(&["PAGE", "PATH", "VERIFICATION"], &rows);
+    let header = style.paint(Sgr::Bold, &table[0]).to_string();
+    table[0] = header;
+    out.extend(table);
+    Ok(out)
+}
+
+/// `proofline wiki get`: the page key and path, its Markdown as plain text,
+/// then the commit it was published from.
+pub(crate) fn wiki_page(result: &serde_json::Value, style: Style) -> anyhow::Result<Vec<String>> {
+    let data = tool_data(result, "wiki page")?;
+    let key = data["page_key"]
+        .as_str()
+        .map_or_else(|| "-".to_owned(), one_line);
+    let title = match untrusted(&data["module_path"]).map(|path| one_line(&path)) {
+        Some(path) if !path.is_empty() => format!("{key} ({path})"),
+        _ => key,
+    };
+    let mut out = vec![style.paint(Sgr::Bold, &title).to_string(), String::new()];
+    match untrusted(&data["body_markdown"]) {
+        Some(text) => markdown(&mut out, &text),
+        None => out.push("  Retention has cleared this page's text.".to_owned()),
+    }
+    out.push(String::new());
+    out.push(
+        style
+            .paint(Sgr::Dim, &format!("Published from {}.", wiki_commit(data)))
+            .to_string(),
+    );
+    Ok(out)
+}
+
+/// `proofline architecture`: the document's status, each section's
+/// Markdown as plain text, then the record and commits it was published from.
+pub(crate) fn architecture(
+    result: &serde_json::Value,
+    style: Style,
+) -> anyhow::Result<Vec<String>> {
+    let data = tool_data(result, "architecture document")?;
+    let sections = data["sections"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("the service's architecture document has no sections"))?;
+    let text = |key: &str| data[key].as_str().map_or_else(|| "-".to_owned(), one_line);
+    let mut out = vec![
+        style
+            .paint(
+                Sgr::Bold,
+                &format!(
+                    "Architecture of environment {} ({})",
+                    text("environment_id"),
+                    text("status")
+                ),
+            )
+            .to_string(),
+    ];
+    for reason in data["incomplete_reasons"].as_array().into_iter().flatten() {
+        if let Some(reason) = reason.as_str() {
+            out.push(format!("Incomplete: {}", one_line(reason)));
+        }
+    }
+    for section in sections {
+        out.push(String::new());
+        let key = section["section_key"]
+            .as_str()
+            .map_or_else(|| "-".to_owned(), one_line);
+        let heading = match untrusted(&section["repository_full_name"]) {
+            Some(name) => format!("{key} ({})", one_line(&name)),
+            None => key,
+        };
+        out.push(style.paint(Sgr::Bold, &heading).to_string());
+        match untrusted(&section["body_markdown"]) {
+            Some(body) => markdown(&mut out, &body),
+            None => out.push("  This sign-in cannot read this section.".to_owned()),
+        }
+    }
+    out.push(String::new());
+    out.push(
+        style
+            .paint(
+                Sgr::Dim,
+                &format!(
+                    "Published from document {} at snapshot {}.",
+                    text("document_id"),
+                    text("world_snapshot_id")
+                ),
+            )
+            .to_string(),
+    );
+    for commit in data["deployed_commits"].as_array().into_iter().flatten() {
+        let repository = untrusted(&commit["repository_full_name"]).map_or_else(
+            || {
+                commit["repository_id"]
+                    .as_str()
+                    .map_or_else(|| "-".to_owned(), one_line)
+            },
+            |name| one_line(&name),
+        );
+        let at = match (commit["commit_sha"].as_str(), commit["gap"].as_str()) {
+            (Some(sha), _) => format!("commit {}", one_line(sha)),
+            (None, Some(gap)) => format!("no commit ({})", one_line(gap)),
+            (None, None) => "no commit".to_owned(),
+        };
+        out.push(
+            style
+                .paint(Sgr::Dim, &format!("  {repository}: {at}"))
+                .to_string(),
+        );
+    }
     Ok(out)
 }
 
@@ -1240,6 +1468,100 @@ mod table_tests {
     use super::*;
 
     const SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+    fn tool_result(data: serde_json::Value) -> serde_json::Value {
+        let body = json!({"ok": true, "data": data});
+        json!({"content": [{"type": "text", "text": body.to_string()}],
+               "structuredContent": body, "isError": false,
+               "_meta": {"untrustedContentHint": true}})
+    }
+
+    fn build() -> serde_json::Value {
+        json!({"id": "b-1", "commit_sha": SHA, "generator_version": "1", "finished_at": null})
+    }
+
+    #[test]
+    fn a_wiki_list_names_its_commit_and_each_page() {
+        let result = tool_result(json!({"repository_id": "r", "build": build(), "pages": [
+            {"page_key": "index", "module_path": {"untrusted_text": ""}, "verification": "VERIFIED"},
+            {"page_key": "api", "module_path": {"untrusted_text": "src/\u{1b}[2Japi"}, "verification": "UNVERIFIED"}
+        ]}));
+        assert_eq!(
+            wiki_pages(&result, Style::default()).unwrap(),
+            [
+                format!("Wiki built from commit {SHA}."),
+                "PAGE   PATH               VERIFICATION".to_owned(),
+                "index  (repository root)  VERIFIED".to_owned(),
+                "api    src/\u{fffd}[2Japi        UNVERIFIED".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_wiki_page_prints_its_markdown_and_commit() {
+        let result = tool_result(json!({"repository_id": "r", "build": build(),
+            "page_key": "api", "module_path": {"untrusted_text": "src/api"},
+            "verification": "VERIFIED",
+            "body_markdown": {"untrusted_text": "# API\n\nServes \u{1b}]0;x\u{7} requests.\n"},
+            "citations": []}));
+        assert_eq!(
+            wiki_page(&result, Style::default()).unwrap(),
+            [
+                "api (src/api)".to_owned(),
+                String::new(),
+                "  # API".to_owned(),
+                String::new(),
+                "  Serves \u{fffd}]0;x\u{fffd} requests.".to_owned(),
+                String::new(),
+                format!("Published from commit {SHA}."),
+            ]
+        );
+        let styled = wiki_page(&result, crate::style::Color::Always.stdout()).unwrap();
+        assert!(styled[0].starts_with("\x1b[1mapi"), "{styled:?}");
+        let refused = json!({"isError": true, "structuredContent": {"ok": false}});
+        assert!(wiki_page(&refused, Style::default()).is_err());
+    }
+
+    #[test]
+    fn an_architecture_document_prints_each_section_and_its_record() {
+        let result = tool_result(json!({
+            "environment_id": "env-1", "document_id": "doc-1", "world_snapshot_id": "snap-1",
+            "generator_version": "1", "status": "INCOMPLETE",
+            "incomplete_reasons": ["topology incomplete"],
+            "deployed_commits": [
+                {"repository_id": "r-1", "repository_full_name": {"untrusted_text": "acme/api"},
+                 "readable": true, "source": "DEPLOYED", "commit_sha": SHA, "gap": null},
+                {"repository_id": "r-2", "repository_full_name": null, "readable": false,
+                 "source": "NOT_OBSERVED", "commit_sha": null, "gap": "NO_DEPLOYMENT_OBSERVED"}
+            ],
+            "topology_receipt_digest": null, "finished_at": null,
+            "sections": [
+                {"section_key": "overview", "repository_id": null, "repository_full_name": null,
+                 "readable": true, "body_markdown": {"untrusted_text": "One service."},
+                 "citations": [], "verification": "VERIFIED"},
+                {"section_key": "service", "repository_id": "r-2", "repository_full_name": null,
+                 "readable": false, "body_markdown": null, "citations": null,
+                 "verification": "UNVERIFIED"}
+            ]
+        }));
+        assert_eq!(
+            architecture(&result, Style::default()).unwrap(),
+            [
+                "Architecture of environment env-1 (INCOMPLETE)".to_owned(),
+                "Incomplete: topology incomplete".to_owned(),
+                String::new(),
+                "overview".to_owned(),
+                "  One service.".to_owned(),
+                String::new(),
+                "service".to_owned(),
+                "  This sign-in cannot read this section.".to_owned(),
+                String::new(),
+                "Published from document doc-1 at snapshot snap-1.".to_owned(),
+                format!("  acme/api: commit {SHA}"),
+                "  r-2: no commit (NO_DEPLOYMENT_OBSERVED)".to_owned(),
+            ]
+        );
+    }
 
     #[test]
     fn a_rule_page_names_each_owner_and_ends_with_the_cursor() {
@@ -1466,6 +1788,25 @@ mod table_tests {
                 "review.paths": {"source": {"kind": "document", "layer": "organization", "revision": 9}, "value": ["src", "lib"]}
             }
         });
+        // The resolver's inherited case: the organization supplies the value
+        // while the pinned file's line owns edits to the key.
+        let file = json!({"kind": "file", "path": ".proofline.yaml", "commit_sha": SHA, "line": 2});
+        let inherited = json!({"explain": {
+            "paths_include": {"source": file, "file_owner": file, "value": ["docs/**"]},
+            "strictness": {
+                "source": {"kind": "document", "layer": "organization", "revision": 9},
+                "file_owner": file,
+                "value": "HIGH"
+            }
+        }});
+        assert_eq!(
+            config_explain(&inherited).unwrap(),
+            [
+                "SETTING        VALUE        SOURCE",
+                "paths_include  [\"docs/**\"]  .proofline.yaml:2",
+                "strictness     HIGH         organization revision 9 (edit .proofline.yaml:2 at 4b825dc642cb)",
+            ]
+        );
         assert_eq!(
             config_explain(&document).unwrap(),
             [
@@ -1493,16 +1834,29 @@ mod table_tests {
                 {"id": "l-1", "sentence": "Prefer bounded queries.", "scope": {"kind": "organization"},
                  "status": "approved", "last_confirmed_at": "2026-11-30T09:00:00Z", "evidence": []},
                 {"id": "l-2", "sentence": "Retry idempotent calls.", "scope": {"kind": "repository", "repository_id": "repo-1"},
-                 "status": "proposed", "last_confirmed_at": "2026-11-30T09:00:00Z", "evidence": []}
+                 "status": "proposed", "last_confirmed_at": "2026-11-30T09:00:00Z", "evidence": []},
+                {"id": "l-3", "sentence": "Log request IDs.", "scope": {"kind": "repository", "repository_id": "repo-1"},
+                 "status": "proposed", "last_confirmed_at": "2026-11-30T09:00:00Z", "evidence": [],
+                 "returned": {"reason": "pull_request_closed"}},
+                {"id": "l-4", "sentence": "Pin actions.", "scope": {"kind": "repository", "repository_id": "repo-1"},
+                 "status": "proposed", "last_confirmed_at": "2026-11-30T09:00:00Z", "evidence": [],
+                 "returned": {"reason": "not_opened", "failure": "Branch protection\nrefused the \u{1b}[2Jpush."}},
+                {"id": "l-5", "sentence": "Name owners.", "scope": {"kind": "repository", "repository_id": "repo-1"},
+                 "status": "proposed", "last_confirmed_at": "2026-11-30T09:00:00Z", "evidence": [],
+                 "returned": {"reason": "not_opened"}}
             ],
             "next_cursor": "next+page"
         });
         assert_eq!(
             learnings(&page).unwrap(),
             [
-                "STATUS    REPOSITORY    ID   SUMMARY",
-                "approved  organization  l-1  Prefer bounded queries.",
-                "proposed  repo-1        l-2  Retry idempotent calls.",
+                "STATUS                                       REPOSITORY    ID   SUMMARY",
+                "approved                                     organization  l-1  Prefer bounded queries.",
+                "proposed                                     repo-1        l-2  Retry idempotent calls.",
+                "proposed (REVIEW.md change closed unmerged)  repo-1        l-3  Log request IDs.",
+                "proposed (REVIEW.md change not opened)       repo-1        l-4  Pin actions.",
+                "  Fix before approving again: Branch protection refused the \u{fffd}[2Jpush.",
+                "proposed (REVIEW.md change not opened)       repo-1        l-5  Name owners.",
                 "More: --cursor next+page",
             ]
         );

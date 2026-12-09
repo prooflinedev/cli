@@ -63,7 +63,14 @@ pub(crate) fn request(args: &ScanArgs) -> anyhow::Result<ScanRequest> {
     })
 }
 
-const SCAN_SIGN_IN: &str = "this sign-in cannot request scans; run `proofline login --scope reviews:read --scope findings:read --scope reviews:request --scope scans:request`, and have the token's repositories include this one";
+/// A scan refusal that more scope or repository access fixes, and the fix.
+fn scan_sign_in(error: impl Into<anyhow::Error>) -> anyhow::Error {
+    crate::hinted(
+        error,
+        "this sign-in cannot request scans",
+        "run `proofline login --add-scope scans:request`, and have the token's repositories include this one",
+    )
+}
 
 /// The scan request's 403, explained by the cause its problem `code` names.
 /// Only a refusal without a known code is the sign-in's: signing in again
@@ -86,7 +93,7 @@ fn scan_refused(error: ApiError) -> anyhow::Error {
         Some("repository_write_access_required") => {
             anyhow::anyhow!("{error}. Ask a repository administrator on GitHub for write access.")
         }
-        _ => anyhow::Error::new(error).context(SCAN_SIGN_IN),
+        _ => scan_sign_in(error),
     }
 }
 
@@ -102,7 +109,7 @@ pub(crate) async fn run(
                     error.status() == Some(403) && !error.is_private_beta_required()
                 }) =>
             {
-                return Err(error.context(SCAN_SIGN_IN));
+                return Err(scan_sign_in(error));
             }
             resolved => resolved?,
         };

@@ -179,7 +179,7 @@ async fn set_rejects_oversized_values_from_a_file_or_environment_before_any_requ
         assert!(output.stdout.is_empty());
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
-            "proofline: the secret value must be at most 32768 bytes\n"
+            "error: the secret value must be at most 32768 bytes\n"
         );
     }
 }

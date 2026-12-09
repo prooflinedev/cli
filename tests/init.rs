@@ -20,6 +20,9 @@ const GUIDE: &str = include_str!("../src/setup_guide.md");
 const APPROVAL: &str = "https://proofline.example/auth/device";
 const ENDED: &str = "The browser sign-in that approved this agent has ended; sign in to Proofline in the browser, then reconnect the agent and approve setup:write again.";
 const RENEWED: &str = "fixture-renewed";
+/// The scopes `proofline init` asks for; a stored sign-in holding them all is reused.
+const SETUP_SCOPES: &str =
+    "reviews:read findings:read guidance:read reviews:request setup:write org:configure";
 
 /// One answer to a `tools/call`: an HTTP failure, or a tool result.
 #[derive(Clone)]
@@ -442,7 +445,7 @@ fn store_sign_in(home: &Path, origin: &str, org: &str) -> (std::path::PathBuf, S
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
     let file = directory.join("credentials.json");
     let stored = json!({(origin): {
-        "token": "fixture-stored", "organization_id": org, "scope": "setup:write",
+        "token": "fixture-stored", "organization_id": org, "scope": SETUP_SCOPES,
         "expires_at": proofline_cli::device::now() + 3600
     }})
     .to_string();

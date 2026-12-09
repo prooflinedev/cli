@@ -30,7 +30,7 @@ const NOT_REGULAR: &str = "configuration entry must be a regular file";
 const TOO_LARGE: &str = "configuration exceeds the 64 KiB file limit";
 
 /// The sign-in that adds `org:read` to the CLI's default scopes.
-const LOGIN: &str = "proofline login --scope reviews:read --scope findings:read --scope reviews:request --scope org:read";
+const LOGIN: &str = "proofline login --add-scope org:read";
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct DoctorArgs {
@@ -268,7 +268,7 @@ fn print(report: &Report, json: bool, style: Style) -> anyhow::Result<Verdict> {
     } else {
         writeln!(
             stdout,
-            "No .proofline.yaml in this checkout; the repository uses its stored settings."
+            "No .proofline.yaml or .proofline.yml in this checkout, so the CLI checked nothing and sent nothing. A pull request's review reads the file at its merge base, which can still have one."
         )?;
     }
     Ok(if invalid {
@@ -342,9 +342,14 @@ pub(crate) async fn run(
             detail,
             code,
             ..
-        }) if code.as_deref() != Some("private_beta_required") => anyhow::bail!(
-            "Proofline refused to validate {name}'s configuration (HTTP {status}): {detail}. `proofline doctor` needs the org:read scope and GitHub write access to the repository; to add the scope, run `{LOGIN}`"
-        ),
+        }) if code.as_deref() != Some("private_beta_required") => {
+            return Err(crate::hint_only(
+                format!(
+                    "Proofline refused to validate {name}'s configuration (HTTP {status}): {detail}. `proofline doctor` needs the org:read scope and GitHub write access to the repository"
+                ),
+                format!("to add the scope, run `{LOGIN}`"),
+            ));
+        }
         Err(error) => return Err(error.into()),
     };
     print(&report(file, validation)?, args.json, style)

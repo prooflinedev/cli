@@ -878,7 +878,7 @@ async fn a_refused_stored_sign_in_names_its_renewal_at_initialize_and_on_a_later
             assert_failure(&finished);
             assert_eq!(
                 String::from_utf8(finished.diagnostic).unwrap(),
-                format!("proofline: {text}\n")
+                format!("error: {text}\n")
             );
             assert_eq!(
                 fixture.finish().await.len(),
@@ -939,7 +939,7 @@ async fn evolving_status_never_survives_a_live_transport_refusal_or_leaks_to_ano
         assert_failure(&finished);
         assert_eq!(
             String::from_utf8(finished.diagnostic.clone()).unwrap(),
-            format!("proofline: {message}\n")
+            format!("error: {message}\n")
         );
         assert_eq!(finished.frames.len(), 4);
         release.send(()).unwrap();

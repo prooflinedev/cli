@@ -121,48 +121,91 @@ impl From<&Credential> for Stored {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum CredentialError {
-    #[error("not signed in to {0}; run `proofline login`, or set PROOFLINE_TOKEN")]
     Missing(String),
-    #[error(
-        "PROOFLINE_TOKEN does not name a single organization, so name one with --org or PROOFLINE_ORGANIZATION_ID"
-    )]
     OrganizationRequired,
-    #[error(
-        "could not read PROOFLINE_TOKEN's organization ({0}); name it with --org or PROOFLINE_ORGANIZATION_ID"
-    )]
     OrganizationUnknown(String),
     /// Proofline could not answer the organization lookup: the request did
     /// not arrive, or the service answered HTTP 429 or 5xx. A later retry
     /// can succeed.
-    #[error("could not read PROOFLINE_TOKEN's organization: {0}; try again later")]
     OrganizationUnavailable(String),
-    #[error(
-        "this sign-in works in organization {0}; run `proofline login` and choose the other organization"
-    )]
     OtherOrganization(Uuid),
-    #[error("the sign-in to {origin} has expired; run `{renew}` again")]
-    Expired { origin: String, renew: String },
-    #[error(
-        "the sign-in to {origin} has expired and could not be renewed ({reason}); run `{renew}` again"
-    )]
+    Expired {
+        origin: String,
+        renew: String,
+    },
     NotRenewed {
         origin: String,
         reason: String,
         renew: String,
     },
-    #[error(
-        "the operating system keychain is unavailable ({0}); set PROOFLINE_TOKEN to a personal token instead"
-    )]
     Keychain(String),
-    #[error("the stored Proofline credential is unreadable; run `proofline login` again")]
     Corrupt,
-    #[error("the Proofline credential file is unusable: {0}")]
     File(String),
-    #[error("refusing the Proofline credential file: {0}")]
     FileUnsafe(String),
 }
+
+impl CredentialError {
+    /// What failed, without the next step.
+    pub fn what(&self) -> String {
+        match self {
+            Self::Missing(origin) => format!("not signed in to {origin}"),
+            Self::OrganizationRequired => {
+                "PROOFLINE_TOKEN does not name a single organization".to_owned()
+            }
+            Self::OrganizationUnknown(reason) => {
+                format!("could not read PROOFLINE_TOKEN's organization ({reason})")
+            }
+            Self::OrganizationUnavailable(reason) => {
+                format!("could not read PROOFLINE_TOKEN's organization: {reason}")
+            }
+            Self::OtherOrganization(organization) => {
+                format!("this sign-in works in organization {organization}")
+            }
+            Self::Expired { origin, .. } => format!("the sign-in to {origin} has expired"),
+            Self::NotRenewed { origin, reason, .. } => {
+                format!("the sign-in to {origin} has expired and could not be renewed ({reason})")
+            }
+            Self::Keychain(detail) => {
+                format!("the operating system keychain is unavailable ({detail})")
+            }
+            Self::Corrupt => "the stored Proofline credential is unreadable".to_owned(),
+            Self::File(detail) => format!("the Proofline credential file is unusable: {detail}"),
+            Self::FileUnsafe(detail) => format!("refusing the Proofline credential file: {detail}"),
+        }
+    }
+
+    /// The one thing to run or set next, when the CLI knows it.
+    pub fn hint(&self) -> Option<String> {
+        Some(match self {
+            Self::Missing(_) => "run `proofline login`, or set PROOFLINE_TOKEN".to_owned(),
+            Self::OrganizationRequired | Self::OrganizationUnknown(_) => {
+                "name the organization with --org or PROOFLINE_ORGANIZATION_ID".to_owned()
+            }
+            Self::OrganizationUnavailable(_) => "try again later".to_owned(),
+            Self::OtherOrganization(_) => {
+                "run `proofline login` and choose the other organization".to_owned()
+            }
+            Self::Expired { renew, .. } | Self::NotRenewed { renew, .. } => {
+                format!("run `{renew}` again")
+            }
+            Self::Keychain(_) => "set PROOFLINE_TOKEN to a personal token instead".to_owned(),
+            Self::Corrupt => "run `proofline login` again".to_owned(),
+            Self::File(_) | Self::FileUnsafe(_) => return None,
+        })
+    }
+}
+
+impl std::fmt::Display for CredentialError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.what())?;
+        self.hint()
+            .map_or(Ok(()), |hint| write!(formatter, "; {hint}"))
+    }
+}
+
+impl std::error::Error for CredentialError {}
 
 /// How a keychain call failed. Only an unreachable keychain hands over to the
 /// credential file; every other failure is reported as it is.

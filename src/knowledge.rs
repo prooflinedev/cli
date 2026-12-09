@@ -4,12 +4,15 @@ use crate::{
     api::{Api, ApiError, Http},
     credentials, git, mcp,
     origin::Origin,
+    render,
+    style::Style,
     tools,
 };
 use clap::{Args, Subcommand};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use std::io::{IsTerminal as _, Write as _};
 use uuid::Uuid;
 
 type Request = (&'static str, Value);
@@ -35,20 +38,41 @@ impl Repository {
 }
 #[derive(Debug, Subcommand)]
 pub(crate) enum WikiCommand {
-    List(Repository),
+    List {
+        #[command(flatten)]
+        repository: Repository,
+        /// Print the JSON tool result instead of the page list. Output that
+        /// is not a terminal is always JSON.
+        #[arg(long)]
+        json: bool,
+    },
     Get {
         page_key: String,
         #[command(flatten)]
         repository: Repository,
+        /// Print the JSON tool result instead of the page text. Output that
+        /// is not a terminal is always JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 impl WikiCommand {
+    /// The terminal view of this command's tool result, and whether
+    /// `--json` asks for the result instead.
+    pub fn view(&self) -> (View, bool) {
+        match self {
+            Self::List { json, .. } => (render::wiki_pages, *json),
+            Self::Get { json, .. } => (render::wiki_page, *json),
+        }
+    }
+
     pub fn request(self) -> anyhow::Result<Request> {
         match self {
-            Self::List(repository) => Ok(("list_wiki_pages", repository.arguments()?)),
+            Self::List { repository, .. } => Ok(("list_wiki_pages", repository.arguments()?)),
             Self::Get {
                 page_key,
                 repository,
+                ..
             } => {
                 let mut args = repository.arguments()?;
                 args["page_key"] = json!(page_key);
@@ -130,7 +154,7 @@ pub(crate) async fn ask(
                     tools::json(&value)?;
                     return Err(denial.into());
                 }
-                return print(&value);
+                return print(&value, None);
             }
             Err(error) => {
                 if let ApiError::Problem { detail, .. } = &error
@@ -143,7 +167,7 @@ pub(crate) async fn ask(
         }
     }
     let value = mcp::call(&http, &credential, name, arguments).await?;
-    print(&value)
+    print(&value, None)
 }
 
 /// Whether the environment-question refusal says the organization is
@@ -164,9 +188,26 @@ fn private_beta(denial: &ApiError) -> bool {
         )
 }
 
-fn print(value: &Value) -> anyhow::Result<Verdict> {
-    tools::json(value)?;
+/// A terminal view of a tool result.
+pub(crate) type View = fn(&Value, Style) -> anyhow::Result<Vec<String>>;
+
+/// Prints a tool result: at a terminal through `view` when the tool
+/// succeeded and `--json` was not given, and otherwise as JSON.
+fn print(value: &Value, view: Option<(View, bool, Style)>) -> anyhow::Result<Verdict> {
     let refused = value.get("isError").and_then(Value::as_bool) == Some(true);
+    match view {
+        Some((view, json, style))
+            if !refused && !tools::prints_json(json, std::io::stdout().is_terminal()) =>
+        {
+            let mut out = std::io::stdout().lock();
+            for line in view(value, style)? {
+                writeln!(out, "{line}")?;
+            }
+        }
+        _ => {
+            tools::json(value)?;
+        }
+    }
     if let Some(message) = crate::api::private_beta_tool_refusal(value) {
         eprintln!("{message}");
     }
@@ -211,7 +252,20 @@ pub(crate) async fn run(
 ) -> anyhow::Result<Verdict> {
     let credential = credentials::mcp_credential(&origin, token, org).await?;
     let value = mcp::call(&Http::new(origin)?, &credential, name, arguments).await?;
-    print(&value)
+    print(&value, None)
+}
+
+/// As [`run`], with a terminal view of the tool result.
+pub(crate) async fn read(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    (name, arguments): Request,
+    view: (View, bool, Style),
+) -> anyhow::Result<Verdict> {
+    let credential = credentials::mcp_credential(&origin, token, org).await?;
+    let value = mcp::call(&Http::new(origin)?, &credential, name, arguments).await?;
+    print(&value, Some(view))
 }
 
 #[cfg(test)]

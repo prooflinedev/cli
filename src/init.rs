@@ -17,7 +17,9 @@ use crate::credentials::{self, Credential, CredentialError};
 use crate::device::{self, DeviceError};
 use crate::mcp::{self, McpError};
 use crate::origin::Origin;
-use crate::{LoginArgs, StorageRefused, Verdict, config, login, progress, say, setup};
+use crate::{
+    LoginArgs, StorageRefused, Verdict, config, login, merged_scopes, progress, say, setup,
+};
 
 /// The blocker for an organization with no GitHub App installation.
 const NOT_INSTALLED: &str = "GITHUB_NOT_INSTALLED";
@@ -91,7 +93,10 @@ pub(crate) async fn run(
                     say(&format!(
                         "The stored sign-in was refused for setup ({reason}). Signing in again."
                     ));
-                    match device_sign_in(&http, Some(credential.organization_id), args).await? {
+                    let scopes = setup_scopes(credential.scope.as_deref());
+                    match device_sign_in(&http, Some(credential.organization_id), scopes, args)
+                        .await?
+                    {
                         Ok(credential) => wait_for_installation(&http, &credential, args, wait)
                             .await
                             .map(|(state, status)| (state, status, credential.organization_id)),
@@ -173,38 +178,55 @@ async fn sign_in(
                 _ => Stop::Refused(error.to_string()),
             }));
     }
-    if let Ok(stored) = credentials::load(http.origin(), None, org).await
-        && reusable(&stored, device::now())
-    {
-        say(&format!(
-            "Using the stored sign-in for organization {}.",
-            stored.organization_id
-        ));
-        return Ok(Ok((stored, true)));
-    }
-    Ok(device_sign_in(http, org, args)
+    let stored = credentials::load(http.origin(), None, org).await.ok();
+    let scopes = match stored {
+        Some(stored) if reusable(&stored, device::now()) => {
+            say(&format!(
+                "Using the stored sign-in for organization {}.",
+                stored.organization_id
+            ));
+            return Ok(Ok((stored, true)));
+        }
+        stored => setup_scopes(stored.and_then(|stored| stored.scope).as_deref()),
+    };
+    Ok(device_sign_in(http, org, scopes, args)
         .await?
         .map(|credential| (credential, false)))
 }
 
-/// A stored sign-in serves setup while it holds `setup:write` and has not
-/// expired.
+/// A stored sign-in serves setup while it holds every setup scope and has not
+/// expired. One that lacks a setup scope, such as `org:configure`, signs in
+/// again, so `proofline init` adds the configuration access the configure
+/// skill sends people to it for.
 fn reusable(stored: &Credential, now: u64) -> bool {
-    stored
-        .scope
-        .as_deref()
-        .is_some_and(|scope| scope.split_whitespace().any(|scope| scope == "setup:write"))
-        && stored.expires_at.is_none_or(|expires_at| expires_at > now)
+    stored.scope.as_deref().is_some_and(|scope| {
+        let held: Vec<&str> = scope.split_whitespace().collect();
+        config::SETUP_SCOPES
+            .iter()
+            .all(|scope| held.contains(scope))
+    }) && stored.expires_at.is_none_or(|expires_at| expires_at > now)
+}
+
+/// The stored sign-in's scopes plus the setup scopes, so a new sign-in keeps
+/// scopes such as `scans:request` that the stored one held.
+fn setup_scopes(stored: Option<&str>) -> Vec<String> {
+    let setup = config::SETUP_SCOPES.map(str::to_owned);
+    match stored {
+        Some(scope) if !scope.trim().is_empty() => merged_scopes(Some(scope), &setup),
+        _ => setup.to_vec(),
+    }
 }
 
 async fn device_sign_in(
     http: &Http,
     org: Option<Uuid>,
+    scopes: Vec<String>,
     args: &InitArgs,
 ) -> anyhow::Result<Result<Credential, Stop>> {
     let login_args = LoginArgs {
         mcp: false,
-        scopes: config::SETUP_SCOPES.map(str::to_owned).to_vec(),
+        scopes,
+        add_scopes: Vec::new(),
         scoped: true,
         no_browser: args.no_browser,
         organization: args.organization.clone(),
@@ -498,7 +520,7 @@ mod tests {
 
     use super::{
         DEFAULT_POLL, Installation, MAX_POLL, Stop, installation, poll_interval, reusable,
-        sign_in_stop, summary,
+        setup_scopes, sign_in_stop, summary,
     };
     use crate::StorageRefused;
     use crate::api::ApiError;
@@ -729,17 +751,31 @@ mod tests {
     }
 
     #[test]
-    fn only_an_unexpired_setup_sign_in_is_reused() {
+    fn only_an_unexpired_sign_in_with_every_setup_scope_is_reused() {
+        let setup = crate::config::SETUP_SCOPES.join(" ");
+        assert!(reusable(&stored(&setup, Some(200)), 100));
         assert!(reusable(
-            &stored("reviews:read setup:write", Some(200)),
+            &stored(&format!("{setup} scans:request"), None),
             100
         ));
-        assert!(reusable(&stored("setup:write", None), 100));
-        assert!(!reusable(
-            &stored("reviews:read setup:write", Some(100)),
-            100
-        ));
+        assert!(!reusable(&stored(&setup, Some(100)), 100));
         assert!(!reusable(&stored("reviews:read findings:read", None), 100));
+        // A setup sign-in without configuration access signs in again.
+        assert!(!reusable(&stored("reviews:read setup:write", None), 100));
+    }
+
+    #[test]
+    fn a_new_setup_sign_in_keeps_the_stored_scopes() {
+        let mut expected = vec!["reviews:read", "setup:write", "scans:request"];
+        expected.extend(
+            crate::config::SETUP_SCOPES
+                .iter()
+                .filter(|scope| !["reviews:read", "setup:write"].contains(scope)),
+        );
+        assert_eq!(
+            setup_scopes(Some("reviews:read setup:write scans:request")),
+            expected
+        );
     }
 
     fn problem(status: u16) -> ApiError {

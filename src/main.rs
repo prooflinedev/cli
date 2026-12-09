@@ -14,6 +14,7 @@ fn main() -> ExitCode {
         report_error(
             requested_color().stderr(),
             &format!("could not connect to the user session bus: {error}"),
+            None,
         );
         return ExitCode::FAILURE;
     }
@@ -25,11 +26,12 @@ fn main() -> ExitCode {
             // refused command line clap exits 2, which this CLI keeps for a
             // review without a complete result.
             return if error.use_stderr() {
-                let _ = write_parse_error(
-                    &mut io::stderr().lock(),
-                    &error.to_string(),
-                    requested_color().stderr(),
-                );
+                let style = requested_color().stderr();
+                let mut stderr = io::stderr().lock();
+                let _ = write_parse_error(&mut stderr, &error.to_string(), style);
+                if let Some(hint) = proofline_cli::parse_hint(&error) {
+                    let _ = write_hint(&mut stderr, hint, style);
+                }
                 ExitCode::FAILURE
             } else {
                 let _ = write!(io::stdout().lock(), "{}", terminal_safe(&error.to_string()));
@@ -50,7 +52,7 @@ fn main() -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            report_error(stderr, &format!("could not start: {error}"));
+            report_error(stderr, &format!("could not start: {error}"), None);
             return ExitCode::FAILURE;
         }
     };
@@ -68,19 +70,34 @@ fn main() -> ExitCode {
         Ok(Verdict::ThresholdReached | Verdict::Regressed | Verdict::Refused) => ExitCode::from(3),
         Ok(Verdict::Blocked) => ExitCode::FAILURE,
         Err(error) => {
-            report_error(stderr, &format!("{error:#}"));
+            let (what, hint) = proofline_cli::present(&error);
+            report_error(stderr, &what, hint.as_deref());
             ExitCode::FAILURE
         }
     }
 }
 
-fn report_error(style: Style, message: &str) {
+/// Prints `error: <what failed>` and at most one `hint: <what to run next>`.
+fn report_error(style: Style, what: &str, hint: Option<&str>) {
+    let mut stderr = io::stderr().lock();
     let _ = writeln!(
-        io::stderr().lock(),
+        stderr,
         "{} {}",
-        style.paint(Sgr::BoldRed, "proofline:"),
-        terminal_safe(message)
+        style.paint(Sgr::BoldRed, "error:"),
+        terminal_safe(what)
     );
+    if let Some(hint) = hint {
+        let _ = write_hint(&mut stderr, hint, style);
+    }
+}
+
+fn write_hint(mut out: impl io::Write, hint: &str, style: Style) -> io::Result<()> {
+    writeln!(
+        out,
+        "{} {}",
+        style.paint(Sgr::Bold, "hint:"),
+        terminal_safe(hint)
+    )
 }
 
 fn write_parse_error(mut out: impl io::Write, message: &str, style: Style) -> io::Result<()> {

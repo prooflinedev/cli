@@ -23,7 +23,7 @@ use uuid::Uuid;
 const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
 const OTHER_ORG: &str = "0190f3a0-0000-7000-8000-000000000002";
 const TOKEN: &str = "pld_secretsecretsecret";
-const SETUP_LOGIN: &str = "proofline login --scope reviews:read --scope findings:read --scope guidance:read --scope reviews:request --scope setup:write --scope org:configure";
+const SETUP_LOGIN: &str = "proofline init";
 const REPOSITORY: &str = "0190f3a0-0000-7000-8000-000000000022";
 const SELECTED_REVIEW: &str = "0190f3a0-0000-7000-8000-000000000033";
 
@@ -291,48 +291,30 @@ async fn status_preserves_metadata_and_reports_failed_checks_with_exit_one() {
         let output = cli(&origin, &["status"]).await;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stdout.contains(&format!("Console:       {origin}\n")),
-            "{stdout}"
-        );
-        assert!(
-            stdout.contains(&format!("Organization:  {ORG}\n")),
-            "{stdout}"
-        );
-        assert!(
-            stdout.contains("Token:         PROOFLINE_TOKEN\n"),
-            "{stdout}"
-        );
-        assert!(
-            stdout.contains("Access:        whatever PROOFLINE_TOKEN grants\n"),
-            "{stdout}"
-        );
+        assert!(stdout.contains(&format!("console: {origin}")), "{stdout}");
+        assert!(stdout.contains(&format!("organization: {ORG}")), "{stdout}");
+        assert!(stdout.contains("token: PROOFLINE_TOKEN"), "{stdout}");
         assert!(!stdout.contains(TOKEN));
         assert!(!stderr.contains(TOKEN));
         if status == Some(StatusCode::OK) {
             assert_eq!(output.status.code(), Some(0), "{stderr}");
-            assert!(
-                stdout.contains("Server:        accepted the token for reviews\n"),
-                "{stdout}"
-            );
+            assert!(stdout.contains("server: accepted the token"), "{stdout}");
             // The token still reads reviews after the browser sign-in that
             // approved its setup grants ended, and status says how to renew them.
             assert!(
-                stdout.contains(
-                    "Setup:         delegation ended for setup and organization changes because"
-                ),
+                stdout.contains("setup delegation: ended for setup:write, org:configure"),
                 "{stdout}"
             );
             assert!(
-                stdout.contains("--scope setup:write --scope org:configure`"),
+                stdout.contains("Run `proofline init` and approve it"),
                 "{stdout}"
             );
             assert!(stderr.is_empty(), "{stderr}");
         } else {
             assert_eq!(output.status.code(), Some(1), "{stderr}");
-            assert!(stdout.contains("Server:"), "{stdout}");
+            assert!(stdout.contains("server:"), "{stdout}");
             assert!(!stdout.contains("accepted the token"), "{stdout}");
-            assert!(stderr.contains("proofline:"), "{stderr}");
+            assert!(stderr.starts_with("error: "), "{stderr}");
             if let Some(status) = status {
                 assert!(
                     stderr.contains(&format!("HTTP {}", status.as_u16())),
@@ -3050,6 +3032,84 @@ async fn history_and_run_send_the_matched_name_without_its_owner() {
     server.abort();
 }
 
+/// The continuation that page one of a pull request's history prints reads
+/// page two through the same command, scoped to the named repository when
+/// another owner's repository has the same name, without reading page one
+/// again. The last page has no continuation.
+#[tokio::test]
+async fn history_reads_the_page_its_continuation_names() {
+    const OTHER: &str = "6f2f3c55-7f4b-4b53-9d9e-3c6b2d7f0e11";
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    let route = format!("/api/v1/organizations/{ORG}/reviews/pr/repo/7");
+    let app = Router::new().fallback(move |request: axum::extract::Request| {
+        let seen = Arc::clone(&seen);
+        let route = route.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            let query = request.uri().query().unwrap_or_default().to_owned();
+            seen.lock().unwrap().push(format!("{path}?{query}"));
+            assert_eq!(path, route);
+            let filters = json!({"repositories": [
+                {"id": REPOSITORY, "name": "owner/repo"},
+                {"id": OTHER, "name": "other/repo"}
+            ]});
+            let run = |number: u64| json!({"id": SELECTED_REVIEW, "repository_id": REPOSITORY, "kind": "PULL_REQUEST", "status": "COMPLETED", "created_at": "2026-11-29", "pull_request_number": 7, "run_number": number});
+            Json(if query.contains("cursor=page-2") {
+                json!({"items": [run(1)], "filters": filters, "truncated": false, "next_cursor": null})
+            } else {
+                json!({"items": [run(2)], "filters": filters, "truncated": true, "next_cursor": "page-2"})
+            })
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let first = cli(&origin, &["history", "--repo", "owner/repo", "--pr", "7"]).await;
+    assert!(first.status.success(), "{first:?}");
+    let page: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(page["items"][0]["run_number"], 2);
+    let cursor = page["next_cursor"].as_str().unwrap().to_owned();
+    let page_one_reads = std::mem::take(&mut *requests.lock().unwrap());
+    assert!(
+        page_one_reads.iter().all(|read| !read.contains("cursor")),
+        "{page_one_reads:?}"
+    );
+
+    let second = cli(
+        &origin,
+        &[
+            "history",
+            "--repo",
+            "owner/repo",
+            "--pr",
+            "7",
+            "--cursor",
+            &cursor,
+        ],
+    )
+    .await;
+    assert!(second.status.success(), "{second:?}");
+    let page: Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(page["items"][0]["run_number"], 1);
+    assert!(page["next_cursor"].is_null());
+    let reads = requests.lock().unwrap().clone();
+    assert!(
+        reads.iter().all(|read| read.contains("cursor=page-2")),
+        "{reads:?}"
+    );
+    assert!(
+        reads
+            .last()
+            .unwrap()
+            .contains(&format!("repository={REPOSITORY}")),
+        "{reads:?}"
+    );
+    server.abort();
+}
+
 /// The CLI in `directory` with `git` on its path, for commands that read the
 /// checkout's remote.
 async fn cli_with_git(
@@ -3501,18 +3561,14 @@ async fn setup_status_prints_each_scoped_gap_or_the_empty_set_and_preserves_json
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{output:?}");
         assert!(
-            stdout.contains("Server:        accepted the token for reviews\n"),
+            stdout.contains("server: accepted the token for reviews"),
             "{stdout}"
         );
         assert!(
-            stdout.contains("Setup:         delegated for setup\n"),
+            stdout.contains("setup delegation: active for setup:write"),
             "{stdout}"
         );
-        // The gaps follow under their own heading, one indented line each off a terminal.
-        assert!(
-            stdout.ends_with(&format!("\n\nSetup gaps:\n{}", indented(expected))),
-            "{stdout}"
-        );
+        assert!(stdout.ends_with(expected), "{stdout}");
         assert_eq!(
             server.requests(),
             [json!({"name":"get_setup_status", "arguments":{"organization_id":ORG}})]
@@ -3580,7 +3636,7 @@ async fn setup_gaps_keep_the_explicit_organization_in_copied_commands() {
     let setup = String::from_utf8(output.stdout).unwrap();
     let output = invoke(&["--org", ORG, "status"]).await;
     assert!(output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stdout).ends_with(&indented(&setup)));
+    assert!(String::from_utf8_lossy(&output.stdout).ends_with(&setup));
     for (line, expected) in setup.lines().zip([
         format!("proofline --org {ORG} setup status --json"),
         format!("proofline --org {ORG} config get --repo acme/web"),
@@ -3671,8 +3727,11 @@ async fn setup_and_plain_status_report_the_github_import_instead_of_an_empty_gap
         let output = cli(&server.origin, &["status"]).await;
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("Setup:         delegated for setup\n"), "{stdout}");
-        assert!(stdout.ends_with(&indented(&expected)), "{stdout}");
+        assert!(
+            stdout.contains("setup delegation: active for setup:write\n"),
+            "{stdout}"
+        );
+        assert!(stdout.ends_with(&expected), "{stdout}");
         assert!(!stdout.contains("no gaps"), "{stdout}");
         assert_eq!(server.requests(), [read.clone(), read]);
 
@@ -3721,7 +3780,7 @@ async fn status_json_reports_the_account_server_and_setup_gaps() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn signed_out_status_names_the_sign_in_commands_and_exits_one() {
+async fn signed_out_status_keeps_the_pipe_empty_and_answers_json() {
     let directory = tempfile::tempdir().unwrap();
     for (args, json) in [(&["status"][..], false), (&["status", "--json"][..], true)] {
         let output = tokio::time::timeout(
@@ -3745,20 +3804,20 @@ async fn signed_out_status_names_the_sign_in_commands_and_exits_one() {
         .unwrap()
         .unwrap();
         assert_eq!(output.status.code(), Some(1), "{output:?}");
-        assert!(output.stderr.is_empty(), "{output:?}");
-        let stdout = String::from_utf8_lossy(&output.stdout);
         if json {
+            assert!(output.stderr.is_empty(), "{output:?}");
             assert_eq!(
                 serde_json::from_slice::<Value>(&output.stdout).unwrap(),
                 json!({"signed_in": false, "console": "https://signed-out.example"})
             );
         } else {
+            // A script reading the pipe still gets nothing, and the error says why.
+            assert!(output.stdout.is_empty(), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-                stdout.starts_with("Not signed in to https://signed-out.example.\n"),
-                "{stdout}"
+                stderr.contains("not signed in to https://signed-out.example"),
+                "{stderr}"
             );
-            assert!(stdout.contains("`proofline init`"), "{stdout}");
-            assert!(stdout.contains("`proofline login`"), "{stdout}");
         }
     }
 }
@@ -3777,10 +3836,10 @@ async fn status_distinguishes_unavailable_setup_gaps_from_an_empty_set() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{output:?}");
         assert!(
-            stdout.contains("Server:        accepted the token for reviews\n"),
+            stdout.contains("server: accepted the token for reviews"),
             "{stdout}"
         );
-        assert!(stdout.contains("Setup gaps:    unavailable ("), "{stdout}");
+        assert!(stdout.contains("setup gaps: unavailable"), "{stdout}");
         assert!(!stdout.contains("Setup has no gaps"), "{stdout}");
     }
 }
@@ -3812,12 +3871,10 @@ async fn status_keeps_review_and_scan_only_sign_ins_out_of_setup() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{output:?}");
         assert!(
-            stdout.contains(&format!(
-                "Server:        accepted the token for {accepted}\n"
-            )),
+            stdout.contains(&format!("server: accepted the token for {accepted}")),
             "{stdout}"
         );
-        assert!(!stdout.contains("Setup"), "{stdout}");
+        assert!(!stdout.contains("setup delegation"), "{stdout}");
         assert!(!stdout.contains("Setup has no gaps"), "{stdout}");
     }
     assert_eq!(setup_reads.load(Ordering::SeqCst), 0);
@@ -3848,8 +3905,8 @@ async fn status_names_the_setup_sign_in_in_both_renewal_lines() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         for line in [
-            format!("Expires:       expired; run `{login}`"),
-            format!("Server:        the token is expired, revoked or malformed; run `{login}`"),
+            format!("expires: expired; run `{login}`"),
+            format!("server: the token is expired, revoked or malformed; run `{login}`"),
         ] {
             assert!(stdout.lines().any(|actual| actual == line), "{stdout}");
         }
@@ -4132,15 +4189,44 @@ async fn config_input_and_credential_failures_make_no_tool_call() {
     .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("proofline login --scope reviews:read --scope findings:read --scope guidance:read --scope reviews:request --scope setup:write --scope org:configure")
-    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("hint: run `proofline init`\n"));
     assert_eq!(server.frames.load(Ordering::SeqCst), 0);
 }
 
 // A shared bearer can authorize both targets; each invocation must name its own
 // selected organization, even when the tool has no other arguments.
+/// Piped stdout and `--json` keep the tool result that the wiki and
+/// architecture reads printed before they had a terminal view.
+#[tokio::test]
+async fn wiki_and_architecture_reads_keep_the_tool_result_off_a_terminal() {
+    let directory = tempfile::tempdir().unwrap();
+    let result = configuration_result(json!({
+        "repository_id": REPOSITORY,
+        "build": {"id": REPOSITORY, "commit_sha": "a".repeat(40), "generator_version": "1", "finished_at": null},
+        "pages": [],
+        "page_key": "index",
+        "body_markdown": {"untrusted_text": "# Index"}
+    }));
+    let server = ConfigServer::start(result.clone()).await;
+    for args in [
+        vec!["wiki", "list", "--repo", "owner/name"],
+        vec!["wiki", "get", "index", "--repo", "owner/name"],
+        vec!["architecture", REPOSITORY],
+    ] {
+        for json_flag in [false, true] {
+            let mut args = args.clone();
+            if json_flag {
+                args.push("--json");
+            }
+            let output =
+                cli_for_organization(&server.origin, &args, directory.path(), ORG, true).await;
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(printed, result, "{args:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn native_mcp_commands_send_each_selected_organization() {
     let directory = tempfile::tempdir().unwrap();
@@ -4651,7 +4737,8 @@ async fn config_approval_reports_a_typed_refusal_without_retrying() {
     let output = cli(&origin.to_string(), &["config", "approval", APPROVAL]).await;
     assert!(!output.status.success());
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("proofline login --scope org:read"),
+        String::from_utf8_lossy(&output.stderr)
+            .contains("hint: run `proofline login --add-scope org:read`"),
         "{output:?}"
     );
 }
@@ -5196,20 +5283,6 @@ async fn ask_coded_private_beta_refusal_skips_mcp_and_directs_admin_to_settings(
         "{stderr}"
     );
     assert!(!stderr.contains("in the console."), "{stderr}");
-}
-
-/// Lines as `status` prints them under its `Setup gaps:` heading.
-fn indented(lines: &str) -> String {
-    lines
-        .lines()
-        .map(|line| {
-            if line.is_empty() {
-                "\n".to_owned()
-            } else {
-                format!("  {line}\n")
-            }
-        })
-        .collect()
 }
 
 #[tokio::test]

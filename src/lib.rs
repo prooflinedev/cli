@@ -70,6 +70,135 @@ const SEARCH_PAGES: usize = 10;
 /// and can narrow them.
 const DEFAULT_SCOPES: [&str; 3] = ["reviews:read", "findings:read", "reviews:request"];
 
+/// An error layer that names what failed and, apart from it, the one thing
+/// to run next. The binary prints the hint on its own line; elsewhere it reads
+/// as `what; hint`.
+#[derive(Debug)]
+pub struct Hinted {
+    /// `None` when the layer beneath already says what failed.
+    what: Option<String>,
+    hint: String,
+    source: Option<anyhow::Error>,
+}
+
+impl std::fmt::Display for Hinted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.what {
+            Some(what) => write!(formatter, "{what}; {}", self.hint),
+            None => formatter.write_str(&self.hint),
+        }
+    }
+}
+
+impl std::error::Error for Hinted {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        let source: &(dyn std::error::Error + 'static) = self.source.as_ref()?.as_ref();
+        Some(source)
+    }
+}
+
+/// `error`, explained by `what` and followed by `hint`.
+pub(crate) fn hinted(
+    error: impl Into<anyhow::Error>,
+    what: impl Into<String>,
+    hint: impl Into<String>,
+) -> anyhow::Error {
+    anyhow::Error::new(Hinted {
+        what: Some(what.into()),
+        hint: hint.into(),
+        source: Some(error.into()),
+    })
+}
+
+/// `error`, which already says what failed, followed by `hint`.
+pub(crate) fn hint_after(
+    error: impl Into<anyhow::Error>,
+    hint: impl Into<String>,
+) -> anyhow::Error {
+    anyhow::Error::new(Hinted {
+        what: None,
+        hint: hint.into(),
+        source: Some(error.into()),
+    })
+}
+
+/// A failure with nothing beneath it, and its next step.
+pub(crate) fn hint_only(what: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(Hinted {
+        what: Some(what.into()),
+        hint: hint.into(),
+        source: None,
+    })
+}
+
+/// Names `command` as the sign-in for `what` when a new sign-in is what the
+/// credential lacks. Any other credential failure keeps its own next step,
+/// so the two never disagree.
+pub(crate) fn sign_in_for(error: anyhow::Error, what: &str, command: &str) -> anyhow::Error {
+    match error.downcast_ref::<credentials::CredentialError>() {
+        Some(credentials::CredentialError::Missing(_) | credentials::CredentialError::Corrupt) => {
+            hinted(
+                error,
+                format!("could not sign in for {what}"),
+                format!("run `{command}`"),
+            )
+        }
+        _ => error,
+    }
+}
+
+/// Splits `error` into what failed, its causes joined by `: `, and at most
+/// one hint: the outermost layer's, which knows the command being run.
+pub fn present(error: &anyhow::Error) -> (String, Option<String>) {
+    let mut what = Vec::new();
+    let mut hint = None;
+    for cause in error.chain() {
+        let (message, own) = match (
+            cause.downcast_ref::<Hinted>(),
+            cause.downcast_ref::<credentials::CredentialError>(),
+        ) {
+            (Some(layer), _) => (layer.what.clone(), Some(layer.hint.clone())),
+            (None, Some(credential)) => (Some(credential.what()), credential.hint()),
+            (None, None) => (Some(cause.to_string()), None),
+        };
+        what.extend(message);
+        hint = hint.or(own);
+    }
+    (what.join(": "), hint)
+}
+
+/// The hint for a command line clap refused, when the mistake is a common one:
+/// `--setup` is the installer's flag, not the CLI's.
+pub fn parse_hint(error: &clap::Error) -> Option<&'static str> {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+
+    let setup = error.kind() == ErrorKind::UnknownArgument
+        && matches!(
+            error.get(ContextKind::InvalidArg),
+            Some(ContextValue::String(argument)) if argument == "--setup"
+        );
+    setup.then_some(
+        "`--setup` is the installer's option; run `proofline init` for first-time setup, or `proofline setup` for browser onboarding",
+    )
+}
+
+/// The scopes `login --add-scope` asks for: the stored sign-in's, or the
+/// default review scopes without one, followed by each added scope it lacks.
+fn merged_scopes(stored: Option<&str>, added: &[String]) -> Vec<String> {
+    let mut scopes: Vec<String> = stored
+        .map(|scope| scope.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default();
+    if scopes.is_empty() {
+        scopes = DEFAULT_SCOPES.map(str::to_owned).to_vec();
+    }
+    for scope in added {
+        if !scopes.contains(scope) {
+            scopes.push(scope.clone());
+        }
+    }
+    scopes
+}
+
 /// The heading of the options every command accepts, listed after a
 /// command's own options.
 const GLOBAL_OPTIONS: &str = "Global options";
@@ -276,7 +405,13 @@ enum Command {
     /// organization's settings in the Proofline console.
     Ask(knowledge::AskArgs),
     /// Read an environment's published architecture document.
-    Architecture { environment_id: Uuid },
+    Architecture {
+        environment_id: Uuid,
+        /// Print the JSON tool result instead of the document text. Output
+        /// that is not a terminal is always JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Read a plan or start and inspect its approved implementation.
     #[command(subcommand, hide = true)]
     Plan(knowledge::PlanCommand),
@@ -532,10 +667,14 @@ struct LoginArgs {
     /// Sign in separately for the shared MCP resource (Clerk browser sign-in).
     #[arg(long, conflicts_with_all = ["scopes", "no_browser"])]
     mcp: bool,
-    /// Review API scope to ask for; repeat for several. The approval page can
-    /// narrow them.
+    /// Review API scope to ask for; repeat for several. Replaces the stored
+    /// sign-in's scopes. The approval page can narrow them.
     #[arg(long = "scope", value_name = "SCOPE", default_values_t = DEFAULT_SCOPES.map(str::to_owned))]
     scopes: Vec<String>,
+    /// Scope to ask for in addition to the stored sign-in's scopes, or to the
+    /// default review scopes without one; repeat for several.
+    #[arg(long = "add-scope", value_name = "SCOPE", conflicts_with_all = ["scopes", "mcp"])]
+    add_scopes: Vec<String>,
     /// Whether `--scope` was given rather than defaulted, which
     /// [`Cli::try_parse_command_line`] records. A Clerk sign-in then exchanges
     /// its token for one limited to those scopes.
@@ -917,18 +1056,34 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let scope = secret::scope()?;
             let api = connect(Http::new(origin)?, token, cli.org)
                 .await
-                .with_context(|| {
-                    format!(
-                        "sign in for `proofline secret set` with `proofline login --scope {scope}`"
+                .map_err(|error| {
+                    sign_in_for(
+                        error,
+                        "`proofline secret set`",
+                        &format!("proofline login --add-scope {scope}"),
                     )
                 })?;
             secret::set(&api, &args, &value).await
         }
         Command::Fix(command) => knowledge::run(origin, token, cli.org, command.request()?).await,
-        Command::Wiki(command) => knowledge::run(origin, token, cli.org, command.request()?).await,
+        Command::Wiki(command) => {
+            let (view, json) = command.view();
+            let request = command.request()?;
+            knowledge::read(
+                origin,
+                token,
+                cli.org,
+                request,
+                (view, json, color.stdout()),
+            )
+            .await
+        }
         Command::Ask(args) => knowledge::ask(origin, token, cli.org, args).await,
-        Command::Architecture { environment_id } => {
-            knowledge::run(
+        Command::Architecture {
+            environment_id,
+            json,
+        } => {
+            knowledge::read(
                 origin,
                 token,
                 cli.org,
@@ -936,6 +1091,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                     "get_architecture_document",
                     serde_json::json!({"environment_id": environment_id}),
                 ),
+                (render::architecture, json, color.stdout()),
             )
             .await
         }
@@ -1006,8 +1162,18 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         }
         Command::Agent(args) => agent::run(args, origin).await.map(|()| Verdict::Done),
         Command::Init(args) => init::run(Http::new(origin)?, token, cli.org, &args).await,
-        Command::Login(args) => {
+        Command::Login(mut args) => {
             let http = Http::new(origin)?;
+            if !args.add_scopes.is_empty() {
+                // Merge before `login` refuses an environment token, so the
+                // stored sign-in it replaces is the one read here.
+                let stored = credentials::load(http.origin(), None, None).await.ok();
+                args.scopes = merged_scopes(
+                    stored.as_ref().and_then(|stored| stored.scope.as_deref()),
+                    &args.add_scopes,
+                );
+                args.scoped = true;
+            }
             login(&http, &args, cli.org, token.is_some())
                 .await
                 .map(|_| Verdict::Done)
@@ -1039,9 +1205,11 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let scope = args.scope()?;
             let api = connect(Http::new(origin)?, token, cli.org)
                 .await
-                .with_context(|| {
-                    format!(
-                        "sign in for `proofline recheck` with `proofline login --scope {scope}`"
+                .map_err(|error| {
+                    sign_in_for(
+                        error,
+                        "`proofline recheck`",
+                        &format!("proofline login --add-scope {scope}"),
                     )
                 })?;
             tools::recheck(&api, &args).await
@@ -1054,7 +1222,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         Command::History(args) => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             tools::read(
-                &pull_request_runs(&api, &args.repository, args.pr)
+                &pull_request_runs(&api, &args.repository, args.pr, args.cursor.as_deref())
                     .await?
                     .raw,
                 args.json,
@@ -1407,12 +1575,15 @@ fn time_left(seconds: u64) -> String {
     format!("in {count} {unit}{}", if count == 1 { "" } else { "s" })
 }
 
-/// The one organization an unscoped Clerk sign-in can act in. With several
-/// or none, nothing is stored and the person is told what to pass.
+/// The one organization an unscoped Clerk sign-in can act in. With several,
+/// a person at a terminal picks one by number; otherwise, or with none,
+/// nothing is stored and the person is told what to pass.
 async fn only_organization(
     http: &Http,
     token: &SecretString,
 ) -> anyhow::Result<clerk_sign_in::Organization> {
+    use std::io::IsTerminal as _;
+
     let mut listed = clerk_sign_in::organizations(http, token).await?;
     if listed.len() == 1 {
         return Ok(listed.remove(0));
@@ -1422,18 +1593,65 @@ async fn only_organization(
             "your account belongs to no organization on {} that admits CLI sign-in through Clerk; nothing was stored",
             http.origin()
         ),
-        several => bail!(
-            "your account can act in several organizations; nothing was stored. Pass --org with one of these IDs:\n{}",
-            several
-                .iter()
-                .map(|organization| format!(
-                    "  {}  {}",
-                    organization.id,
-                    text::one_line(&organization.name)
-                ))
-                .collect::<Vec<_>>()
-                .join("\n")
-        ),
+        several if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() => {
+            // The sign-in has finished, so nothing else waits on this thread.
+            let chosen =
+                choose_organization(several, std::io::stdin().lock(), std::io::stderr().lock())?
+                    .ok_or_else(|| several_organizations(several))?;
+            Ok(listed.swap_remove(chosen))
+        }
+        several => Err(several_organizations(several)),
+    }
+}
+
+/// The refusal for an account in several organizations, listing their IDs.
+fn several_organizations(several: &[clerk_sign_in::Organization]) -> anyhow::Error {
+    anyhow::anyhow!(
+        "your account can act in several organizations; nothing was stored. Pass --org with one of these IDs:\n{}",
+        several
+            .iter()
+            .map(|organization| format!(
+                "  {}  {}",
+                organization.id,
+                text::one_line(&organization.name)
+            ))
+            .collect::<Vec<_>>()
+            .join("\n")
+    )
+}
+
+/// Asks on `output` which of `several` organizations to sign in to, and reads
+/// its number from `input` until one is valid. Returns its index in
+/// `several`, or `None` when input ends.
+fn choose_organization(
+    several: &[clerk_sign_in::Organization],
+    mut input: impl std::io::BufRead,
+    mut output: impl std::io::Write,
+) -> anyhow::Result<Option<usize>> {
+    writeln!(output, "Your account can act in several organizations:")?;
+    for (number, organization) in several.iter().enumerate() {
+        writeln!(
+            output,
+            "  {}) {}  {}",
+            number + 1,
+            text::one_line(&organization.name),
+            organization.id
+        )?;
+    }
+    loop {
+        write!(output, "Organization number (1-{}): ", several.len())?;
+        output.flush()?;
+        let mut answer = String::new();
+        if input.read_line(&mut answer)? == 0 {
+            writeln!(output)?;
+            return Ok(None);
+        }
+        match answer.trim().parse::<usize>() {
+            Ok(number) if (1..=several.len()).contains(&number) => {
+                return Ok(Some(number - 1));
+            }
+            _ => writeln!(output, "Enter a number from 1 to {}.", several.len())?,
+        }
     }
 }
 
@@ -1627,8 +1845,21 @@ struct StatusReport {
     /// The command that renews this sign-in, when it needs one.
     #[serde(skip)]
     renew: String,
+    /// The sign-in command for its scopes, which a piped expiry line names.
+    #[serde(skip)]
+    login: &'static str,
+    /// The gap list on a terminal; on a pipe, the delegation and gap lines.
     #[serde(skip)]
     setup_lines: Vec<String>,
+}
+
+/// Where `status` prints its report. Scripts that read a pipe keep the
+/// `key: value` lines that predate the terminal readout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusView {
+    Terminal,
+    Pipe,
+    Json,
 }
 
 #[derive(serde::Serialize)]
@@ -1681,13 +1912,24 @@ async fn status(
     org: Option<Uuid>,
     json: bool,
 ) -> anyhow::Result<Verdict> {
+    use std::io::IsTerminal as _;
+
+    let view = if json {
+        StatusView::Json
+    } else if std::io::stdout().is_terminal() {
+        StatusView::Terminal
+    } else {
+        StatusView::Pipe
+    };
     let loaded = match credentials::load_api(http.origin(), token, org).await {
         Ok(loaded) => loaded,
+        // A pipe keeps the earlier contract: empty stdout and the error.
         Err(error)
-            if matches!(
-                error.downcast_ref::<credentials::CredentialError>(),
-                Some(credentials::CredentialError::Missing(_))
-            ) =>
+            if view != StatusView::Pipe
+                && matches!(
+                    error.downcast_ref::<credentials::CredentialError>(),
+                    Some(credentials::CredentialError::Missing(_))
+                ) =>
         {
             let mut stdout = std::io::stdout().lock();
             if json {
@@ -1703,13 +1945,15 @@ async fn status(
         }
         Err(error) => return Err(error),
     };
-    let (report, result) = status_report(&http, loaded).await;
+    let (report, result) = status_report(&http, loaded, view).await;
     let mut stdout = std::io::stdout().lock();
-    if json {
-        serde_json::to_writer_pretty(&mut stdout, &report)?;
-        writeln!(stdout)?;
-    } else {
-        writeln!(stdout, "{}", status_lines(&report).join("\n"))?;
+    match view {
+        StatusView::Json => {
+            serde_json::to_writer_pretty(&mut stdout, &report)?;
+            writeln!(stdout)?;
+        }
+        StatusView::Terminal => writeln!(stdout, "{}", status_lines(&report).join("\n"))?,
+        StatusView::Pipe => writeln!(stdout, "{}", piped_status_lines(&report).join("\n"))?,
     }
     result?;
     Ok(Verdict::Done)
@@ -1728,6 +1972,7 @@ fn signed_out_lines(origin: &Origin) -> [String; 2] {
 async fn status_report(
     http: &Http,
     loaded: credentials::ApiCredential,
+    view: StatusView,
 ) -> (StatusReport, Result<(), ApiError>) {
     let credentials::ApiCredential {
         credential,
@@ -1781,7 +2026,7 @@ async fn status_report(
     };
     let mut setup_lines = Vec::new();
     let setup = if result.is_ok() && !from_clerk && delegates {
-        Some(setup_diagnostics(&api, http, &credential, &mut setup_lines).await)
+        Some(setup_diagnostics(&api, http, &credential, view, &mut setup_lines).await)
     } else {
         None
     };
@@ -1806,6 +2051,7 @@ async fn status_report(
         server,
         setup,
         renew,
+        login,
         setup_lines,
     };
     (report, result)
@@ -1908,17 +2154,65 @@ fn status_lines(report: &StatusReport) -> Vec<String> {
     lines
 }
 
+/// The `status` lines a pipe receives: the lowercase `key: value` lines,
+/// exact scopes and hour count that scripts read before the terminal
+/// readout, followed by the delegation and gap lines.
+fn piped_status_lines(report: &StatusReport) -> Vec<String> {
+    let mut lines = vec![
+        format!("console: {}", report.console),
+        format!("organization: {}", report.organization.id),
+        format!(
+            "token: {}",
+            match report.credential.source {
+                "environment" => "PROOFLINE_TOKEN",
+                "keychain" => "OS keychain",
+                _ => "credential file",
+            }
+        ),
+    ];
+    if let Some(scopes) = &report.scopes {
+        lines.push(format!("scopes: {}", text::one_line(&scopes.join(" "))));
+    }
+    if let Some(expires_at) = report.expires_at {
+        lines.push(if report.expired {
+            format!("expires: expired; run `{}`", report.login)
+        } else {
+            format!(
+                "expires: in {} hours",
+                expires_at.saturating_sub(device::now()).div_ceil(3600)
+            )
+        });
+    }
+    let server = &report.server;
+    lines.push(match (&server.error, server.http_status) {
+        (None, _) => format!("server: accepted the token for {}", server.probe),
+        (Some(_), Some(401)) => format!(
+            "server: the token is expired, revoked or malformed; run `{}`",
+            report.renew
+        ),
+        (Some(error), _) => format!("server: {error}"),
+    });
+    lines.extend(report.setup_lines.iter().cloned());
+    lines
+}
+
 /// Reports the browser-delegated grants, and reads setup only while its
-/// grant is active. `lines` receives the gap list a person reads.
+/// grant is active. `lines` receives the gap list a person reads or, for a
+/// pipe, the delegation and gap lines.
 async fn setup_diagnostics(
     api: &Api,
     http: &Http,
     credential: &Credential,
+    view: StatusView,
     lines: &mut Vec<String>,
 ) -> StatusSetup {
+    let pipe = view == StatusView::Pipe;
     let delegation = match api.agent_delegation().await {
         Ok(delegation) => delegation,
         Err(error) => {
+            if pipe {
+                lines.push(format!("setup delegation: could not be read: {error}"));
+            }
             return StatusSetup {
                 delegation_error: Some(error.to_string()),
                 ..StatusSetup::default()
@@ -1929,17 +2223,36 @@ async fn setup_diagnostics(
         return StatusSetup::default();
     }
     let active = delegation.state == Some(DelegationState::Active);
+    if pipe {
+        let scopes = text::one_line(&delegation.scopes.join(", "));
+        lines.push(if active {
+            format!("setup delegation: active for {scopes}")
+        } else {
+            format!(
+                "setup delegation: ended for {scopes} because the approving browser sign-in ended; review access still works. Run `{}` and approve it in the browser",
+                config::LOGIN
+            )
+        });
+    }
     let mut setup = StatusSetup::default();
     if active && delegation.scopes.iter().any(|scope| scope == "setup:write") {
         let read = setup::read_status(http, credential)
             .await
             .and_then(|result| {
-                let target = (credential.source == Source::Environment)
-                    .then_some(credential.organization_id);
+                // A pipe keeps one line per gap, each naming the organization.
+                let (target, layout) = if pipe {
+                    (Some(credential.organization_id), setup::Layout::Lines)
+                } else {
+                    (
+                        (credential.source == Source::Environment)
+                            .then_some(credential.organization_id),
+                        setup::Layout::Blocks,
+                    )
+                };
                 let gaps = setup::status_lines(
                     setup::status_data(&result),
                     &setup::command_prefix(None, target),
-                    setup::Layout::for_stdout(),
+                    layout,
                 )?
                 .context("the server returned no setup gap list")?;
                 Ok((result, gaps))
@@ -1948,9 +2261,14 @@ async fn setup_diagnostics(
             Ok((result, gaps)) => {
                 setup.gaps = result.pointer("/structuredContent/data/gaps").cloned();
                 setup.blockers = result.pointer("/structuredContent/data/blockers").cloned();
-                *lines = gaps;
+                lines.extend(gaps);
             }
-            Err(error) => setup.gaps_error = Some(format!("{error:#}")),
+            Err(error) => {
+                if pipe {
+                    lines.push(format!("setup gaps: unavailable ({error})"));
+                }
+                setup.gaps_error = Some(format!("{error:#}"));
+            }
         }
     }
     setup.delegation = Some(StatusDelegation {
@@ -2073,11 +2391,13 @@ struct PullRequestRuns {
 /// Reads pull request `number`'s runs through its own route rather than the
 /// organization's review list (#34229). The route matches the name without
 /// its owner, so the response's filters must name the repository under its
-/// full name before anything it returned is used.
+/// full name before anything it returned is used. A `cursor` reads the
+/// later page it names, never the first.
 async fn pull_request_runs(
     api: &Api,
     args: &RepositoryArgs,
     number: u64,
+    cursor: Option<&str>,
 ) -> anyhow::Result<PullRequestRuns> {
     let (full_name, repository_id) = match repository_selector(args).await? {
         RepositorySelector::Remote(provider, remote) => {
@@ -2085,7 +2405,9 @@ async fn pull_request_runs(
                 .await?
         }
         RepositorySelector::Name(name) => {
-            let (raw, filters) = api.pull_request_reviews(route_name(&name), number).await?;
+            let (raw, filters) = api
+                .pull_request_reviews(route_name(&name), number, cursor)
+                .await?;
             let ambiguous = filters
                 .repositories
                 .iter()
@@ -2105,7 +2427,7 @@ async fn pull_request_runs(
         }
     };
     let raw = api
-        .scoped_history(route_name(&full_name), number, repository_id, None)
+        .scoped_history(route_name(&full_name), number, repository_id, cursor)
         .await?;
     let filters = ReviewFilters::deserialize(&raw["filters"])?;
     if !filters
@@ -2127,7 +2449,7 @@ async fn pull_request_runs(
 }
 
 async fn retained_run(api: &Api, args: &tools::RunArgs) -> anyhow::Result<serde_json::Value> {
-    let runs = pull_request_runs(api, &args.repository, args.pr).await?;
+    let runs = pull_request_runs(api, &args.repository, args.pr, None).await?;
     let name = route_name(&runs.full_name);
     if !runs.scoped {
         return Ok(api
@@ -2165,7 +2487,7 @@ async fn pull_request_review(
     args: &RepositoryArgs,
     number: u64,
 ) -> anyhow::Result<Uuid> {
-    let runs = pull_request_runs(api, args, number).await?;
+    let runs = pull_request_runs(api, args, number, None).await?;
     let page = serde_json::from_value::<model::ReviewPage>(runs.raw)
         .with_context(|| format!("{} returned an unreadable review list", api.origin()))?;
     page.items
@@ -3094,6 +3416,154 @@ mod tests {
     use super::*;
 
     const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
+
+    #[test]
+    fn add_scope_keeps_the_stored_scopes_and_adds_only_new_ones() {
+        let added = ["org:read".to_owned(), "setup:write".to_owned()];
+        assert_eq!(
+            merged_scopes(Some("reviews:read findings:read setup:write"), &added),
+            ["reviews:read", "findings:read", "setup:write", "org:read"]
+        );
+        assert_eq!(
+            merged_scopes(None, &added[..1]),
+            [
+                "reviews:read",
+                "findings:read",
+                "reviews:request",
+                "org:read"
+            ]
+        );
+        assert_eq!(merged_scopes(Some(" "), &added[..1]).len(), 4);
+    }
+
+    #[test]
+    fn add_scope_is_repeatable_and_refuses_scope_and_mcp() {
+        let parsed = Cli::try_parse_from([
+            "proofline",
+            "login",
+            "--add-scope",
+            "org:read",
+            "--add-scope",
+            "org:configure",
+        ])
+        .expect("parses");
+        let Command::Login(args) = parsed.command else {
+            panic!("not login");
+        };
+        assert_eq!(args.add_scopes, ["org:read", "org:configure"]);
+        for other in [["--scope", "org:read"], ["--mcp", "--org=x"]] {
+            let mut line = vec!["proofline", "login", "--add-scope", "org:read"];
+            line.extend(&other[..1]);
+            if other[0] == "--scope" {
+                line.push(other[1]);
+            }
+            assert!(Cli::try_parse_from(line).is_err(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn present_splits_what_failed_from_the_outermost_hint() {
+        let missing = anyhow::Error::new(credentials::CredentialError::Missing(
+            "https://proofline.sh".to_owned(),
+        ));
+        assert_eq!(
+            present(&missing),
+            (
+                "not signed in to https://proofline.sh".to_owned(),
+                Some("run `proofline login`, or set PROOFLINE_TOKEN".to_owned())
+            )
+        );
+        let wrapped = sign_in_for(
+            missing,
+            "`proofline secret set`",
+            "proofline login --add-scope secrets:write",
+        );
+        let (what, hint) = present(&wrapped);
+        assert_eq!(
+            what,
+            "could not sign in for `proofline secret set`: not signed in to https://proofline.sh"
+        );
+        assert_eq!(
+            hint.as_deref(),
+            Some("run `proofline login --add-scope secrets:write`")
+        );
+        assert!(!what.contains("run `"), "{what}");
+
+        // A failure a sign-in does not fix keeps its own hint.
+        let keychain = sign_in_for(
+            credentials::CredentialError::Keychain("no bus".to_owned()).into(),
+            "`proofline recheck`",
+            "proofline login --add-scope reviews:request",
+        );
+        assert_eq!(
+            present(&keychain).1.as_deref(),
+            Some("set PROOFLINE_TOKEN to a personal token instead")
+        );
+
+        // A plain context above a hinted layer keeps the hint beneath it.
+        let outer = hint_only("the approval read needs org:read", "run `x`").context("reading");
+        assert_eq!(
+            present(&outer),
+            (
+                "reading: the approval read needs org:read".to_owned(),
+                Some("run `x`".to_owned())
+            )
+        );
+    }
+
+    #[test]
+    fn setup_at_the_root_points_to_init_and_setup() {
+        let error = Cli::try_parse_from(["proofline", "--setup"]).expect_err("refused");
+        let hint = parse_hint(&error).expect("hint");
+        assert!(hint.contains("`proofline init`"), "{hint}");
+        assert!(hint.contains("`proofline setup`"), "{hint}");
+        let other = Cli::try_parse_from(["proofline", "--bogus"]).expect_err("refused");
+        assert_eq!(parse_hint(&other), None);
+    }
+
+    fn organizations() -> Vec<clerk_sign_in::Organization> {
+        ["acme", "staging"]
+            .iter()
+            .enumerate()
+            .map(|(index, name)| clerk_sign_in::Organization {
+                id: Uuid::from_u128(index as u128 + 1),
+                name: (*name).to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_terminal_picks_an_organization_by_number() {
+        let several = organizations();
+        let mut output = Vec::new();
+        let chosen = choose_organization(&several, &b"3\nx\n2\n"[..], &mut output).expect("reads");
+        assert_eq!(chosen, Some(1));
+        let shown = String::from_utf8(output).expect("utf-8");
+        assert!(shown.contains("  1) acme  "), "{shown}");
+        assert!(shown.contains("  2) staging  "), "{shown}");
+        assert_eq!(
+            shown.matches("Enter a number from 1 to 2.").count(),
+            2,
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn ended_input_picks_no_organization() {
+        let several = organizations();
+        let chosen = choose_organization(&several, &b""[..], Vec::new()).expect("reads");
+        assert_eq!(chosen, None);
+        let refusal = several_organizations(&several).to_string();
+        assert!(
+            refusal.contains("Pass --org with one of these IDs"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains(&format!("  {}  acme", several[0].id)),
+            "{refusal}"
+        );
+    }
+
     const REPOSITORY: &str = "0190f3a0-0000-7000-8000-0000000000f0";
     const REQUESTED: &str = "0190f3a0-0000-7000-8000-0000000000f1";
     const HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
@@ -4015,7 +4485,58 @@ mod tests {
                 ..StatusSetup::default()
             }),
             renew: "proofline login".to_owned(),
+            login: "proofline login",
             setup_lines,
+        }
+    }
+
+    #[test]
+    fn a_pipe_keeps_the_key_value_status_lines() {
+        let gaps = vec![
+            "setup delegation: active for setup:write".to_owned(),
+            "Organization  Install the GitHub App.  proofline --org 00000000-0000-0000-0000-000000000001 init".to_owned(),
+        ];
+        let mut piped = report(Some("Acme"), gaps.clone());
+        piped.expires_at = Some(device::now() + 90 * 60);
+        assert_eq!(
+            piped_status_lines(&piped),
+            [
+                "console: https://a.example",
+                "organization: 00000000-0000-0000-0000-000000000001",
+                "token: OS keychain",
+                "scopes: reviews:read setup:write",
+                "expires: in 2 hours",
+                "server: accepted the token for reviews",
+                &gaps[0],
+                &gaps[1],
+            ]
+        );
+
+        // An expired token names the scope's sign-in, and a refused probe the renewal.
+        let mut refused = report(None, Vec::new());
+        refused.expired = true;
+        refused.renew = "proofline login --org 00000000-0000-0000-0000-000000000001".to_owned();
+        refused.server.accepted = false;
+        refused.server.http_status = Some(401);
+        refused.server.error = Some("unauthorized".to_owned());
+        let lines = piped_status_lines(&refused);
+        assert_eq!(lines[4], "expires: expired; run `proofline login`");
+        assert_eq!(
+            lines[5],
+            "server: the token is expired, revoked or malformed; run `proofline login --org 00000000-0000-0000-0000-000000000001`"
+        );
+        refused.server.http_status = Some(503);
+        assert_eq!(piped_status_lines(&refused)[5], "server: unauthorized");
+
+        // `--json` serializes the same report and none of the text views.
+        let json = serde_json::to_value(&piped).unwrap();
+        assert_eq!(
+            json["scopes"],
+            serde_json::json!(["reviews:read", "setup:write"])
+        );
+        assert_eq!(json["organization"]["name"], "Acme");
+        for text_only in ["renew", "login", "setup_lines"] {
+            assert!(json.get(text_only).is_none(), "{json}");
         }
     }
 

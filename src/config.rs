@@ -23,25 +23,26 @@ use crate::{
     tools,
 };
 
-/// The one sign-in that the installer, the skills and the documentation name.
-/// `/mcp` admits only a token holding `reviews:read`, so the configuration
-/// scopes alone are refused before any tool runs.
-pub(crate) const LOGIN: &str = "proofline login --scope reviews:read --scope findings:read --scope guidance:read --scope reviews:request --scope setup:write --scope org:configure";
+/// The command that signs in for setup and configuration with
+/// [`SETUP_SCOPES`]. `/mcp` admits only a token holding `reviews:read`, so the
+/// configuration scopes alone are refused before any tool runs.
+pub(crate) const LOGIN: &str = "proofline init";
 
 /// The sign-in the API v2 reads need: the approval status read and the
 /// organization and repository configuration reads take `org:read`, which
 /// [`LOGIN`] does not ask for.
-const APPROVAL_LOGIN: &str = "proofline login --scope org:read";
-pub(crate) const PLAN_LOGIN: &str = "proofline login --scope org:configure";
+/// Each adds its scope to the stored sign-in's, which `--scope` would replace.
+const APPROVAL_LOGIN: &str = "proofline login --add-scope org:read";
+pub(crate) const PLAN_LOGIN: &str = "proofline login --add-scope org:configure";
 /// `config describe` takes `org:read`, and its current value needs a sign-in
 /// a person approved with `org:configure`.
-const DESCRIBE_LOGIN: &str = "proofline login --scope org:read --scope org:configure";
+const DESCRIBE_LOGIN: &str = "proofline login --add-scope org:read --add-scope org:configure";
 
 /// The CLI's API v2 bindings, generated from the public contract by
 /// `python3 -m tools.ci.generate_api_v2_bindings`.
 const BINDINGS: &str = include_str!("../api-v2-bindings.json");
 
-/// The scopes [`LOGIN`] asks for, which `proofline init` requests too.
+/// The scopes `proofline init` asks for.
 pub(crate) const SETUP_SCOPES: [&str; 6] = [
     "reviews:read",
     "findings:read",
@@ -358,7 +359,7 @@ pub(crate) async fn run(
                     serde_json::from_value(target).map_err(|_| anyhow::anyhow!(MISMATCH))?;
                 let selected = credentials::load_api(&origin, token.clone(), org)
                     .await
-                    .with_context(|| format!("sign in for the proposal with `{PLAN_LOGIN}`"))?
+                    .map_err(|error| crate::sign_in_for(error, "the proposal", PLAN_LOGIN))?
                     .credential
                     .organization_id;
                 if target != selected {
@@ -459,7 +460,7 @@ async fn approval(
     }
     let credential = credentials::load_api(&origin, token, org)
         .await
-        .with_context(|| format!("sign in for the approval read with `{APPROVAL_LOGIN}`"))?
+        .map_err(|error| crate::sign_in_for(error, "the approval read", APPROVAL_LOGIN))?
         .credential;
     let segments = route(
         &binding.path,
@@ -585,9 +586,11 @@ fn approval_refusal(error: ApiError) -> anyhow::Error {
         }
     );
     if needs_scope {
-        anyhow::Error::new(error).context(format!(
-            "the approval read needs the org:read scope: run `{APPROVAL_LOGIN}`"
-        ))
+        crate::hinted(
+            error,
+            "the approval read needs the org:read scope",
+            format!("run `{APPROVAL_LOGIN}`"),
+        )
     } else {
         refused(error, "the approval read")
     }
@@ -1185,27 +1188,35 @@ pub(crate) fn organization_refusal(
     let error = refused(error, what);
     let organization_wide = !matches!(target, "repository" | "repository_name");
     match classification {
-        Some(AuthRefusal::Unauthenticated) => error.context(format!(
-            "{what} needs a valid sign-in with the {scope} scope: run `{login}`"
-        )),
+        Some(AuthRefusal::Unauthenticated) => crate::hinted(
+            error,
+            format!("{what} needs a valid sign-in with the {scope} scope"),
+            format!("run `{login}`"),
+        ),
         Some(AuthRefusal::RepositoryRestriction) if organization_wide => error.context(format!(
             "{what} requires access to every repository in the organization; use an unrestricted sign-in or token instead of a repository-restricted credential"
         )),
         Some(AuthRefusal::RepositoryRestriction) => error.context(format!(
             "{what} requires a sign-in or token with access to the selected repository instead of a credential restricted to other repositories"
         )),
-        Some(AuthRefusal::MissingScope) => {
-            error.context(format!("{what} needs the {scope} scope: run `{login}`"))
-        }
-        Some(AuthRefusal::MissingScopeForEveryRepository) => error.context(format!(
-            "{what} needs a sign-in with the {scope} scope for every repository: run `{login}` and allow every repository when you approve it"
-        )),
-        Some(AuthRefusal::AmbiguousForbidden) if organization_wide => error.context(format!(
-            "if your credential lacks the {scope} scope, run `{login}`; if it is restricted to specific repositories, use a credential with access to every repository"
-        )),
-        Some(AuthRefusal::AmbiguousForbidden) => error.context(format!(
-            "if your credential lacks the {scope} scope, run `{login}`"
-        )),
+        Some(AuthRefusal::MissingScope) => crate::hinted(
+            error,
+            format!("{what} needs the {scope} scope"),
+            format!("run `{login}`"),
+        ),
+        Some(AuthRefusal::MissingScopeForEveryRepository) => crate::hinted(
+            error,
+            format!("{what} needs a sign-in with the {scope} scope for every repository"),
+            format!("run `{login}` and allow every repository when you approve it"),
+        ),
+        Some(AuthRefusal::AmbiguousForbidden) if organization_wide => crate::hint_after(
+            error,
+            format!("if your credential lacks the {scope} scope, run `{login}`; if it is restricted to specific repositories, use a credential with access to every repository"),
+        ),
+        Some(AuthRefusal::AmbiguousForbidden) => crate::hint_after(
+            error,
+            format!("if your credential lacks the {scope} scope, run `{login}`"),
+        ),
         None => error,
     }
 }
@@ -1352,10 +1363,11 @@ async fn organization_operation(
     }
     let credential = credentials::load_api(&origin, token, org)
         .await
-        .with_context(|| {
-            format!(
-                "sign in for {what} with `proofline login --scope {}`",
-                binding.token_scope
+        .map_err(|error| {
+            crate::sign_in_for(
+                error,
+                &what,
+                &format!("proofline login --add-scope {}", binding.token_scope),
             )
         })?
         .credential;
@@ -1513,17 +1525,16 @@ pub(crate) async fn call(
 ) -> anyhow::Result<(Value, Verdict, Uuid)> {
     let credential = credentials::mcp_credential(&origin, token, org)
         .await
-        .map_err(
-            |error| match error.downcast_ref::<credentials::CredentialError>() {
-                None | Some(credentials::CredentialError::Expired { .. }) => error,
-                Some(_) => error.context(format!("sign in for configuration with `{LOGIN}`")),
-            },
-        )?;
+        .map_err(|error| crate::sign_in_for(error, "configuration", LOGIN))?;
     let value = match mcp::call(&Http::new(origin)?, &credential, name, arguments).await {
         // MCP admission refuses a sign-in without `reviews:read` before any
         // tool runs, so no tool refusal names the missing scope.
         Err(error @ mcp::McpError::Http(McpHttpError::Http(401 | 403))) => {
-            return Err(anyhow::Error::new(error).context(format!("sign in again with `{LOGIN}`")));
+            return Err(crate::hinted(
+                error,
+                "Proofline refused the sign-in for configuration",
+                format!("run `{LOGIN}` to sign in again"),
+            ));
         }
         result => result?,
     };
@@ -1569,13 +1580,7 @@ mod tests {
     use clap::Parser;
     use serde_json::json;
 
-    use super::{Command as Commands, LOGIN, SETUP_SCOPES, Tool as Command};
-
-    #[test]
-    fn the_named_sign_in_asks_for_the_setup_scopes() {
-        let named: Vec<&str> = LOGIN.split(" --scope ").skip(1).collect();
-        assert_eq!(named, SETUP_SCOPES);
-    }
+    use super::{Command as Commands, Tool as Command};
 
     #[derive(Debug, Parser)]
     struct Config {
@@ -1789,8 +1794,9 @@ mod tests {
                 )
             );
             assert!(
-                rendered
-                    .contains("needs the org:read scope: run `proofline login --scope org:read`"),
+                rendered.contains(
+                    "needs the org:read scope; run `proofline login --add-scope org:read`"
+                ),
                 "{rendered}"
             );
             assert!(rendered.contains(detail), "{rendered}");
@@ -1820,7 +1826,7 @@ mod tests {
             assert!(rendered.contains("repository-restricted"), "{rendered}");
             assert!(!rendered.contains("needs the org:read scope"), "{rendered}");
             assert!(
-                !rendered.contains("proofline login --scope org:read"),
+                !rendered.contains("proofline login --add-scope org:read"),
                 "{rendered}"
             );
         }
@@ -1889,7 +1895,7 @@ mod tests {
             )
         );
         assert!(
-            unauth_rendered.contains("proofline login --scope org:configure"),
+            unauth_rendered.contains("proofline login --add-scope org:configure"),
             "{unauth_rendered}"
         );
         assert!(

@@ -209,8 +209,8 @@ impl Level {
     }
 }
 
-const READ_LOGIN: &str = "proofline login --scope org:read";
-const WRITE_LOGIN: &str = "proofline login --scope org:configure";
+const READ_LOGIN: &str = "proofline login --add-scope org:read";
+const WRITE_LOGIN: &str = "proofline login --add-scope org:configure";
 
 /// The one operation a command sends: its binding, path parameters, query
 /// and, for a write, the body and headers its operation documents.
@@ -543,7 +543,7 @@ pub(crate) async fn follows(
         return tools::json(&document);
     }
     let lines = match command {
-        FollowsCommand::List { .. } => page(document, style)?,
+        FollowsCommand::List { cursor, .. } => page(document, cursor.is_some(), style)?,
         FollowsCommand::Set { .. } => vec![followed(document)?],
     };
     print(&lines)
@@ -702,14 +702,20 @@ struct Page {
 }
 
 /// The page as aligned columns under a header, then the cursor of the next
-/// page when there is one. A page can be empty and still continue.
-fn page(document: Value, style: Style) -> anyhow::Result<Vec<String>> {
+/// page when there is one. A page can be empty and still continue. Only an
+/// empty first page without a cursor shows that every subject is followed at
+/// PARTICIPATING: the service omits subjects the reader can no longer see, so
+/// an empty last page of a `continued` list says only that it held none, and
+/// the overrides earlier pages listed still apply.
+fn page(document: Value, continued: bool, style: Style) -> anyhow::Result<Vec<String>> {
     let page: Page = serde_json::from_value(document)
         .context("the service's subscription list is not the published document")?;
     let mut out = Vec::new();
     if page.items.is_empty() {
         out.push(if page.next_cursor.is_some() {
             "No subscription on this page.".to_owned()
+        } else if continued {
+            "No subscription on this last page.".to_owned()
         } else {
             "You follow every subject at PARTICIPATING.".to_owned()
         });
@@ -1006,7 +1012,7 @@ mod tests {
             "next_cursor": "next"
         });
         assert_eq!(
-            page(document.clone(), Style::default()).unwrap(),
+            page(document.clone(), false, Style::default()).unwrap(),
             [
                 "SUBJECT        LEVEL   REVISION",
                 "repository:a   CUSTOM  s1",
@@ -1015,13 +1021,50 @@ mod tests {
                 "More: --cursor next",
             ]
         );
-        let styled = page(document, crate::style::Color::Always.stdout()).unwrap();
+        let styled = page(document, false, crate::style::Color::Always.stdout()).unwrap();
         assert_eq!(styled[0], "\x1b[1mSUBJECT        LEVEL   REVISION\x1b[0m");
         assert!(styled[2].contains("\x1b[2mkinds:\x1b[0m"));
         assert!(styled[3].contains("\x1b[2mIGNORE\x1b[0m"));
         assert_eq!(
-            page(json!({"items": [], "next_cursor": null}), Style::default()).unwrap(),
+            page(
+                json!({"items": [], "next_cursor": null}),
+                false,
+                Style::default()
+            )
+            .unwrap(),
             ["You follow every subject at PARTICIPATING."]
+        );
+        // After a visible IGNORE override on the first page, a continuation
+        // whose rows the service filtered out returns an empty last page. It
+        // must not claim that every subject is followed at PARTICIPATING.
+        let first = json!({"items": [
+            {"subject": "repository:a", "level": "IGNORE", "kinds": [], "revision": "s1"}
+        ], "next_cursor": "next"});
+        assert_eq!(
+            page(first, false, Style::default()).unwrap(),
+            [
+                "SUBJECT       LEVEL   REVISION",
+                "repository:a  IGNORE  s1",
+                "More: --cursor next",
+            ]
+        );
+        assert_eq!(
+            page(
+                json!({"items": [], "next_cursor": null}),
+                true,
+                Style::default()
+            )
+            .unwrap(),
+            ["No subscription on this last page."]
+        );
+        assert_eq!(
+            page(
+                json!({"items": [], "next_cursor": "more"}),
+                true,
+                Style::default()
+            )
+            .unwrap(),
+            ["No subscription on this page.", "More: --cursor more"]
         );
     }
 

@@ -60,6 +60,10 @@ pub(crate) struct HistoryArgs {
     pub pr: u64,
     #[command(flatten)]
     pub repository: RepositoryArgs,
+    /// Continue from the `More: --cursor` value, or the `next_cursor`, an
+    /// earlier page of the same pull request's history returned.
+    #[arg(long)]
+    pub cursor: Option<String>,
     /// Print the JSON document instead of the table. Output that is not a
     /// terminal is always JSON.
     #[arg(long)]

@@ -880,9 +880,13 @@ impl Api {
         &self,
         repository: &str,
         number: u64,
+        cursor: Option<&str>,
     ) -> Result<serde_json::Value, ApiError> {
-        self.get(self.url_list_pull_request_reviews(repository, &number.to_string()))
-            .await
+        let mut url = self.url_list_pull_request_reviews(repository, &number.to_string());
+        if let Some(cursor) = cursor {
+            url.query_pairs_mut().append_pair("cursor", cursor);
+        }
+        self.get(url).await
     }
 
     pub(crate) async fn scoped_history(
@@ -908,8 +912,9 @@ impl Api {
         &self,
         repository: &str,
         number: u64,
+        cursor: Option<&str>,
     ) -> Result<(serde_json::Value, ReviewFilters), ApiError> {
-        let raw = self.history(repository, number).await?;
+        let raw = self.history(repository, number, cursor).await?;
         let filters = ReviewFilters::deserialize(&raw["filters"])
             .map_err(|error| self.http.protocol(error.to_string()))?;
         Ok((raw, filters))

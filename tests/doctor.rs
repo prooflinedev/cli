@@ -265,18 +265,44 @@ async fn doctor_with_a_repository_id_sends_only_the_validation() {
 }
 
 #[tokio::test]
-async fn doctor_without_a_file_names_the_stored_settings_and_sends_nothing() {
+async fn doctor_without_a_file_names_the_checkout_and_sends_nothing() {
     let (origin, fake) = serve(invalid()).await;
     let output = doctor(&origin, None, &[]).await;
     assert!(output.status.success(), "{}", text(&output.stderr));
-    assert!(text(&output.stdout).contains("uses its stored settings"));
+    assert_eq!(text(&output.stdout), format!("{ABSENT}\n"));
     assert!(fake.bodies.lock().unwrap().is_empty());
+
+    // A branch that deletes its tracked file: the merge base still has one,
+    // so the message speaks for this checkout alone.
+    let checkout = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .current_dir(checkout.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "--quiet"]);
+    std::fs::write(checkout.path().join(".proofline.yaml"), YAML).unwrap();
+    git(&["add", ".proofline.yaml"]);
+    git(&["commit", "--quiet", "-m", "config"]);
+    git(&["rm", "--quiet", ".proofline.yaml"]);
+    let deleted = doctor_in(&origin, checkout.path(), &[]).await;
+    assert!(deleted.status.success(), "{}", text(&deleted.stderr));
+    assert_eq!(text(&deleted.stdout), format!("{ABSENT}\n"));
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 0);
     let json = doctor(&origin, None, &["--json"]).await;
     assert!(json.status.success());
     let printed: Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(printed["status"], "ABSENT");
     assert_eq!(printed["file"], Value::Null);
 }
+
+const ABSENT: &str = "No .proofline.yaml or .proofline.yml in this checkout, so the CLI checked nothing and sent nothing. A pull request's review reads the file at its merge base, which can still have one.";
 
 async fn assert_local_refusal(checkout: &Path, filename: &str, reason: &str) {
     let (origin, fake) = serve(invalid()).await;
@@ -385,7 +411,10 @@ async fn doctor_names_the_permission_a_refused_credential_lacks() {
         stderr.contains("this API token needs the org:read scope"),
         "{stderr}"
     );
-    assert!(stderr.contains("--scope org:read"), "{stderr}");
+    assert!(
+        stderr.ends_with("\nhint: to add the scope, run `proofline login --add-scope org:read`\n"),
+        "{stderr}"
+    );
     assert!(stderr.contains("scope\u{fffd}[2J"), "{stderr}");
     assert!(!stderr.contains('\u{1b}'), "{stderr}");
 
@@ -394,7 +423,9 @@ async fn doctor_names_the_permission_a_refused_credential_lacks() {
     assert!(styled.stdout.is_empty());
     assert_eq!(
         text(&styled.stderr),
-        stderr.replacen("proofline:", "\u{1b}[1;31mproofline:\u{1b}[0m", 1)
+        stderr
+            .replacen("error:", "\u{1b}[1;31merror:\u{1b}[0m", 1)
+            .replacen("\nhint:", "\n\u{1b}[1mhint:\u{1b}[0m", 1)
     );
 }
 
