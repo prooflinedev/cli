@@ -8056,7 +8056,7 @@
             "type": "array"
           },
           "github_repository_access_url": {
-            "description": "Where a GitHub organization owner closes the gaps only they can: the\n installation settings page on GitHub, or the App's install page while\n the organization has no live installation. Present only while\n `GITHUB_APP_SUSPENDED`, `GITHUB_PERMISSIONS_PENDING`,\n `NO_REPOSITORY_ACCESS` or `REPOSITORY_ACCESS_LOST` is open.",
+            "description": "The installation's settings page on GitHub, where an owner of the\n GitHub account closes the gaps only they can. Present only while\n `GITHUB_APP_SUSPENDED`, `GITHUB_PERMISSIONS_PENDING`,\n `NO_REPOSITORY_ACCESS` or `REPOSITORY_ACCESS_LOST` is open; each of\n those gaps needs a connected or suspended installation.",
             "type": [
               "string",
               "null"
