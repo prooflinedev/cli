@@ -13,9 +13,8 @@ use tokio::io::AsyncReadExt as _;
 use uuid::Uuid;
 
 use crate::{
-    RepositoryArgs, Verdict,
-    api::{ApiError, FileValidation, Http},
-    connected_repository,
+    RepositoryArgs, RepositorySelector, Verdict,
+    api::{Api, ApiError, FileValidation, Http},
     origin::Origin,
     style::{Sgr, Style},
     text::terminal_safe,
@@ -314,30 +313,50 @@ pub(crate) async fn run(
     };
     let using_env_token = token.is_some();
     let api = crate::connect(http, token, org).await?;
-    // A repository ID needs no lookup, so the validation is the only request.
-    let id = args
-        .repository
-        .repo
-        .as_deref()
-        .and_then(|repo| Uuid::parse_str(repo).ok());
-    let (name, repository) = match id {
-        Some(id) => (id.to_string(), id),
-        None => connected_repository(&api, &args.repository).await?,
-    };
-    let segments = crate::config::bound_route(
-        "doctor",
-        "repository",
-        "POST",
-        &[
-            ("org_id", &api.organization_id().to_string()),
-            ("repo_id", &repository.to_string()),
-        ],
-    )?;
+    let (name, url) = validation_url(&api, &args.repository).await?;
     let validation = api
-        .validate_repository_file(&segments, &yaml)
+        .validate_repository_file(url, &yaml)
         .await
         .map_err(|error| validation_refusal(error, &name, using_env_token))?;
     print(&report(file, validation)?, args.json, style)
+}
+
+async fn validation_url(api: &Api, args: &RepositoryArgs) -> anyhow::Result<(String, url::Url)> {
+    let org = api.organization_id().to_string();
+    if let Some(id) = args
+        .repo
+        .as_deref()
+        .and_then(|repo| Uuid::parse_str(repo).ok())
+    {
+        let id = id.to_string();
+        let segments = crate::config::bound_route(
+            "doctor",
+            "repository",
+            "POST",
+            &[("org_id", &org), ("repo_id", &id)],
+        )?;
+        return Ok((id, api.origin().join(segments.iter().map(String::as_str))));
+    }
+    let segments =
+        crate::config::bound_route("doctor", "repository_name", "POST", &[("org_id", &org)])?;
+    let mut url = api.origin().join(segments.iter().map(String::as_str));
+    let selector = match args.repo.as_deref() {
+        Some(name) if args.source_provider.is_none() && !name.contains(':') => {
+            RepositorySelector::Name(name.to_owned())
+        }
+        _ => crate::repository_selector(args).await?,
+    };
+    let name = match selector {
+        RepositorySelector::Name(name) => name,
+        RepositorySelector::Remote(provider, remote) => {
+            url.query_pairs_mut()
+                .append_pair("provider", provider.as_str())
+                .append_pair("host", &remote.host);
+            remote.full_name
+        }
+    };
+    url.query_pairs_mut().append_pair("full_name", &name);
+    Ok((name, url))
 }
 
 fn validation_refusal(error: ApiError, name: &str, using_env_token: bool) -> anyhow::Error {

@@ -1,13 +1,14 @@
 //! `proofline doctor` against a loopback stand-in for the API v2 validate
 //! route: invalid keys, a valid file, no file, a repository ID that needs no
-//! lookup and a refused credential; and its `--status` mode against a loopback
+//! lookup, full paths and source remotes, and a refused credential. Status mode uses a loopback
 //! API v2 status route.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -24,6 +25,7 @@ type Reply = Arc<dyn Fn() -> Response + Send + Sync>;
 #[derive(Clone)]
 struct Fake {
     requests: Arc<AtomicUsize>,
+    selectors: Arc<Mutex<Vec<Value>>>,
     bodies: Arc<Mutex<Vec<Value>>>,
     reply: Reply,
 }
@@ -38,6 +40,16 @@ async fn validate(
     (fake.reply)()
 }
 
+async fn validate_named(
+    state: State<Fake>,
+    Query(query): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
+    body: Json<Value>,
+) -> Response {
+    state.selectors.lock().unwrap().push(json!(query));
+    validate(state, headers, body).await
+}
+
 fn answer(body: Value) -> Reply {
     Arc::new(move || Json(body.clone()).into_response())
 }
@@ -46,15 +58,14 @@ async fn serve(reply: Reply) -> (String, Fake) {
     let requests = Arc::new(AtomicUsize::new(0));
     let fake = Fake {
         requests: Arc::clone(&requests),
+        selectors: Arc::default(),
         bodies: Arc::default(),
         reply,
     };
     let app = Router::new()
         .route(
-            &format!("/api/v1/organizations/{ORG}/repository-names"),
-            get(|| async {
-                Json(json!({ "repositories": [{ "id": REPOSITORY, "full_name": "acme/web" }] }))
-            }),
+            &format!("/v2/orgs/{ORG}/repos/config:validate"),
+            post(validate_named),
         )
         .route(
             &format!("/v2/orgs/{ORG}/repos/{REPOSITORY}/config:validate"),
@@ -83,16 +94,22 @@ async fn doctor(origin: &str, yaml: Option<&str>, args: &[&str]) -> std::process
 }
 
 async fn doctor_in(origin: &str, root: &Path, args: &[&str]) -> std::process::Output {
-    doctor_for(origin, root, "acme/web", args).await
+    doctor_for(origin, root, &["--repo", "acme/web"], args).await
 }
 
-async fn doctor_for(origin: &str, root: &Path, repo: &str, args: &[&str]) -> std::process::Output {
+async fn doctor_for(
+    origin: &str,
+    root: &Path,
+    selector: &[&str],
+    args: &[&str],
+) -> std::process::Output {
     std::fs::create_dir_all(root.join(".git")).unwrap();
     let nested = root.join("src");
     std::fs::create_dir_all(&nested).unwrap();
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
     command
-        .args(["--base-url", origin, "--org", ORG, "doctor", "--repo", repo])
+        .args(["--base-url", origin, "--org", ORG, "doctor"])
+        .args(selector)
         .args(args)
         .env("PROOFLINE_TOKEN", TOKEN)
         .env(
@@ -103,8 +120,11 @@ async fn doctor_for(origin: &str, root: &Path, repo: &str, args: &[&str]) -> std
         .env_remove("NO_COLOR")
         .env_remove("CLICOLOR_FORCE")
         .env("TERM", "xterm")
-        .env("PATH", "")
+        .env_remove("PROOFLINE_SOURCE_PROVIDER")
         .current_dir(&nested);
+    if selector.contains(&"--repo") {
+        command.env("PATH", "");
+    }
     tokio::time::timeout(
         std::time::Duration::from_secs(15),
         command.kill_on_drop(true).output(),
@@ -243,6 +263,51 @@ async fn doctor_fails_an_answer_without_a_valid_status() {
     }
 }
 
+#[tokio::test]
+async fn doctor_validates_a_full_path_and_qualified_remotes_with_one_request_each() {
+    let (origin, fake) = serve(answer(json!({"status":"VALID","notices":[]}))).await;
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    for args in [
+        &["init", "--quiet"][..],
+        &["remote", "add", "origin", "git@git.acme.test:acme/web.git"],
+        &[
+            "remote",
+            "add",
+            "upstream",
+            "https://gitlab.com/group/sub/project.git",
+        ],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::write(root.join(".proofline.yaml"), YAML).unwrap();
+    let enterprise = json!({"provider":"github","host":"git.acme.test","full_name":"acme/web"});
+    let gitlab = json!({"provider":"gitlab","host":"gitlab.com","full_name":"group/sub/project"});
+    for (selector, expected) in [
+        (&["--repo", "acme/web"][..], json!({"full_name":"acme/web"})),
+        (
+            &["--repo", "group/sub/project"],
+            json!({"full_name":"group/sub/project"}),
+        ),
+        (&[], enterprise.clone()),
+        (&["--remote", "upstream"], gitlab),
+        (&["--repo", "git@git.acme.test:acme/web.git"], enterprise),
+    ] {
+        let output = doctor_for(&origin, root, selector, &[]).await;
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert_eq!(fake.selectors.lock().unwrap().pop(), Some(expected));
+    }
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 5);
+    assert_eq!(fake.bodies.lock().unwrap().len(), 5);
+}
+
 /// With a repository ID in `--repo`, the API v2 validation is the only request.
 #[tokio::test]
 async fn doctor_with_a_repository_id_sends_only_the_validation() {
@@ -253,7 +318,7 @@ async fn doctor_with_a_repository_id_sends_only_the_validation() {
     .await;
     let checkout = tempfile::tempdir().unwrap();
     std::fs::write(checkout.path().join(".proofline.yaml"), YAML).unwrap();
-    let output = doctor_for(&origin, checkout.path(), REPOSITORY, &[]).await;
+    let output = doctor_for(&origin, checkout.path(), &["--repo", REPOSITORY], &[]).await;
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert_eq!(
         text(&output.stdout),
@@ -514,7 +579,13 @@ async fn doctor_reports_validation_refusals_with_only_the_supported_hint() {
         .await;
         let checkout = tempfile::tempdir().unwrap();
         std::fs::write(checkout.path().join(".proofline.yaml"), YAML).unwrap();
-        let output = doctor_for(&origin, checkout.path(), REPOSITORY, &["--json"]).await;
+        let output = doctor_for(
+            &origin,
+            checkout.path(),
+            &["--repo", REPOSITORY],
+            &["--json"],
+        )
+        .await;
         assert_eq!(output.status.code(), Some(1), "{detail}");
         assert!(output.stdout.is_empty(), "{detail}");
         assert_eq!(fake.requests.load(Ordering::Relaxed), 1, "{detail}");

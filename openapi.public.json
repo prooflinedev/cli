@@ -19092,6 +19092,124 @@
         "x-proofline-token-scope": "org:read"
       }
     },
+    "/v2/orgs/{org_id}/repos/config:validate": {
+      "post": {
+        "description": "Selects one linked repository by full_name inside the caller's repository grant. Supply provider and host together to select by source remote. Checks current repository write access before validating the submitted YAML. Returns the same diagnostics as validation by repository ID.",
+        "operationId": "validate_named_repo_config",
+        "parameters": [
+          {
+            "description": "Full path including every namespace segment.",
+            "in": "query",
+            "name": "full_name",
+            "required": true,
+            "schema": {
+              "description": "Full path including every namespace segment.",
+              "type": "string"
+            },
+            "style": "form"
+          },
+          {
+            "in": "query",
+            "name": "host",
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "For a clone URL, supply both its provider and host.",
+            "in": "query",
+            "name": "provider",
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/SourceProvider"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "For a clone URL, supply both its provider and host."
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidateRepositoryConfiguration"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryFileValidation"
+                }
+              }
+            },
+            "description": ""
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidFileValidationRequest"
+                }
+              }
+            },
+            "description": ""
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryFileValidationProblem"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Validate a repository configuration file by full path",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
     "/v2/orgs/{org_id}/repos/{repo_id}/config": {
       "get": {
         "description": "Returns the repository's saved `overrides`, the `effective` value of each setting, including those its `.proofline.yaml` sets at the pinned default-branch commit, and the opaque `revision` of the read, which is also the strong `ETag`. With `explain=true` the response adds each value's source (a layer, revision and author, or the file, commit and line) and carries no `ETag`; send the quoted `revision` as `If-Match` instead. The token's creator needs GitHub read access to the repository. The read answers 503 until the default branch's file has been read.",

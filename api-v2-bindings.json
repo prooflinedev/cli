@@ -1137,6 +1137,81 @@
         ],
         "target": "repository",
         "token_scope": "org:read"
+      },
+      {
+        "method": "POST",
+        "operation_id": "validate_named_repo_config",
+        "parameters": [
+          {
+            "description": "Full path including every namespace segment.",
+            "in": "query",
+            "name": "full_name",
+            "required": true,
+            "schema": {
+              "description": "Full path including every namespace segment.",
+              "type": "string"
+            },
+            "style": "form"
+          },
+          {
+            "in": "query",
+            "name": "host",
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "For a clone URL, supply both its provider and host.",
+            "in": "query",
+            "name": "provider",
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/SourceProvider"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "For a clone URL, supply both its provider and host."
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/repos/config:validate",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidateRepositoryConfiguration"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "repository_name",
+        "token_scope": "org:read"
       }
     ],
     "doctor --status": [
@@ -2880,6 +2955,14 @@
           "value"
         ],
         "type": "object"
+      },
+      "SourceProvider": {
+        "enum": [
+          "github",
+          "gitlab",
+          "git"
+        ],
+        "type": "string"
       },
       "ValidateRepositoryConfiguration": {
         "additionalProperties": false,

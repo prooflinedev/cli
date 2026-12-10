@@ -794,16 +794,15 @@ impl Api {
     }
 
     /// Validate a draft repository configuration file at the generated API v2
-    /// route `segments`. A valid file answers 200 with its status and notices;
+    /// route. A valid file answers 200 with its status and notices;
     /// an invalid one answers a 422 `invalid_configuration` problem that
     /// carries the located errors, which is the command's result, not its
     /// failure. The refusal stands even when its error list is empty.
     pub(crate) async fn validate_repository_file(
         &self,
-        segments: &[String],
+        url: Url,
         yaml: &str,
     ) -> Result<FileValidation, ApiError> {
-        let url = self.http.origin.join(segments.iter().map(String::as_str));
         let body = serde_json::json!({ "yaml": yaml });
         let (reply, _) = self
             .http
