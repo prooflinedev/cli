@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use keyring_core::{CredentialStore, Error};
 use sha2::{Digest as _, Sha256};
 
-use super::{CredentialError, Origin, Resource, Slot, Stored, delete_keys};
+use super::{CredentialError, Origin, Records, Resource, Slot, Stored, delete_keys};
 
 const NAME: &str = "credentials.json";
 /// A sign-in is a few hundred bytes; this bounds a file that is not ours.
@@ -131,7 +131,7 @@ impl CredentialFile {
         owner_only(&self.directory, &metadata)
             .map_err(|error| Error::NoStorageAccess(Box::new(error)))?;
         if marker.try_exists().map_err(refused)? {
-            delete_keys(store, &Slot::keys(origin))?;
+            delete_keys(store, &Records::keychain_keys(origin))?;
             std::fs::remove_file(marker).map_err(refused)?;
         }
         Ok(())

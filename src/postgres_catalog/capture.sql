@@ -107,6 +107,16 @@ table_metadata AS (
                        JOIN pg_catalog.pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = key.number
                    ), '[]'::jsonb),
                    'validated', k.convalidated,
+                   -- Only whether the check is exactly `column IS NOT NULL` on its
+                   -- one column; the expression itself stays out of the snapshot.
+                   'not_null_check', k.contype = 'c' AND coalesce((
+                       SELECT pg_catalog.pg_get_constraintdef(k.oid) IN (
+                                  pg_catalog.format('CHECK ((%s IS NOT NULL))', pg_catalog.quote_ident(a.attname)),
+                                  pg_catalog.format('CHECK ((%s IS NOT NULL)) NOT VALID', pg_catalog.quote_ident(a.attname)))
+                       FROM pg_catalog.pg_attribute a
+                       WHERE pg_catalog.cardinality(k.conkey) = 1
+                         AND a.attrelid = k.conrelid AND a.attnum = k.conkey[1]
+                   ), false),
                    'references', CASE WHEN k.contype = 'f' THEN jsonb_build_object(
                        'schema_name', target_schema.nspname,
                        'table_name', target.relname,

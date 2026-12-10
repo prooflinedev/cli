@@ -19773,7 +19773,7 @@
     },
     "/v2/orgs/{org_id}/repos/{repo_id}/scan-ticket-authorization": {
       "get": {
-        "description": "Returns the repository's current standing authorization to file scan tickets, or null in the authorization field when it has none. Proofline files no scan tickets today, so an authorization has no effect. Repository restrictions apply.",
+        "description": "Returns the repository's standing ticket authorization for scan findings, or null in the authorization field when there is no grant. Proofline does not currently open tickets for scan findings, even when a repository is authorized. Repository restrictions apply.",
         "operationId": "get_scan_ticket_authorization",
         "parameters": [
           {
@@ -19826,7 +19826,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Read a repository's scan ticket authorization",
+        "summary": "Read a repository's ticket authorization",
         "x-proofline-token-scope": "org:read"
       }
     },

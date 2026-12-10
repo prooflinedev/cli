@@ -71,6 +71,18 @@ file cannot be used either, `proofline login` refuses before any approval. It
 names `/account/tokens` in the console, where the person creates a personal token
 to set as `PROOFLINE_TOKEN`, or `/setup` for a sign-in that asks for setup scopes.
 
+The keychain holds one entry for each console, with every sign-in kept for it:
+service `proofline`, account `<console origin>#sign-ins`. A `proofline` process,
+including a `proofline mcp` bridge, reads that entry once and keeps it in memory,
+so macOS asks for keychain access at most once per process when it has to ask.
+The CLI reads the entry again only immediately before it changes it, at a
+sign-in, a renewal or a logout, so that it keeps what another process stored in
+the meantime, and when a Clerk sign-in it remembers has expired, because another
+process may have renewed it. Releases before this one kept up to three entries per console.
+The first command after an update moves them into the one entry with no new
+sign-in, which can ask for access to each old entry once. An earlier release
+does not read the new entry; sign in again after a downgrade.
+
 `proofline logout` removes every sign-in kept for the selected console
 (`--base-url` or `PROOFLINE_BASE_URL`) from both the keychain and the credential
 file, and leaves other consoles' sign-ins in place. A removed token stays valid
