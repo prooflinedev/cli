@@ -1128,7 +1128,10 @@ fn indent(lines: Vec<String>) -> impl Iterator<Item = String> {
 }
 
 /// A setting's source as `config get --explain` reports it: the defaults, a
-/// layer and its revision, or a file, line and the commit it was read at.
+/// layer and its revision with who saved it and when, or a file, line and the
+/// commit it was read at. A document source names its author's recorded
+/// display name, else the author, and its save time when the read returns
+/// them; an older entry without them shows the layer and revision alone.
 fn setting_source(source: &serde_json::Value) -> String {
     let text = |key: &str| match &source[key] {
         serde_json::Value::String(text) => Some(one_line(text)),
@@ -1137,11 +1140,23 @@ fn setting_source(source: &serde_json::Value) -> String {
     };
     match source["kind"].as_str() {
         Some("defaults") => "default".to_owned(),
-        Some("document") => match (text("layer"), text("revision")) {
-            (Some(layer), Some(revision)) => format!("{layer} revision {revision}"),
-            (Some(layer), None) => layer,
-            (None, _) => "document".to_owned(),
-        },
+        Some("document") => {
+            let mut out = match (text("layer"), text("revision")) {
+                (Some(layer), Some(revision)) => format!("{layer} revision {revision}"),
+                (Some(layer), None) => layer,
+                (None, _) => "document".to_owned(),
+            };
+            let author = text("author_display_name")
+                .filter(|name| !name.is_empty())
+                .or_else(|| text("author").filter(|author| !author.is_empty()));
+            if let Some(author) = author {
+                out = format!("{out} by {author}");
+            }
+            if let Some(written) = text("written_at") {
+                out = format!("{out} at {written}");
+            }
+            out
+        }
         Some("file") => {
             let path = text("path").unwrap_or_default();
             let at = text("line").map_or_else(|| path.clone(), |line| format!("{path}:{line}"));
@@ -3679,6 +3694,41 @@ mod table_tests {
                 "review.paths  {\"exclude\":[\"x\"],\"include\":[\"src\"]}  organization revision 9",
                 "  /exclude                                         .proofline.yaml:4 at 4b825dc642cb",
                 "  /include                                         enterprise revision 2",
+            ]
+        );
+    }
+
+    #[test]
+    fn explained_settings_name_who_saved_a_document_and_when() {
+        let document = json!({"explain": {
+            // Enriched: the display name wins over the login.
+            "review.depth": {
+                "source": {"kind": "document", "layer": "organization", "resource_id": "o", "revision": 9,
+                           "author": "ada", "author_display_name": "Ada\nLovelace", "written_at": "2026-12-08T10:00:00Z"},
+                "lock_owner": {"kind": "document", "layer": "enterprise", "resource_id": "e", "revision": 4,
+                               "author": "grace", "written_at": "2026-12-01T09:30:00Z"},
+                "value": "deep"
+            },
+            // An older entry records the author alone.
+            "review.language": {
+                "source": {"kind": "document", "layer": "repository", "resource_id": "r", "revision": 2, "author": "linus"},
+                "member_sources": {
+                    "/x": {"kind": "document", "layer": "enterprise", "revision": 3, "author": "",
+                           "author_display_name": "", "written_at": "2026-11-30T08:00:00Z"}
+                },
+                "value": {"x": 1}
+            },
+            // The oldest entries carry neither.
+            "review.paths": {"source": {"kind": "document", "layer": "organization", "revision": 7}, "value": "src"}
+        }});
+        assert_eq!(
+            config_explain(&document).unwrap(),
+            [
+                "SETTING          VALUE    SOURCE",
+                "review.depth     deep     organization revision 9 by Ada Lovelace at 2026-12-08T10:00:00Z (locked by enterprise revision 4 by grace at 2026-12-01T09:30:00Z)",
+                "review.language  {\"x\":1}  repository revision 2 by linus",
+                "  /x                      enterprise revision 3 at 2026-11-30T08:00:00Z",
+                "review.paths     src      organization revision 7",
             ]
         );
     }

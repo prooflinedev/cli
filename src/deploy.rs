@@ -22,7 +22,7 @@ use crate::{
 
 pub(crate) const READ_REFUSAL_HELP: &str = "https://proofline.sh/help/ci-deploy-refused-read/";
 const SAME_RUN: &str = "Proofline records the landing of a run's deploy only after the run completes. Read it from a separate workflow";
-/// Printed with a reading that has no deploy checks. The response does not say
+/// Printed with a reading that has no Verify result. The response does not say
 /// why it has none, so the line names the private beta as one cause.
 const PRIVATE_BETA: &str = "Verify is in private beta. If this organization has not joined it, an organization administrator can request access on the Private beta page of the organization's settings.";
 const SELECT_DEPLOY: &str = "Proofline recorded deploys of this commit in more than one Proofline environment. Select the intended deploy with --github-environment, --environment-id, --aws-run, --deployment or --run";
@@ -841,12 +841,12 @@ fn ending(
             pages(judged, Reading::Superseded)
         ),
         _ if only(&readings, Reading::Ended) => format!(
-            "The deploy checks of {} of {name} at {commit} ended without recording the {checkpoint} check, so it will not be recorded{}. The result is not established.",
+            "Verify stopped checking {} of {name} at {commit} before the {checkpoint} check, so that check will not be recorded{}. The result is not established.",
             this(&readings, Reading::Ended),
             pages(judged, Reading::Ended)
         ),
         _ if only(&readings, Reading::Unverified) => format!(
-            "Proofline has no deploy checks of {} of {name} at {commit}, as when deploy checks were off at its landing{}. The result is not established.",
+            "Proofline has no Verify result for {} of {name} at {commit}, as when Verify was off at its landing{}. The result is not established.",
             this(&readings, Reading::Unverified),
             pages(judged, Reading::Unverified)
         ),
@@ -921,9 +921,9 @@ fn terminal_reasons(judged: &[(&CommitDeploy, Reading)]) -> String {
                     format!("{these} never landed{pages}.")
                 }
                 Reading::Ended => {
-                    format!("The deploy checks of {these} ended without it{pages}.")
+                    format!("Verify stopped checking {these} before the check{pages}.")
                 }
-                _ => format!("Proofline has no deploy checks of {these}{pages}."),
+                _ => format!("Proofline has no Verify result for {these}{pages}."),
             }
         })
         .collect::<Vec<_>>()
@@ -2711,7 +2711,7 @@ mod tests {
                 "The LANDING check will not be recorded for 3 deploys of acme/app at {COMMIT}. \
                  A later deploy replaced the deploy before the check: https://console.proofline.example/deploys/2. \
                  The deploy never landed: https://console.proofline.example/deploys/3. \
-                 Proofline has no deploy checks of the deploy: https://console.proofline.example/deploys/4. \
+                 Proofline has no Verify result for the deploy: https://console.proofline.example/deploys/4. \
                  The result is not established."
             )
         );
@@ -2777,8 +2777,8 @@ mod tests {
             ),
             (
                 &[&ended, &unverified, &waiting][..],
-                "The deploy checks of the deploy ended without it: https://console.proofline.example/deploys/4. \
-                 Proofline has no deploy checks of the deploy: https://console.proofline.example/deploys/5. ",
+                "Verify stopped checking the deploy before the check: https://console.proofline.example/deploys/4. \
+                 Proofline has no Verify result for the deploy: https://console.proofline.example/deploys/5. ",
             ),
             (&[&waiting][..], ""),
         ] {
@@ -2799,6 +2799,52 @@ mod tests {
                 format!(
                     "The LANDING check was not recorded after 5 minutes. {reasons}The result is not established."
                 )
+            );
+        }
+    }
+
+    /// A deploy whose Verify checks stopped before the checkpoint reads
+    /// differently from one with no Verify result at all.
+    #[test]
+    fn single_ending_tells_an_ended_verify_from_none() {
+        let at = |mut deploy: Value| {
+            deploy["deploy_url"] = json!("https://console.proofline.example/deploys/1");
+            serde_json::from_value::<CommitDeploy>(deploy).unwrap()
+        };
+        let mut ended = deploy("deploy", &[1], &[], &[]);
+        ended["verification_ended"] = json!(true);
+        let mut unverified = deploy("deploy", &[1], &[], &[]);
+        unverified["state"] = json!("UNVERIFIED");
+        for (selected, expected) in [
+            (
+                at(ended),
+                format!(
+                    "Verify stopped checking the deploy of acme/app at {COMMIT} before the LANDING check, \
+                     so that check will not be recorded: https://console.proofline.example/deploys/1. \
+                     The result is not established."
+                ),
+            ),
+            (
+                at(unverified),
+                format!(
+                    "Proofline has no Verify result for the deploy of acme/app at {COMMIT}, \
+                     as when Verify was off at its landing: https://console.proofline.example/deploys/1. \
+                     The result is not established."
+                ),
+            ),
+        ] {
+            let judged = [(&selected, judge(&selected, Until::Landing))];
+            assert_eq!(
+                ending(
+                    Verdict::NotComplete,
+                    &judged,
+                    1,
+                    "acme/app",
+                    COMMIT,
+                    "LANDING",
+                    0
+                ),
+                expected
             );
         }
     }

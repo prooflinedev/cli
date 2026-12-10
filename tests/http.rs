@@ -4778,7 +4778,7 @@ async fn ci_deploy_selector_mismatch_omits_private_beta_note_when_another_target
         "Proofline recorded 1 deploy of acme/app at {CI_HEAD}, and none matches --environment-id, --aws-run, --github-environment, --task, --deployment, --run or --attempt after 0 minutes. The result is not established."
     );
     let unverified_ending = format!(
-        "Proofline has no deploy checks of the deploy of acme/app at {CI_HEAD}, as when deploy checks were off at its landing: https://console.proofline.example/deploys/2. The result is not established."
+        "Proofline has no Verify result for the deploy of acme/app at {CI_HEAD}, as when Verify was off at its landing: https://console.proofline.example/deploys/2. The result is not established."
     );
     let no_record_ending = format!(
         "No deploy of acme/app at {CI_HEAD} was recorded after 0 minutes. The result is not established."
