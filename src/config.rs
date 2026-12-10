@@ -206,10 +206,10 @@ pub(crate) enum Tool {
         /// Read the configuration of this Proofline environment.
         #[arg(long, value_name = "ID")]
         environment: Option<Uuid>,
-        /// Read the configuration of this repository by OWNER/NAME. A
-        /// repository ID applies only with `--explain`, which selects a public
-        /// API v2 read.
-        #[arg(long, value_name = "OWNER/NAME|ID")]
+        /// Read a repository's configuration by full repository path, including any
+        /// subgroups. With `--explain`, the named API v2 read requires live repository
+        /// access. Use a Proofline repository UUID only with `--explain`.
+        #[arg(long, value_name = "REPOSITORY_PATH|REPOSITORY_ID")]
         repo: Option<String>,
         /// Generate this GKE connection's installer with the organization read.
         #[arg(
@@ -328,7 +328,7 @@ impl Tool {
                     // The setup read looks a repository up by full name only.
                     if Uuid::parse_str(&repository).is_ok() {
                         bail!(
-                            "`config get --repo` takes OWNER/NAME; read a repository ID with `config get --repo REPOSITORY_ID --explain`"
+                            "Use a full repository path with `config get --repo`. To read by repository ID, use `config get --repo REPOSITORY_ID --explain`."
                         );
                     }
                     arguments["repository"] = json!(repository);
@@ -2012,6 +2012,32 @@ mod tests {
     const CONNECTION: &str = "0190f3a0-0000-7000-8000-000000000044";
 
     #[test]
+    fn get_help_describes_repository_selectors() {
+        let help = Config::try_parse_from(["config", "get", "--help"]).unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = help.to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            help.contains("--repo <REPOSITORY_PATH|REPOSITORY_ID>"),
+            "{help}"
+        );
+        assert!(
+            help.contains("full repository path, including any subgroups"),
+            "{help}"
+        );
+        assert!(
+            help.contains(
+                "With `--explain`, the named API v2 read requires live repository access"
+            ),
+            "{help}"
+        );
+        assert!(
+            help.contains("Proofline repository UUID only with `--explain`"),
+            "{help}"
+        );
+    }
+
+    #[test]
     fn gke_installer_flags_need_each_other_and_an_organization_read() {
         let parse = |args: &[&str]| Config::try_parse_from([&["config", "get"], args].concat());
         assert!(parse(&["--gcp-installer", CONNECTION, "--namespace", "payments"]).is_ok());
@@ -2059,7 +2085,12 @@ mod tests {
             .request()
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("--explain"), "{error}");
+        let error = error.to_string();
+        assert!(error.contains("Use a full repository path"), "{error}");
+        assert!(
+            error.contains("`config get --repo REPOSITORY_ID --explain`"),
+            "{error}"
+        );
         let parse = |args: &[&str]| Config::try_parse_from([&["config", "get"], args].concat());
         for refused in [
             &["--explain", "--environment", CONNECTION][..],
