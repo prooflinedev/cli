@@ -11967,7 +11967,7 @@
                 "$ref": "#/components/schemas/ExistingProblemChannelView"
               }
             ],
-            "description": "The organization's Slack channel for existing problems."
+            "description": "The organization's Slack channel for new problems."
           },
           "items": {
             "description": "Destinations ordered by ascending ID.",
@@ -20136,7 +20136,7 @@
     },
     "/v2/orgs/{org_id}/scan-ticket-destinations": {
       "get": {
-        "description": "Returns a page of ticket destinations in ascending destination ID order and the organization's existing-problem Slack channel. Requires access to every repository.",
+        "description": "Returns a page of ticket destinations in ascending destination ID order and the organization's Slack channel for new problems. Requires access to every repository.",
         "operationId": "list_scan_ticket_destinations",
         "parameters": [
           {
@@ -20208,7 +20208,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "List scan ticket destinations",
+        "summary": "List ticket destinations",
         "x-proofline-token-scope": "org:read"
       }
     },
