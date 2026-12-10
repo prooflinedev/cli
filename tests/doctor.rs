@@ -641,3 +641,171 @@ async fn doctor_status_refuses_an_environment_token_without_an_organization() {
     assert!(stderr.contains("PROOFLINE_ORGANIZATION_ID"), "{stderr}");
     assert_eq!(*reads.lock().unwrap(), 0);
 }
+
+/// Writes a credential file the CLI will read, with `mode` on the file.
+#[cfg(unix)]
+fn store_credential(config: &Path, origin: &str, scope: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = config.join("proofline");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = directory.join("credentials.json");
+    std::fs::write(
+        &file,
+        json!({(origin): {
+            "token": TOKEN, "organization_id": ORG, "scope": scope
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Runs `doctor --credentials --json` with `config` as the configuration
+/// directory and no environment token, so a stored file is what the CLI reads.
+async fn doctor_credentials(config: &Path) -> std::process::Output {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .args([
+            "--base-url",
+            "http://127.0.0.1:9",
+            "--org",
+            ORG,
+            "doctor",
+            "--credentials",
+            "--json",
+        ])
+        .env_remove("PROOFLINE_TOKEN")
+        .env_remove("PROOFLINE_ORGANIZATION_ID")
+        .env("XDG_CONFIG_HOME", config)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/proofline-test-unavailable-bus",
+        )
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .env("PATH", "")
+        .current_dir(config);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        command.kill_on_drop(true).output(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn doctor_credentials_reports_an_environment_token() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .args([
+            "--base-url",
+            "http://127.0.0.1:9",
+            "--org",
+            ORG,
+            "doctor",
+            "--credentials",
+            "--json",
+        ])
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env("XDG_CONFIG_HOME", directory.path())
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/proofline-test-unavailable-bus",
+        )
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .env("PATH", "")
+        .current_dir(directory.path());
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        command.kill_on_drop(true).output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["source"], "environment");
+    assert_eq!(report["organization"], ORG);
+    // The CLI cannot read a Proofline token's scopes offline.
+    assert_eq!(report["scopes"], Value::Null);
+    assert_eq!(report["warnings"], json!([]));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_credentials_flags_an_over_broad_stored_sign_in() {
+    let directory = tempfile::tempdir().unwrap();
+    store_credential(
+        directory.path(),
+        "http://127.0.0.1:9",
+        "reviews:read findings:read setup:write org:configure",
+        0o600,
+    );
+
+    let output = doctor_credentials(directory.path()).await;
+
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["source"], "file");
+    assert_eq!(report["organization"], ORG);
+    assert_eq!(
+        report["scopes"],
+        json!([
+            "reviews:read",
+            "findings:read",
+            "setup:write",
+            "org:configure"
+        ])
+    );
+    assert_eq!(report["file"]["mode"], "0600");
+    assert_eq!(report["file"]["owner_only"], true);
+    let warnings = report["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.as_str().unwrap().contains(
+                "setup:write, org:configure, which the read-only review commands do not need"
+            )),
+        "{warnings:?}"
+    );
+    assert!(
+        report["hint"]
+            .as_str()
+            .unwrap()
+            .contains("proofline login --scope \"reviews:read findings:read guidance:read\""),
+        "{}",
+        report["hint"]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_credentials_refuses_a_file_other_users_can_read() {
+    let directory = tempfile::tempdir().unwrap();
+    store_credential(
+        directory.path(),
+        "http://127.0.0.1:9",
+        "reviews:read findings:read guidance:read",
+        0o644,
+    );
+
+    let output = doctor_credentials(directory.path()).await;
+
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["source"], "none");
+    assert_eq!(report["file"]["mode"], "0644");
+    assert_eq!(report["file"]["owner_only"], false);
+    let warnings = report["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|warning| warning
+            .as_str()
+            .unwrap()
+            .contains("reachable by other users")),
+        "{warnings:?}"
+    );
+}

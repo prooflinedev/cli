@@ -394,6 +394,22 @@ pub(crate) async fn load_api(
     })
 }
 
+/// The path of the fallback credential file, when this host can have one.
+///
+/// `doctor --credentials` reports the file's permissions; the loader itself
+/// refuses a file another user owns or that group or others can reach.
+#[cfg(unix)]
+pub(crate) fn credential_file_path() -> Option<std::path::PathBuf> {
+    file::CredentialFile::for_user()
+        .ok()
+        .map(|file| file.path())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn credential_file_path() -> Option<std::path::PathBuf> {
+    None
+}
+
 /// Resolves an environment token or the Proofline sign-in for `origin`.
 /// A stored sign-in refuses a different `organization`.
 pub async fn load(

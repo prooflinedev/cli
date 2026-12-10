@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::{
     RepositoryArgs, Verdict,
     api::{ApiError, FileValidation, Http},
-    connected_repository,
+    connected_repository, credentials,
     origin::Origin,
     style::{Sgr, Style},
     text::terminal_safe,
@@ -42,6 +42,9 @@ pub(crate) struct DoctorArgs {
     /// List the organization's setup gaps instead of checking the checkout.
     #[arg(long, conflicts_with = "repo")]
     pub status: bool,
+    /// Audit the credential the CLI would use: its source, scopes and file permissions.
+    #[arg(long, conflicts_with_all = ["repo", "status"])]
+    pub credentials: bool,
 }
 
 /// One error or notice as the validate route returns it.
@@ -285,6 +288,9 @@ pub(crate) async fn run(
     args: &DoctorArgs,
     style: Style,
 ) -> anyhow::Result<Verdict> {
+    if args.credentials {
+        return credentials_report(http.origin(), token, org, args.json).await;
+    }
     if args.status {
         return status(http.origin().clone(), token, org, args.json).await;
     }
@@ -494,5 +500,209 @@ mod tests {
         let nested = checkout.path().join("src/deep");
         std::fs::create_dir_all(&nested).unwrap();
         assert_eq!(checkout_root(&nested).unwrap(), checkout.path());
+    }
+}
+
+/// Scopes that grant more than the read-only review commands need.
+const ELEVATED_SCOPES: [&str; 2] = ["setup:write", "org:configure"];
+/// The scopes the read-only review commands need.
+const READ_SCOPES: [&str; 3] = ["reviews:read", "findings:read", "guidance:read"];
+
+/// The fallback credential file and the permissions `doctor` found on it.
+#[derive(Debug, Serialize)]
+struct FileSummary {
+    path: String,
+    mode: String,
+    owner_only: bool,
+}
+
+/// The least-privilege report `doctor --credentials` prints, as `--json` too.
+#[derive(Debug, Serialize)]
+struct CredentialsReport {
+    /// Where the credential the CLI would use comes from: `environment`,
+    /// `keychain`, `file`, or `none`.
+    source: &'static str,
+    organization: Option<Uuid>,
+    /// The scopes the credential carries; null when the token is opaque (a
+    /// `PROOFLINE_TOKEN`) and the CLI cannot read them offline.
+    scopes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<FileSummary>,
+    warnings: Vec<String>,
+    /// The command that narrows an over-broad stored sign-in, when one applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
+}
+
+/// What `doctor --credentials` found, and whether a credential exists at all.
+async fn credentials_report(
+    origin: &Origin,
+    environment: Option<SecretString>,
+    org: Option<Uuid>,
+    json: bool,
+) -> anyhow::Result<Verdict> {
+    let file = credential_file_summary();
+    let stored = credentials::load(origin, None, org).await;
+    let mut warnings = Vec::new();
+
+    if let Some(file) = &file
+        && !file.owner_only
+    {
+        warnings.push(format!(
+            "the credential file at {} is reachable by other users (mode {}); the CLI refuses it",
+            file.path, file.mode
+        ));
+    }
+
+    let (source, organization, scopes) = if environment.is_some() {
+        if stored.is_ok() {
+            warnings
+                .push("PROOFLINE_TOKEN overrides the stored sign-in for every command".to_owned());
+        }
+        ("environment", org, None)
+    } else {
+        match &stored {
+            Ok(credential) => (
+                source_name(credential.source),
+                Some(credential.organization_id),
+                credential.scope.as_deref().map(|scope| {
+                    scope
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect::<Vec<String>>()
+                }),
+            ),
+            Err(error) => {
+                warnings.push(format!("no usable credential: {error}"));
+                ("none", None, None)
+            }
+        }
+    };
+
+    match &scopes {
+        None if source != "environment" && source != "none" => warnings.push(
+            "the stored sign-in is not scoped to a subset of scopes, so it holds the console's full access"
+                .to_owned(),
+        ),
+        Some(scopes) => {
+            let elevated: Vec<&str> = ELEVATED_SCOPES
+                .iter()
+                .copied()
+                .filter(|scope| scopes.iter().any(|held| held == scope))
+                .collect();
+            if !elevated.is_empty() {
+                warnings.push(format!(
+                    "it holds {}, which the read-only review commands do not need",
+                    elevated.join(", ")
+                ));
+            }
+            let missing: Vec<&str> = READ_SCOPES
+                .iter()
+                .copied()
+                .filter(|scope| !scopes.iter().any(|held| held == scope))
+                .collect();
+            if !missing.is_empty() {
+                warnings.push(format!(
+                    "it lacks {}, so the review reads will be refused",
+                    missing.join(", ")
+                ));
+            }
+        }
+        None => {}
+    }
+
+    let hint = scopes
+        .as_ref()
+        .is_some_and(|scopes| {
+            scopes
+                .iter()
+                .any(|held| ELEVATED_SCOPES.contains(&held.as_str()))
+        })
+        .then(|| format!("proofline login --scope \"{}\"", READ_SCOPES.join(" ")));
+    let found = source != "none";
+    let report = CredentialsReport {
+        source,
+        organization,
+        scopes,
+        file,
+        warnings,
+        hint,
+    };
+
+    let mut stdout = std::io::stdout().lock();
+    if json {
+        serde_json::to_writer_pretty(&mut stdout, &report)
+            .context("failed to encode the credential report")?;
+        writeln!(stdout)?;
+    } else {
+        writeln!(stdout, "credential source: {}", report.source)?;
+        if let Some(organization) = report.organization {
+            writeln!(stdout, "organization: {organization}")?;
+        }
+        match &report.scopes {
+            Some(scopes) => writeln!(stdout, "scopes: {}", scopes.join(" "))?,
+            None if report.source == "environment" => {
+                writeln!(
+                    stdout,
+                    "scopes: unknown (PROOFLINE_TOKEN is opaque offline)"
+                )?;
+            }
+            None if report.source == "none" => {}
+            None => writeln!(stdout, "scopes: unscoped (full access)")?,
+        }
+        if let Some(file) = &report.file {
+            writeln!(
+                stdout,
+                "credential file: {} (mode {})",
+                file.path, file.mode
+            )?;
+        }
+        for warning in &report.warnings {
+            writeln!(stdout, "warning: {warning}")?;
+        }
+        if let Some(hint) = &report.hint {
+            writeln!(stdout, "hint: {hint}")?;
+        }
+    }
+
+    Ok(if found {
+        Verdict::Done
+    } else {
+        Verdict::Blocked
+    })
+}
+
+const fn source_name(source: credentials::Source) -> &'static str {
+    match source {
+        credentials::Source::Environment => "environment",
+        credentials::Source::Keychain => "keychain",
+        credentials::Source::File => "file",
+    }
+}
+
+/// The credential file and its permissions, when this host has one.
+fn credential_file_summary() -> Option<FileSummary> {
+    let path = credentials::credential_file_path()?;
+    let path = path.display().to_string();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let metadata = std::fs::metadata(&path).ok()?;
+        let mode = metadata.permissions().mode() & 0o777;
+        Some(FileSummary {
+            path,
+            mode: format!("{mode:04o}"),
+            // The low six bits are the group and other permissions.
+            owner_only: mode.trailing_zeros() >= 6,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(FileSummary {
+            path,
+            mode: "unknown".to_owned(),
+            owner_only: true,
+        })
     }
 }
