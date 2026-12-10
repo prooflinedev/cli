@@ -1128,7 +1128,7 @@ fn indent(lines: Vec<String>) -> impl Iterator<Item = String> {
 }
 
 /// A setting's source as `config get --explain` reports it: the defaults, a
-/// layer and its revision, or a file and line.
+/// layer and its revision, or a file, line and the commit it was read at.
 fn setting_source(source: &serde_json::Value) -> String {
     let text = |key: &str| match &source[key] {
         serde_json::Value::String(text) => Some(one_line(text)),
@@ -1144,7 +1144,11 @@ fn setting_source(source: &serde_json::Value) -> String {
         },
         Some("file") => {
             let path = text("path").unwrap_or_default();
-            text("line").map_or_else(|| path.clone(), |line| format!("{path}:{line}"))
+            let at = text("line").map_or_else(|| path.clone(), |line| format!("{path}:{line}"));
+            match source["commit_sha"].as_str() {
+                Some(sha) => format!("{at} at {}", short_sha(Some(sha))),
+                None => at,
+            }
         }
         Some(kind) => one_line(kind),
         None => "-".to_owned(),
@@ -1184,11 +1188,7 @@ pub(crate) fn config_explain(document: &serde_json::Value) -> anyhow::Result<Vec
             }
             let file = &setting["file_owner"];
             if file.is_object() && *file != setting["source"] {
-                source = format!(
-                    "{source} (edit {} at {})",
-                    setting_source(file),
-                    short_sha(file["commit_sha"].as_str())
-                );
+                source = format!("{source} (edit {})", setting_source(file));
             }
             let members = setting["member_sources"].as_object().into_iter().flatten();
             std::iter::once(vec![one_line(key), clip(&value, 60), source]).chain(members.map(
@@ -3639,7 +3639,7 @@ mod table_tests {
             config_explain(&inherited).unwrap(),
             [
                 "SETTING        VALUE        SOURCE",
-                "paths_include  [\"docs/**\"]  .proofline.yaml:2",
+                "paths_include  [\"docs/**\"]  .proofline.yaml:2 at 4b825dc642cb",
                 "strictness     HIGH         organization revision 9 (edit .proofline.yaml:2 at 4b825dc642cb)",
             ]
         );
@@ -3647,7 +3647,7 @@ mod table_tests {
             config_explain(&document).unwrap(),
             [
                 "SETTING          VALUE          SOURCE",
-                "review.depth     deep           .proofline.yaml:3 (locked by enterprise revision 4)",
+                "review.depth     deep           .proofline.yaml:3 at 4b825dc642cb (locked by enterprise revision 4)",
                 "review.language  en             default",
                 "review.paths     [\"src\",\"lib\"]  organization revision 9",
             ]
@@ -3677,7 +3677,7 @@ mod table_tests {
                 "SETTING       VALUE                                SOURCE",
                 "models.task   m                                    organization revision 9 (follows models.proof)",
                 "review.paths  {\"exclude\":[\"x\"],\"include\":[\"src\"]}  organization revision 9",
-                "  /exclude                                         .proofline.yaml:4",
+                "  /exclude                                         .proofline.yaml:4 at 4b825dc642cb",
                 "  /include                                         enterprise revision 2",
             ]
         );
