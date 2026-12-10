@@ -261,6 +261,8 @@ proofline config propose change.json
 proofline config apply CHANGE_ID
 PROOFLINE_TOKEN=ENTERPRISE_READ_GRANT proofline config get --enterprise ENTERPRISE_ID [--explain] [--json]
 proofline config plan --file change.yaml [--repo REPOSITORY_ID] [--method put|patch]
+proofline config apply --file change.yaml --revision REVISION --idempotency-key UUID [--repo REPOSITORY_ID] [--method put|patch]
+proofline config set KEY JSON_VALUE --revision REVISION --idempotency-key UUID [--repo REPOSITORY_ID]
 PROOFLINE_TOKEN=ENTERPRISE_CONFIGURE_GRANT proofline config plan --enterprise ENTERPRISE_ID --file change.yaml [--method put|patch]
 ```
 
@@ -270,11 +272,11 @@ At a terminal, `config get --explain` prints a table and `config approval` print
 
 - `plan` reports whether the plan is valid, each changed key with its old and new value, each refusal, and the approval categories that applying it would need.
 - `propose` names the change ID and operation, says whether an administrator must approve it, includes the approval link when needed, and gives the next command, `proofline config apply CHANGE_ID`.
-- `apply` prints the applied operation and its new revision, the approval link for a pending change, or the service's reason for rejecting or expiring a change.
+- `apply CHANGE_ID` prints the applied operation and its new revision, the approval link for a pending change, or the service's reason for rejecting or expiring a change.
 
 With `--json` or when output goes to a pipe or file, these commands print the JSON document. A refusal still prints JSON.
 
-`get`, without `--explain` or `--enterprise`, and `apply` call the hosted MCP tools; the other commands call API v2. That MCP read takes `--repo owner/name` only: it refuses a repository ID before any request, so read an ID with `get --repo REPOSITORY_ID --explain`.
+`get` without `--explain` or `--enterprise` and `apply CHANGE_ID` call the hosted MCP tools. The other commands call API v2. That MCP read takes `--repo owner/name` only: it refuses a repository ID before any request, so read an ID with `get --repo REPOSITORY_ID --explain`.
 
 `get --gcp-installer` reads the organization and generates that GKE connection's installer script for the namespaces you approved; give each with `--namespace`. It cannot be combined with `--environment` or `--repo`.
 
@@ -294,6 +296,12 @@ The change file is a JSON object with `operation`, `parameters` and `input`, plu
 
 `plan --file PATH` previews changes to the selected organization's settings. Add `--repo REPOSITORY_ID` for one repository. It sends one request. Use `--json` to read the full plan. Use a stored sign-in with `org:configure`, or supply `PROOFLINE_TOKEN` and its organization with `--org` or `PROOFLINE_ORGANIZATION_ID`.
 
+`apply --file PATH` submits the same JSON or YAML file to the same target. Use the same `--method` you planned with. PATCH is the default and takes a `set` map, an `unset` list, or both. PUT takes the complete override map as top-level keys and removes overrides omitted from the file. `set KEY JSON_VALUE` submits a PATCH with one key. Pass a JSON value, including its JSON quotes for a string, as in `proofline config set strictness '"HIGH"' --revision REVISION --idempotency-key UUID`.
+
+Both writes need `org:configure`, the unquoted `revision` from the reviewed plan, and a UUID you supply for the request. They send one conditional request. If the response is lost, resend the same target, method, input, revision and UUID. Use a new UUID for a different request.
+
+On success the CLI prints the saved revision. If the service requires approval, it prints the approval link and categories and exits with status 2. Open the link as an administrator to review the change. With `--json` or piped output, the CLI prints the receipt or the approval problem as JSON. Validation, ownership and stale-revision refusals report the server's problem type on standard error and exit with status 1. After a stale revision, make a new plan before submitting the change.
+
 `plan --enterprise` previews a change to one enterprise's settings or locks with the public API v2 operation `plan_enterprise_configuration` and writes nothing. The file holds the request input as one JSON or YAML object. With `--method patch`, the default, use `set` to assign values and `unset` to remove overrides. Omit `locks` to keep the current locks, or supply the full list of keys to lock.
 
 With `--method put`, list the complete set of enterprise overrides as top-level keys, with an optional `locks` list alongside them. For example, this replacement sets and locks `strictness`.
@@ -308,7 +316,7 @@ The replacement removes any overrides omitted from the file. Omitting `locks` cl
 
 With `--json`, the command prints the full plan, including the revision it planned against, the redacted diff, each key's validation and the approval category each change would need. Planning needs an enterprise grant issued with the `org:configure` scope, set as `PROOFLINE_TOKEN`. Like `get --enterprise`, it takes no organization, repository or environment and refuses `--org` and `PROOFLINE_ORGANIZATION_ID` before any request. It also refuses an unreadable file or a file that does not contain a single object. It sends one request and never retries it. A refusal, such as a read-only grant, another enterprise, an expired or revoked grant, or invalid input, prints the server's problem type and exits nonzero.
 
-`apply` sends the change ID and selected organization. A change awaiting approval exits nonzero. Its JSON result includes `applied: false`, the reason and the approval link. An administrator must open that link and approve the exact diff in a fresh browser session. Server refusals, including stale revisions and another organization's resources, also exit nonzero. The MCP transport has an 8,192-byte request limit and never retries a tool call.
+`apply CHANGE_ID` sends the change ID and selected organization. A change awaiting approval exits nonzero. Its JSON result includes `applied: false`, the reason and the approval link. An administrator must open that link and approve the exact diff in a fresh browser session. Server refusals, including stale revisions and another organization's resources, also exit nonzero. The MCP transport has an 8,192-byte request limit and never retries a tool call.
 
 ### Check the configuration file
 

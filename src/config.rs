@@ -1,4 +1,4 @@
-//! Hosted configuration catalog commands and public API reads and plans.
+//! Hosted configuration catalog commands and public API document operations.
 
 use std::io::{IsTerminal as _, Write as _};
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     Verdict,
-    api::{ApiError, Http, McpHttpError},
+    api::{ApiError, ConfigurationProblem, Http, McpHttpError},
     credentials, mcp,
     origin::Origin,
     progress,
@@ -115,6 +115,51 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Apply a reviewed settings document or an existing proposal by ID.
+    Apply {
+        /// Apply an existing catalog proposal.
+        #[arg(required_unless_present = "file")]
+        change_id: Option<Uuid>,
+        /// Submit the same JSON or YAML object passed to config plan.
+        #[arg(long, value_name = "PATH", requires_all = ["revision", "idempotency_key"])]
+        file: Option<PathBuf>,
+        /// Apply to this repository in the selected organization.
+        #[arg(long, value_name = "REPOSITORY_ID", requires = "file")]
+        repo: Option<Uuid>,
+        /// PATCH changes listed keys (the default). PUT replaces all overrides.
+        #[arg(long, value_enum, requires = "file")]
+        method: Option<PlanMethod>,
+        /// The unquoted revision from the reviewed plan.
+        #[arg(long, value_parser = reviewed_revision, requires = "file")]
+        revision: Option<String>,
+        /// A UUID to reuse when resending this exact request.
+        #[arg(long, value_name = "UUID", requires = "file")]
+        idempotency_key: Option<Uuid>,
+        /// Print JSON instead of the terminal summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set one override in the selected organization or repository.
+    Set {
+        /// The settings registry key.
+        #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        key: String,
+        /// The override as a JSON value, including quotes for strings.
+        #[arg(value_parser = json_value, allow_negative_numbers = true)]
+        value: Value,
+        /// Set the override for this repository in the selected organization.
+        #[arg(long, value_name = "REPOSITORY_ID")]
+        repo: Option<Uuid>,
+        /// The unquoted revision from the reviewed plan.
+        #[arg(long, value_parser = reviewed_revision)]
+        revision: String,
+        /// A UUID to reuse when resending this exact request.
+        #[arg(long, value_name = "UUID")]
+        idempotency_key: Uuid,
+        /// Print JSON instead of the terminal summary.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// How the input changes the selected configuration document.
@@ -129,6 +174,13 @@ impl PlanMethod {
         match self {
             Self::Put => "PUT",
             Self::Patch => "PATCH",
+        }
+    }
+
+    const fn write_shape(self) -> &'static str {
+        match self {
+            Self::Put => "replace",
+            Self::Patch => "patch",
         }
     }
 }
@@ -224,14 +276,6 @@ pub(crate) enum Tool {
         #[arg(long)]
         json: bool,
     },
-    /// Apply an ordinary proposal, or print its browser approval link.
-    Apply {
-        change_id: Uuid,
-        /// Print the apply result's JSON document instead of its summary.
-        /// Output that is not a terminal is always JSON.
-        #[arg(long)]
-        json: bool,
-    },
 }
 
 /// How an agent reaches a catalog operation, named as the server names it.
@@ -249,6 +293,21 @@ fn parameter(value: &str) -> Result<(String, String), String> {
         .filter(|(name, _)| !name.is_empty())
         .ok_or_else(|| "expected NAME=VALUE".to_owned())?;
     Ok((name.to_owned(), value.to_owned()))
+}
+
+fn json_value(value: &str) -> Result<Value, String> {
+    serde_json::from_str(value).map_err(|error| format!("expected one JSON value: {error}"))
+}
+
+fn reviewed_revision(revision: &str) -> Result<String, String> {
+    if revision.is_empty()
+        || !revision
+            .bytes()
+            .all(|byte| matches!(byte, b'!' | b'#'..=b'~'))
+    {
+        return Err("expected the unquoted revision from config plan".to_owned());
+    }
+    Ok(revision.to_owned())
 }
 
 impl Tool {
@@ -283,7 +342,6 @@ impl Tool {
             Self::Operations { .. } => bail!("`config operations` reads through API v2, not MCP"),
             Self::Describe { .. } => bail!("`config describe` reads through API v2, not MCP"),
             Self::Propose { .. } => bail!("`config propose` writes through API v2, not MCP"),
-            Self::Apply { change_id, .. } => Ok(("apply_change", json!({"change_id": change_id}))),
         }
     }
 }
@@ -426,9 +484,23 @@ pub(crate) async fn run(
             .await?;
             return tools::read(&document, json, render::config_proposal);
         }
-        Command::Tool(command @ Tool::Apply { json, .. }) => {
-            let (name, arguments) = command.request().await?;
-            let (result, verdict, _) = call(origin, token, org, name, arguments).await?;
+        Command::Apply {
+            change_id: Some(change_id),
+            file,
+            json,
+            ..
+        } => {
+            if file.is_some() {
+                bail!("pass either CHANGE_ID or --file");
+            }
+            let (result, verdict, _) = call(
+                origin,
+                token,
+                org,
+                "apply_change",
+                json!({"change_id": change_id}),
+            )
+            .await?;
             // A refusal keeps its JSON document on stdout.
             if result.get("isError").and_then(Value::as_bool) == Some(true) {
                 tools::json(&result)?;
@@ -436,6 +508,53 @@ pub(crate) async fn run(
                 tools::read(&result, json, render::config_application)?;
             }
             return Ok(verdict);
+        }
+        Command::Apply {
+            file,
+            repo,
+            method,
+            revision,
+            idempotency_key,
+            json,
+            ..
+        } => {
+            let file = file.context("config apply needs a change ID or --file")?;
+            let input = configuration_input(&file, false).await?;
+            return write_configuration(
+                origin,
+                token,
+                org,
+                "config apply",
+                repo,
+                method.unwrap_or(PlanMethod::Patch),
+                input,
+                &revision.context("config apply --file needs --revision")?,
+                idempotency_key.context("config apply --file needs --idempotency-key")?,
+                json,
+            )
+            .await;
+        }
+        Command::Set {
+            key,
+            value,
+            repo,
+            revision,
+            idempotency_key,
+            json,
+        } => {
+            return write_configuration(
+                origin,
+                token,
+                org,
+                "config set",
+                repo,
+                PlanMethod::Patch,
+                json!({"set": {key: value}}),
+                &revision,
+                idempotency_key,
+                json,
+            )
+            .await;
         }
         // An installer read is a script to save, so it stays JSON.
         Command::Tool(
@@ -477,7 +596,7 @@ pub(crate) async fn run(
             json,
         } => {
             let enterprise_put = enterprise.is_some() && method == PlanMethod::Put;
-            let input = plan_input(&file, enterprise_put).await?;
+            let input = configuration_input(&file, enterprise_put).await?;
             let body = json!({"method": method.wire(), "input": input});
             let plan = if let Some(enterprise) = enterprise {
                 enterprise_document(
@@ -542,6 +661,128 @@ fn print_view(
         writeln!(out, "{line}")?;
     }
     Ok(())
+}
+
+async fn write_configuration(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    repo: Option<Uuid>,
+    method: PlanMethod,
+    input: Value,
+    revision: &str,
+    idempotency_key: Uuid,
+    json: bool,
+) -> anyhow::Result<Verdict> {
+    let repo = repo.map(|id| id.to_string());
+    let target = if repo.is_some() {
+        "repository"
+    } else {
+        "organization"
+    };
+    let parameter = repo.as_deref().map(|id| ("repo_id", id));
+    let binding = binding_for_shape(command, target, Some(method.write_shape()))?;
+    let request = JsonRequest::Conditional(ConditionalWrite {
+        method: &binding.method,
+        body: input,
+        headers: vec![
+            ("If-Match", format!("\"{revision}\"")),
+            ("Idempotency-Key", idempotency_key.to_string()),
+        ],
+    });
+    let (_, answer) = send_organization_operation(
+        origin,
+        token,
+        org,
+        command,
+        target,
+        &binding,
+        parameter.as_slice(),
+        &[],
+        request,
+    )
+    .await?;
+    match answer {
+        Ok(receipt) => {
+            let revision = receipt["revision"]
+                .as_str()
+                .filter(|revision| !revision.is_empty())
+                .context("the configuration write receipt is missing its saved revision")?;
+            print_view(&receipt, json, || {
+                Ok(vec![format!(
+                    "Saved configuration revision {}",
+                    crate::text::terminal_safe(revision)
+                )])
+            })?;
+            Ok(Verdict::Done)
+        }
+        Err(error) => {
+            if let Some(ConfigurationProblem::ApprovalRequired {
+                approval_id,
+                approval_url,
+                approval_categories,
+            }) = error.configuration()
+            {
+                let pending = json!({
+                    "type": error.problem_type(),
+                    "approval_id": approval_id,
+                    "approval_url": approval_url,
+                    "approval_categories": approval_categories,
+                });
+                print_view(&pending, json, || {
+                    Ok(vec![
+                        format!("Approval required for {}", approval_categories.join(", ")),
+                        format!("Approve in the browser at {approval_url}"),
+                    ])
+                })?;
+                return Ok(Verdict::NotComplete);
+            }
+            Err(configuration_write_refusal(
+                error,
+                command,
+                target,
+                &binding.token_scope,
+            ))
+        }
+    }
+}
+
+fn configuration_write_refusal(
+    error: ApiError,
+    command: &str,
+    target: &str,
+    scope: &str,
+) -> anyhow::Error {
+    let detail = match error.configuration() {
+        Some(ConfigurationProblem::InvalidConfiguration { errors }) if !errors.is_empty() => {
+            let errors: Vec<_> = errors
+                .iter()
+                .map(|error| format!("{}: {}", error.key, error.reason))
+                .collect();
+            Some(errors.join(", "))
+        }
+        Some(ConfigurationProblem::KeyOwnedByFile { key, owner }) => Some(format!(
+            "{key} is controlled by {}:{} at {}",
+            owner.path, owner.line, owner.commit_sha
+        )),
+        Some(ConfigurationProblem::KeyLocked { key, owner }) => Some(format!(
+            "{key} is locked by {} {}",
+            owner.layer, owner.resource_id
+        )),
+        _ => None,
+    };
+    let refusal = organization_refusal(
+        error,
+        &format!("`{command}` on the {target}"),
+        target,
+        scope,
+        &format!("proofline login --add-scope {scope}"),
+    );
+    match detail {
+        Some(detail) => refusal.context(detail),
+        None => refusal,
+    }
 }
 
 /// How long `config approval --wait` keeps reading, and how often.
@@ -729,6 +970,7 @@ struct Binding {
     method: String,
     path: String,
     target: Option<String>,
+    write_shape: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -738,6 +980,10 @@ struct Bindings {
 
 /// The operation `command` calls for `target`, from the generated bindings.
 fn binding(command: &str, target: &str) -> anyhow::Result<Binding> {
+    binding_for_shape(command, target, None)
+}
+
+fn binding_for_shape(command: &str, target: &str, shape: Option<&str>) -> anyhow::Result<Binding> {
     let mut bindings: Bindings =
         serde_json::from_str(BINDINGS).context("the generated API v2 bindings are malformed")?;
     bindings
@@ -745,7 +991,9 @@ fn binding(command: &str, target: &str) -> anyhow::Result<Binding> {
         .remove(command)
         .into_iter()
         .flatten()
-        .find(|binding| binding.target.as_deref() == Some(target))
+        .find(|binding| {
+            binding.target.as_deref() == Some(target) && binding.write_shape.as_deref() == shape
+        })
         .with_context(|| format!("no generated API v2 binding for `{command}` on an {target}"))
 }
 
@@ -1433,7 +1681,7 @@ pub(crate) async fn conditional_request(
     org: Option<Uuid>,
     command: &str,
     parameters: &[(&str, &str)],
-    write: ConditionalWrite,
+    write: ConditionalWrite<'_>,
 ) -> anyhow::Result<Result<Value, ApiError>> {
     let (_, answer) = organization_operation(
         origin,
@@ -1452,15 +1700,15 @@ pub(crate) async fn conditional_request(
 /// A PATCH or PUT with the JSON body and the conditional and idempotency
 /// headers its operation documents.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct ConditionalWrite {
-    pub method: &'static str,
+pub(crate) struct ConditionalWrite<'a> {
+    pub method: &'a str,
     pub body: Value,
     pub headers: Vec<(&'static str, String)>,
 }
 
-enum JsonRequest {
+enum JsonRequest<'a> {
     Get,
-    Conditional(ConditionalWrite),
+    Conditional(ConditionalWrite<'a>),
     Post {
         body: Value,
         idempotency_key: Option<Uuid>,
@@ -1471,7 +1719,7 @@ enum JsonRequest {
     },
 }
 
-impl JsonRequest {
+impl JsonRequest<'_> {
     fn read_or_post(body: Option<Value>, idempotency_key: Option<Uuid>) -> Self {
         body.map_or(Self::Get, |body| Self::Post {
             body,
@@ -1479,7 +1727,7 @@ impl JsonRequest {
         })
     }
 
-    const fn method(&self) -> &'static str {
+    const fn method(&self) -> &str {
         match self {
             Self::Get => "GET",
             Self::Post { .. } => "POST",
@@ -1497,20 +1745,40 @@ async fn organization_operation(
     target: &str,
     parameters: &[(&str, &str)],
     query: &[(&str, &str)],
-    request: JsonRequest,
+    request: JsonRequest<'_>,
 ) -> anyhow::Result<(Uuid, Result<Value, ApiError>)> {
     let method = request.method();
+    let binding = binding(command, target)?;
+    if binding.method != method {
+        bail!(
+            "`{command}` on the {target} must be a {method}, not {}",
+            binding.method
+        );
+    }
+    send_organization_operation(
+        origin, token, org, command, target, &binding, parameters, query, request,
+    )
+    .await
+}
+
+async fn send_organization_operation(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    target: &str,
+    binding: &Binding,
+    parameters: &[(&str, &str)],
+    query: &[(&str, &str)],
+    request: JsonRequest<'_>,
+) -> anyhow::Result<(Uuid, Result<Value, ApiError>)> {
     // An environment token without an organization would require a discovery request.
     if token.is_some() && org.is_none() {
         bail!(
             "`{command}` with PROOFLINE_TOKEN needs the organization: pass --org ORGANIZATION_ID or set PROOFLINE_ORGANIZATION_ID"
         );
     }
-    let binding = binding(command, target)?;
     let what = format!("`{command}` on the {target}");
-    if binding.method != method {
-        bail!("{what} must be a {method}, not {}", binding.method);
-    }
     let credential = credentials::load_api(&origin, token, org)
         .await
         .map_err(|error| {
@@ -1536,7 +1804,7 @@ async fn send(
     token: &SecretString,
     segments: &[String],
     query: &[(&str, &str)],
-    request: JsonRequest,
+    request: JsonRequest<'_>,
 ) -> Result<Value, ApiError> {
     let mut url = http.origin().join(segments.iter().map(String::as_str));
     if !query.is_empty() {
@@ -1602,8 +1870,11 @@ fn no_organization(org: Option<Uuid>, command: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The plan's `input` object from a JSON or YAML file.
-async fn plan_input(file: &std::path::Path, enterprise_put: bool) -> anyhow::Result<Value> {
+/// The configuration input object from a JSON or YAML file.
+async fn configuration_input(
+    file: &std::path::Path,
+    enterprise_put: bool,
+) -> anyhow::Result<Value> {
     let bytes = tokio::fs::read(file)
         .await
         .with_context(|| format!("could not read {}", file.display()))?;

@@ -969,9 +969,16 @@ impl Cli {
         self.color.stderr()
     }
 
-    /// Secret writes and disconnect proposals contact only the organization API.
+    /// These writes contact only the organization API.
     pub fn check_for_updates(&self) {
-        if !matches!(self.command, Command::Secret(_) | Command::Disconnect(_)) {
+        if !matches!(
+            self.command,
+            Command::Secret(_)
+                | Command::Disconnect(_)
+                | Command::Config(
+                    config::Command::Apply { file: Some(_), .. } | config::Command::Set { .. }
+                )
+        ) {
             update::on_invocation();
         }
     }

@@ -219,7 +219,7 @@ struct Request {
     command: &'static str,
     parameters: Vec<(&'static str, String)>,
     query: Vec<(&'static str, String)>,
-    write: Option<ConditionalWrite>,
+    write: Option<ConditionalWrite<'static>>,
 }
 
 /// An opaque revision as the quoted entity tag the service compares.
