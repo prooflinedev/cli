@@ -38,7 +38,42 @@ fn severity_sgr(severity: &str) -> Option<Sgr> {
     }
 }
 
-fn finding(out: &mut Vec<String>, finding: &Finding, style: Style) {
+/// The lifecycle states a header counts, in the order it counts them.
+const LIFECYCLES: [&str; 4] = ["NEW", "REINTRODUCED", "UNCHANGED", "RESOLVED"];
+
+/// A lifecycle state as text output prints it. A state this CLI does not
+/// know prints as the server sent it.
+fn lifecycle(state: &str) -> String {
+    if LIFECYCLES.contains(&state) {
+        state.to_ascii_lowercase()
+    } else {
+        one_line(state)
+    }
+}
+
+/// The findings' lifecycle states counted, as ` (1 new, 2 unchanged)`, or
+/// empty when every finding is new: then the states say nothing the count
+/// does not.
+fn lifecycles(findings: &[Finding]) -> String {
+    if findings.iter().all(|item| item.lifecycle_state == "NEW") {
+        return String::new();
+    }
+    let mut states: Vec<&str> = findings
+        .iter()
+        .map(|item| item.lifecycle_state.as_str())
+        .collect();
+    states.sort_by_key(|state| {
+        let rank = LIFECYCLES.iter().position(|known| known == state);
+        (rank.unwrap_or(LIFECYCLES.len()), *state)
+    });
+    let counts: Vec<String> = states
+        .chunk_by(|left, right| left == right)
+        .map(|run| format!("{} {}", run.len(), lifecycle(run[0])))
+        .collect();
+    format!(" ({})", counts.join(", "))
+}
+
+fn finding(out: &mut Vec<String>, finding: &Finding, style: Style, labelled: bool) {
     out.push(format!(
         "  {:<8} {}  {}",
         style.paint_if(
@@ -48,6 +83,13 @@ fn finding(out: &mut Vec<String>, finding: &Finding, style: Style) {
         one_line(&finding.risk_domain),
         one_line(&finding.claim)
     ));
+    if labelled {
+        out.push(format!(
+            "           {} {}",
+            style.paint(Sgr::Dim, "lifecycle:"),
+            lifecycle(&finding.lifecycle_state)
+        ));
+    }
     for place in location(finding) {
         out.push(format!(
             "           {} {place}",
@@ -105,6 +147,7 @@ fn assessment_block(
     findings: &[Finding],
     style: Style,
 ) {
+    let breakdown = lifecycles(findings);
     if let Some(reasons) = gap {
         out.push(format!(
             "{} {} {})",
@@ -122,7 +165,7 @@ fn assessment_block(
         let count = if findings.is_empty() {
             "no findings".to_owned()
         } else {
-            format!("{} findings", findings.len())
+            format!("{} findings{breakdown}", findings.len())
         };
         out.push(
             style
@@ -134,7 +177,7 @@ fn assessment_block(
     // Most severe first; a severity this CLI does not know prints last.
     ordered.sort_by_key(|item| Reverse(Severity::display_rank(&item.severity)));
     for item in ordered {
-        finding(out, item, style);
+        finding(out, item, style, !breakdown.is_empty());
     }
 }
 
@@ -536,6 +579,116 @@ mod tests {
         let text = review(&detail, None, &url());
         assert!(
             text.contains("           id: 01234567-89ab-cdef-0123-456789abcdef\n"),
+            "{text}"
+        );
+    }
+
+    fn with_state(state: &str, claim: &str) -> Finding {
+        let mut item = finding("SERIOUS", claim);
+        item.lifecycle_state = state.to_owned();
+        item
+    }
+
+    #[test]
+    fn a_rerun_labels_what_the_latest_push_introduced() {
+        let findings = || {
+            vec![
+                with_state("UNCHANGED", "first"),
+                with_state("REINTRODUCED", "second"),
+                with_state("NEW", "third"),
+                with_state("UNCHANGED", "fourth"),
+            ]
+        };
+        let mut detail = sample("COMPLETED", findings());
+        detail.code_assessment = Some(crate::model::CodeAssessmentRead::Recorded(CodeAssessment {
+            id: uuid::Uuid::nil(),
+            status: crate::model::CodeAssessmentStatus::Completed,
+            base_commit_sha: "a".repeat(40),
+            head_commit_sha: detail.head_commit_sha.clone().unwrap(),
+            findings: findings(),
+            incompleteness_kind: None,
+            reason_codes: None,
+        }));
+        let text = review(&detail, None, &url());
+        for header in [
+            "Code-only: COMPLETED, 4 findings (1 new, 1 reintroduced, 2 unchanged)\n",
+            "production: COMPLETED, 4 findings (1 new, 1 reintroduced, 2 unchanged)\n",
+        ] {
+            assert!(text.contains(header), "{text}");
+        }
+        for (claim, state) in [
+            ("first", "unchanged"),
+            ("second", "reintroduced"),
+            ("third", "new"),
+        ] {
+            assert!(
+                text.contains(&format!(
+                    "{claim}\n           lifecycle: {state}\n           at src/orders.rs:10-14\n"
+                )),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_review_whose_findings_are_all_new_keeps_the_old_output() {
+        let detail = sample("COMPLETED", vec![with_state("NEW", "lost order")]);
+        let text = review(&detail, None, &url());
+        assert!(
+            text.contains("production: COMPLETED, 1 findings\n"),
+            "{text}"
+        );
+        assert!(!text.contains("lifecycle:"), "{text}");
+    }
+
+    #[test]
+    fn a_listed_resolved_finding_reads_as_resolved() {
+        let detail = sample(
+            "COMPLETED",
+            vec![with_state("RESOLVED", "fixed"), with_state("NEW", "open")],
+        );
+        let text = review(&detail, None, &url());
+        assert!(
+            text.contains("production: COMPLETED, 2 findings (1 new, 1 resolved)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("fixed\n           lifecycle: resolved\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_lifecycle_state_prints_as_sent_and_counts_last() {
+        let detail = sample(
+            "COMPLETED",
+            vec![
+                with_state("ACTIVE\u{1b}[2J", "future"),
+                with_state("UNCHANGED", "known"),
+            ],
+        );
+        let text = review(&detail, None, &url());
+        assert!(!text.contains('\u{1b}'));
+        assert!(
+            text.contains("COMPLETED, 2 findings (1 unchanged, 1 ACTIVE\u{FFFD}[2J)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("future\n           lifecycle: ACTIVE\u{FFFD}[2J\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn findings_of_an_incomplete_assessment_keep_their_labels() {
+        let detail = sample("INCOMPLETE", vec![with_state("UNCHANGED", "so far")]);
+        let text = review(&detail, None, &url());
+        assert!(
+            text.contains("production: INCOMPLETE (incomplete: WORLD_UNAVAILABLE)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("so far\n           lifecycle: unchanged\n"),
             "{text}"
         );
     }
