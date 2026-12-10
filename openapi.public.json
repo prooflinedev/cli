@@ -1088,7 +1088,7 @@
         ]
       },
       "AuditStatus": {
-        "description": "The audit's lifecycle, which is its review's status.",
+        "description": "The whole-repository review's status.",
         "enum": [
           "PENDING",
           "RUNNING",
@@ -3591,7 +3591,7 @@
             "type": "array"
           },
           "audit_mode": {
-            "description": "The whole-repository review's mode, `CODE_ONLY` or `INFRASTRUCTURE_AWARE`,\n when this `REVISION_SCAN` is a whole-repository review. Its findings\n are in its report, not in `finding_count` or the review's assessments.\n Null for every other review.",
+            "description": "The whole-repository review's mode, `CODE_ONLY` or `INFRASTRUCTURE_AWARE`,\n when this whole-repository review records an audit. Its findings\n are in its report, not in `finding_count` or the review's assessments.\n Null for every other review.",
             "type": [
               "string",
               "null"
@@ -3840,7 +3840,7 @@
             "type": "boolean"
           },
           "kind": {
-            "description": "`PULL_REQUEST`, `DEPLOYMENT`, `PATCH`, a review of local changes\n sent as a patch, `COMMIT`, a review of pushed commits, `FILES`,\n complete selected files at one pushed commit, `MERGE_GROUP`, the\n commit GitHub's merge queue built for a group of pull requests, or\n `REVISION_SCAN`, a scan of one captured commit.",
+            "description": "`PULL_REQUEST`, `DEPLOYMENT`, `PATCH`, a review of local changes\n sent as a patch, `COMMIT`, a review of pushed commits, `FILES`,\n complete selected files at one pushed commit, `MERGE_GROUP`, the\n commit GitHub's merge queue built for a group of pull requests, or\n `REVISION_SCAN`, a whole-repository review of one captured commit.",
             "type": "string"
           },
           "line_counts": {
@@ -10885,7 +10885,7 @@
             "type": "integer"
           },
           "audit_mode": {
-            "description": "The whole-repository review's mode, `CODE_ONLY` or `INFRASTRUCTURE_AWARE`,\n when this `REVISION_SCAN` is a whole-repository review. Its findings\n are in its report, not in `finding_count` or the review's assessments.\n Null for every other review.",
+            "description": "The whole-repository review's mode, `CODE_ONLY` or `INFRASTRUCTURE_AWARE`,\n when this whole-repository review records an audit. Its findings\n are in its report, not in `finding_count` or the review's assessments.\n Null for every other review.",
             "type": [
               "string",
               "null"
@@ -10964,7 +10964,7 @@
             "type": "array"
           },
           "kind": {
-            "description": "`PULL_REQUEST`, `DEPLOYMENT`, `PATCH`, a review of local changes\n sent as a patch, `COMMIT`, a review of pushed commits, `FILES`,\n complete selected files at one pushed commit, `MERGE_GROUP`, the\n commit GitHub's merge queue built for a group of pull requests, or\n `REVISION_SCAN`, a scan of one captured commit.",
+            "description": "`PULL_REQUEST`, `DEPLOYMENT`, `PATCH`, a review of local changes\n sent as a patch, `COMMIT`, a review of pushed commits, `FILES`,\n complete selected files at one pushed commit, `MERGE_GROUP`, the\n commit GitHub's merge queue built for a group of pull requests, or\n `REVISION_SCAN`, a whole-repository review of one captured commit.",
             "type": "string"
           },
           "line_counts": {
@@ -11220,7 +11220,7 @@
                 "$ref": "#/components/schemas/ExportReviewKind"
               }
             ],
-            "description": "Whether the review analyzes a pull request, a deployment, a local patch, pushed\n commits, selected whole files, a merge group or a revision scan."
+            "description": "Whether the review analyzes a pull request, a deployment, a local patch, pushed\n commits, selected whole files, a merge group or a whole repository."
           },
           "organization_id": {
             "description": "The organization that owns the review.",
@@ -14497,11 +14497,11 @@
             "style": "form"
           },
           {
-            "description": "`only` lists whole-repository reviews; `none` leaves them out, so\n `kind=REVISION_SCAN&audits=none` lists plain revision scans.",
+            "description": "`only` lists whole-repository reviews that record an audit; `none` leaves\n them out, so `kind=REVISION_SCAN&audits=none` lists whole-repository\n reviews without an audit.",
             "in": "query",
             "name": "audits",
             "schema": {
-              "description": "`only` lists whole-repository reviews; `none` leaves them out, so\n `kind=REVISION_SCAN&audits=none` lists plain revision scans.",
+              "description": "`only` lists whole-repository reviews that record an audit; `none` leaves\n them out, so `kind=REVISION_SCAN&audits=none` lists whole-repository\n reviews without an audit.",
               "type": [
                 "string",
                 "null"
@@ -14821,11 +14821,11 @@
             "style": "form"
           },
           {
-            "description": "`only` lists whole-repository reviews; `none` leaves them out, so\n `kind=REVISION_SCAN&audits=none` lists plain revision scans.",
+            "description": "`only` lists whole-repository reviews that record an audit; `none` leaves\n them out, so `kind=REVISION_SCAN&audits=none` lists whole-repository\n reviews without an audit.",
             "in": "query",
             "name": "audits",
             "schema": {
-              "description": "`only` lists whole-repository reviews; `none` leaves them out, so\n `kind=REVISION_SCAN&audits=none` lists plain revision scans.",
+              "description": "`only` lists whole-repository reviews that record an audit; `none` leaves\n them out, so `kind=REVISION_SCAN&audits=none` lists whole-repository\n reviews without an audit.",
               "type": [
                 "string",
                 "null"
