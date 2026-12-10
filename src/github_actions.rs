@@ -32,7 +32,7 @@ pub struct Issuer {
 
 #[derive(Debug, thiserror::Error)]
 #[error("{reason}")]
-struct IssuerError {
+pub(crate) struct IssuerError {
     reason: String,
     transient: bool,
 }
@@ -56,7 +56,7 @@ impl Issuer {
     }
 
     /// A newly issued OIDC token whose audience is this origin's CI routes.
-    async fn token(&self, http: &Http) -> Result<SecretString, IssuerError> {
+    pub(crate) async fn token(&self, http: &Http) -> Result<SecretString, IssuerError> {
         let mut request_url = self.url.clone();
         request_url
             .query_pairs_mut()

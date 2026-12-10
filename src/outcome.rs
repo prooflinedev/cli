@@ -376,6 +376,7 @@ mod tests {
             lifecycle_state: lifecycle_state.to_owned(),
             remediation: None,
             evidence_refs: Vec::new(),
+            rule_refs: Vec::new(),
         }
     }
 

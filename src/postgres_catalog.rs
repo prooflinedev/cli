@@ -1,0 +1,397 @@
+//! Captures a metadata-only snapshot of a PostgreSQL database's catalog in
+//! customer CI and uploads it under the job's GitHub Actions identity.
+//!
+//! `psql` runs the fixed, read-only projection and connects through libpq's
+//! own environment (`PGHOST`, `PGUSER`, `PGPASSWORD`, `PGSERVICE` and the
+//! rest), so the database credential stays in the job. This command takes no
+//! connection string, never passes a credential as an argument, and reads
+//! `PGPASSWORD` only to redact it from psql's error output.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{Context as _, bail};
+use clap::{Args, Subcommand};
+use reqwest::StatusCode;
+use reqwest::header;
+use secrecy::ExposeSecret as _;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
+use uuid::Uuid;
+
+use crate::api::{ApiError, Http};
+use crate::github_actions::Issuer;
+use crate::text::terminal_safe;
+
+/// The fixed catalog projection the server evaluates. The server checks that
+/// this copy matches its own byte for byte.
+const CAPTURE_SQL: &str = include_str!("postgres_catalog/capture.sql");
+/// The largest snapshot Proofline accepts.
+const MAX_SNAPSHOT_BYTES: usize = 4_000_000;
+/// The most of psql's standard error kept for a failure message.
+const MAX_STDERR_BYTES: usize = 16 * 1024;
+const UPLOAD_ATTEMPTS: u32 = 4;
+const MAX_RETRY_AFTER: u64 = 60;
+/// The top-level members of the projection, and no others.
+const SNAPSHOT_KEYS: [&str; 4] = ["complete", "observed_at_ms", "connection_limits", "tables"];
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum Command {
+    /// Print the catalog snapshot that `upload` sends, without sending it.
+    Capture(CaptureArgs),
+    /// Capture the catalog snapshot and upload it for a registered database.
+    ///
+    /// Runs only in a GitHub Actions job that grants `permissions: id-token:
+    /// write`: the job's OIDC identity authenticates the upload, so the
+    /// workflow stores no Proofline secret. Prints the upload ID that pins
+    /// this snapshot. Retrying the same job attempt returns the same ID.
+    Upload(UploadArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct CaptureArgs {
+    /// Write the snapshot to FILE instead of standard output.
+    #[arg(long, value_name = "FILE")]
+    output: Option<PathBuf>,
+    #[command(flatten)]
+    psql: PsqlArgs,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct UploadArgs {
+    /// The database binding ID that Proofline registered for this database.
+    #[arg(long = "binding", value_name = "UUID")]
+    binding: Uuid,
+    /// Also write the uploaded snapshot to FILE, such as a CI artifact.
+    #[arg(long, value_name = "FILE")]
+    snapshot_out: Option<PathBuf>,
+    /// Print Proofline's JSON response instead of the upload ID.
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    psql: PsqlArgs,
+}
+
+#[derive(Debug, Args)]
+struct PsqlArgs {
+    /// The psql program. It connects with the standard libpq environment
+    /// variables, such as `PGHOST`, `PGUSER`, `PGPASSWORD` and `PGSERVICE`.
+    #[arg(long, value_name = "PATH", default_value = "psql")]
+    psql: PathBuf,
+}
+
+/// Proofline's receipt for an accepted snapshot. `upload_id` pins it.
+#[derive(Debug, Serialize, Deserialize)]
+struct Accepted {
+    binding_id: Uuid,
+    upload_id: Uuid,
+    observed_at_ms: i64,
+    created: bool,
+}
+
+/// The psql input: the projection in one read-only, repeatable-read
+/// transaction, with system objects resolved from `pg_catalog` first.
+fn script() -> String {
+    format!(
+        "SET search_path = pg_catalog;\n\
+         SET statement_timeout = '120s';\n\
+         BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;\n\
+         {CAPTURE_SQL}\
+         COMMIT;\n"
+    )
+}
+
+pub(crate) async fn capture_command(args: &CaptureArgs) -> anyhow::Result<()> {
+    let snapshot = capture(&args.psql.psql).await?;
+    if let Some(path) = &args.output {
+        return write_snapshot(path, &snapshot).await;
+    }
+    let mut stdout = tokio::io::stdout();
+    stdout.write_all(&snapshot).await?;
+    stdout.write_all(b"\n").await?;
+    stdout.flush().await?;
+    Ok(())
+}
+
+pub(crate) async fn upload_command(http: Http, args: &UploadArgs) -> anyhow::Result<()> {
+    let Some(issuer) = Issuer::from_environment() else {
+        bail!(
+            "postgres-catalog upload authenticates with the GitHub Actions job's OIDC identity, \
+             and ACTIONS_ID_TOKEN_REQUEST_URL and ACTIONS_ID_TOKEN_REQUEST_TOKEN are not set. \
+             Run it in a GitHub Actions job that grants `permissions: id-token: write`"
+        );
+    };
+    let snapshot = capture(&args.psql.psql).await?;
+    if let Some(path) = &args.snapshot_out {
+        write_snapshot(path, &snapshot).await?;
+    }
+    let accepted = upload(&http, &issuer, args.binding, snapshot).await?;
+    let mut stdout = std::io::stdout().lock();
+    if args.json {
+        serde_json::to_writer(&mut stdout, &accepted)?;
+        writeln!(stdout)?;
+    } else {
+        writeln!(stdout, "{}", accepted.upload_id)?;
+        let outcome = if accepted.created {
+            "Proofline accepted"
+        } else {
+            "Proofline already had"
+        };
+        eprintln!(
+            "{outcome} the catalog snapshot for binding {} as upload {}",
+            accepted.binding_id, accepted.upload_id
+        );
+    }
+    Ok(())
+}
+
+async fn write_snapshot(path: &Path, snapshot: &[u8]) -> anyhow::Result<()> {
+    tokio::fs::write(path, snapshot)
+        .await
+        .with_context(|| format!("could not write the snapshot to {}", path.display()))
+}
+
+/// Runs the projection through `psql` and returns the snapshot document's
+/// bytes as psql printed them, without the line ending.
+async fn capture(psql: &Path) -> anyhow::Result<Vec<u8>> {
+    let mut child = tokio::process::Command::new(psql)
+        // No psqlrc, no prompts or tags, unaligned tuples only, never ask for
+        // a password, stop at the first error, and read the script from stdin.
+        .args([
+            "-X",
+            "-q",
+            "-A",
+            "-t",
+            "-w",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-f",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| {
+            format!(
+                "could not run {}: install the PostgreSQL client or name psql with --psql",
+                psql.display()
+            )
+        })?;
+    let (Some(mut stdin), Some(stdout), Some(stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        bail!("psql started without its standard streams");
+    };
+    let stderr = tokio::spawn(read_capped(stderr, MAX_STDERR_BYTES));
+    let write = async move {
+        // psql that exits early, such as on a refused connection, closes its
+        // input; its exit status and error output report why.
+        let _ = stdin.write_all(script().as_bytes()).await;
+    };
+    // One document line and its line ending.
+    let limit = MAX_SNAPSHOT_BYTES + 1;
+    let read = async move {
+        let mut bytes = Vec::new();
+        stdout
+            .take(u64::try_from(limit)? + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .context("could not read psql's output")?;
+        anyhow::Ok(bytes)
+    };
+    let ((), output) = tokio::join!(write, read);
+    let output = output?;
+    if output.len() > limit {
+        child.kill().await.context("could not stop psql")?;
+        bail!(
+            "the catalog snapshot is larger than {MAX_SNAPSHOT_BYTES} bytes, which Proofline does not accept"
+        );
+    }
+    let status = child.wait().await.context("could not wait for psql")?;
+    let mut stderr = stderr.await.context("could not read psql's error output")?;
+    if !status.success() {
+        let password = std::env::var("PGPASSWORD").unwrap_or_default();
+        // A cut at the cap could leave the start of the password unmatched.
+        if stderr.len() >= MAX_STDERR_BYTES {
+            stderr.truncate(MAX_STDERR_BYTES.saturating_sub(password.len()));
+        }
+        bail!(
+            "psql could not capture the catalog ({status}):\n{}",
+            redact(&stderr, &password).trim_end()
+        );
+    }
+    validate(output)
+}
+
+/// Reads all of `stream` and keeps its first `cap` bytes, so a writer is
+/// never blocked by a full pipe.
+async fn read_capped(mut stream: impl AsyncRead + Unpin, cap: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    while let Ok(read @ 1..) = stream.read(&mut buffer).await {
+        let room = cap.saturating_sub(kept.len()).min(read);
+        kept.extend_from_slice(buffer.get(..room).unwrap_or_default());
+    }
+    kept
+}
+
+/// psql's error output, safe for a terminal, with every occurrence of a
+/// non-empty `password` replaced.
+fn redact(stderr: &[u8], password: &str) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let text = if password.is_empty() {
+        text.into_owned()
+    } else {
+        text.replace(password, "[redacted]")
+    };
+    terminal_safe(&text)
+}
+
+/// The snapshot document from psql's output: one JSON object line with
+/// exactly the projection's top-level members.
+fn validate(mut output: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+    if output.last() == Some(&b'\n') {
+        output.pop();
+    }
+    if output.len() > MAX_SNAPSHOT_BYTES {
+        bail!(
+            "the catalog snapshot is larger than {MAX_SNAPSHOT_BYTES} bytes, which Proofline does not accept"
+        );
+    }
+    let refused = "psql did not print one catalog snapshot object; the projection may not have run";
+    if output.contains(&b'\n') {
+        bail!(refused);
+    }
+    let document: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&output).context(refused)?;
+    let mut keys: Vec<&str> = document.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let mut expected = SNAPSHOT_KEYS;
+    expected.sort_unstable();
+    if keys != expected {
+        bail!(refused);
+    }
+    Ok(output)
+}
+
+/// Sends the snapshot, retrying a transport failure, HTTP 429 or a 5xx with
+/// the same body. Proofline keeps one upload per job attempt, so a retry
+/// returns the first upload's ID.
+async fn upload(
+    http: &Http,
+    issuer: &Issuer,
+    binding: Uuid,
+    snapshot: Vec<u8>,
+) -> anyhow::Result<Accepted> {
+    let identity = issuer.token(http).await?;
+    let mut url = http
+        .origin()
+        .join(["api", "v1", "ci", "github-actions", "postgres-catalog"]);
+    url.query_pairs_mut()
+        .append_pair("binding_id", &binding.to_string());
+    let mut delay = 1;
+    for attempt in 1..=UPLOAD_ATTEMPTS {
+        let request = http
+            .post(url.clone())
+            .bearer_auth(identity.expose_secret())
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json")
+            .body(snapshot.clone());
+        let (error, retry_after) = match http.send(request).await {
+            Ok((reply, _)) if matches!(reply.status, StatusCode::OK | StatusCode::ACCEPTED) => {
+                let accepted: Accepted = serde_json::from_slice(&reply.body)
+                    .map_err(|_| http.protocol("the catalog upload response is malformed"))?;
+                if accepted.binding_id != binding {
+                    return Err(http
+                        .protocol(format!(
+                            "the catalog upload response names binding {}, not {binding}",
+                            accepted.binding_id
+                        ))
+                        .into());
+                }
+                return Ok(accepted);
+            }
+            Ok((reply, retry_after)) => {
+                let error = http.problem(&reply);
+                let retry_after = (reply.status == StatusCode::TOO_MANY_REQUESTS
+                    || error.transient())
+                .then_some(retry_after);
+                (error, retry_after)
+            }
+            Err(error) if error.transient() => (error, Some(None)),
+            Err(error) => (error, None),
+        };
+        let wait = retry_after.map(|after| after.unwrap_or(delay));
+        match wait {
+            Some(wait) if attempt < UPLOAD_ATTEMPTS && wait <= MAX_RETRY_AFTER => {
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                delay = (delay * 2).min(MAX_RETRY_AFTER);
+            }
+            _ => return Err(error.into()),
+        }
+    }
+    Err(ApiError::Protocol {
+        origin: http.origin().to_string(),
+        reason: "the retry budget ended without a response".into(),
+    }
+    .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_SNAPSHOT_BYTES, redact, script, validate};
+
+    #[test]
+    fn script_runs_the_projection_in_one_read_only_transaction() {
+        let script = script();
+        assert!(script.starts_with(
+            "SET search_path = pg_catalog;\nSET statement_timeout = '120s';\n\
+             BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;\n"
+        ));
+        assert!(script.ends_with(";\nCOMMIT;\n"));
+    }
+
+    #[test]
+    fn redaction_replaces_every_occurrence_of_the_password() {
+        let stderr = b"FATAL: password \"hunter2\" for hunter2\x1b[2J";
+        assert_eq!(
+            redact(stderr, "hunter2"),
+            "FATAL: password \"[redacted]\" for [redacted]\u{FFFD}[2J"
+        );
+        assert_eq!(redact(b"no password", ""), "no password");
+    }
+
+    #[test]
+    fn only_one_projection_object_is_accepted() {
+        let document =
+            br#"{"tables": [], "complete": true, "observed_at_ms": 1, "connection_limits": null}"#;
+        let mut line = document.to_vec();
+        line.push(b'\n');
+        assert_eq!(validate(line).unwrap(), document);
+        for refused in [
+            &b"[]\n"[..],
+            b"",
+            br#"{"tables": [], "complete": true, "observed_at_ms": 1}"#,
+            br#"{"tables": [], "complete": true, "observed_at_ms": 1, "connection_limits": null, "definition": "x"}"#,
+            br#"{"tables": [], "complete": true, "observed_at_ms": 1, "connection_limits": null}
+{}"#,
+        ] {
+            assert!(validate(refused.to_vec()).is_err(), "{refused:?}");
+        }
+        let mut large =
+            br#"{"tables": [], "complete": true, "observed_at_ms": 1, "connection_limits": ""#
+                .to_vec();
+        large.resize(MAX_SNAPSHOT_BYTES, b'x');
+        large.extend_from_slice(b"\"}");
+        assert!(
+            validate(large)
+                .unwrap_err()
+                .to_string()
+                .contains("larger than")
+        );
+    }
+}

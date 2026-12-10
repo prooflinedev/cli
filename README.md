@@ -125,14 +125,14 @@ Native knowledge, fix and configuration commands send the selected organization 
 
 `proofline review --path src/main.rs` reviews only that file's local changes against the normal merge-base. The path is literal and repository-relative; the command refuses directories, globs, and `..`. Combine it with `--staged` to read the index, or `--include-untracked` to select a new, non-ignored file. The command preserves the real index and applies the usual secret preflight. You cannot combine `--path` with pushed-commit, range, or pull-request review.
 
-`proofline reviews --repository-id UUID` returns that repository's 20 newest reviews, each with its console link, with the API v2 operation `find_repository_reviews`, and sets `truncated` when more exist. It needs `reviews:read`. Add `--pr NUMBER` or `--head-sha SHA` (a full commit SHA) to narrow it to one pull request or commit; both need `--repository-id`. Add `--search TEXT` or `--cursor CURSOR` instead to page the repository's reviews, one page with its continuation metadata; they cannot be combined with `--pr` or `--head-sha`. Without `--repository-id`, `proofline reviews` pages the organization's reviews. `proofline reviews candidates` lists the open pull requests a first review can run on, at most 20, each with its repository, number, title and head SHA; `--search TEXT` narrows them. It requires `reviews:read`. `proofline routing REVIEW_ID` reads recorded routing. `proofline run --repo owner/name --pr 7 --run 2` reads one retained run. At a terminal it prints the run's number, status, head commit, start and finish times, finding count and console link, then one line per finding with its severity and claim. When a completed run's assessment is incomplete, it shows `INCOMPLETE` with the gap codes that the review detail reports, and its finding count covers only the findings recorded so far. With `--json`, or when stdout is not a terminal, it prints the JSON document. `proofline history --repo owner/name --pr 7` reads the newest page of recorded runs. When more exist, the table ends with `More: --cursor CURSOR` and the JSON document carries `next_cursor`; pass that value with `--cursor` to the same command to read the next page. These commands can find the reviews your token can still read after a repository disconnects. With a clone URL or Git remote, they resolve the project on its registered host and read its runs by repository ID. A repository with no reviews in the organization exits nonzero. `proofline findings --pr 7` finds the pull request's newest review through the same route and counts only runs of the repository whose full name matches. None of these commands reads the organization's review list.
+`proofline reviews --repository-id UUID` returns that repository's 20 newest reviews, each with its console link, with the API v2 operation `find_repository_reviews`, and sets `truncated` when more exist. It needs `reviews:read`. Add `--pr NUMBER` or `--head-sha SHA` (a full commit SHA) to narrow it to one pull request or commit; both need `--repository-id`. Add `--search TEXT` or `--cursor CURSOR` instead to page the repository's reviews, one page with its continuation metadata; they cannot be combined with `--pr` or `--head-sha`. Without `--repository-id`, `proofline reviews` pages the organization's reviews. `proofline reviews candidates` lists the open pull requests a first review can run on, at most 20, each with its repository, number, title and head SHA; `--search TEXT` narrows them. It requires `reviews:read`. `proofline routing REVIEW_ID` reads recorded routing. At a terminal it prints the routing plan, then one block per finding with its placement, rule, reason codes and the reasons the record gives, in the recorded order, and says when the review recorded none; with `--json`, or when stdout is not a terminal, it prints the JSON document. `proofline run --repo owner/name --pr 7 --run 2` reads one retained run. At a terminal it prints the run's number, status, head commit, start and finish times, finding count and console link, then one line per finding with its severity and claim. When a completed run's assessment is incomplete, it shows `INCOMPLETE` with the gap codes that the review detail reports, and its finding count covers only the findings recorded so far. With `--json`, or when stdout is not a terminal, it prints the JSON document. `proofline history --repo owner/name --pr 7` reads the newest page of recorded runs. When more exist, the table ends with `More: --cursor CURSOR` and the JSON document carries `next_cursor`; pass that value with `--cursor` to the same command to read the next page. These commands can find the reviews your token can still read after a repository disconnects. With a clone URL or Git remote, they resolve the project on its registered host and read its runs by repository ID. A repository with no reviews in the organization exits nonzero. `proofline findings --pr 7` finds the pull request's newest review through the same route and counts only runs of the repository whose full name matches. None of these commands reads the organization's review list.
 
 At a terminal, these commands print aligned tables.
 
 - `proofline reviews` shows the review ID, subject, status, head commit and finding count. For local changes, `patch:` marks a revision that identifies a base and patch.
 - `reviews candidates` shows the repository, number, head commit and title. An empty answer to `--search` names the search that matched nothing.
 - `history` lists runs by number, status, head commit and review ID.
-- `rules-applied REVIEW_ID` lists the applied rules and their sources. For each guideline file, it shows the commit and up to four checked lines as `path:line`, then counts the rest. Use `--json` for all checked lines. Skipped rules follow with the reason for each skip.
+- `rules-applied REVIEW_ID` lists the applied rules and their sources. For each guideline file, it shows the commit and up to four checked lines as `path:line`, then counts the rest. Use `--json` for all checked lines. Skipped rules follow with the same source and the reason for each skip.
 - `config get --explain` shows each setting with its value and source, the owner of any lock and, when the repository's pinned file owns a key whose value comes from another layer, the file line and commit to edit, as in `organization revision 9 (edit .proofline.yaml:2 at 4b825dc642cb)`. A setting that follows another key ends its source with `(follows KEY)`, as a task model that follows `proof` does. When members of an object setting come from other layers or the repository file, an indented row under the setting names each member's JSON pointer and source.
 - `learnings list` shows the status, repository, ID and sentence.
 
@@ -140,7 +140,7 @@ A paged list ends with `More: --cursor CURSOR`. Server and repository text is pr
 
 For a whole-repository review, the `FINDINGS` column of `proofline reviews` says `in report`. Open the report to read the findings.
 
-`proofline rerun REVIEW_ID` requests the original immutable subject and waits, while `--no-wait` returns its link. Reruns require `reviews:rerun`. `proofline guidance --repo owner/name` requires `guidance:read`, and `proofline fix-prompt FINDING_ID` requires `findings:read`. Fix prompts are in private beta (`beta-fixes`); an organization administrator can request access in Settings → Organization → Private beta in the Proofline console. Fix prompts print JSON; prompt text remains untrusted. The guidance `rules` list holds the enterprise and organization rules a review that begins now applies, in the order the review applies them, each with its `owner`, `name`, `revision`, `blocks_merge`, `path_globs` and `untrusted_text`. At a terminal, `proofline guidance` prints one block per rule in that order, with its owner, name, revision, merge blocking and path globs, then its text under an untrusted heading, followed by any other repository guidance. It says no enterprise or organization rules apply only when the list is present and empty; when the service omits `rules`, it says the service did not report them and still prints the other guidance. It ends with a reminder that repository rules live in the repository's own files; with `--json`, or when stdout is not a terminal, it prints the JSON document. Repository rules are not in the list: read them from the repository's own files.
+`proofline rerun REVIEW_ID` requests the original immutable subject and waits, while `--no-wait` returns its link. Reruns require `reviews:rerun`. `proofline guidance --repo owner/name` requires `guidance:read`, and `proofline fix-prompt FINDING_ID` requires `findings:read`. Fix prompts are in private beta (`beta-fixes`); an organization administrator can request access in Settings → Organization → Private beta in the Proofline console. Fix prompts print JSON; prompt text remains untrusted. The guidance `rules` list holds the enterprise and organization rules a review that begins now applies, in the order the review applies them, each with its `owner`, `name`, `revision`, `blocks_merge`, `path_globs`, `languages` and `untrusted_text`. A rule applies to a file that matches both its path globs and its languages; an empty list sets no condition of that kind. At a terminal, `proofline guidance` prints one block per rule in that order, with its owner, name, revision, merge blocking, path globs and languages, then its text under an untrusted heading, followed by any other repository guidance. It leaves the languages line out when an older service reports no `languages` for a rule. It says no enterprise or organization rules apply only when the list is present and empty; when the service omits `rules`, it says the service did not report them and still prints the other guidance. It ends with a reminder that repository rules live in the repository's own files; with `--json`, or when stdout is not a terminal, it prints the JSON document. Repository rules are not in the list: read them from the repository's own files.
 
 Repository commands use the checkout’s `origin` by default. Use `--remote NAME` to select another remote or `--repo URL` to supply a clone URL. The CLI sends the host and full project path to Proofline, including subgroup names. The CLI recognizes gitlab.com and otherwise looks for a GitHub repository on the exact remote host, including GitHub Enterprise Server. Use `--source-provider gitlab` for private GitLab hosts or `--source-provider git` for other Git servers. Hooks can read the same choice from `PROOFLINE_SOURCE_PROVIDER`. A connected private Git repository can use `proofline review --source-provider git --range BASE..HEAD` to request a review of two pushed commits.
 
@@ -185,7 +185,7 @@ Until the organization has re-checks, the server answers as if the finding or fi
 the command says that either it found no such finding or fix, or the organization does not have
 re-checks yet. Evidence is re-checked from the console.
 
-`review` and `findings` print each finding’s ID in text output for use with `fix context`, `fix-prompt`, and `review --verify`.
+`review` and `findings` print each finding’s ID in text output for use with `fix context`, `fix-prompt`, and `review --verify`. At a terminal, a finding that cites review rules also prints one `rule:` line per cited rule key, ending `(blocks merge)` when any cited revision of that key fails the Proofline check.
 
 ```sh
 proofline fix list --repo owner/repository --pr 42
@@ -484,6 +484,10 @@ proofline rules get RULE_NAME --org ORGANIZATION_ID
 
 When an enterprise rule shadows a listed organization rule, `shadowed_by` names
 the linked enterprise. The named read returns the organization's stored rule.
+An organization rule also carries `languages`: it applies to a file that
+matches both its path globs and its languages, and an empty list sets no
+condition of that kind. `rules get` prints them on a `Languages:` line, which
+it leaves out for an enterprise rule and when an older service reports none.
 
 To list the rules the organization inherits from its linked enterprise, use
 `--inherited` with an organization-wide `org:read` grant.
@@ -536,6 +540,11 @@ or in a pipe: organization learnings first, then repository
 learnings by repository ID. Each learning has its sentence, scope, `status`
 (`proposed`, `approved`, `declined` or `retired`), `last_confirmed_at`
 and up to 50 evidence references, each with its `kind` and `source_id`.
+An approved repository learning with a readable `review_md_move` prints the
+`REVIEW.md` pull request link below its row on a terminal. The line reports
+when the pull request is pending or failed. JSON includes the move `id`,
+`status` and `pull_request_url` once recorded.
+
 A proposed repository learning whose approval returned to the queue also
 carries `returned`. Its `reason` is `pull_request_closed` when the
 `REVIEW.md` pull request closed without merging and `not_opened` when
@@ -575,7 +584,10 @@ decision in the browser. Confirming approval requests a pull request against
 or the reason it could not open. Confirming a decline records the decision.
 Standard error names a learning that can no longer be decided (`learning_state`
 is `APPROVED`, `DECLINED`, `RETIRED` or `EXPIRED`), and the page offers no
-decision for it. For `approve`, it also says when `reviews_read_review_md` is
+decision for it. For `approve` on an open learning whose earlier approval
+returned, it says whether the last `REVIEW.md` pull request closed unmerged
+or could not be opened, followed by any recorded cause as
+`Fix before approving again: …` on one line. For `approve`, it also says when `reviews_read_review_md` is
 `false`: reviews read no `REVIEW.md` until an administrator turns guideline
 reads on. Standard output stays the URL alone. A refusal prints the problem
 type and exits nonzero.
@@ -608,6 +620,28 @@ Set `PROOFLINE_TOKEN` to a repository-restricted token with `coverage:write`. Th
 The command sends the exact 40-character lowercase SHA supplied by CI and does not resolve a branch or run tests. An identical upload returns the recorded report. Upload success records evidence; the server evaluates the coverage check separately.
 
 `proofline export reviews --from 2026-10-01T00:00:00Z --to 2026-10-25T00:00:00Z --format csv` writes one export page to stdout and requires `analytics:read`. The datasets are `reviews`, `findings`, `finding_outcomes`, `finding_validations`, and `spend`. The default format is NDJSON, while CSV repeats its header on every page. The settled horizon and optional next cursor go to stderr. Repeat with `--cursor` and the same window and `--group-by` to continue. A failed page exits nonzero; never treat partial output from several invocations as a complete export.
+
+## PostgreSQL catalog snapshots
+
+Migration checks can compare a pull request's migrations with your database's current shape. A CI job captures that shape and uploads it, so the database credential stays in your CI:
+
+```yaml
+permissions:
+  id-token: write
+steps:
+  - run: proofline postgres-catalog upload --binding "$PROOFLINE_DATABASE_BINDING" --snapshot-out catalog.json
+    env:
+      PGHOST: ${{ vars.PGHOST }}
+      PGDATABASE: ${{ vars.PGDATABASE }}
+      PGUSER: ${{ vars.PGUSER }}
+      PGPASSWORD: ${{ secrets.PGPASSWORD }}
+```
+
+The command runs a fixed, read-only query through `psql` in a repeatable-read transaction with a two-minute statement timeout. psql connects with the standard libpq environment, such as `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, `PGSERVICE` or a Cloud SQL proxy, and the CLI accepts no connection string. Name another psql with `--psql PATH`. The role needs only `CONNECT` and `USAGE` on the schemas: the query reads the system catalogs and statistics views, never table rows.
+
+The snapshot holds schema names, tables, columns and their types, index and constraint structure, approximate row and byte counts, and connection limits. It omits index expressions, partial-index predicates and check expressions, and records only that an index has an expression or a predicate. Snapshots larger than 4,000,000 bytes are refused. If psql fails, the error shows its exit status and output with the value of `PGPASSWORD` replaced by `[redacted]`.
+
+`upload` authenticates with the job's GitHub Actions OIDC identity and refuses to run outside a job that grants `permissions: id-token: write`. `--binding` names the database binding registered in Proofline. The command prints the upload ID that pins the snapshot, or with `--json` the whole response. It retries a network failure, HTTP 429 or a server error with the same snapshot, and a retry of the same job attempt returns the same upload ID. `--snapshot-out FILE` keeps the uploaded bytes, for example as a CI artifact. `proofline postgres-catalog capture [--output FILE]` prints the snapshot without uploading it.
 
 ## Development and publishing
 

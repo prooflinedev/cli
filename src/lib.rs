@@ -23,6 +23,7 @@ pub mod model;
 mod notifications;
 pub mod origin;
 pub mod outcome;
+mod postgres_catalog;
 mod preflight;
 mod progress;
 pub mod render;
@@ -243,6 +244,7 @@ const COMMAND_GROUPS: [(&str, &[&str]); 5] = [
             "scan",
             "export",
             "coverage",
+            "postgres-catalog",
             "routing",
             "rules-applied",
             "run",
@@ -376,8 +378,13 @@ enum Command {
         #[command(subcommand)]
         command: Option<tools::ReviewsCommand>,
     },
-    /// Read the routing decisions of a review as JSON.
-    Routing { review_id: Uuid },
+    /// Read the routing decisions of a review.
+    Routing {
+        review_id: Uuid,
+        /// Print the service's JSON document instead of the decisions.
+        #[arg(long)]
+        json: bool,
+    },
     /// Read every rule and guideline file a review used or skipped.
     RulesApplied {
         review_id: Uuid,
@@ -560,6 +567,14 @@ enum Command {
     /// Organization → Private beta in the Proofline console.
     #[command(subcommand)]
     Coverage(coverage::Command),
+    /// Capture a PostgreSQL catalog snapshot in CI and upload it.
+    ///
+    /// The snapshot holds schema metadata, approximate row and byte counts
+    /// and connection limits, never rows or index and constraint expressions.
+    /// psql connects with the job's own libpq environment, so the database
+    /// credential stays in CI.
+    #[command(subcommand)]
+    PostgresCatalog(postgres_catalog::Command),
     /// Install or remove Git hooks that review each commit and push.
     Hooks(hooks::HooksArgs),
     /// Run an installed Git hook; Git calls this from the hook script.
@@ -1209,12 +1224,19 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             };
             tools::read(&found, args.json, render::reviews)
         }
-        Command::Routing { review_id } => {
+        Command::Routing { review_id, json } => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
-            tools::json(
-                &api.get(api.url_get_review_routing(&review_id.to_string()))
-                    .await?,
-            )
+            let document = api
+                .get(api.url_get_review_routing(&review_id.to_string()))
+                .await?;
+            if tools::prints_json(json, std::io::IsTerminal::is_terminal(&std::io::stdout())) {
+                return tools::json(&document);
+            }
+            let mut out = std::io::stdout().lock();
+            for line in render::routing(&document, color.stdout())? {
+                writeln!(out, "{line}")?;
+            }
+            Ok(Verdict::Done)
         }
         Command::RulesApplied { review_id, json } => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
@@ -1388,6 +1410,14 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let request = coverage::request(&args).await?;
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             coverage::upload(&api, &args, &request).await?;
+            Ok(Verdict::Done)
+        }
+        Command::PostgresCatalog(postgres_catalog::Command::Capture(args)) => {
+            postgres_catalog::capture_command(&args).await?;
+            Ok(Verdict::Done)
+        }
+        Command::PostgresCatalog(postgres_catalog::Command::Upload(args)) => {
+            postgres_catalog::upload_command(Http::new(origin)?, &args).await?;
             Ok(Verdict::Done)
         }
         Command::Hook(args) => hooks::run(args, origin, token, cli.org).await,

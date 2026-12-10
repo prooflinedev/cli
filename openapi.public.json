@@ -688,7 +688,7 @@
             "type": "integer"
           },
           "refresh_budget_credits": {
-            "description": "The credit cap of each refresh, 1 to 1,000,000,000, and at most the\n organization's audit ceiling.",
+            "description": "The credit cap of each refresh, 1 to 1,000,000,000, and at most the\n credits the organization lets one whole-repository review be given.",
             "format": "int64",
             "type": "integer"
           }
@@ -701,10 +701,10 @@
       },
       "AuditCadenceCreate": {
         "additionalProperties": false,
-        "description": "A new cadence: the audited repository, the branch whose pushes refresh\n its audit, the ended code-only audit the first refresh relates to, and\n the credits each refresh and each month's refreshes may be given.",
+        "description": "A new scheduled review: the repository it reviews, the branch whose\n pushes refresh its whole-repository review, the ended code-only\n whole-repository review the first refresh relates to, and the credits each\n refresh and each month's refreshes may be given.",
         "properties": {
           "baseline_review_id": {
-            "description": "A code-only audit of the repository that ended `COMPLETED` or\n `INCOMPLETE`. The first refresh relates every finding of an\n incomplete baseline that it did not examine as not examined.",
+            "description": "A code-only whole-repository review of the repository that ended\n `COMPLETED` or `INCOMPLETE`. The first refresh relates every finding of an\n incomplete baseline that it did not examine as not examined.",
             "format": "uuid",
             "type": "string"
           },
@@ -768,7 +768,7 @@
         "type": "object"
       },
       "AuditCadenceFiringView": {
-        "description": "One firing: the head it captured, the audit it refreshed, and what came\n of it.",
+        "description": "One firing: the head it captured, the whole-repository review it\n refreshed, and what came of it.",
         "properties": {
           "areas": {
             "format": "int32",
@@ -789,7 +789,7 @@
             "description": "The refresh's status, and once it ended, its coverage and when."
           },
           "audited_review_id": {
-            "description": "The audit of the chain that already reads the head, for\n `ALREADY_AUDITED`.",
+            "description": "The whole-repository review of the chain that already reads the head,\n for `ALREADY_AUDITED`.",
             "format": "uuid",
             "type": [
               "string",
@@ -850,7 +850,7 @@
             ]
           },
           "refreshes_review_id": {
-            "description": "The earlier audit the refresh relates to.",
+            "description": "The earlier whole-repository review the refresh relates to.",
             "format": "uuid",
             "type": "string"
           },
@@ -894,7 +894,7 @@
         "oneOf": [
           {
             "const": "PUSH",
-            "description": "After pushes to the branch, at most once each 15-minute scheduler\n cycle, subject to the configured interval, once no audit of the cadence's\n chain is running. A person's refresh of the chain's newest audit at\n the branch joins the chain as the cadence's own refreshes do.",
+            "description": "After pushes to the branch, at most once each 15-minute scheduler\n cycle, subject to the configured interval, once no whole-repository\n review of the cadence's chain is running. A person's refresh of the\n chain's newest whole-repository review at the branch joins the chain as\n the cadence's own refreshes do.",
             "type": "string"
           }
         ]
@@ -910,7 +910,7 @@
             ]
           },
           "baseline_review_id": {
-            "description": "The audit the cadence's first refresh relates to.",
+            "description": "The whole-repository review the cadence's first refresh relates to.",
             "format": "uuid",
             "type": "string"
           },
@@ -1072,17 +1072,17 @@
           },
           {
             "const": "OVER_CEILING",
-            "description": "`refresh_budget_credits` exceeds the organization's audit ceiling, or\n audits are off.",
+            "description": "`refresh_budget_credits` exceeds the credits the organization lets one\n whole-repository review be given, or whole-repository reviews are off.",
             "type": "string"
           },
           {
             "const": "NOT_ADMITTED",
-            "description": "Audit creation refused the refresh, as `detail` says.",
+            "description": "Whole-repository review creation refused the refresh, as `detail` says.",
             "type": "string"
           },
           {
             "const": "ALREADY_AUDITED",
-            "description": "An audit of the cadence's chain, `audited_review_id`, already reads\n the head. Nothing needs fixing.",
+            "description": "A whole-repository review of the cadence's chain, `audited_review_id`,\n already reads the head. Nothing needs fixing.",
             "type": "string"
           }
         ]
@@ -2064,6 +2064,31 @@
         ],
         "type": "object"
       },
+      "ConfigurationApplyConflict": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/ConfigurationOwnershipProblem"
+          },
+          {
+            "$ref": "#/components/schemas/ApprovalRequiredProblem"
+          },
+          {
+            "$ref": "#/components/schemas/RequestIdConflictProblem"
+          }
+        ]
+      },
+      "ConfigurationApplyReceipt": {
+        "properties": {
+          "revision": {
+            "description": "The new opaque revision. An exact authorized retry returns this same value.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "type": "object"
+      },
       "ConfigurationApproval": {
         "properties": {
           "approval_categories": {
@@ -2192,6 +2217,42 @@
         "required": [
           "current",
           "proposed"
+        ],
+        "type": "object"
+      },
+      "ConfigurationFileOwner": {
+        "properties": {
+          "commit_sha": {
+            "type": "string"
+          },
+          "line": {
+            "format": "uint",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "commit_sha",
+          "line"
+        ],
+        "type": "object"
+      },
+      "ConfigurationLockOwner": {
+        "properties": {
+          "layer": {
+            "type": "string"
+          },
+          "resource_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "layer",
+          "resource_id"
         ],
         "type": "object"
       },
@@ -2342,6 +2403,41 @@
         ],
         "type": "object"
       },
+      "ConfigurationOwnershipProblem": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/KeyOwnedByFileProblem"
+          },
+          {
+            "$ref": "#/components/schemas/KeyLockedProblem"
+          }
+        ],
+        "description": "Both ownership refusals share one HTTP 409 response in OpenAPI."
+      },
+      "ConfigurationPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "set": {
+            "additionalProperties": true,
+            "description": "Registry keys to set at this layer.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "unset": {
+            "description": "Overrides to remove so the layer inherits their values.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "ConfigurationPlan": {
         "properties": {
           "approval_categories": {
@@ -2404,6 +2500,11 @@
         ],
         "type": "object"
       },
+      "ConfigurationReplacement": {
+        "additionalProperties": true,
+        "description": "The complete override map at the target layer.",
+        "type": "object"
+      },
       "ConfigurationStatus": {
         "enum": [
           "ABSENT",
@@ -2411,6 +2512,22 @@
           "INVALID"
         ],
         "type": "string"
+      },
+      "ConfigurationViolation": {
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "reason": {
+            "description": "The registry constraint that failed.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "reason"
+        ],
+        "type": "object"
       },
       "CountedCause": {
         "anyOf": [
@@ -3474,7 +3591,7 @@
             "type": "array"
           },
           "audit_mode": {
-            "description": "The repository audit's mode, `CODE_ONLY` or `INFRASTRUCTURE_AWARE`,\n when this `REVISION_SCAN` is an audit. An audit's findings are in its\n audit report, not in `finding_count` or the review's assessments.\n Null for every other review.",
+            "description": "The whole-repository review's mode, `CODE_ONLY` or `INFRASTRUCTURE_AWARE`,\n when this `REVISION_SCAN` is a whole-repository review. Its findings\n are in its report, not in `finding_count` or the review's assessments.\n Null for every other review.",
             "type": [
               "string",
               "null"
@@ -3790,7 +3907,7 @@
                 "type": "null"
               }
             ],
-            "description": "What Proofline still has open for the reviewed head, counted from the\n current finding decisions. Absent while the review is `PENDING` or\n `RUNNING`, and for a repository audit, whose findings are in its\n report."
+            "description": "What Proofline still has open for the reviewed head, counted from the\n current finding decisions. Absent while the review is `PENDING` or\n `RUNNING`, and for a whole-repository review, whose findings are in\n its report."
           },
           "open_items_observation": {
             "anyOf": [
@@ -6071,7 +6188,7 @@
             "description": "The incident a prevention rule came from. Absent for every other rule."
           },
           "revision": {
-            "description": "The console revision. Null for a configuration-file or implicit rule.",
+            "description": "The saved revision of the console rule or rule document. Null for a\n configuration-file or implicit rule.",
             "format": "int32",
             "type": [
               "integer",
@@ -6088,7 +6205,7 @@
                 "$ref": "#/components/schemas/RuleSource"
               }
             ],
-            "description": "Where the rule came from: the console, the repository's\n configuration file, or the implicit repository and environment\n guidance."
+            "description": "Where the rule came from. `CONSOLE` is a saved rule: a console rule\n or an organization or enterprise rule document. `CONFIG_FILE` is the\n repository's configuration file and `IMPLICIT` is the built-in\n repository and environment guidance."
           }
         },
         "required": [
@@ -6419,7 +6536,7 @@
                 "type": "null"
               }
             ],
-            "description": "Present only when the review is a repository audit."
+            "description": "Present only when the review is a whole-repository review."
           },
           "head_commit_sha": {
             "type": [
@@ -6453,7 +6570,7 @@
         "type": "object"
       },
       "FoundReviewAuditMode": {
-        "description": "A repository audit's mode. A `REVISION_SCAN` review with a mode is an\n audit, whose findings are in its audit report rather than the review's\n assessments.",
+        "description": "A whole-repository review's mode. A `REVISION_SCAN` review with a mode is\n a whole-repository review, whose findings are in its report rather than\n the review's assessments.",
         "enum": [
           "CODE_ONLY",
           "INFRASTRUCTURE_AWARE"
@@ -6616,6 +6733,44 @@
           }
         ]
       },
+      "InvalidConfigurationProblem": {
+        "oneOf": [
+          {
+            "properties": {
+              "detail": {
+                "type": "string"
+              },
+              "errors": {
+                "items": {
+                  "$ref": "#/components/schemas/ConfigurationViolation"
+                },
+                "type": "array"
+              },
+              "status": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              },
+              "type": {
+                "const": "urn:proofline:api:v2:invalid_configuration",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "status",
+              "title",
+              "detail",
+              "errors"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "InvalidFileValidationRequest": {
         "properties": {
           "detail": {
@@ -6671,6 +6826,84 @@
           "detail"
         ],
         "type": "object"
+      },
+      "KeyLockedProblem": {
+        "oneOf": [
+          {
+            "properties": {
+              "detail": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              },
+              "owner": {
+                "$ref": "#/components/schemas/ConfigurationLockOwner"
+              },
+              "status": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              },
+              "type": {
+                "const": "urn:proofline:api:v2:key_locked",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "status",
+              "title",
+              "detail",
+              "key",
+              "owner"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "KeyOwnedByFileProblem": {
+        "oneOf": [
+          {
+            "properties": {
+              "detail": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              },
+              "owner": {
+                "$ref": "#/components/schemas/ConfigurationFileOwner"
+              },
+              "status": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              },
+              "type": {
+                "const": "urn:proofline:api:v2:key_owned_by_file",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "status",
+              "title",
+              "detail",
+              "key",
+              "owner"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "KianFindingSource": {
         "description": "What published a supported Kian finding.",
@@ -6867,6 +7100,17 @@
             ],
             "description": "Why a proposed repository learning is offered again: its latest REVIEW.md pull request closed without merging or could not be opened. Absent otherwise."
           },
+          "review_md_move": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LearningMoveReference"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Latest recorded REVIEW.md move for an approved repository learning, when the caller can read it."
+          },
           "scope": {
             "$ref": "#/components/schemas/LearningScope"
           },
@@ -6884,6 +7128,29 @@
           "status",
           "last_confirmed_at",
           "evidence"
+        ],
+        "type": "object"
+      },
+      "LearningMoveReference": {
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "pull_request_url": {
+            "description": "The pull request URL once Proofline records it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/ReviewMdMoveStatus"
+          }
+        },
+        "required": [
+          "id",
+          "status"
         ],
         "type": "object"
       },
@@ -7959,6 +8226,14 @@
           "blocks_merge": {
             "type": "boolean"
           },
+          "languages": {
+            "default": [],
+            "description": "Languages the rule is limited to, such as `rust`. A file must match\n both `path_globs` and `languages` when both are set. An empty list\n sets no language condition.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "markdown": {
             "type": "string"
           },
@@ -7991,6 +8266,14 @@
         "properties": {
           "blocks_merge": {
             "type": "boolean"
+          },
+          "languages": {
+            "default": [],
+            "description": "Languages the rule is limited to, such as `rust`. A file must match\n both `path_globs` and `languages` when both are set. An empty list\n sets no language condition.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "markdown": {
             "type": "string"
@@ -8054,6 +8337,13 @@
               "$ref": "#/components/schemas/SetupGap"
             },
             "type": "array"
+          },
+          "github_app_install_url": {
+            "description": "The Proofline GitHub App's install page on GitHub, where a person\n installs the App or sees an install request already waiting for an\n organization owner's approval. Present only while\n `GITHUB_APP_NOT_INSTALLED` is open; that gap's command, `proofline\n init`, prints the same page and waits for the installation.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "github_repository_access_url": {
             "description": "The installation's settings page on GitHub, where an owner of the\n GitHub account closes the gaps only they can. Present only while\n `GITHUB_APP_SUSPENDED`, `GITHUB_PERMISSIONS_PENDING`,\n `NO_REPOSITORY_ACCESS` or `REPOSITORY_ACCESS_LOST` is open; each of\n those gaps needs a connected or suspended installation.",
@@ -10595,7 +10885,7 @@
             "type": "integer"
           },
           "audit_mode": {
-            "description": "The repository audit's mode, `CODE_ONLY` or `INFRASTRUCTURE_AWARE`,\n when this `REVISION_SCAN` is an audit. An audit's findings are in its\n audit report, not in `finding_count` or the review's assessments.\n Null for every other review.",
+            "description": "The whole-repository review's mode, `CODE_ONLY` or `INFRASTRUCTURE_AWARE`,\n when this `REVISION_SCAN` is a whole-repository review. Its findings\n are in its report, not in `finding_count` or the review's assessments.\n Null for every other review.",
             "type": [
               "string",
               "null"
@@ -12201,6 +12491,14 @@
           "blocks_merge": {
             "description": "Whether a finding that cites the rule fails the Proofline check.",
             "type": "boolean"
+          },
+          "languages": {
+            "default": [],
+            "description": "The languages the rule applies to, as the rule names them, such as\n `rust`. Empty means every language. A file must match both\n `path_globs` and `languages` when both are set, so a rule with\n languages and no path globs is not a rule for every file. An\n enterprise rule has none.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "name": {
             "description": "The document's name, unique for its owner. An organization console\n rule without a current copy shows its rule key here.",
@@ -14199,11 +14497,11 @@
             "style": "form"
           },
           {
-            "description": "`only` lists repository audits; `none` leaves them out, so\n `kind=REVISION_SCAN&audits=none` lists plain revision scans.",
+            "description": "`only` lists whole-repository reviews; `none` leaves them out, so\n `kind=REVISION_SCAN&audits=none` lists plain revision scans.",
             "in": "query",
             "name": "audits",
             "schema": {
-              "description": "`only` lists repository audits; `none` leaves them out, so\n `kind=REVISION_SCAN&audits=none` lists plain revision scans.",
+              "description": "`only` lists whole-repository reviews; `none` leaves them out, so\n `kind=REVISION_SCAN&audits=none` lists plain revision scans.",
               "type": [
                 "string",
                 "null"
@@ -14523,11 +14821,11 @@
             "style": "form"
           },
           {
-            "description": "`only` lists repository audits; `none` leaves them out, so\n `kind=REVISION_SCAN&audits=none` lists plain revision scans.",
+            "description": "`only` lists whole-repository reviews; `none` leaves them out, so\n `kind=REVISION_SCAN&audits=none` lists plain revision scans.",
             "in": "query",
             "name": "audits",
             "schema": {
-              "description": "`only` lists repository audits; `none` leaves them out, so\n `kind=REVISION_SCAN&audits=none` lists plain revision scans.",
+              "description": "`only` lists whole-repository reviews; `none` leaves them out, so\n `kind=REVISION_SCAN&audits=none` lists plain revision scans.",
               "type": [
                 "string",
                 "null"
@@ -16325,7 +16623,7 @@
     },
     "/v2/orgs/{org_id}/audit-cadences": {
       "post": {
-        "description": "Adds a scheduled review of code that reviews one branch after pushes to it, from a baseline code-only audit of that repository that ended COMPLETED or INCOMPLETE, at most every 15 or 60 minutes, with a credit cap for each review and for each month's reviews. Takes a browser session. Requires admission to the Scheduled scans private beta.",
+        "description": "Adds a scheduled review of code that reviews one branch after pushes to it, from a baseline code-only whole-repository review of that repository that ended COMPLETED or INCOMPLETE, at most every 15 or 60 minutes, with a credit cap for each review and for each month's reviews. Takes a browser session. Requires admission to the Scheduled scans private beta.",
         "operationId": "create_audit_cadence",
         "parameters": [
           {
@@ -16349,7 +16647,7 @@
               }
             }
           },
-          "description": "A new cadence: the audited repository, the branch whose pushes refresh\n its audit, the ended code-only audit the first refresh relates to, and\n the credits each refresh and each month's refreshes may be given.",
+          "description": "A new scheduled review: the repository it reviews, the branch whose\n pushes refresh its whole-repository review, the ended code-only\n whole-repository review the first refresh relates to, and the credits each\n refresh and each month's refreshes may be given.",
           "required": true
         },
         "responses": {
@@ -16621,6 +16919,295 @@
         ],
         "summary": "Get the organization's configuration",
         "x-proofline-token-scope": "org:read"
+      },
+      "patch": {
+        "description": "Takes a set map and an unset list. Supply the exact quoted configuration revision in If-Match and a request UUID in Idempotency-Key. An authorized retry returns the original revision. A sensitive change returns an approval link.",
+        "operationId": "patch_config",
+        "parameters": [
+          {
+            "description": "A UUID identifying this request.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The exact quoted ETag of the configuration to change.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigurationPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationApplyReceipt"
+                }
+              }
+            },
+            "description": "",
+            "headers": {
+              "ETag": {
+                "description": "The strong validator recorded by the original apply.",
+                "required": true,
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "title": "string",
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Malformed configuration request or write header."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationApplyConflict"
+                }
+              }
+            },
+            "description": "The request needs approval, uses an existing request ID, or changes a key owned by another layer."
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:revision_mismatch. Read the current configuration and replan."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidConfigurationProblem"
+                }
+              }
+            },
+            "description": "The configuration failed validation for the listed keys."
+          },
+          "428": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:precondition_required. Supply If-Match."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Set or clear organization configuration overrides",
+        "x-proofline-token-scope": "org:configure"
+      },
+      "put": {
+        "description": "Takes the complete override map. Supply the exact quoted configuration revision in If-Match and a request UUID in Idempotency-Key. An authorized retry returns the original revision. A sensitive change returns an approval link.",
+        "operationId": "replace_config",
+        "parameters": [
+          {
+            "description": "A UUID identifying this request.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The exact quoted ETag of the configuration to change.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigurationReplacement"
+              }
+            }
+          },
+          "description": "The complete override map at the target layer.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationApplyReceipt"
+                }
+              }
+            },
+            "description": "",
+            "headers": {
+              "ETag": {
+                "description": "The strong validator recorded by the original apply.",
+                "required": true,
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "title": "string",
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Malformed configuration request or write header."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationApplyConflict"
+                }
+              }
+            },
+            "description": "The request needs approval, uses an existing request ID, or changes a key owned by another layer."
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:revision_mismatch. Read the current configuration and replan."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidConfigurationProblem"
+                }
+              }
+            },
+            "description": "The configuration failed validation for the listed keys."
+          },
+          "428": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:precondition_required. Supply If-Match."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Replace the organization's configuration overrides",
+        "x-proofline-token-scope": "org:configure"
       }
     },
     "/v2/orgs/{org_id}/config/operations": {
@@ -18534,6 +19121,315 @@
         ],
         "summary": "Get a repository's configuration",
         "x-proofline-token-scope": "org:read"
+      },
+      "patch": {
+        "description": "Takes a set map and an unset list. Supply the exact quoted configuration revision in If-Match and a request UUID in Idempotency-Key. An authorized retry returns the original revision. A sensitive change returns an approval link.",
+        "operationId": "patch_repo_config",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "A UUID identifying this request.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The exact quoted ETag of the configuration to change.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigurationPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationApplyReceipt"
+                }
+              }
+            },
+            "description": "",
+            "headers": {
+              "ETag": {
+                "description": "The strong validator recorded by the original apply.",
+                "required": true,
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "title": "string",
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Malformed configuration request or write header."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationApplyConflict"
+                }
+              }
+            },
+            "description": "The request needs approval, uses an existing request ID, or changes a key owned by another layer."
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:revision_mismatch. Read the current configuration and replan."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidConfigurationProblem"
+                }
+              }
+            },
+            "description": "The configuration failed validation for the listed keys."
+          },
+          "428": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:precondition_required. Supply If-Match."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Set or clear repository configuration overrides",
+        "x-proofline-token-scope": "org:configure"
+      },
+      "put": {
+        "description": "Takes the complete override map. Supply the exact quoted configuration revision in If-Match and a request UUID in Idempotency-Key. An authorized retry returns the original revision. A sensitive change returns an approval link.",
+        "operationId": "replace_repo_config",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "A UUID identifying this request.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The exact quoted ETag of the configuration to change.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigurationReplacement"
+              }
+            }
+          },
+          "description": "The complete override map at the target layer.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationApplyReceipt"
+                }
+              }
+            },
+            "description": "",
+            "headers": {
+              "ETag": {
+                "description": "The strong validator recorded by the original apply.",
+                "required": true,
+                "schema": {
+                  "$schema": "https://json-schema.org/draft/2020-12/schema",
+                  "title": "string",
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Malformed configuration request or write header."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationApplyConflict"
+                }
+              }
+            },
+            "description": "The request needs approval, uses an existing request ID, or changes a key owned by another layer."
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:revision_mismatch. Read the current configuration and replan."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidConfigurationProblem"
+                }
+              }
+            },
+            "description": "The configuration failed validation for the listed keys."
+          },
+          "428": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:precondition_required. Supply If-Match."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Replace the repository's configuration overrides",
+        "x-proofline-token-scope": "org:configure"
       }
     },
     "/v2/orgs/{org_id}/repos/{repo_id}/config:plan": {

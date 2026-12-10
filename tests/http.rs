@@ -3032,6 +3032,55 @@ async fn history_and_run_send_the_matched_name_without_its_owner() {
     server.abort();
 }
 
+#[tokio::test]
+async fn routing_off_a_terminal_and_with_json_prints_the_unchanged_document() {
+    let routing = json!({"status": "SUPPORTED", "version": "v3",
+        "plan": {"repository_id": REPOSITORY, "base_sha": "a", "head_sha": "b",
+                 "change_digest_sha256": "c", "files": [], "assessments": [], "fallback_causes": []},
+        "findings": []});
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    let body = routing.clone();
+    let app = Router::new().fallback(move |request: axum::extract::Request| {
+        let seen = Arc::clone(&seen);
+        let body = body.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            seen.lock().unwrap().push(path.clone());
+            if path.ends_with("/routing") {
+                return Json(body);
+            }
+            Json(json!({}))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let path = format!("/api/v1/organizations/{ORG}/reviews/{SELECTED_REVIEW}/routing");
+    for args in [
+        vec!["routing", SELECTED_REVIEW],
+        vec!["routing", SELECTED_REVIEW, "--json"],
+    ] {
+        let output = cli(&origin, &args).await;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            routing,
+            "{args:?}"
+        );
+        let sent: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .drain(..)
+            .filter(|sent| sent.contains("/reviews/"))
+            .collect();
+        assert_eq!(sent, std::slice::from_ref(&path), "{args:?}");
+    }
+    server.abort();
+}
+
 /// A review page with an audit beside an ordinary review.
 fn reviews_page() -> Value {
     json!({

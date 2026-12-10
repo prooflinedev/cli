@@ -1,0 +1,557 @@
+//! `proofline postgres-catalog` against a loopback stand-in for Proofline and
+//! the GitHub Actions OIDC issuer: the snapshot psql prints is uploaded
+//! unchanged under the job's identity, and the database credential never
+//! leaves the job.
+#![cfg(unix)]
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::sync::{Arc, Mutex};
+
+use axum::body::Bytes;
+use axum::extract::RawQuery;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const BINDING: &str = "0190f3a0-0000-7000-8000-0000000000b1";
+const UPLOAD: &str = "0190f3a0-0000-7000-8000-0000000000c1";
+const IDENTITY: &str = "signed-job-identity";
+const DOCUMENT: &str = r#"{"tables": [], "complete": true, "observed_at_ms": 1767225600000, "connection_limits": {"max_connections": 100, "reserved_connections": 3}}"#;
+
+/// One upload the stand-in received.
+#[derive(Debug, Clone)]
+struct Received {
+    authorization: String,
+    content_type: String,
+    query: Option<String>,
+    body: Vec<u8>,
+}
+
+/// What the stand-in answers each upload with, in turn; the last repeats.
+type Answers = Vec<(StatusCode, Value)>;
+
+async fn proofline(answers: Answers) -> (String, Arc<Mutex<Vec<Received>>>) {
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&received);
+    let app = Router::new()
+        .route(
+            "/github/token",
+            get(|headers: HeaderMap, RawQuery(query): RawQuery| async move {
+                assert_eq!(headers[header::AUTHORIZATION], "Bearer runner-secret");
+                let audience = format!("http://{}/ci", headers[header::HOST].to_str().unwrap());
+                assert!(
+                    url::form_urlencoded::parse(query.unwrap().as_bytes())
+                        .any(|(name, value)| name == "audience" && value == audience)
+                );
+                Json(json!({ "value": IDENTITY }))
+            }),
+        )
+        .route(
+            "/api/v1/ci/github-actions/postgres-catalog",
+            post(
+                move |headers: HeaderMap, RawQuery(query): RawQuery, body: Bytes| {
+                    let recorded = Arc::clone(&recorded);
+                    let answers = answers.clone();
+                    async move {
+                        let mut recorded = recorded.lock().unwrap();
+                        let text = |name| {
+                            headers
+                                .get(name)
+                                .map(|value| value.to_str().unwrap().to_owned())
+                                .unwrap_or_default()
+                        };
+                        recorded.push(Received {
+                            authorization: text(header::AUTHORIZATION),
+                            content_type: text(header::CONTENT_TYPE),
+                            query,
+                            body: body.to_vec(),
+                        });
+                        let (status, answer) =
+                            answers[(recorded.len() - 1).min(answers.len() - 1)].clone();
+                        (status, [(header::RETRY_AFTER, "0")], Json(answer)).into_response()
+                    }
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (origin, received)
+}
+
+fn accepted(created: bool) -> Value {
+    json!({
+        "binding_id": BINDING,
+        "upload_id": UPLOAD,
+        "observed_at_ms": 1_767_225_600_000_i64,
+        "created": created,
+    })
+}
+
+/// Runs the CLI with libpq's environment `pg` and, when `origin` is given,
+/// inside a GitHub Actions job whose OIDC issuer the stand-in plays.
+async fn cli(origin: Option<&str>, pg: &[(&str, &str)], args: &[&str]) -> Output {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .args(["--base-url", origin.unwrap_or("http://127.0.0.1:1")])
+        .args(args)
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .env_remove("PROOFLINE_TOKEN")
+        .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
+        .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+        .env_remove("DATABASE_URL")
+        .kill_on_drop(true);
+    for name in [
+        "PGHOST",
+        "PGPORT",
+        "PGUSER",
+        "PGPASSWORD",
+        "PGDATABASE",
+        "PGSSLMODE",
+        "PGSERVICE",
+    ] {
+        command.env_remove(name);
+    }
+    command.envs(pg.iter().copied());
+    if let Some(origin) = origin {
+        command
+            .env(
+                "ACTIONS_ID_TOKEN_REQUEST_URL",
+                format!("{origin}/github/token"),
+            )
+            .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runner-secret");
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(120), command.output())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// A stand-in psql that records its arguments and input in `directory` and
+/// then runs `body`.
+fn fake_psql(directory: &Path, body: &str) -> PathBuf {
+    let path = directory.join("psql");
+    let dir = directory.display();
+    std::fs::write(
+        &path,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{dir}/args'\ncat > '{dir}/stdin'\n{body}\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[tokio::test]
+async fn upload_sends_the_job_identity_and_the_exact_snapshot_and_prints_the_upload() {
+    let directory = tempfile::tempdir().unwrap();
+    let psql = fake_psql(directory.path(), &format!("printf '%s\\n' '{DOCUMENT}'"));
+    let psql = psql.to_str().unwrap();
+    let artifact = directory.path().join("snapshot.json");
+    let (origin, received) = proofline(vec![
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "title": "Unavailable", "status": 503 }),
+        ),
+        (StatusCode::ACCEPTED, accepted(true)),
+        (StatusCode::OK, accepted(false)),
+    ])
+    .await;
+    let args = [
+        "postgres-catalog",
+        "upload",
+        "--binding",
+        BINDING,
+        "--psql",
+        psql,
+        "--snapshot-out",
+        artifact.to_str().unwrap(),
+    ];
+    let output = cli(Some(&origin), &[], &args).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), format!("{UPLOAD}\n"));
+    assert_eq!(std::fs::read(&artifact).unwrap(), DOCUMENT.as_bytes());
+    let arguments = std::fs::read_to_string(directory.path().join("args")).unwrap();
+    assert_eq!(
+        arguments.lines().collect::<Vec<_>>(),
+        [
+            "-X",
+            "-q",
+            "-A",
+            "-t",
+            "-w",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-f",
+            "-"
+        ]
+    );
+    let input = std::fs::read_to_string(directory.path().join("stdin")).unwrap();
+    assert!(input.contains("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;"));
+    assert!(input.ends_with("COMMIT;\n"));
+
+    // A retry of the same job attempt returns the same upload.
+    let mut json_args = args.to_vec();
+    json_args.push("--json");
+    let output = cli(Some(&origin), &[], &json_args).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(printed, accepted(false));
+
+    let received = received.lock().unwrap().clone();
+    // The 503 was retried once with the same body.
+    assert_eq!(received.len(), 3);
+    for upload in &received {
+        assert_eq!(upload.authorization, format!("Bearer {IDENTITY}"));
+        assert_eq!(upload.content_type, "application/json");
+        assert_eq!(
+            upload.query.as_deref(),
+            Some(&*format!("binding_id={BINDING}"))
+        );
+        assert_eq!(upload.body, DOCUMENT.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn upload_refuses_outside_github_actions_and_does_not_retry_a_conflict() {
+    let directory = tempfile::tempdir().unwrap();
+    let psql = fake_psql(directory.path(), &format!("printf '%s\\n' '{DOCUMENT}'"));
+    let psql = psql.to_str().unwrap();
+    let args = [
+        "postgres-catalog",
+        "upload",
+        "--binding",
+        BINDING,
+        "--psql",
+        psql,
+    ];
+    let output = cli(None, &[], &args).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        text(&output.stderr).contains("permissions: id-token: write"),
+        "{}",
+        text(&output.stderr)
+    );
+    // The database is not read without an identity to upload with.
+    assert!(!directory.path().join("args").exists());
+
+    let (origin, received) = proofline(vec![(
+        StatusCode::CONFLICT,
+        json!({ "title": "Conflict", "status": 409,
+                "detail": "this run attempt already uploaded a different snapshot" }),
+    )])
+    .await;
+    let output = cli(Some(&origin), &[], &args).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        text(&output.stderr).contains("HTTP 409"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert_eq!(received.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn capture_redacts_the_password_and_refuses_anything_but_one_snapshot_object() {
+    let directory = tempfile::tempdir().unwrap();
+    let password = "pw-in-the-ci-environment";
+    let failing = fake_psql(
+        directory.path(),
+        "printf 'psql: error: FATAL: password %s rejected (%s)\\n' \"$PGPASSWORD\" \"$PGPASSWORD\" >&2\nexit 2",
+    );
+    let output = cli(
+        None,
+        &[("PGPASSWORD", password)],
+        &[
+            "postgres-catalog",
+            "capture",
+            "--psql",
+            failing.to_str().unwrap(),
+        ],
+    )
+    .await;
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr.contains("exit status: 2"), "{stderr}");
+    assert!(
+        stderr.contains("FATAL: password [redacted] rejected ([redacted])"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(password) && !text(&output.stdout).contains(password));
+
+    for (name, body) in [
+        ("array", "echo '[]'".to_owned()),
+        (
+            "extra member",
+            format!(
+                "printf '%s\\n' '{}'",
+                DOCUMENT.replacen('{', r#"{"definition": "x", "#, 1)
+            ),
+        ),
+        (
+            "two lines",
+            format!("printf '%s\\n%s\\n' '{DOCUMENT}' '{DOCUMENT}'"),
+        ),
+        (
+            "oversize",
+            "head -c 4000100 /dev/zero | tr '\\0' ' '; echo '{}'".to_owned(),
+        ),
+    ] {
+        let refused = tempfile::tempdir().unwrap();
+        let psql = fake_psql(refused.path(), &body);
+        let output = cli(
+            None,
+            &[],
+            &[
+                "postgres-catalog",
+                "capture",
+                "--psql",
+                psql.to_str().unwrap(),
+            ],
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        assert!(output.stdout.is_empty(), "{name}");
+    }
+}
+
+/// A database on the PostgreSQL server at `DATABASE_URL`, with the fixture's
+/// reader role, dropped with the role when the test ends.
+struct Fixture {
+    psql: String,
+    admin: Vec<(String, String)>,
+    database: String,
+    reader: String,
+    password: String,
+}
+
+impl Fixture {
+    fn admin_psql(&self, database: &str, args: &[&str]) -> Output {
+        std::process::Command::new(&self.psql)
+            .args(["-X", "-q", "-v", "ON_ERROR_STOP=1"])
+            .args(args)
+            .envs(self.admin.iter().map(|(name, value)| (name, value)))
+            .env("PGDATABASE", database)
+            .output()
+            .unwrap()
+    }
+
+    /// libpq's environment for the reader role.
+    fn reader_env(&self) -> Vec<(&str, &str)> {
+        let mut env: Vec<(&str, &str)> = self
+            .admin
+            .iter()
+            .filter(|(name, _)| matches!(name.as_str(), "PGHOST" | "PGPORT" | "PGSSLMODE"))
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        env.extend([
+            ("PGUSER", self.reader.as_str()),
+            ("PGPASSWORD", self.password.as_str()),
+            ("PGDATABASE", self.database.as_str()),
+        ]);
+        env
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let admin_database = self
+            .admin
+            .iter()
+            .find(|(name, _)| name == "PGDATABASE")
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default();
+        self.admin_psql(
+            &admin_database,
+            &[
+                "-c",
+                &format!("DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)", self.database),
+                "-c",
+                &format!("DROP ROLE IF EXISTS \"{}\"", self.reader),
+            ],
+        );
+    }
+}
+
+/// The synthetic database, or `None` when no server was provided. A merge
+/// group runs the ignored CLI tests for the hook test's `pre-commit` and
+/// starts no PostgreSQL; main CI's checks phase provides one.
+fn fixture() -> Option<Fixture> {
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        eprintln!("skipped: DATABASE_URL names no PostgreSQL server");
+        return None;
+    };
+    let url = url::Url::parse(&url).unwrap();
+    let mut admin = vec![
+        ("PGHOST".to_owned(), url.host_str().unwrap().to_owned()),
+        ("PGPORT".to_owned(), url.port().unwrap_or(5432).to_string()),
+        ("PGUSER".to_owned(), url.username().to_owned()),
+        (
+            "PGDATABASE".to_owned(),
+            url.path().trim_start_matches('/').to_owned(),
+        ),
+    ];
+    if let Some(password) = url.password() {
+        admin.push(("PGPASSWORD".to_owned(), password.to_owned()));
+    }
+    if let Some((_, mode)) = url.query_pairs().find(|(name, _)| name == "sslmode") {
+        admin.push(("PGSSLMODE".to_owned(), mode.into_owned()));
+    }
+    let psql = std::env::var("PROOFLINE_PRIVATE_TEST_PSQL")
+        .ok()
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| "psql".to_owned());
+    let suffix = Uuid::now_v7().simple().to_string();
+    let fixture = Fixture {
+        psql,
+        admin,
+        database: format!("cli_catalog_{suffix}"),
+        reader: format!("cli_catalog_reader_{suffix}"),
+        password: format!("pw-{suffix}"),
+    };
+    let admin_database = fixture.admin[3].1.clone();
+    let created = fixture.admin_psql(
+        &admin_database,
+        &["-c", &format!("CREATE DATABASE \"{}\"", fixture.database)],
+    );
+    assert!(created.status.success(), "{}", text(&created.stderr));
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/postgres-catalog.sql");
+    let loaded = fixture.admin_psql(
+        &fixture.database,
+        &[
+            "-v",
+            &format!("reader={}", fixture.reader),
+            "-v",
+            &format!("password={}", fixture.password),
+            "-f",
+            script.to_str().unwrap(),
+        ],
+    );
+    assert!(loaded.status.success(), "{}", text(&loaded.stderr));
+    Some(fixture)
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: set DATABASE_URL to a role that can create roles and databases, \
+            and put psql on PATH or name it in PROOFLINE_PRIVATE_TEST_PSQL"]
+async fn capture_reads_only_the_catalog_of_a_database_whose_rows_it_cannot_read() {
+    let Some(fixture) = fixture() else {
+        return;
+    };
+    let reader = fixture.reader_env();
+
+    // The reader really cannot read the sentinel row.
+    let denied = std::process::Command::new(&fixture.psql)
+        .args(["-X", "-q", "-w", "-v", "ON_ERROR_STOP=1"])
+        .args(["-c", "SELECT payload FROM synthetic_catalog.orders"])
+        .envs(reader.iter().copied())
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    assert!(
+        text(&denied.stderr).contains("permission denied for table orders"),
+        "{}",
+        text(&denied.stderr)
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let artifact = directory.path().join("snapshot.json");
+    let (origin, received) = proofline(vec![(StatusCode::ACCEPTED, accepted(true))]).await;
+    let captured = cli(
+        None,
+        &reader,
+        &["postgres-catalog", "capture", "--psql", &fixture.psql],
+    )
+    .await;
+    assert!(captured.status.success(), "{}", text(&captured.stderr));
+    let uploaded = cli(
+        Some(&origin),
+        &reader,
+        &[
+            "postgres-catalog",
+            "upload",
+            "--binding",
+            BINDING,
+            "--psql",
+            &fixture.psql,
+            "--snapshot-out",
+            artifact.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(uploaded.status.success(), "{}", text(&uploaded.stderr));
+    assert_eq!(text(&uploaded.stdout), format!("{UPLOAD}\n"));
+    let body = received.lock().unwrap()[0].body.clone();
+    assert_eq!(std::fs::read(&artifact).unwrap(), body);
+
+    let outputs = [
+        ("capture stdout", captured.stdout.clone()),
+        ("capture stderr", captured.stderr),
+        ("upload stdout", uploaded.stdout),
+        ("upload stderr", uploaded.stderr),
+        ("uploaded body", body.clone()),
+    ];
+    for (name, output) in &outputs {
+        let output = text(output);
+        for secret in [
+            "sentinel-user-row-outside-catalog",
+            "sentinel-index-expression",
+            "sentinel-index-predicate",
+            "sentinel-check-expression",
+            fixture.password.as_str(),
+        ] {
+            assert!(!output.contains(secret), "{name} contains {secret}");
+        }
+    }
+
+    let snapshot: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(snapshot["complete"], true);
+    let table = |name: &str| {
+        snapshot["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|table| {
+                table["schema_name"] == "synthetic_catalog" && table["table_name"] == name
+            })
+            .unwrap_or_else(|| panic!("{name} missing from {snapshot}"))
+            .clone()
+    };
+    let orders = table("orders");
+    // Row and byte counts are estimates, so only their presence is held.
+    assert!(
+        orders["estimated_rows"]
+            .as_i64()
+            .is_some_and(|rows| rows >= 1)
+    );
+    assert!(
+        orders["estimated_bytes"]
+            .as_i64()
+            .is_some_and(|bytes| bytes > 0)
+    );
+    assert!(orders["indexes"].as_array().unwrap().iter().any(|index| {
+        index["name"] == "expression_orders"
+            && index["partial"] == true
+            && index["columns"] == json!([null])
+    }));
+    assert!(
+        orders["constraints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|constraint| {
+                constraint["name"] == "payload_check"
+                    && constraint["kind"] == "c"
+                    && constraint["columns"] == json!(["payload"])
+            })
+    );
+    assert_eq!(table("timeline")["partitioned"], true);
+}

@@ -953,9 +953,13 @@ pub(crate) enum LearningsCommand {
     /// List one page of the organization's learnings.
     ///
     /// Needs an `org:read` grant. Organization learnings come first, then repository learnings by
-    /// repository ID. Each learning prints its sentence, scope, status (from
-    /// its latest decision), last confirmation time and evidence references.
-    /// Select the organization with --org or the stored sign-in.
+    /// repository ID. A terminal prints each learning's status (from its
+    /// latest decision, with the reason a returned approval came back),
+    /// repository (`organization` for an organization learning), ID and
+    /// sentence. `--json`, or output that is not a terminal, adds each
+    /// learning's `last_confirmed_at` and evidence references, and the page's
+    /// `reviews_read_review_md`. Select the organization with --org or the
+    /// stored sign-in.
     List {
         /// List only this repository's learnings. Keep it when continuing with
         /// a cursor.
@@ -1059,7 +1063,7 @@ pub(crate) async fn learnings(
 
 /// What the writer should know before opening the confirmation URL. Stdout
 /// stays the URL alone, so scripts keep reading it.
-fn handoff_notes(handoff: &Value, decision: &str) -> Vec<&'static str> {
+fn handoff_notes(handoff: &Value, decision: &str) -> Vec<String> {
     let state = handoff["learning_state"].as_str();
     let mut notes = Vec::new();
     if let Some(note) = match state {
@@ -1069,13 +1073,45 @@ fn handoff_notes(handoff: &Value, decision: &str) -> Vec<&'static str> {
         Some("EXPIRED") => Some("This learning expired; it can no longer be decided."),
         _ => None,
     } {
-        notes.push(note);
+        notes.push(note.to_owned());
+    }
+    if decision == "APPROVE" && state == Some("OPEN") {
+        notes.extend(returned_notes(&handoff["returned"]));
     }
     if decision == "APPROVE"
         && matches!(state, None | Some("OPEN" | "APPROVED"))
         && handoff["reviews_read_review_md"] == Value::Bool(false)
     {
-        notes.push("Reviews read no REVIEW.md until an administrator turns guideline reads on.");
+        notes.push(
+            "Reviews read no REVIEW.md until an administrator turns guideline reads on.".to_owned(),
+        );
+    }
+    notes
+}
+
+/// Why an open learning's earlier approval came back, so the writer can fix
+/// the cause before the next pull request fails the same way.
+fn returned_notes(returned: &Value) -> Vec<String> {
+    let Some(reason) = returned["reason"].as_str() else {
+        return Vec::new();
+    };
+    let mut notes = vec![match reason {
+        "pull_request_closed" => {
+            "The last REVIEW.md pull request for this learning closed without merging.".to_owned()
+        }
+        "not_opened" => {
+            "Proofline could not open the last REVIEW.md pull request for this learning.".to_owned()
+        }
+        other => format!(
+            "This learning's last approval returned: {}",
+            crate::text::one_line(other)
+        ),
+    }];
+    if let Some(failure) = returned["failure"].as_str() {
+        notes.push(format!(
+            "Fix before approving again: {}",
+            crate::text::one_line(failure)
+        ));
     }
     notes
 }

@@ -59,13 +59,12 @@ the file that owns the key, and `lock_owner` names the layer that locked it.
 
 Explained settings and API v2 approval reads need `org:read`, which first-review
 setup does not request. Ask for it only when the person needs one of those
-reads: run `proofline login --scope org:read` and have the person approve the
-grant in the browser for the same organization. Signing in replaces the stored
-sign-in, so repeat any already approved scopes you still need as `--scope`
-flags. Reading the organization's effective settings needs access to every
-repository. If the person declines or the CLI refuses, report what you could
-not establish and continue first-review setup. Do not try another organization
-or credential.
+reads. Run `proofline login --add-scope org:read` and have the person approve the
+grant in the browser for the same organization. The request keeps the setup
+scopes and any other scopes on the stored sign-in. Reading the organization's
+effective settings needs access to every repository. If the person declines or
+the CLI refuses, report what you could not establish and continue first-review
+setup. Do not try another organization or credential.
 
 Preview changes to an organization or repository settings document with
 `proofline config plan`. For example, save this as `change.yaml` to preview
