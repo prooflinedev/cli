@@ -846,3 +846,122 @@ async fn doctor_credentials_strict_passes_clean_read_scopes() {
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["warnings"], json!([]));
 }
+
+/// Runs `doctor --credentials` in text mode, with `config` as the
+/// configuration directory and no environment token.
+async fn doctor_credentials_text(config: &Path) -> std::process::Output {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .args([
+            "--base-url",
+            "http://127.0.0.1:9",
+            "--org",
+            ORG,
+            "doctor",
+            "--credentials",
+        ])
+        .env_remove("PROOFLINE_TOKEN")
+        .env_remove("PROOFLINE_ORGANIZATION_ID")
+        .env("XDG_CONFIG_HOME", config)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/proofline-test-unavailable-bus",
+        )
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .env("PATH", "")
+        .current_dir(config);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        command.kill_on_drop(true).output(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_credentials_text_reports_source_scopes_and_a_hint() {
+    let directory = tempfile::tempdir().unwrap();
+    store_credential(
+        directory.path(),
+        "http://127.0.0.1:9",
+        "reviews:read findings:read setup:write org:configure",
+        0o600,
+    );
+
+    let output = doctor_credentials_text(directory.path()).await;
+    let stdout = text(&output.stdout);
+
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("source: file"), "{stdout}");
+    assert!(stdout.contains(&format!("organization: {ORG}")), "{stdout}");
+    assert!(
+        stdout.contains("scopes: reviews:read findings:read setup:write org:configure"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("warning:"), "{stdout}");
+    assert!(stdout.contains("hint: proofline login --scope"), "{stdout}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_credentials_text_never_prints_an_environment_token() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .args([
+            "--base-url",
+            "http://127.0.0.1:9",
+            "--org",
+            ORG,
+            "doctor",
+            "--credentials",
+        ])
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env("XDG_CONFIG_HOME", directory.path())
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/proofline-test-unavailable-bus",
+        )
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .env("PATH", "")
+        .current_dir(directory.path());
+
+    let output = command.output().await.unwrap();
+    let stdout = text(&output.stdout);
+    let stderr = text(&output.stderr);
+
+    assert!(stdout.contains("source: environment"), "{stdout}");
+    assert!(!stdout.contains(TOKEN), "{stdout}");
+    assert!(!stderr.contains(TOKEN), "{stderr}");
+}
+
+#[tokio::test]
+async fn strict_requires_credentials() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .args([
+            "--base-url",
+            "http://127.0.0.1:9",
+            "--org",
+            ORG,
+            "doctor",
+            "--strict",
+        ])
+        .env_remove("PROOFLINE_TOKEN")
+        .env("XDG_CONFIG_HOME", directory.path())
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .env("PATH", "")
+        .current_dir(directory.path());
+
+    let output = command.output().await.unwrap();
+
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("--credentials"),
+        "{}",
+        text(&output.stderr)
+    );
+}
