@@ -268,6 +268,10 @@ PROOFLINE_TOKEN=ENTERPRISE_CONFIGURE_GRANT proofline config plan --enterprise EN
 
 At a terminal, `config get` without `--explain`, with or without `--environment` or `--repo`, prints a summary: the organization, environment or repository it read, each environment with its status and delivery mechanism, each setup problem on one line with its repair command or link, and the pending changes with their approval links or change IDs. It says so in one line when there are no problems or nothing is pending, and ends by naming `--json`, which prints the complete document. A `--gcp-installer` read always prints JSON.
 
+With `--repo`, `config get --explain` takes its file settings from the latest default-branch capture once Proofline verifies the file or its absence at that commit. If the capture is missing or verification fails, the command reports it as unavailable. For a setting sourced from the file, the terminal table shows the path, line and abbreviated capture commit.
+
+A pull request review has its own file evidence pinned to its merge base. The review's effective configuration receipt records the applied settings supported by the captured evidence. For where to look for the file used by a review, see [Inspect the active configuration](https://proofline.sh/help/repository-configuration/#inspect-the-active-configuration).
+
 At a terminal, `config get --explain` prints a table and `config approval` prints the [approval status](#approval-status). The following commands summarize proposed changes.
 
 - `plan` reports whether the plan is valid, each changed key with its old and new value, each refusal, and the approval categories that applying it would need.

@@ -3591,7 +3591,7 @@
             "type": "array"
           },
           "audit_mode": {
-            "description": "The whole-repository review's mode, `CODE_ONLY` or `INFRASTRUCTURE_AWARE`,\n when this whole-repository review records an audit. Its findings\n are in its report, not in `finding_count` or the review's assessments.\n Null for every other review.",
+            "description": "The whole-repository review's mode, `CODE_ONLY` or `INFRASTRUCTURE_AWARE`,\n when this whole-repository review writes a report. Its findings\n are in that report, not in `finding_count` or the review's assessments.\n Null for every other review.",
             "type": [
               "string",
               "null"
@@ -10885,7 +10885,7 @@
             "type": "integer"
           },
           "audit_mode": {
-            "description": "The whole-repository review's mode, `CODE_ONLY` or `INFRASTRUCTURE_AWARE`,\n when this whole-repository review records an audit. Its findings\n are in its report, not in `finding_count` or the review's assessments.\n Null for every other review.",
+            "description": "The whole-repository review's mode, `CODE_ONLY` or `INFRASTRUCTURE_AWARE`,\n when this whole-repository review writes a report. Its findings\n are in that report, not in `finding_count` or the review's assessments.\n Null for every other review.",
             "type": [
               "string",
               "null"
@@ -14497,11 +14497,11 @@
             "style": "form"
           },
           {
-            "description": "`only` lists whole-repository reviews that record an audit; `none` leaves\n them out, so `kind=REVISION_SCAN&audits=none` lists whole-repository\n reviews without an audit.",
+            "description": "`only` lists whole-repository reviews that write a report; `none` leaves\n them out, so `kind=REVISION_SCAN&audits=none` lists whole-repository\n reviews without a report.",
             "in": "query",
             "name": "audits",
             "schema": {
-              "description": "`only` lists whole-repository reviews that record an audit; `none` leaves\n them out, so `kind=REVISION_SCAN&audits=none` lists whole-repository\n reviews without an audit.",
+              "description": "`only` lists whole-repository reviews that write a report; `none` leaves\n them out, so `kind=REVISION_SCAN&audits=none` lists whole-repository\n reviews without a report.",
               "type": [
                 "string",
                 "null"
@@ -14821,11 +14821,11 @@
             "style": "form"
           },
           {
-            "description": "`only` lists whole-repository reviews that record an audit; `none` leaves\n them out, so `kind=REVISION_SCAN&audits=none` lists whole-repository\n reviews without an audit.",
+            "description": "`only` lists whole-repository reviews that write a report; `none` leaves\n them out, so `kind=REVISION_SCAN&audits=none` lists whole-repository\n reviews without a report.",
             "in": "query",
             "name": "audits",
             "schema": {
-              "description": "`only` lists whole-repository reviews that record an audit; `none` leaves\n them out, so `kind=REVISION_SCAN&audits=none` lists whole-repository\n reviews without an audit.",
+              "description": "`only` lists whole-repository reviews that write a report; `none` leaves\n them out, so `kind=REVISION_SCAN&audits=none` lists whole-repository\n reviews without a report.",
               "type": [
                 "string",
                 "null"

@@ -51,11 +51,20 @@ To answer where a repository setting comes from, run
 You can also pass its Proofline UUID to `--repo`. Omit `--repo` to read the
 organization's settings.
 
+The repository read takes its file settings from the latest default-branch
+capture once Proofline verifies the file or its absence at that commit. If the
+capture is missing or verification fails, the command reports it as unavailable.
+
 In `explain`, find the setting by key. Its `value` is the effective value and
 its `source` names the default, the stored `layer` and `revision`, or the file's
 `path`, `commit_sha` and `line`. If a setting combines values from several
 sources, check `member_sources` for the member in question. `file_owner` names
 the file that owns the key, and `lock_owner` names the layer that locked it.
+
+For a specific pull request review, use its pinned merge-base file evidence and
+the review's effective configuration receipt. The receipt records the applied
+settings supported by the captured evidence. For where to look for the file used
+by a review, see [Inspect the active configuration](https://proofline.sh/help/repository-configuration/#inspect-the-active-configuration).
 
 Explained settings and API v2 approval reads need `org:read`, which first-review
 setup does not request. Ask for it only when the person needs one of those
@@ -87,9 +96,32 @@ with `org:configure` for the target. Read the base revision, redacted diff,
 validation results and required approval categories before showing the plan.
 A preview saves nothing.
 
-For writes that still use the catalog, use `proofline config operations` to find
-a supported change. Describe the operation with the authorized path parameters
-to read its `input_schema`, `current` value, `revision` and sensitivity.
+Apply the change only after the plan passes validation and the person agrees
+to its diff. Use the same file, target and method. Replace `REVISION` with the
+unquoted `revision` from the plan and replace the example UUID with one you
+generate for this request. Keep that UUID for retries of the same request.
+
+```sh
+proofline config apply --file change.yaml --revision REVISION --idempotency-key 00000000-0000-0000-0000-000000000000
+proofline config apply --file change.yaml --revision REVISION --idempotency-key 00000000-0000-0000-0000-000000000000 --repo REPOSITORY_ID
+```
+
+Add the `--method` you planned with if it was not the default. On success the
+CLI prints the saved revision; read the settings again before reporting the
+change. Exit status 2 means the change needs browser approval and nothing is
+saved yet. Give the authorized administrator the `approval_url` on its own line
+and check the approval status with `proofline config approval APPROVAL_ID`
+using the returned `approval_id`.
+
+A validation, file-owned or locked-key refusal exits with status 1. Stop and
+show the reason. On `revision_mismatch`, plan again, show the new diff and get
+agreement before submitting with a new UUID. If the response is lost, the
+write may already have been recorded. Resend the same command with the same
+file, revision and UUID to recover a recorded outcome without saving twice.
+
+For writes outside the settings document, use `proofline config operations`
+to find a supported change. Describe the operation with the authorized path
+parameters to read its `input_schema`, `current` value, `revision` and sensitivity.
 Build the change from that schema and preserve unrelated values. The JSON change
 file carries `operation`, `parameters`, `input`, `expected_revision` and
 `cited_files`. The CLI supplies the request ID. Never invent an ID, field or
@@ -166,8 +198,9 @@ findings and any environment assessment. Say what the records do not establish.
 
 Use the command beside each tool or operation when working from a terminal.
 Replace the uppercase placeholders and the example pull request number with
-authorized values. Read the CLI's JSON even if a command exits nonzero,
-since the response may contain a refusal or approval link.
+authorized values. Replace the example idempotency key with your request UUID.
+Read the CLI's JSON even if a command exits nonzero, since the response may
+contain a refusal or approval link.
 
 | Hosted tool or API operation | Command |
 | --- | --- |
@@ -179,6 +212,10 @@ since the response may contain a refusal or approval link.
 | `get_repo_config_by_name` | `proofline config get --explain --repo OWNER/REPO` |
 | `plan_organization_configuration` | `proofline config plan --file change.yaml` |
 | `plan_repository_configuration` | `proofline config plan --file change.yaml --repo REPOSITORY_ID` |
+| `patch_config` | `proofline config apply --file change.yaml --revision REVISION --idempotency-key 00000000-0000-0000-0000-000000000000` |
+| `patch_repo_config` | `proofline config apply --file change.yaml --revision REVISION --idempotency-key 00000000-0000-0000-0000-000000000000 --repo REPOSITORY_ID` |
+| `replace_config` | `proofline config apply --file change.yaml --method put --revision REVISION --idempotency-key 00000000-0000-0000-0000-000000000000` |
+| `replace_repo_config` | `proofline config apply --file change.yaml --method put --revision REVISION --idempotency-key 00000000-0000-0000-0000-000000000000 --repo REPOSITORY_ID` |
 | `get_configuration_approval` | `proofline config approval APPROVAL_ID` |
 | `list_operations` | `proofline config operations` |
 | `describe_operation` | `proofline config describe OPERATION --param NAME=VALUE` |

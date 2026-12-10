@@ -49,6 +49,7 @@ estimates AS (
 ),
 table_metadata AS (
     SELECT r.schema_name, r.table_name, r.relkind = 'p' AS partitioned,
+           r.relkind = 'm' AS materialized_view,
            (EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid = r.oid)
             OR EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhparent = r.oid)) AS has_inheritance,
            e.estimated_rows, e.estimated_bytes,

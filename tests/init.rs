@@ -184,6 +184,16 @@ async fn an_installed_organization_gets_the_brief_and_exit_zero() {
     assert!(brief.contains("proofline config plan --file change.yaml --repo REPOSITORY_ID"));
     assert!(brief.contains("proofline config approval APPROVAL_ID"));
     assert!(brief.contains("`--wait SECONDS`"));
+    // The apply continues the plan example: same file and target, the plan's
+    // revision and one request UUID kept for an exact retry.
+    for target in ["", " --repo REPOSITORY_ID"] {
+        assert!(brief.contains(&format!(
+            "proofline config apply --file change.yaml --revision REVISION --idempotency-key \
+             00000000-0000-0000-0000-000000000000{target}\n"
+        )));
+    }
+    assert!(brief.contains("`revision_mismatch`"));
+    assert!(brief.contains("file, revision and UUID to recover a recorded outcome"));
     assert!(brief.contains("proofline config propose change.json"));
     assert!(!stderr(&output).contains(INSTALL));
     let calls = calls.lock().unwrap();
