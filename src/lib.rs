@@ -5,6 +5,7 @@
 mod agent;
 mod annotations;
 pub mod api;
+mod ci_failures;
 pub mod clerk_pkce;
 pub mod clerk_sign_in;
 mod config;
@@ -309,6 +310,8 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum CiCommand {
+    /// Explain the CI failure diagnosis retained with a review.
+    Failures(ci_failures::Args),
     /// Wait for the pull-request review of the commit under test and report it.
     ///
     /// The job authenticates with `PROOFLINE_TOKEN`. Without it, a GitHub Actions
@@ -890,6 +893,14 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let issuer = github_actions::Issuer::from_environment();
             let result = ci_job(http, token, issuer, &event, cli.org, &args, &commit).await;
             ci_ending(result)
+        }
+        Command::Ci(CiCommand::Failures(args)) => {
+            let http = Http::new(origin)?;
+            let api = match (token, github_actions::Issuer::from_environment()) {
+                (None, Some(issuer)) => github_actions::api(http, &issuer, cli.org, None).await?,
+                (token, _) => connect(http, token, cli.org).await?,
+            };
+            ci_failures::run(&api, args).await
         }
         Command::Ci(CiCommand::Deploy(mut args)) => {
             let cloud_build = std::env::var("COMMIT_SHA").is_ok_and(|sha| !sha.trim().is_empty());
