@@ -965,3 +965,46 @@ async fn strict_requires_credentials() {
         text(&output.stderr)
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_credentials_json_has_the_documented_shape() {
+    let directory = tempfile::tempdir().unwrap();
+    store_credential(
+        directory.path(),
+        "http://127.0.0.1:9",
+        "reviews:read findings:read setup:write org:configure",
+        0o600,
+    );
+
+    let output = doctor_credentials(directory.path(), &[]).await;
+
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["source"], "file");
+    assert_eq!(report["organization"], ORG);
+    assert_eq!(
+        report["scopes"],
+        json!([
+            "reviews:read",
+            "findings:read",
+            "setup:write",
+            "org:configure"
+        ])
+    );
+    assert!(
+        report["file"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("proofline/credentials.json")
+    );
+    assert_eq!(report["file"]["mode"], "0600");
+    assert_eq!(report["file"]["owner_only"], true);
+    assert!(!report["warnings"].as_array().unwrap().is_empty());
+    assert!(
+        report["hint"]
+            .as_str()
+            .unwrap()
+            .contains("proofline login --scope")
+    );
+}
