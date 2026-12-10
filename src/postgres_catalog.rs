@@ -34,6 +34,11 @@ const MAX_SNAPSHOT_BYTES: usize = 4_000_000;
 const MAX_STDERR_BYTES: usize = 16 * 1024;
 const UPLOAD_ATTEMPTS: u32 = 4;
 const MAX_RETRY_AFTER: u64 = 60;
+/// How long psql may take by default to connect and run the projection: the
+/// 120-second statement timeout plus a minute to connect.
+const DEFAULT_TIMEOUT_SECONDS: u64 = 180;
+/// The longest deadline `--timeout` accepts.
+const MAX_TIMEOUT_SECONDS: u64 = 600;
 /// The top-level members of the projection, and no others.
 const SNAPSHOT_KEYS: [&str; 4] = ["complete", "observed_at_ms", "connection_limits", "tables"];
 
@@ -80,6 +85,16 @@ struct PsqlArgs {
     /// variables, such as `PGHOST`, `PGUSER`, `PGPASSWORD` and `PGSERVICE`.
     #[arg(long, value_name = "PATH", default_value = "psql")]
     psql: PathBuf,
+    /// Stop psql if connecting and capturing take longer than SECONDS, at
+    /// most 600. The default leaves a minute to connect before the query's
+    /// two-minute statement timeout.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = DEFAULT_TIMEOUT_SECONDS,
+        value_parser = clap::value_parser!(u64).range(1..=MAX_TIMEOUT_SECONDS),
+    )]
+    timeout: u64,
 }
 
 /// Proofline's receipt for an accepted snapshot. `upload_id` pins it.
@@ -104,7 +119,7 @@ fn script() -> String {
 }
 
 pub(crate) async fn capture_command(args: &CaptureArgs) -> anyhow::Result<()> {
-    let snapshot = capture(&args.psql.psql).await?;
+    let snapshot = capture(&args.psql).await?;
     if let Some(path) = &args.output {
         return write_snapshot(path, &snapshot).await;
     }
@@ -123,7 +138,7 @@ pub(crate) async fn upload_command(http: Http, args: &UploadArgs) -> anyhow::Res
              Run it in a GitHub Actions job that grants `permissions: id-token: write`"
         );
     };
-    let snapshot = capture(&args.psql.psql).await?;
+    let snapshot = capture(&args.psql).await?;
     if let Some(path) = &args.snapshot_out {
         write_snapshot(path, &snapshot).await?;
     }
@@ -154,8 +169,10 @@ async fn write_snapshot(path: &Path, snapshot: &[u8]) -> anyhow::Result<()> {
 }
 
 /// Runs the projection through `psql` and returns the snapshot document's
-/// bytes as psql printed them, without the line ending.
-async fn capture(psql: &Path) -> anyhow::Result<Vec<u8>> {
+/// bytes as psql printed them, without the line ending. psql that has not
+/// finished by the deadline, such as one still waiting to connect, is stopped.
+async fn capture(args: &PsqlArgs) -> anyhow::Result<Vec<u8>> {
+    let psql = &args.psql;
     let mut child = tokio::process::Command::new(psql)
         // No psqlrc, no prompts or tags, unaligned tuples only, never ask for
         // a password, stop at the first error, and read the script from stdin.
@@ -181,12 +198,44 @@ async fn capture(psql: &Path) -> anyhow::Result<Vec<u8>> {
                 psql.display()
             )
         })?;
-    let (Some(mut stdin), Some(stdout), Some(stderr)) =
+    let (Some(stdin), Some(stdout), Some(stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
         bail!("psql started without its standard streams");
     };
     let stderr = tokio::spawn(read_capped(stderr, MAX_STDERR_BYTES));
+    let deadline = Duration::from_secs(args.timeout);
+    let Ok(captured) = tokio::time::timeout(deadline, run(&mut child, stdin, stdout)).await else {
+        stderr.abort();
+        child.kill().await.context("could not stop psql")?;
+        bail!(
+            "psql did not finish the catalog capture within {} seconds and was stopped; \
+             check that the database is reachable, or allow longer with --timeout",
+            args.timeout
+        );
+    };
+    let (status, output) = captured?;
+    let mut stderr = stderr.await.context("could not read psql's error output")?;
+    if !status.success() {
+        let password = std::env::var("PGPASSWORD").unwrap_or_default();
+        // A cut at the cap could leave the start of the password unmatched.
+        if stderr.len() >= MAX_STDERR_BYTES {
+            stderr.truncate(MAX_STDERR_BYTES.saturating_sub(password.len()));
+        }
+        bail!(
+            "psql could not capture the catalog ({status}):\n{}",
+            redact(&stderr, &password).trim_end()
+        );
+    }
+    validate(output)
+}
+
+/// Feeds psql the script, reads its output and waits for it to exit.
+async fn run(
+    child: &mut tokio::process::Child,
+    mut stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+) -> anyhow::Result<(std::process::ExitStatus, Vec<u8>)> {
     let write = async move {
         // psql that exits early, such as on a refused connection, closes its
         // input; its exit status and error output report why.
@@ -212,19 +261,7 @@ async fn capture(psql: &Path) -> anyhow::Result<Vec<u8>> {
         );
     }
     let status = child.wait().await.context("could not wait for psql")?;
-    let mut stderr = stderr.await.context("could not read psql's error output")?;
-    if !status.success() {
-        let password = std::env::var("PGPASSWORD").unwrap_or_default();
-        // A cut at the cap could leave the start of the password unmatched.
-        if stderr.len() >= MAX_STDERR_BYTES {
-            stderr.truncate(MAX_STDERR_BYTES.saturating_sub(password.len()));
-        }
-        bail!(
-            "psql could not capture the catalog ({status}):\n{}",
-            redact(&stderr, &password).trim_end()
-        );
-    }
-    validate(output)
+    Ok((status, output))
 }
 
 /// Reads all of `stream` and keeps its first `cap` bytes, so a writer is

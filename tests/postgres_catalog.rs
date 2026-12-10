@@ -323,6 +323,100 @@ async fn capture_redacts_the_password_and_refuses_anything_but_one_snapshot_obje
     }
 }
 
+#[tokio::test]
+async fn a_stalled_psql_is_stopped_at_the_deadline_and_nothing_is_written_or_uploaded() {
+    let directory = tempfile::tempdir().unwrap();
+    // Like psql waiting on an unreachable server: it neither prints nor exits.
+    let stalled = fake_psql(directory.path(), "exec sleep 60");
+    let stalled = stalled.to_str().unwrap();
+    let (origin, received) = proofline(vec![(StatusCode::ACCEPTED, accepted(true))]).await;
+    let snapshot = directory.path().join("snapshot.json");
+    let snapshot = snapshot.to_str().unwrap();
+    let capture = [
+        "postgres-catalog",
+        "capture",
+        "--psql",
+        stalled,
+        "--timeout",
+        "1",
+        "--output",
+        snapshot,
+    ];
+    let upload = [
+        "postgres-catalog",
+        "upload",
+        "--binding",
+        BINDING,
+        "--psql",
+        stalled,
+        "--timeout",
+        "1",
+        "--snapshot-out",
+        snapshot,
+    ];
+    for (name, origin, args) in [
+        ("capture", None, &capture[..]),
+        ("upload", Some(&*origin), &upload[..]),
+    ] {
+        let started = std::time::Instant::now();
+        let output = cli(origin, &[], args).await;
+        let stderr = text(&output.stderr);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "{name}"
+        );
+        assert_eq!(output.status.code(), Some(1), "{name}: {stderr}");
+        assert!(
+            stderr.contains("within 1 seconds and was stopped"),
+            "{name}: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{name}");
+        assert!(!Path::new(snapshot).exists(), "{name}");
+    }
+    assert!(received.lock().unwrap().is_empty());
+
+    // The same deadline lets a psql that answers in time through.
+    let answering = tempfile::tempdir().unwrap();
+    let psql = fake_psql(answering.path(), &format!("printf '%s\\n' '{DOCUMENT}'"));
+    let output = cli(
+        None,
+        &[],
+        &[
+            "postgres-catalog",
+            "capture",
+            "--psql",
+            psql.to_str().unwrap(),
+            "--timeout",
+            "1",
+        ],
+    )
+    .await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), format!("{DOCUMENT}\n"));
+
+    // The deadline is finite and bounded.
+    for timeout in ["0", "601"] {
+        let output = cli(
+            None,
+            &[],
+            &[
+                "postgres-catalog",
+                "capture",
+                "--psql",
+                stalled,
+                "--timeout",
+                timeout,
+            ],
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(1), "{timeout}");
+        assert!(
+            text(&output.stderr).contains("is not in 1..=600"),
+            "{timeout}"
+        );
+    }
+}
+
 /// A database on the PostgreSQL server at `DATABASE_URL`, with the fixture's
 /// reader role, dropped with the role when the test ends.
 struct Fixture {
