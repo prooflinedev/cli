@@ -65,11 +65,7 @@ table_metadata AS (
                SELECT jsonb_agg(jsonb_build_object(
                    'name', i.relname,
                    'method', am.amname,
-                   'columns', (
-                       SELECT jsonb_agg(a.attname ORDER BY key.position)
-                       FROM unnest(x.indkey::smallint[]) WITH ORDINALITY AS key(number, position)
-                       LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = r.oid AND a.attnum = key.number
-                   ),
+                   'columns', cols.names,
                    'key_column_count', x.indnkeyatts,
                    'unique', x.indisunique,
                    'partial', x.indpred IS NOT NULL,
@@ -80,15 +76,29 @@ table_metadata AS (
                        SELECT 1 FROM pg_catalog.pg_inherits parent
                        WHERE parent.inhrelid = x.indexrelid
                    ),
-                   'attachable', x.indisunique AND am.amname = 'btree'
+                   'attachment_sorting_checked', true,
+                   'attachable', CASE WHEN x.indisunique AND x.indisvalid AND am.amname = 'btree'
                        AND x.indexprs IS NULL AND x.indpred IS NULL
                        AND 0 = ALL (x.indoption::smallint[])
-                       AND r.relkind = 'r'
-                       AND NOT dependencies.owned
+                       AND r.relkind = 'r' AND NOT dependencies.owned
+                       -- PostgreSQL omits the opclass and collation from the full
+                       -- definition only for the column's defaults. Opclass options
+                       -- also decorate a key. INCLUDE and storage options follow ')'.
+                       THEN pg_catalog.starts_with(pg_catalog.pg_get_indexdef(i.oid),
+                           pg_catalog.format('CREATE UNIQUE INDEX %I ON %I.%I USING %I (%s)',
+                               i.relname, r.schema_name, r.table_name, am.amname, cols.plain_keys))
+                       ELSE false END
                ) ORDER BY i.relname)
                FROM pg_catalog.pg_index x
                JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
                JOIN pg_catalog.pg_am am ON am.oid = i.relam
+               CROSS JOIN LATERAL (
+                   SELECT jsonb_agg(a.attname ORDER BY key.position) AS names,
+                          string_agg(pg_catalog.quote_ident(a.attname), ', ' ORDER BY key.position)
+                              FILTER (WHERE key.position <= x.indnkeyatts) AS plain_keys
+                   FROM unnest(x.indkey::smallint[]) WITH ORDINALITY AS key(number, position)
+                   LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = r.oid AND a.attnum = key.number
+               ) cols
                CROSS JOIN LATERAL (
                    SELECT coalesce(bool_or(k.contype IN ('p', 'u', 'x')), false) AS owned,
                           coalesce(bool_or(k.contype = 'f'), false) AS foreign_key_referenced

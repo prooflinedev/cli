@@ -16901,6 +16901,26 @@
               }
             }
           },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:invalid_request. A query parameter does not parse."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:not_found. No configuration at this path is visible to this caller."
+          },
           "default": {
             "content": {
               "application/problem+json": {
@@ -19022,6 +19042,36 @@
               }
             }
           },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:invalid_request. A query parameter does not parse."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:not_found. No configuration at this path is visible to this caller."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The repository's configuration file at its default branch is not read yet, or GitHub could not verify it. Retry after the next default-branch capture."
+          },
           "default": {
             "content": {
               "application/problem+json": {
@@ -19102,6 +19152,36 @@
                 "style": "simple"
               }
             }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:invalid_request. A query parameter does not parse."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:not_found. No configuration at this path is visible to this caller."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The repository's configuration file at its default branch is not read yet, or GitHub could not verify it. Retry after the next default-branch capture."
           },
           "default": {
             "content": {
