@@ -397,6 +397,7 @@ async fn doctor_names_the_permission_a_refused_credential_lacks() {
             Json(json!({
                 "title": "forbidden",
                 "status": 403,
+                "code": "scope_required",
                 "detail": "this API token needs the org:read scope\u{1b}[2J",
             })),
         )
@@ -427,6 +428,118 @@ async fn doctor_names_the_permission_a_refused_credential_lacks() {
             .replacen("error:", "\u{1b}[1;31merror:\u{1b}[0m", 1)
             .replacen("\nhint:", "\n\u{1b}[1mhint:\u{1b}[0m", 1)
     );
+}
+
+#[tokio::test]
+async fn doctor_reports_validation_refusals_with_only_the_supported_hint() {
+    for (status, problem_type, code, detail, hint) in [
+        (
+            StatusCode::FORBIDDEN,
+            None,
+            None,
+            "this API token needs the org:read scope",
+            Some("to add the scope, run `proofline login --add-scope org:read`"),
+        ),
+        (
+            StatusCode::UNAUTHORIZED,
+            None,
+            None,
+            "authentication required; sign in at /auth/github/start",
+            Some("replace `PROOFLINE_TOKEN` with a valid token for this organization"),
+        ),
+        (
+            StatusCode::UNAUTHORIZED,
+            None,
+            None,
+            "The Proofline token has expired.",
+            Some("replace `PROOFLINE_TOKEN` with a valid token for this organization"),
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            None,
+            Some("repository_write_access_required"),
+            "this needs your GitHub write access to the repository",
+            Some("ask a repository administrator for write access"),
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            None,
+            Some("repository_write_access_required"),
+            "this needs your GitLab project write access",
+            Some("ask a repository administrator for write access"),
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            None,
+            Some("sso_required"),
+            "acme requires single sign-on",
+            Some("complete single sign-on in the Proofline console, then retry"),
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            None,
+            None,
+            "This credential has org:read but needs additional authorization.",
+            None,
+        ),
+        (
+            StatusCode::NOT_FOUND,
+            Some("urn:proofline:api:v2:not_found"),
+            None,
+            "Not found.",
+            None,
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            None,
+            Some("private_beta_required"),
+            "Repository validation is in private beta.",
+            None,
+        ),
+    ] {
+        let (origin, fake) = serve(Arc::new(move || {
+            (
+                status,
+                [(header::CONTENT_TYPE, "application/problem+json")],
+                Json(json!({
+                    "type": problem_type,
+                    "title": status.canonical_reason(),
+                    "status": status.as_u16(),
+                    "code": code,
+                    "detail": detail,
+                })),
+            )
+                .into_response()
+        }))
+        .await;
+        let checkout = tempfile::tempdir().unwrap();
+        std::fs::write(checkout.path().join(".proofline.yaml"), YAML).unwrap();
+        let output = doctor_for(&origin, checkout.path(), REPOSITORY, &["--json"]).await;
+        assert_eq!(output.status.code(), Some(1), "{detail}");
+        assert!(output.stdout.is_empty(), "{detail}");
+        assert_eq!(fake.requests.load(Ordering::Relaxed), 1, "{detail}");
+        assert_eq!(*fake.bodies.lock().unwrap(), [json!({"yaml": YAML})]);
+
+        let stderr = text(&output.stderr);
+        assert!(stderr.contains(detail), "{stderr}");
+        assert_eq!(
+            stderr.lines().find_map(|line| line.strip_prefix("hint: ")),
+            hint,
+            "{stderr}"
+        );
+        if status == StatusCode::NOT_FOUND {
+            assert_eq!(
+                stderr,
+                format!("error: {origin} returned HTTP 404: {detail}\n")
+            );
+        }
+        if code == Some("private_beta_required") {
+            assert!(
+                stderr.contains("Settings → Organization → Private beta"),
+                "{stderr}"
+            );
+        }
+    }
 }
 
 /// A loopback v2 status route. The count covers every request the stand-in

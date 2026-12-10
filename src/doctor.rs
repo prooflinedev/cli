@@ -29,9 +29,6 @@ const MAX_FILE_BYTES: usize = 64 * 1024;
 const NOT_REGULAR: &str = "configuration entry must be a regular file";
 const TOO_LARGE: &str = "configuration exceeds the 64 KiB file limit";
 
-/// The sign-in that adds `org:read` to the CLI's default scopes.
-const LOGIN: &str = "proofline login --add-scope org:read";
-
 #[derive(Debug, clap::Args)]
 pub(crate) struct DoctorArgs {
     #[command(flatten)]
@@ -315,6 +312,7 @@ pub(crate) async fn run(
         }
         Found::One(file, yaml) => (file, yaml),
     };
+    let using_env_token = token.is_some();
     let api = crate::connect(http, token, org).await?;
     // A repository ID needs no lookup, so the validation is the only request.
     let id = args
@@ -335,24 +333,51 @@ pub(crate) async fn run(
             ("repo_id", &repository.to_string()),
         ],
     )?;
-    let validation = match api.validate_repository_file(&segments, &yaml).await {
-        Ok(validation) => validation,
-        Err(ApiError::Problem {
-            status: status @ (401 | 403),
-            detail,
-            code,
-            ..
-        }) if code.as_deref() != Some("private_beta_required") => {
-            return Err(crate::hint_only(
-                format!(
-                    "Proofline refused to validate {name}'s configuration (HTTP {status}): {detail}. `proofline doctor` needs the org:read scope and GitHub write access to the repository"
-                ),
-                format!("to add the scope, run `{LOGIN}`"),
-            ));
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let validation = api
+        .validate_repository_file(&segments, &yaml)
+        .await
+        .map_err(|error| validation_refusal(error, &name, using_env_token))?;
     print(&report(file, validation)?, args.json, style)
+}
+
+fn validation_refusal(error: ApiError, name: &str, using_env_token: bool) -> anyhow::Error {
+    let ApiError::Problem {
+        status: status @ (401 | 403),
+        detail,
+        code,
+        ..
+    } = &error
+    else {
+        return error.into();
+    };
+    let hint = match (*status, code.as_deref()) {
+        (_, Some("private_beta_required")) => return error.into(),
+        (401, _) if using_env_token => {
+            Some("replace `PROOFLINE_TOKEN` with a valid token for this organization")
+        }
+        (401, _) => Some("renew your Proofline sign-in for this organization"),
+        // Validation's only required scope is org:read. Older responses can
+        // name that scope in the detail alone.
+        (403, code)
+            if code == Some("scope_required")
+                || (code.is_none() && detail == "this API token needs the org:read scope") =>
+        {
+            Some("to add the scope, run `proofline login --add-scope org:read`")
+        }
+        (403, Some("repository_write_access_required")) => {
+            Some("ask a repository administrator for write access")
+        }
+        (403, Some("sso_required")) => {
+            Some("complete single sign-on in the Proofline console, then retry")
+        }
+        _ => None,
+    };
+    let what =
+        format!("Proofline refused to validate {name}'s configuration (HTTP {status}): {detail}");
+    match hint {
+        Some(hint) => crate::hint_only(what, hint),
+        None => anyhow::anyhow!(what),
+    }
 }
 
 /// Print the setup gaps `GET /v2/orgs/{org_id}/status` returns, or with
