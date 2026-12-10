@@ -618,6 +618,13 @@ async fn credentials_report(
         None => {}
     }
 
+    if source == "none" && credentials::has_mcp_sign_in(origin).await.unwrap_or(false) {
+        warnings.push(
+            "an MCP-only sign-in is stored; Proofline API commands need a separate sign-in (run `proofline login`)"
+                .to_owned(),
+        );
+    }
+
     let hint = scopes
         .as_ref()
         .is_some_and(|scopes| {

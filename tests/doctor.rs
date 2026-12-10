@@ -1008,3 +1008,89 @@ async fn doctor_credentials_json_has_the_documented_shape() {
             .contains("proofline login --scope")
     );
 }
+
+/// Writes `entries` as the credential file, with the directory and file
+/// permissions the loader accepts.
+fn store_entries(config: &Path, entries: Value) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = config.join("proofline");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = directory.join("credentials.json");
+    std::fs::write(&file, entries.to_string()).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_credentials_explains_an_mcp_only_sign_in() {
+    let directory = tempfile::tempdir().unwrap();
+    store_entries(
+        directory.path(),
+        json!({
+            "http://127.0.0.1:9#clerk-mcp": {
+                "token": TOKEN,
+                "organization_id": ORG,
+                "scope": "findings:read"
+            }
+        }),
+    );
+
+    let output = doctor_credentials(directory.path(), &[]).await;
+
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["source"], "none");
+    let warnings: Vec<&str> = report["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|warning| warning.as_str().unwrap())
+        .collect();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("MCP-only sign-in")),
+        "{warnings:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_credentials_does_not_claim_mcp_only_with_a_device_sign_in() {
+    let directory = tempfile::tempdir().unwrap();
+    store_entries(
+        directory.path(),
+        json!({
+            "http://127.0.0.1:9": {
+                "token": TOKEN,
+                "organization_id": ORG,
+                "scope": "reviews:read findings:read guidance:read"
+            },
+            "http://127.0.0.1:9#clerk-mcp": {
+                "token": TOKEN,
+                "organization_id": ORG,
+                "scope": "findings:read"
+            }
+        }),
+    );
+
+    let output = doctor_credentials(directory.path(), &[]).await;
+
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["source"], "file");
+    let warnings: Vec<&str> = report["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|warning| warning.as_str().unwrap())
+        .collect();
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.contains("MCP-only sign-in")),
+        "{warnings:?}"
+    );
+}
