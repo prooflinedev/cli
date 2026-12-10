@@ -32,6 +32,9 @@ const TOO_LARGE: &str = "configuration exceeds the 64 KiB file limit";
 /// The sign-in that adds `org:read` to the CLI's default scopes.
 const LOGIN: &str = "proofline login --add-scope org:read";
 
+// Each field is an independent command-line switch; together they are the
+// command's surface, so the flag count is expected rather than accidental.
+#[expect(clippy::struct_excessive_bools)]
 #[derive(Debug, clap::Args)]
 pub(crate) struct DoctorArgs {
     #[command(flatten)]
@@ -45,6 +48,9 @@ pub(crate) struct DoctorArgs {
     /// Audit the credential the CLI would use: its source, scopes and file permissions.
     #[arg(long, conflicts_with_all = ["repo", "status"])]
     pub credentials: bool,
+    /// With `--credentials`, exit 1 when the audit has any warning.
+    #[arg(long, requires = "credentials")]
+    pub strict: bool,
 }
 
 /// One error or notice as the validate route returns it.
@@ -289,7 +295,7 @@ pub(crate) async fn run(
     style: Style,
 ) -> anyhow::Result<Verdict> {
     if args.credentials {
-        return credentials_report(http.origin(), token, org, args.json).await;
+        return credentials_report(http.origin(), token, org, args.json, args.strict).await;
     }
     if args.status {
         return status(http.origin().clone(), token, org, args.json).await;
@@ -540,6 +546,7 @@ async fn credentials_report(
     environment: Option<SecretString>,
     org: Option<Uuid>,
     json: bool,
+    strict: bool,
 ) -> anyhow::Result<Verdict> {
     let file = credential_file_summary();
     let stored = credentials::load(origin, None, org).await;
@@ -620,6 +627,7 @@ async fn credentials_report(
         })
         .then(|| format!("proofline login --scope \"{}\"", READ_SCOPES.join(" ")));
     let found = source != "none";
+    let clean = !strict || warnings.is_empty();
     let report = CredentialsReport {
         source,
         organization,
@@ -665,7 +673,7 @@ async fn credentials_report(
         }
     }
 
-    Ok(if found {
+    Ok(if found && clean {
         Verdict::Done
     } else {
         Verdict::Blocked

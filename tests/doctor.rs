@@ -664,7 +664,7 @@ fn store_credential(config: &Path, origin: &str, scope: &str, mode: u32) {
 
 /// Runs `doctor --credentials --json` with `config` as the configuration
 /// directory and no environment token, so a stored file is what the CLI reads.
-async fn doctor_credentials(config: &Path) -> std::process::Output {
+async fn doctor_credentials(config: &Path, args: &[&str]) -> std::process::Output {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
     command
         .args([
@@ -676,6 +676,7 @@ async fn doctor_credentials(config: &Path) -> std::process::Output {
             "--credentials",
             "--json",
         ])
+        .args(args)
         .env_remove("PROOFLINE_TOKEN")
         .env_remove("PROOFLINE_ORGANIZATION_ID")
         .env("XDG_CONFIG_HOME", config)
@@ -746,7 +747,7 @@ async fn doctor_credentials_flags_an_over_broad_stored_sign_in() {
         0o600,
     );
 
-    let output = doctor_credentials(directory.path()).await;
+    let output = doctor_credentials(directory.path(), &[]).await;
 
     assert!(output.status.success(), "{}", text(&output.stderr));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -793,7 +794,7 @@ async fn doctor_credentials_refuses_a_file_other_users_can_read() {
         0o644,
     );
 
-    let output = doctor_credentials(directory.path()).await;
+    let output = doctor_credentials(directory.path(), &[]).await;
 
     assert_eq!(output.status.code(), Some(1));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -808,4 +809,40 @@ async fn doctor_credentials_refuses_a_file_other_users_can_read() {
             .contains("reachable by other users")),
         "{warnings:?}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_credentials_strict_fails_on_a_warning() {
+    let directory = tempfile::tempdir().unwrap();
+    store_credential(
+        directory.path(),
+        "http://127.0.0.1:9",
+        "reviews:read findings:read setup:write org:configure",
+        0o600,
+    );
+
+    let output = doctor_credentials(directory.path(), &["--strict"]).await;
+
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!report["warnings"].as_array().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_credentials_strict_passes_clean_read_scopes() {
+    let directory = tempfile::tempdir().unwrap();
+    store_credential(
+        directory.path(),
+        "http://127.0.0.1:9",
+        "reviews:read findings:read guidance:read",
+        0o600,
+    );
+
+    let output = doctor_credentials(directory.path(), &["--strict"]).await;
+
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["warnings"], json!([]));
 }
