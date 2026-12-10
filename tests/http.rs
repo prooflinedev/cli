@@ -4086,8 +4086,8 @@ async fn status_distinguishes_unavailable_setup_gaps_from_an_empty_set() {
 #[cfg(unix)]
 #[tokio::test]
 async fn status_keeps_review_and_scan_only_sign_ins_out_of_setup() {
-    let setup_reads = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&setup_reads);
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&paths);
     let routes = status_routes()
         .route(
             &format!("/api/v1/organizations/{ORG}/scan-repository-names"),
@@ -4097,26 +4097,46 @@ async fn status_keeps_review_and_scan_only_sign_ins_out_of_setup() {
             move |request: axum::extract::Request, next: axum::middleware::Next| {
                 let observed = Arc::clone(&observed);
                 async move {
-                    if request.uri().path().ends_with("/agent-delegation") {
-                        observed.fetch_add(1, Ordering::SeqCst);
-                    }
+                    observed
+                        .lock()
+                        .unwrap()
+                        .push(request.uri().path().to_owned());
                     next.run(request).await
                 }
             },
         ));
     let server = ConfigServer::with_routes(configuration_result(json!({"gaps":[]})), routes).await;
-    for (scope, accepted) in [("reviews:read", "reviews"), ("scans:request", "scans")] {
-        let output = status_with_stored_sign_in(&server.origin, scope, None).await;
+    for (scope, label, probe, route) in [
+        ("reviews:read", "reviews", "reviews", "reviews"),
+        (
+            "scans:request",
+            "whole-repository reviews",
+            "scans",
+            "scan-repository-names",
+        ),
+    ] {
+        let output = status_with_stored_sign_in(&server.origin, scope, None, &[]).await;
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{output:?}");
-        assert!(
-            stdout.contains(&format!("server: accepted the token for {accepted}")),
-            "{stdout}"
-        );
+        let expected = format!("server: accepted the token for {label}");
+        assert!(stdout.lines().any(|line| line == expected), "{stdout}");
         assert!(!stdout.contains("setup delegation"), "{stdout}");
         assert!(!stdout.contains("Setup has no gaps"), "{stdout}");
+
+        let output = status_with_stored_sign_in(&server.origin, scope, None, &["--json"]).await;
+        assert!(output.status.success(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["scopes"], json!([scope]));
+        assert_eq!(report["server"]["probe"], probe);
+        assert_eq!(report["server"]["accepted"], true);
+        assert_eq!(report["setup"], Value::Null);
+
+        let path = format!("/api/v1/organizations/{ORG}/{route}");
+        assert_eq!(
+            std::mem::take(&mut *paths.lock().unwrap()),
+            [path.clone(), path]
+        );
     }
-    assert_eq!(setup_reads.load(Ordering::SeqCst), 0);
     assert_eq!(server.frames.load(Ordering::SeqCst), 0);
 }
 
@@ -4139,7 +4159,7 @@ async fn status_names_the_setup_sign_in_in_both_renewal_lines() {
         ("reviews:read org:configure", SETUP_LOGIN),
         ("reviews:read", "proofline login"),
     ] {
-        let output = status_with_stored_sign_in(&server.origin, scope, Some(1)).await;
+        let output = status_with_stored_sign_in(&server.origin, scope, Some(1), &[]).await;
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -4159,6 +4179,7 @@ async fn status_with_stored_sign_in(
     origin: &str,
     scope: &str,
     expires_at: Option<u64>,
+    args: &[&str],
 ) -> std::process::Output {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -4184,6 +4205,7 @@ async fn status_with_stored_sign_in(
         std::time::Duration::from_secs(15),
         tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
             .args(["--base-url", origin, "--org", ORG, "status"])
+            .args(args)
             .env_remove("PROOFLINE_TOKEN")
             .env("XDG_CONFIG_HOME", directory.path())
             .env(

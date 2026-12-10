@@ -507,7 +507,7 @@ fn fixture() -> Option<Fixture> {
     let fixture = Fixture {
         psql,
         admin,
-        database: format!("cli_catalog_{suffix}"),
+        database: format!("CLI's catalog {suffix}"),
         reader: format!("cli_catalog_reader_{suffix}"),
         password: format!("pw-{suffix}"),
     };
@@ -566,6 +566,32 @@ async fn capture_reads_only_the_catalog_of_a_database_whose_rows_it_cannot_read(
     )
     .await;
     assert!(captured.status.success(), "{}", text(&captured.stderr));
+    for subcommand in ["capture", "upload"] {
+        let path = artifact.to_str().unwrap();
+        let mut args = vec![
+            "postgres-catalog",
+            subcommand,
+            "--psql",
+            &fixture.psql,
+            "--expect-database",
+            "another catalog",
+        ];
+        if subcommand == "capture" {
+            args.extend(["--output", path]);
+        } else {
+            args.extend(["--binding", BINDING, "--snapshot-out", path]);
+        }
+        let refused = cli(Some(&origin), &reader, &args).await;
+        assert!(!refused.status.success());
+        assert!(
+            text(&refused.stderr).contains("database name does not match"),
+            "{}",
+            text(&refused.stderr)
+        );
+        assert!(refused.stdout.is_empty());
+        assert!(!artifact.exists());
+        assert!(received.lock().unwrap().is_empty());
+    }
     let uploaded = cli(
         Some(&origin),
         &reader,
@@ -576,6 +602,8 @@ async fn capture_reads_only_the_catalog_of_a_database_whose_rows_it_cannot_read(
             BINDING,
             "--psql",
             &fixture.psql,
+            "--expect-database",
+            &fixture.database,
             "--snapshot-out",
             artifact.to_str().unwrap(),
         ],

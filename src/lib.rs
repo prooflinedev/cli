@@ -1648,6 +1648,8 @@ fn clerk_signed_in_line(
     }
 }
 
+const WHOLE_REPOSITORY_REVIEWS: &str = "whole-repository reviews";
+
 /// What a space-separated scope list lets a token do, in a person's words.
 /// `status --json` keeps the exact scopes.
 fn access_summary(scope: &str) -> String {
@@ -1655,7 +1657,7 @@ fn access_summary(scope: &str) -> String {
         ("reviews:read", "reviews"),
         ("findings:read", "findings"),
         ("reviews:request", "review requests"),
-        ("scans:request", "scans"),
+        ("scans:request", WHOLE_REPOSITORY_REVIEWS),
         ("guidance:read", "guidance"),
         ("setup:write", "setup"),
         ("org:read", "organization settings"),
@@ -1999,13 +2001,23 @@ struct StatusCredential {
 
 #[derive(serde::Serialize)]
 struct StatusServer {
-    /// `reviews`, or `scans` for a sign-in narrowed to scans.
+    /// JSON probe value: `reviews`, or `scans` for a sign-in narrowed to whole-repository reviews.
     probe: &'static str,
     /// Whether the console answered at all.
     reachable: bool,
     accepted: bool,
     http_status: Option<u16>,
     error: Option<String>,
+}
+
+impl StatusServer {
+    fn probe_label(&self) -> &'static str {
+        if self.probe == "scans" {
+            WHOLE_REPOSITORY_REVIEWS
+        } else {
+            self.probe
+        }
+    }
 }
 
 #[derive(serde::Serialize, Default)]
@@ -2223,7 +2235,7 @@ fn status_lines(report: &StatusReport) -> Vec<String> {
     fields.push((
         "Server",
         match (&server.error, server.http_status) {
-            (None, _) => format!("accepted the token for {}", server.probe),
+            (None, _) => format!("accepted the token for {}", server.probe_label()),
             (Some(_), Some(401)) => format!(
                 "the token is expired, revoked or malformed; run `{}`",
                 report.renew
@@ -2305,7 +2317,7 @@ fn piped_status_lines(report: &StatusReport) -> Vec<String> {
     }
     let server = &report.server;
     lines.push(match (&server.error, server.http_status) {
-        (None, _) => format!("server: accepted the token for {}", server.probe),
+        (None, _) => format!("server: accepted the token for {}", server.probe_label()),
         (Some(_), Some(401)) => format!(
             "server: the token is expired, revoked or malformed; run `{}`",
             report.renew
@@ -4683,7 +4695,7 @@ mod tests {
             ),
             "reviews, findings, review requests, guidance, setup and organization changes"
         );
-        assert_eq!(access_summary("scans:request"), "scans");
+        assert_eq!(access_summary("scans:request"), "whole-repository reviews");
         assert_eq!(
             access_summary("reviews:read future:thing"),
             "reviews and future:thing"
@@ -4810,12 +4822,23 @@ mod tests {
             "Organization:  00000000-0000-0000-0000-000000000001"
         );
         assert!(!lines.iter().any(|line| line.starts_with("Setup gaps")));
+
+        let mut scan = report(None, Vec::new());
+        scan.scopes = Some(vec!["scans:request".to_owned()]);
+        scan.server.probe = "scans";
+        scan.setup = None;
+        let lines = status_lines(&scan);
+        assert_eq!(lines[3], "Access:        whole-repository reviews");
+        assert_eq!(
+            lines[5],
+            "Server:        accepted the token for whole-repository reviews"
+        );
     }
 
     #[test]
     fn sign_in_lines_summarize_access_and_signed_out_names_both_commands() {
         let origin = Origin::parse("https://a.example").unwrap();
-        let credential = Credential {
+        let mut credential = Credential {
             token: SecretString::from("t"),
             organization_id: Uuid::from_u128(1),
             scope: Some(
@@ -4833,6 +4856,11 @@ mod tests {
         assert_eq!(
             signed_in_line(&origin, &credential, false),
             "Signed in to https://a.example for organization 00000000-0000-0000-0000-000000000001 with reviews:read findings:read guidance:read reviews:request setup:write org:configure."
+        );
+        credential.scope = Some("scans:request".to_owned());
+        assert!(
+            signed_in_line(&origin, &credential, true)
+                .ends_with("It can use whole-repository reviews.")
         );
         let [first, second] = signed_out_lines(&origin);
         assert_eq!(first, "Not signed in to https://a.example.");

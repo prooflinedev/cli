@@ -81,6 +81,9 @@ pub(crate) struct UploadArgs {
 
 #[derive(Debug, Args)]
 struct PsqlArgs {
+    /// Require the connected database name to match NAME before capturing.
+    #[arg(long, value_name = "NAME")]
+    expect_database: Option<String>,
     /// The psql program. It connects with the standard libpq environment
     /// variables, such as `PGHOST`, `PGUSER`, `PGPASSWORD` and `PGSERVICE`.
     #[arg(long, value_name = "PATH", default_value = "psql")]
@@ -108,12 +111,24 @@ struct Accepted {
 
 /// The psql input: the projection in one read-only, repeatable-read
 /// transaction, with system objects resolved from `pg_catalog` first.
-fn script() -> String {
+fn script(check_database: bool) -> String {
+    // psql quotes its variable as a SQL literal. Cast the database name to
+    // text to compare the entire input, including names longer than NAMEDATALEN.
+    let guard = if check_database {
+        r#"SELECT current_database()::text COLLATE "C" <> :'expected_database' AS wrong_database \gset
+\if :wrong_database
+\echo database_name_mismatch
+\quit
+\endif
+"#
+    } else {
+        ""
+    };
     format!(
         "SET search_path = pg_catalog;\n\
          SET statement_timeout = '120s';\n\
          BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;\n\
-         {CAPTURE_SQL}\
+         {guard}{CAPTURE_SQL}\
          COMMIT;\n"
     )
 }
@@ -173,7 +188,13 @@ async fn write_snapshot(path: &Path, snapshot: &[u8]) -> anyhow::Result<()> {
 /// finished by the deadline, such as one still waiting to connect, is stopped.
 async fn capture(args: &PsqlArgs) -> anyhow::Result<Vec<u8>> {
     let psql = &args.psql;
-    let mut child = tokio::process::Command::new(psql)
+    let mut command = tokio::process::Command::new(psql);
+    if let Some(expected) = &args.expect_database {
+        command
+            .arg("-v")
+            .arg(format!("expected_database={expected}"));
+    }
+    let mut child = command
         // No psqlrc, no prompts or tags, unaligned tuples only, never ask for
         // a password, stop at the first error, and read the script from stdin.
         .args([
@@ -205,7 +226,10 @@ async fn capture(args: &PsqlArgs) -> anyhow::Result<Vec<u8>> {
     };
     let stderr = tokio::spawn(read_capped(stderr, MAX_STDERR_BYTES));
     let deadline = Duration::from_secs(args.timeout);
-    let Ok(captured) = tokio::time::timeout(deadline, run(&mut child, stdin, stdout)).await else {
+    let script = script(args.expect_database.is_some());
+    let Ok(captured) =
+        tokio::time::timeout(deadline, run(&mut child, stdin, stdout, &script)).await
+    else {
         stderr.abort();
         child.kill().await.context("could not stop psql")?;
         bail!(
@@ -227,6 +251,9 @@ async fn capture(args: &PsqlArgs) -> anyhow::Result<Vec<u8>> {
             redact(&stderr, &password).trim_end()
         );
     }
+    if args.expect_database.is_some() && output == b"database_name_mismatch\n" {
+        bail!("the connected database name does not match --expect-database");
+    }
     validate(output)
 }
 
@@ -235,11 +262,12 @@ async fn run(
     child: &mut tokio::process::Child,
     mut stdin: tokio::process::ChildStdin,
     stdout: tokio::process::ChildStdout,
+    script: &str,
 ) -> anyhow::Result<(std::process::ExitStatus, Vec<u8>)> {
     let write = async move {
         // psql that exits early, such as on a refused connection, closes its
         // input; its exit status and error output report why.
-        let _ = stdin.write_all(script().as_bytes()).await;
+        let _ = stdin.write_all(script.as_bytes()).await;
     };
     // One document line and its line ending.
     let limit = MAX_SNAPSHOT_BYTES + 1;
@@ -384,7 +412,7 @@ mod tests {
 
     #[test]
     fn script_runs_the_projection_in_one_read_only_transaction() {
-        let script = script();
+        let script = script(false);
         assert!(script.starts_with(
             "SET search_path = pg_catalog;\nSET statement_timeout = '120s';\n\
              BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;\n"
