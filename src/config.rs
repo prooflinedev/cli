@@ -57,7 +57,9 @@ pub(crate) enum Command {
     #[command(flatten)]
     Tool(Tool),
     /// Read whether a configuration approval is still pending, with its
-    /// expiry and redacted change, as JSON. Reads only.
+    /// expiry and redacted change. Reads only. At a terminal, prints a
+    /// summary. With `--json` or when stdout is not a terminal, prints the
+    /// JSON receipt.
     ///
     /// With `--wait`, the last receipt is printed and the exit status is:
     ///   0  the change was applied
@@ -91,7 +93,8 @@ pub(crate) enum Command {
         json: bool,
     },
     /// Preview a settings change for the selected organization, repository or
-    /// enterprise. Prints the server's plan as JSON and writes nothing.
+    /// enterprise. Writes nothing. At a terminal, prints a summary. With
+    /// `--json` or when stdout is not a terminal, prints the JSON plan.
     Plan {
         /// Plan for this enterprise with the enterprise configure grant in
         /// `PROOFLINE_TOKEN`. Takes no organization.
@@ -2035,6 +2038,28 @@ mod tests {
             help.contains("Proofline repository UUID only with `--explain`"),
             "{help}"
         );
+    }
+
+    #[test]
+    fn plan_help_describes_output_formats() {
+        assert_output_help("plan", "plan");
+    }
+
+    #[test]
+    fn approval_help_describes_output_formats() {
+        assert_output_help("approval", "receipt");
+    }
+
+    fn assert_output_help(command: &str, document: &str) {
+        let help =
+            crate::Cli::try_parse_from(["proofline", "config", command, "--help"]).unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = help.to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        let output = format!(
+            "At a terminal, prints a summary. With `--json` or when stdout is not a terminal, prints the JSON {document}"
+        );
+        assert!(help.contains(&output), "{help}");
     }
 
     #[test]
