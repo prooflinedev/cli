@@ -29,7 +29,7 @@ When a command fails, the CLI prints `error:` and what failed, then at most one 
 
 `proofline update` replaces the binary the installer put in `~/.local/bin`, or in `PROOFLINE_INSTALL_DIR` when you set it, and an interactive command suggests it when a newer release exists. A source build or package-manager installation is told to update the way it was installed instead.
 
-`proofline completions SHELL` prints a completion script for `zsh`, `bash`, `fish`, `powershell`, or `elvish` without signing in or making a network call. For example, add `source <(proofline completions zsh)` to `~/.zshrc`.
+`proofline completions SHELL` prints a completion script for `zsh`, `bash`, `fish`, `powershell`, `elvish`, or `nushell` without signing in or making a network call. For example, add `source <(proofline completions zsh)` to `~/.zshrc`.
 
 ### Terminal output
 

@@ -19,6 +19,7 @@ fn every_shell_gets_a_script_naming_the_visible_commands() {
         ("bash", "complete -F _proofline"),
         ("fish", "complete -c proofline"),
         ("powershell", "Register-ArgumentCompleter"),
+        ("nushell", "module completions {"),
     ] {
         let output = completions(shell);
         assert!(output.status.success(), "{shell}: {output:?}");
