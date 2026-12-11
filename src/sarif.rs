@@ -6,7 +6,9 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::model::{Assessment, CodeAssessment, EvidenceRef, Finding, ReviewDetail};
+use crate::model::{
+    Assessment, CodeAssessment, EnvironmentCoverage, EvidenceRef, Finding, ReviewDetail,
+};
 use crate::outcome::{self, Outcome};
 
 const SCHEMA: &str =
@@ -32,10 +34,13 @@ const DOMAINS: [&str; 18] = [
     "observability",
     "source_coverage",
 ];
-// Baseline and quality code categories, the three deterministic CODE diff rules, and
-// committed_secret, which the reviewer no longer produces but recorded
-// findings keep.
-const CODE_DOMAINS: [&str; 20] = [
+// Baseline and quality code categories, then the deterministic and
+// rule-based CODE rules in the order they were added, which keeps earlier
+// rule indexes stable. New findings no longer use committed_secret,
+// architecture_rule or repository_rule. Recorded findings retain those
+// domains. bin/check-client-contracts reads every rule's RISK_DOMAIN
+// from the control plane.
+const CODE_DOMAINS: [&str; 29] = [
     "logic",
     "edge_case",
     "error_handling",
@@ -56,6 +61,15 @@ const CODE_DOMAINS: [&str; 20] = [
     "removed_assertion",
     "debug_residue",
     "committed_secret",
+    "architecture_rule",
+    "deleted_test",
+    "duplicate_logic",
+    "license_policy",
+    "migration_compatibility",
+    "removed_import",
+    "repository_rule",
+    "stale_doc_comment",
+    "workflow_injection",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -138,6 +152,7 @@ struct NotificationProperties {
 enum Level {
     Error,
     Warning,
+    Note,
 }
 
 #[derive(Debug, Serialize)]
@@ -272,6 +287,9 @@ struct ReviewProperties<'a> {
     run_number: Option<i64>,
     review_status: &'a str,
     outcome: Option<&'static str>,
+    // The review-wide state the API derives. An older server omits it and
+    // the model reads an unrecognized value as unknown; both export UNKNOWN.
+    environment_coverage: EnvironmentCoverage,
     assessment_count: i64,
     assessments: Vec<AssessmentProperties<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -466,6 +484,9 @@ pub(super) fn review<'a>(
                 run_number: detail.run_number,
                 review_status: &detail.status,
                 outcome: state.map(Outcome::as_str),
+                environment_coverage: detail
+                    .environment_coverage
+                    .unwrap_or(EnvironmentCoverage::Unknown),
                 assessment_count: detail.assessment_count,
                 assessments,
                 code_assessment,
@@ -480,8 +501,9 @@ fn finding_result<'a>(
     head: &str,
 ) -> Result<FindingResult<'a>, SarifError> {
     let level = match finding.severity.as_str() {
-        "SERIOUS" => Level::Error,
+        "CRITICAL" | "SERIOUS" => Level::Error,
         "WARNING" => Level::Warning,
+        "NOTE" => Level::Note,
         _ => {
             return Err(SarifError::UnsupportedSeverity {
                 finding: finding.id,

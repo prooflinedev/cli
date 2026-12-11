@@ -97,6 +97,27 @@ pub fn terminal(review: &ReviewDetail) -> Option<Outcome> {
     }
 }
 
+/// Why a review's result is incomplete, in the codes its detail prints: the
+/// review-level gap, then the CODE gaps, then each environment assessment's,
+/// each code once.
+pub(crate) fn gaps(review: &ReviewDetail) -> Vec<String> {
+    let mut gaps: Vec<String> = review_gap(review).map(str::to_owned).into_iter().collect();
+    if let Some(code) = code_assessment(review) {
+        gaps.extend(code_gap(code).unwrap_or_default());
+    } else if code_unavailable(review) {
+        gaps.push("CODE_ASSESSMENT_UNAVAILABLE".to_owned());
+    }
+    gaps.extend(
+        review
+            .assessments
+            .iter()
+            .flat_map(|item| gap(item).unwrap_or_default()),
+    );
+    let mut seen = std::collections::HashSet::new();
+    gaps.retain(|code| seen.insert(code.clone()));
+    gaps
+}
+
 /// A review-level gap, apart from the CODE and environment assessment gaps.
 pub(crate) fn review_gap(review: &ReviewDetail) -> Option<&'static str> {
     if usize::try_from(review.assessment_count).ok() != Some(review.assessments.len()) {
@@ -152,19 +173,17 @@ pub(crate) fn code_unavailable(review: &ReviewDetail) -> bool {
             || (review.assessment_count == 0 && review.assessments.is_empty()))
 }
 
-/// Whether an open finding of a complete CODE assessment reaches `threshold`,
-/// for a review that has no finding decisions: a patch, range, commit or file
+/// Whether an open finding of the CODE assessment reaches `threshold`, for a
+/// review that has no finding decisions: a patch, range, commit or file
 /// review, or a Git hook. Its recorded lifecycle and severity decide. A
 /// pull-request review is measured by the server's `open_items` counts
-/// instead, which hold both lanes and their decisions. Complete environments
-/// complete a review even beside a partial CODE assessment, and a partial
-/// assessment's findings are not its whole result.
+/// instead, which hold both lanes and their decisions. A partial assessment
+/// cannot prove the code clean, but the findings it recorded stand, so they
+/// count as a complete assessment's do.
 pub(crate) fn code_reaches(code: &CodeAssessment, threshold: Severity) -> bool {
-    code_gap(code).is_none()
-        && code
-            .findings
-            .iter()
-            .any(|finding| !resolved(finding) && threshold.reached_by(&finding.severity))
+    code.findings
+        .iter()
+        .any(|finding| !resolved(finding) && threshold.reached_by(&finding.severity))
 }
 
 /// Whether the finding's recorded lifecycle says it is fixed.
@@ -176,9 +195,10 @@ pub(crate) fn resolved(finding: &Finding) -> bool {
 /// reaches `threshold`.
 pub(crate) fn findings_reach(review: &ReviewDetail, threshold: Severity) -> bool {
     let environment = review.assessments.iter().any(|assessment| {
-        assessment.findings.iter().any(|finding| {
-            finding.lifecycle_state != "RESOLVED" && threshold.reached_by(&finding.severity)
-        })
+        assessment
+            .findings
+            .iter()
+            .any(|finding| !resolved(finding) && threshold.reached_by(&finding.severity))
     });
     environment || code_assessment(review).is_some_and(|code| code_reaches(code, threshold))
 }
@@ -341,6 +361,7 @@ mod tests {
             repository_full_name: Some("acme/web".to_owned()),
             run_number: Some(1),
             local_reverifications: Vec::new(),
+            environment_coverage: None,
         }
     }
 
@@ -355,6 +376,7 @@ mod tests {
             lifecycle_state: lifecycle_state.to_owned(),
             remediation: None,
             evidence_refs: Vec::new(),
+            rule_refs: Vec::new(),
         }
     }
 

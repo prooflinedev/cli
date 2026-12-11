@@ -5,7 +5,11 @@ use anyhow::{Context as _, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use uuid::Uuid;
 
-use crate::{OutputArgs, OutputFormat, RepositoryArgs, Verdict, api::Api, say, show};
+use crate::{
+    OutputArgs, OutputFormat, RepositoryArgs, Verdict,
+    api::{Api, ApiError},
+    say, show,
+};
 
 #[derive(Debug, Args)]
 pub(crate) struct RerunArgs {
@@ -17,12 +21,57 @@ pub(crate) struct RerunArgs {
     output: OutputArgs,
 }
 
+/// What `proofline recheck` checks again. Evidence is re-checked from the
+/// console: an API token does not reach it.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub(crate) enum RecheckSubject {
+    /// A finding of a pull request review, by finding ID.
+    Finding,
+    /// A fix pull request Proofline opened, by fix application ID.
+    Fix,
+}
+
+impl RecheckSubject {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Finding => "finding",
+            Self::Fix => "fix",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct RecheckArgs {
+    subject: RecheckSubject,
+    id: Uuid,
+    /// The full commit to re-check: required for a finding, and for a fix the
+    /// pull request head you expect.
+    #[arg(long = "commit", conflicts_with = "list")]
+    commit_sha: Option<String>,
+    /// List the subject's re-checks, newest first, instead of asking for one.
+    #[arg(long)]
+    list: bool,
+    /// Print the JSON document instead of the summary. Output that is not a
+    /// terminal is always JSON.
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Debug, Args)]
 pub(crate) struct HistoryArgs {
+    /// Pull request number.
     #[arg(long)]
     pub pr: u64,
     #[command(flatten)]
     pub repository: RepositoryArgs,
+    /// Continue from the `More: --cursor` value, or the `next_cursor`, an
+    /// earlier page of the same pull request's history returned.
+    #[arg(long)]
+    pub cursor: Option<String>,
+    /// Print the JSON document instead of the table. Output that is not a
+    /// terminal is always JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -73,6 +122,7 @@ pub(crate) struct ExportArgs {
     /// Exclusive RFC3339 end of the window.
     #[arg(long)]
     to: String,
+    /// Output format of the page.
     #[arg(long, value_enum, default_value = "ndjson")]
     format: Format,
     /// Opaque continuation from the preceding page; keep the same filters.
@@ -89,6 +139,31 @@ pub(crate) fn json(value: &serde_json::Value) -> anyhow::Result<Verdict> {
         "{}",
         serde_json::to_string_pretty(value)?
     )?;
+    Ok(Verdict::Done)
+}
+
+/// Whether a read prints its JSON document: when `--json` asks, or when
+/// stdout is not a terminal, so pipes, scripts and coding agents keep the
+/// document unchanged.
+pub(crate) const fn prints_json(json: bool, terminal: bool) -> bool {
+    json || !terminal
+}
+
+/// Prints a read's document as JSON, or on a terminal as the lines `table`
+/// makes of it.
+pub(crate) fn read(
+    document: &serde_json::Value,
+    json_flag: bool,
+    table: impl FnOnce(&serde_json::Value) -> anyhow::Result<Vec<String>>,
+) -> anyhow::Result<Verdict> {
+    if prints_json(json_flag, std::io::stdout().is_terminal()) {
+        return json(document);
+    }
+    let lines = table(document)?;
+    let mut out = std::io::stdout().lock();
+    for line in lines {
+        writeln!(out, "{line}")?;
+    }
     Ok(Verdict::Done)
 }
 
@@ -115,6 +190,71 @@ pub(crate) async fn rerun(api: &Api, args: &RerunArgs) -> anyhow::Result<Verdict
         None,
     )
     .await
+}
+
+impl RecheckArgs {
+    /// The command and method of this form's generated API v2 binding.
+    const fn binding(&self) -> (&'static str, &'static str) {
+        if self.list {
+            ("recheck --list", "GET")
+        } else {
+            ("recheck", "POST")
+        }
+    }
+
+    /// The token scope this form's binding declares.
+    pub(crate) fn scope(&self) -> anyhow::Result<String> {
+        crate::config::bound_scope(self.binding().0, "organization")
+    }
+}
+
+/// Prints the re-check's one result, or the subject's re-checks: as JSON
+/// with `--json` or off a terminal, otherwise as a summary or a table.
+pub(crate) async fn recheck(
+    api: &Api,
+    args: &RecheckArgs,
+    style: crate::style::Style,
+) -> anyhow::Result<Verdict> {
+    let subject = args.subject.name();
+    let (command, method) = args.binding();
+    let route = crate::config::bound_route(
+        command,
+        "organization",
+        method,
+        &[("org_id", &api.organization_id().to_string())],
+    )?;
+    let reply = if args.list {
+        api.rechecks(&route, subject, args.id).await
+    } else {
+        api.recheck(&route, subject, args.id, args.commit_sha.as_deref())
+            .await
+    };
+    let document = reply.map_err(|error| recheck_error(error, subject, args.id))?;
+    if prints_json(args.json, std::io::stdout().is_terminal()) {
+        return json(&document);
+    }
+    let lines = if args.list {
+        crate::render::rechecks(&document, subject, args.id, style)?
+    } else {
+        crate::render::recheck(&document, subject, |id| api.review_url(id), style)?
+    };
+    let mut out = std::io::stdout().lock();
+    for line in lines {
+        writeln!(out, "{line}")?;
+    }
+    Ok(Verdict::Done)
+}
+
+/// The server answers 404 both for a subject it cannot find and for an
+/// organization outside the re-check rollout, and cannot tell the caller
+/// which: name both causes instead of a bare `not found`.
+fn recheck_error(error: ApiError, subject: &str, id: Uuid) -> anyhow::Error {
+    match error {
+        ApiError::Problem { status: 404, .. } => anyhow::anyhow!(
+            "Proofline found no {subject} {id} to re-check, or this organization does not have re-checks yet"
+        ),
+        error => error.into(),
+    }
 }
 
 pub(crate) async fn export(api: &Api, args: &ExportArgs) -> anyhow::Result<Verdict> {
@@ -178,22 +318,62 @@ pub(crate) async fn export(api: &Api, args: &ExportArgs) -> anyhow::Result<Verdi
 
 #[derive(Debug, Args)]
 pub(crate) struct ListArgs {
+    /// Only this repository's reviews: alone, its 20 newest and `truncated`
+    /// when more exist; with `--search` or `--cursor`, a page. An unfiltered
+    /// page lists the IDs under `filters.repositories`.
     #[arg(long)]
     pub repository_id: Option<Uuid>,
+    /// Search text, as the console's Reviews search takes it. A full head
+    /// commit SHA returns the latest run at that commit.
     #[arg(long)]
     pub search: Option<String>,
+    /// Continue from the `next_cursor` of the preceding page; keep the same
+    /// filters.
     #[arg(long)]
     pub cursor: Option<String>,
+    /// Only runs of this pull request in `--repository-id`: at most the 20
+    /// newest, each with its console link, and `truncated` when more match.
+    #[arg(long, requires = "repository_id", conflicts_with_all = ["search", "cursor"])]
+    pub pr: Option<u64>,
+    /// Only reviews of this full commit SHA in `--repository-id`, bounded as
+    /// `--pr` is.
+    #[arg(long, requires = "repository_id", conflicts_with_all = ["search", "cursor"])]
+    pub head_sha: Option<String>,
+    /// Print the JSON document instead of the table. Output that is not a
+    /// terminal is always JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ReviewsCommand {
+    /// List the open pull requests a first review can run on, at most 20,
+    /// with each one's repository, number, title and head SHA.
+    Candidates {
+        /// Only pull requests whose title, repository or author contains
+        /// this text, or whose number it is.
+        #[arg(long)]
+        search: Option<String>,
+        /// Print the JSON document instead of the table. Output that is not
+        /// a terminal is always JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct RunArgs {
+    /// Pull request number.
     #[arg(long)]
     pub pr: u64,
+    /// The pull request's run number, as `proofline history` lists it.
     #[arg(long)]
     pub run: u64,
     #[command(flatten)]
     pub repository: RepositoryArgs,
+    /// Print the service's JSON document instead of the summary.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -203,10 +383,18 @@ pub(crate) enum SessionCommand {
     /// Start once with the digest of the prompt you reviewed. Vendor charges apply.
     Start {
         finding_id: Uuid,
+        /// An eligible connection that `proofline session prompt` lists.
         #[arg(long)]
         connection_id: Uuid,
+        /// The digest `proofline session prompt` returned with the prompt you
+        /// reviewed.
         #[arg(long)]
         prompt_digest: String,
+        /// The `credential_generation` that `proofline session prompt` lists on
+        /// the chosen connection. A start on a Kian finding or on a connection
+        /// with a billing account needs it.
+        #[arg(long)]
+        credential_generation: Option<Uuid>,
     },
     /// Read the recorded vendor session status.
     Get { session_id: Uuid },
@@ -216,13 +404,42 @@ pub(crate) enum SessionCommand {
 
 pub(crate) async fn session(api: &Api, command: SessionCommand) -> anyhow::Result<Verdict> {
     let value = match command {
-        SessionCommand::Prompt { finding_id } => api.get(api.url_get_agent_session_prompt(&finding_id.to_string())).await?,
-        SessionCommand::Get { session_id } => api.get(api.url_get_agent_session(&session_id.to_string())).await?,
+        SessionCommand::Prompt { finding_id } => {
+            api.get(api.url_get_agent_session_prompt(&finding_id.to_string()))
+                .await?
+        }
+        SessionCommand::Get { session_id } => {
+            api.get(api.url_get_agent_session(&session_id.to_string()))
+                .await?
+        }
         SessionCommand::List { finding_id } => api.finding_agent_sessions(finding_id).await?,
-        SessionCommand::Start { finding_id, connection_id, prompt_digest } => api.tool_post(
-            api.url_start_agent_session(&finding_id.to_string()),
-            &serde_json::json!({"connection_id": connection_id, "prompt_digest": prompt_digest}),
-        ).await?,
+        SessionCommand::Start {
+            finding_id,
+            connection_id,
+            prompt_digest,
+            credential_generation,
+        } => {
+            let mut body =
+                serde_json::json!({"connection_id": connection_id, "prompt_digest": prompt_digest});
+            if let Some(generation) = credential_generation {
+                body["credential_generation"] = serde_json::json!(generation);
+            }
+            api.tool_post(api.url_start_agent_session(&finding_id.to_string()), &body)
+                .await?
+        }
     };
     json(&value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prints_json;
+
+    #[test]
+    fn json_on_request_or_when_stdout_is_not_a_terminal() {
+        assert!(!prints_json(false, true));
+        assert!(prints_json(true, true));
+        assert!(prints_json(false, false));
+        assert!(prints_json(true, false));
+    }
 }

@@ -4,6 +4,7 @@
 //! a claim that the deploy is safe, and anything Proofline did not establish
 //! ends as not established.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::time::Duration;
 
@@ -19,7 +20,12 @@ use crate::{
     poll_deadline, say, text,
 };
 
-const SAME_RUN: &str = "Proofline records the landing of a run's deploy only after the run completes. Read it from a separate workflow: https://proofline.sh/docs/ci/#read-the-checks-from-a-separate-workflow";
+pub(crate) const READ_REFUSAL_HELP: &str = "https://proofline.sh/help/ci-deploy-refused-read/";
+const SAME_RUN: &str = "Proofline records the landing of a run's deploy only after the run completes. Read it from a separate workflow";
+/// Printed with a reading that has no Verify result. The response does not say
+/// why it has none, so the line names the private beta as one cause.
+const PRIVATE_BETA: &str = "Verify is in private beta. If this organization has not joined it, an organization administrator can request access on the Private beta page of the organization's settings.";
+const SELECT_DEPLOY: &str = "Proofline recorded deploys of this commit in more than one Proofline environment. Select the intended deploy with --github-environment, --environment-id, --aws-run, --deployment or --run";
 
 /// How many reads in a row may fail in transport, time out or get a 5xx
 /// answer before a wait ends with exit 4. A wait for the day check makes
@@ -33,8 +39,9 @@ const FAILED_READS: u32 = 5;
 /// refresh credentials.
 const FINAL_READ_BUDGET: Duration = Duration::from_secs(5 * 60);
 
-/// Minutes `ci deploy` waits without `--timeout`, at least. A wait for the
-/// landing, 20-minute or hour check also lasts until that check is due.
+/// Minimum deadline in minutes from the start of `ci deploy` without
+/// `--timeout`. The deadline extends to the latest due time among selected
+/// deploys whose check can still be recorded.
 const DEFAULT_TIMEOUT_MINUTES: u64 = 30;
 
 /// The deploy states this CLI knows. The server may add one in a minor
@@ -68,18 +75,21 @@ pub(crate) struct CiDeployArgs {
     /// `GITHUB_SHA`.
     #[arg(long, value_name = "SHA")]
     pub(crate) commit: Option<String>,
-    /// Only deploys to this GitHub Environment.
-    #[arg(long, value_name = "NAME")]
-    environment: Option<String>,
+    /// Only deploys to this GitHub Environment, by the name GitHub gives it.
+    // `--environment` is the hidden earlier spelling, kept for existing
+    // pipelines.
+    #[arg(long, value_name = "NAME", alias = "environment")]
+    github_environment: Option<String>,
     /// Only deploys recorded in this Proofline environment: a deploy's
-    /// `environment_id` in `--json`, not the GitHub Environment name that
-    /// `--environment` matches. A GitHub deployment recorded in two
+    /// `environment_id` in `--json`, not a GitHub Environment name. A GitHub deployment recorded in two
     /// Proofline environments is a deploy in each, and this tells them apart.
     #[arg(long, value_name = "UUID")]
     environment_id: Option<Uuid>,
     /// Only deploys with this `CodePipeline` execution ID or Amplify job ID.
-    /// Proofline records a `CodePipeline` deploy after the execution succeeds.
-    /// A reader in that execution waits until its timeout.
+    /// Proofline records successful `CodePipeline` executions and failed,
+    /// stopped or cancelled ones tied to the ECS rollout that served the
+    /// commit. A reader inside a still-running execution finds no matching
+    /// deploy and waits until its timeout.
     #[arg(long, value_name = "ID")]
     aws_run: Option<String>,
     /// Only deploys of this GitHub deployment task, such as `deploy:web`.
@@ -88,23 +98,27 @@ pub(crate) struct CiDeployArgs {
     /// Only the deploy that holds this GitHub deployment: the `id` GitHub
     /// returned to the job that created it. Two deployments of one commit,
     /// environment and task outside Actions are two deploys, and this tells
-    /// them apart.
+    /// them apart. On a `workflow_run` event, `--deployment` skips the default
+    /// run and attempt filters and the shorter wait after an unsuccessful run.
     #[arg(long, value_name = "ID")]
     deployment: Option<i64>,
     /// Only deploys that this GitHub Actions run created. On a `workflow_run`
-    /// event it defaults to the completed run unless `--aws-run` is given.
+    /// event it defaults to the completed run when `--deployment` and
+    /// `--aws-run` are omitted.
     #[arg(long, value_name = "ID")]
     run: Option<i64>,
     /// Only the deploy of `--run` that holds a deployment of this run attempt.
     /// A deploy that lists no attempts never matches. On a `workflow_run`
-    /// event without `--run` or `--aws-run` it defaults to the completed run's attempt.
+    /// event it defaults to the completed run's attempt when `--run` defaults
+    /// to the completed run.
     #[arg(long, value_name = "N", requires = "run")]
     attempt: Option<i64>,
     /// The check to wait for. The checks before it count too.
     #[arg(long, value_enum, default_value_t = Until::Landing)]
     until: Until,
-    /// Minutes to wait for the check. By default until the selected deploys'
-    /// check is due, and at least 30. `--until 1d` needs an explicit value.
+    /// Minutes to wait for the check. The default deadline is 30 minutes from
+    /// the start, extended to the latest due time among selected deploys whose
+    /// check can still be recorded. `--until 1d` needs an explicit value.
     #[arg(long, value_name = "MINUTES")]
     timeout: Option<u64>,
     /// Print the route's response as JSON instead of text.
@@ -149,16 +163,23 @@ impl Until {
 }
 
 impl CiDeployArgs {
-    /// Reads the deploy of the completed run a `workflow_run` job follows. A
-    /// `workflow_run` job's own `GITHUB_SHA` is the default branch's latest
-    /// commit, which a later push can make another run's deploy. `--commit`
-    /// and `COMMIT_SHA` (`cloud_build`) still name the commit, and `--run`
-    /// keeps its own attempt, since the payload's attempt is of another run.
+    /// Whether the `workflow_run` payload would supply anything: the commit,
+    /// or the run and attempt. A reader that names its commit and `--run`,
+    /// `--aws-run` or `--deployment` needs no payload, so one whose event file
+    /// stays outside its container still reads.
+    pub(crate) fn needs_producing_run(&self, cloud_build: bool) -> bool {
+        (self.commit.is_none() && !cloud_build)
+            || (self.run.is_none() && self.aws_run.is_none() && self.deployment.is_none())
+    }
+
+    /// Defaults to the completed run's commit since a `workflow_run` job's
+    /// own `GITHUB_SHA` points to the default branch. The run, attempt and
+    /// conclusion apply only when the reader follows the run by default.
     pub(crate) fn follow(&mut self, produced: &ProducingRun, cloud_build: bool) {
         if self.commit.is_none() && !cloud_build {
             self.commit = Some(produced.head_sha.clone());
         }
-        if self.run.is_none() && self.aws_run.is_none() {
+        if self.run.is_none() && self.aws_run.is_none() && self.deployment.is_none() {
             self.run = Some(produced.id);
             self.attempt = produced.attempt;
             self.followed_conclusion.clone_from(&produced.conclusion);
@@ -168,8 +189,8 @@ impl CiDeployArgs {
     /// The conclusion of the followed run when it did not succeed, which
     /// shortens the wait for a deploy to [`UNSUCCESSFUL_RUN_MINUTES`]: a run
     /// that failed at build, was cancelled or skipped its deploy job deploys
-    /// nothing. A run that succeeded, a payload that names no conclusion and
-    /// an explicit `--run` keep the whole wait.
+    /// nothing. An explicit `--run`, `--deployment` or `--aws-run` keeps the
+    /// whole wait, as does a successful run or a payload with no conclusion.
     fn unsuccessful_run(&self) -> Option<&str> {
         self.followed_conclusion
             .as_deref()
@@ -179,7 +200,7 @@ impl CiDeployArgs {
     /// A deploying run cannot read its landing until the run finishes.
     pub(crate) fn check_reader_run(&self, reader_run: Option<i64>) -> anyhow::Result<()> {
         if self.run.is_some() && self.run == reader_run {
-            bail!(SAME_RUN);
+            bail!("{SAME_RUN}. See {READ_REFUSAL_HELP}");
         }
         Ok(())
     }
@@ -198,14 +219,23 @@ impl CiDeployArgs {
         }
     }
 
-    /// Whether the wait lasts until the selected deploys' check is due: the
-    /// default wait for the landing, 20-minute or hour check, which an
-    /// on-time check can outlast. A landing check that reads the runtime a
-    /// second time comes due 75 minutes after landing, and later while the
-    /// deploy's run still has jobs pending.
+    /// Whether to extend the default 30-minute deadline to the latest due time
+    /// among selected deploys whose landing, 20-minute or hour check can still
+    /// be recorded. A landing check that reads the runtime a second time comes
+    /// due 75 minutes after landing, and later while the deploy's run still has
+    /// jobs pending.
     fn waits_until_due(&self) -> bool {
         self.timeout.is_none()
             && matches!(self.until, Until::Landing | Until::Minutes20 | Until::Hour1)
+    }
+
+    /// A task can run in several environments. It is not a target selector.
+    fn has_target_selector(&self) -> bool {
+        self.github_environment.is_some()
+            || self.environment_id.is_some()
+            || self.aws_run.is_some()
+            || self.deployment.is_some()
+            || self.run.is_some()
     }
 
     fn selects(&self, deploy: &CommitDeploy) -> bool {
@@ -216,7 +246,7 @@ impl CiDeployArgs {
             .is_none_or(|id| deploy.environment_id == id)
             && matches(self.aws_run.as_deref(), deploy.aws_run_id.as_deref())
             && matches(
-                self.environment.as_deref(),
+                self.github_environment.as_deref(),
                 deploy.github_environment.as_deref(),
             )
             && matches(self.task.as_deref(), deploy.deployment_task.as_deref())
@@ -370,7 +400,7 @@ async fn wait_with_output(
     let started_unix = i64::try_from(crate::device::now()).unwrap_or(i64::MAX);
     let timeout_minutes = args.timeout_minutes()?;
     let one_read = timeout_minutes == 0;
-    let mut deadline = poll_deadline(timeout_minutes)?;
+    let initial_deadline = poll_deadline(timeout_minutes)?;
     let unsuccessful = match args.unsuccessful_run() {
         Some(conclusion) => Some((conclusion, poll_deadline(UNSUCCESSFUL_RUN_MINUTES)?)),
         None => None,
@@ -378,7 +408,7 @@ async fn wait_with_output(
     let (name, repository_id) = connected_repository(api, &args.repository).await?;
     let checkpoint = args.until.api_name();
     let mut delay = FIRST_POLL_SECONDS;
-    let mut ends_at = deadline;
+    let mut ends_at = initial_deadline;
     let mut last = None;
     let mut failures = 0;
     let mut next_poll: Option<String> = None;
@@ -450,9 +480,15 @@ async fn wait_with_output(
             .iter()
             .map(|deploy| judge(deploy, args.until))
             .collect();
-        if args.waits_until_due() {
-            deadline = deadline.max(due(&selected, args.until, started, started_unix));
-        }
+        let deadline = if args.waits_until_due() {
+            let pending = selected
+                .iter()
+                .zip(&readings)
+                .filter_map(|(&deploy, &reading)| (reading == Reading::Waiting).then_some(deploy));
+            initial_deadline.max(latest_due(pending, args.until, started, started_unix))
+        } else {
+            initial_deadline
+        };
         // An unsuccessful run's wait for its first selected deploy is short;
         // once one is recorded, the wait for its check is today's.
         let ended_run = unsuccessful
@@ -461,20 +497,32 @@ async fn wait_with_output(
         ends_at = ended_run.map_or(deadline, |(_, short)| short);
         let now = tokio::time::Instant::now();
         let verdict = conclude(&readings, one_read || timed_out || now >= ends_at);
+        if verdict != Some(Verdict::Regressed)
+            && !args.has_target_selector()
+            && let Some(first) = read.deploys.first()
+            && read
+                .deploys
+                .iter()
+                .skip(1)
+                .any(|deploy| deploy.environment_id != first.environment_id)
+        {
+            bail!("{SELECT_DEPLOY}. See {READ_REFUSAL_HELP}");
+        }
         if let Some(id) = reader_run
             && verdict != Some(Verdict::Regressed)
             && selected.iter().zip(&readings).any(|(deploy, reading)| {
                 deploy.workflow_run_id == Some(id) && *reading == Reading::Waiting
             })
         {
-            bail!(SAME_RUN);
+            bail!("{SAME_RUN}. See {READ_REFUSAL_HELP}");
         }
         if let Some(verdict) = verdict {
             if args.json {
                 writeln!(stdout, "{}", serde_json::to_string_pretty(raw)?)?;
             } else {
-                for deploy in &selected {
-                    write_lines(stdout, deploy, args.until)?;
+                for (deploy, label) in selected.iter().zip(deploy_labels(selected.iter().copied()))
+                {
+                    write_lines(stdout, deploy, args.until, &label)?;
                 }
             }
             let judged: Vec<(&CommitDeploy, Reading)> = selected
@@ -502,8 +550,14 @@ async fn wait_with_output(
             };
             if args.aws_run.is_some() && selected.is_empty() {
                 say(
-                    "Proofline records a CodePipeline deploy after its execution succeeds. A reader inside that execution waits until its timeout. Read the checks from a later pipeline.",
+                    "Proofline records successful CodePipeline executions and failed, stopped \
+                     or cancelled ones tied to the ECS rollout that served the commit. A reader \
+                     inside a still-running execution finds no matching deploy and waits until \
+                     its timeout. Read the checks from a later pipeline.",
                 );
+            }
+            if let Some(note) = private_beta_note(&readings, &read.deploys) {
+                say(note);
             }
             say(&ended);
             return Ok(verdict);
@@ -531,18 +585,17 @@ async fn pause(delay: u64, deadline: tokio::time::Instant, progress: &str) -> u6
     (delay * 2).min(LONGEST_POLL_SECONDS)
 }
 
-/// When the latest of the selected deploys' `until` check is due, on the
-/// clock the wait sleeps on, counted from the wait's start at `started_unix`
+/// When the latest pending `until` check is due, on the clock the wait
+/// sleeps on, counted from the wait's start at `started_unix`
 /// seconds: `started` for a check due before then or a time that does not
 /// parse.
-fn due(
-    selected: &[&CommitDeploy],
+fn latest_due<'a>(
+    pending: impl Iterator<Item = &'a CommitDeploy>,
     until: Until,
     started: tokio::time::Instant,
     started_unix: i64,
 ) -> tokio::time::Instant {
-    let seconds = selected
-        .iter()
+    let seconds = pending
         .flat_map(|deploy| &deploy.checkpoints)
         .filter(|check| check.checkpoint == until.api_name())
         .filter_map(|check| crate::github_actions::unix_seconds(&check.due_at))
@@ -576,7 +629,7 @@ fn label(deploy: &CommitDeploy) -> String {
         deploy
             .github_environment
             .as_deref()
-            .map_or_else(|| "(no environment)".to_owned(), text::one_line),
+            .map_or_else(|| "(no GitHub Environment)".to_owned(), text::one_line),
     ];
     if let Some(task) = &deploy.deployment_task {
         label.push(text::one_line(task));
@@ -595,6 +648,50 @@ fn label(deploy: &CommitDeploy) -> String {
     label.join(" ")
 }
 
+/// Keep the usual label unless another selected deploy would print it too.
+/// A copy in another Proofline environment keeps its own environment ID.
+/// Deploys in the same environment use their GitHub deployment IDs, such as
+/// standalone deployments or pre-grouping Actions jobs of one run, attempt and
+/// task, and otherwise their deploy page, such as Amplify jobs that reuse a job
+/// ID across branches. A deploy with neither keeps its label.
+fn deploy_labels<'a>(deploys: impl Iterator<Item = &'a CommitDeploy> + Clone) -> Vec<String> {
+    let bases: Vec<String> = deploys.clone().map(label).collect();
+    let mut groups = HashMap::<&str, HashMap<Uuid, usize>>::new();
+    for (deploy, base) in deploys.clone().zip(&bases) {
+        *groups
+            .entry(base.as_str())
+            .or_default()
+            .entry(deploy.environment_id)
+            .or_default() += 1;
+    }
+    deploys
+        .zip(&bases)
+        .map(|(deploy, base)| {
+            let environments = &groups[base.as_str()];
+            let label = if environments.len() > 1 {
+                format!("{base} [Proofline environment {}]", deploy.environment_id)
+            } else {
+                base.clone()
+            };
+            if environments[&deploy.environment_id] < 2 {
+                return label;
+            }
+            if !deploy.github_deployment_ids.is_empty() {
+                let ids: Vec<String> = deploy
+                    .github_deployment_ids
+                    .iter()
+                    .map(i64::to_string)
+                    .collect();
+                format!("{label} [GitHub deployment {}]", ids.join(","))
+            } else if let Some(page) = &deploy.deploy_url {
+                format!("{label} [deploy {}]", text::one_line(page))
+            } else {
+                label
+            }
+        })
+        .collect()
+}
+
 /// The later checkpoints than `until` that recorded `REGRESSED`. Any of them
 /// already decides the wait, so the lines and the ending name them.
 fn later_regressions(deploy: &CommitDeploy, until: Until) -> impl Iterator<Item = Until> + '_ {
@@ -608,9 +705,16 @@ fn later_regressions(deploy: &CommitDeploy, until: Until) -> impl Iterator<Item 
 /// gap codes, and the deploy's page. A rollback first gets one line naming the
 /// page of the deploy it restores, when the read names one, and of each deploy
 /// it rolls back. A deploy whose newest check found an earlier deploy serving
-/// again first gets a `rolled back` line. Neither changes a result.
-fn write_lines(out: &mut impl Write, deploy: &CommitDeploy, until: Until) -> std::io::Result<()> {
-    let label = label(deploy);
+/// again first gets a `rolled back` line. A regressed deploy rolled back by a
+/// later rollback deploy first gets a `rolled back by` line naming that
+/// rollback deploy by its page, or by its landing time when no page is
+/// returned. None changes a result.
+fn write_lines(
+    out: &mut impl Write,
+    deploy: &CommitDeploy,
+    until: Until,
+    label: &str,
+) -> std::io::Result<()> {
     let page = deploy
         .deploy_url
         .as_deref()
@@ -623,6 +727,13 @@ fn write_lines(out: &mut impl Write, deploy: &CommitDeploy, until: Until) -> std
         writeln!(
             out,
             "{label}: rolled back; the newest check found an earlier deploy serving again"
+        )?;
+    }
+    if let Some(by) = &deploy.rolled_back_by {
+        writeln!(
+            out,
+            "{label}: rolled back by the deploy of {}",
+            rollback_target(by)
         )?;
     }
     let printed = Until::ALL
@@ -649,30 +760,38 @@ fn write_lines(out: &mut impl Write, deploy: &CommitDeploy, until: Until) -> std
     Ok(())
 }
 
+/// One rollback target, named by its page when available, else its landing.
+fn rollback_target(deploy: &RollbackDeploy) -> String {
+    deploy
+        .deploy_url
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            deploy
+                .landed_at
+                .as_deref()
+                .filter(|value| !value.is_empty())
+        })
+        .map_or_else(|| "(no page)".to_owned(), text::one_line)
+}
+
 /// `rollback; restores PAGE; rolls back PAGE, PAGE`, each deploy named by its
 /// page, else by its landing.
 fn rollback_line(rollback: &CommitDeployRollback) -> String {
-    let named = |deploy: &RollbackDeploy| {
-        deploy
-            .deploy_url
-            .as_deref()
-            .or(deploy.landed_at.as_deref())
-            .map_or_else(|| "(no page)".to_owned(), text::one_line)
-    };
     let mut parts = vec!["rollback".to_owned()];
     if let Some(restores) = &rollback.restores {
-        parts.push(format!("restores {}", named(restores)));
+        parts.push(format!("restores {}", rollback_target(restores)));
     }
     if !rollback.rolls_back.is_empty() {
-        let rolled_back: Vec<String> = rollback.rolls_back.iter().map(named).collect();
+        let rolled_back: Vec<String> = rollback.rolls_back.iter().map(rollback_target).collect();
         parts.push(format!("rolls back {}", rolled_back.join(", ")));
     }
     parts.join("; ")
 }
 
-/// The line the job ends with. When every deploy that is not established
-/// never landed, was replaced before the check, has no checks, or ended its
-/// checks without the named one, it says so and names their pages.
+/// The line the job ends with. A deploy that never landed, was replaced before
+/// the check, has no checks, or ended its checks without the named one keeps
+/// its reason and page even if another deploy is still waiting at the timeout.
 fn ending(
     verdict: Verdict,
     judged: &[(&CommitDeploy, Reading)],
@@ -690,15 +809,23 @@ fn ending(
             causes(judged)
         ),
         _ if readings.is_empty() && recorded > 0 => format!(
-            "Proofline recorded {} of {name} at {commit}, and none matches --environment-id, --aws-run, --environment, --task, --deployment, --run or --attempt after {minutes} minutes. The result is not established.",
+            "Proofline recorded {} of {name} at {commit}, and none matches --environment-id, --aws-run, --github-environment, --task, --deployment, --run or --attempt after {minutes} minutes. The result is not established.",
             count(recorded)
         ),
         _ if readings.is_empty() => format!(
             "No deploy of {name} at {commit} was recorded after {minutes} minutes. The result is not established."
         ),
-        _ if readings.contains(&Reading::Waiting) => format!(
-            "The {checkpoint} check was not recorded after {minutes} minutes. The result is not established."
-        ),
+        _ if readings.contains(&Reading::Waiting) => {
+            let mut line =
+                format!("The {checkpoint} check was not recorded after {minutes} minutes. ");
+            let reasons = terminal_reasons(judged);
+            if !reasons.is_empty() {
+                line.push_str(&reasons);
+                line.push(' ');
+            }
+            line.push_str("The result is not established.");
+            line
+        }
         _ if readings.contains(&Reading::UnknownState) => format!(
             "A deploy of {name} at {commit} reads a state this version of the CLI does not know: {}. Its checks are not read as no regression until the CLI is updated. The result is not established.",
             unknown_states(judged)
@@ -714,19 +841,93 @@ fn ending(
             pages(judged, Reading::Superseded)
         ),
         _ if only(&readings, Reading::Ended) => format!(
-            "The deploy checks of {} of {name} at {commit} ended without recording the {checkpoint} check, so it will not be recorded{}. The result is not established.",
+            "Verify stopped checking {} of {name} at {commit} before the {checkpoint} check, so that check will not be recorded{}. The result is not established.",
             this(&readings, Reading::Ended),
             pages(judged, Reading::Ended)
         ),
         _ if only(&readings, Reading::Unverified) => format!(
-            "Proofline has no deploy checks of {} of {name} at {commit}, as when deploy checks were off at its landing{}. The result is not established.",
+            "Proofline has no Verify result for {} of {name} at {commit}, as when Verify was off at its landing{}. The result is not established.",
             this(&readings, Reading::Unverified),
             pages(judged, Reading::Unverified)
         ),
+        _ if readings
+            .iter()
+            .all(|reading| *reading == Reading::NoRegression || TERMINAL.contains(reading)) =>
+        {
+            let deploys = readings
+                .iter()
+                .filter(|reading| TERMINAL.contains(reading))
+                .count();
+            format!(
+                "The {checkpoint} check will not be recorded for {} of {name} at {commit}. {} The result is not established.",
+                count(deploys),
+                terminal_reasons(judged)
+            )
+        }
         _ => format!(
             "A check through {checkpoint} did not record HEALTHY, or a deploy names a gap. The result is not established."
         ),
     }
+}
+
+/// Whether a deploy holds recorded verification evidence (at least one
+/// checkpoint recorded a result).
+fn has_recorded_verification(deploy: &CommitDeploy) -> bool {
+    deploy
+        .checkpoints
+        .iter()
+        .any(|check| check.result.is_some())
+}
+
+/// The private beta line, for a commit read where verification evidence is
+/// absent: either a selected deploy has no checks (`UNVERIFIED`), or no deploy
+/// matched and none of the commit's recorded deploys holds a recorded
+/// checkpoint. When another deploy on the commit already has recorded
+/// verification and the job's filters excluded it, omitting the note avoids
+/// suggesting that joining the beta can fix a selector mismatch.
+fn private_beta_note(readings: &[Reading], deploys: &[CommitDeploy]) -> Option<&'static str> {
+    let absent = if readings.is_empty() {
+        !deploys.iter().any(has_recorded_verification)
+    } else {
+        readings.contains(&Reading::Unverified)
+    };
+    absent.then_some(PRIVATE_BETA)
+}
+
+/// The readings of a deploy that can no longer record the named check.
+const TERMINAL: [Reading; 4] = [
+    Reading::Superseded,
+    Reading::Inactive,
+    Reading::Ended,
+    Reading::Unverified,
+];
+
+/// One sentence for each terminal reason among `judged`, naming how many
+/// deploys it holds and their pages.
+fn terminal_reasons(judged: &[(&CommitDeploy, Reading)]) -> String {
+    let readings: Vec<Reading> = judged.iter().map(|(_, reading)| *reading).collect();
+    TERMINAL
+        .into_iter()
+        .filter(|reason| readings.contains(reason))
+        .map(|reason| {
+            let these = this(&readings, reason);
+            let pages = pages(judged, reason);
+            match reason {
+                Reading::Superseded => {
+                    format!("A later deploy replaced {these} before the check{pages}.")
+                }
+                Reading::Inactive => {
+                    let these = these.replacen("the", "The", 1);
+                    format!("{these} never landed{pages}.")
+                }
+                Reading::Ended => {
+                    format!("Verify stopped checking {these} before the check{pages}.")
+                }
+                _ => format!("Proofline has no Verify result for {these}{pages}."),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The line an unsuccessful run's reader ends with when the run recorded no
@@ -748,10 +949,12 @@ fn no_deploy_from_run(
 /// checkpoint that recorded `REGRESSED`, the later ones than `--until` too,
 /// so a reader finds the cause without opening each deploy's page.
 fn causes(judged: &[(&CommitDeploy, Reading)]) -> String {
+    let labels = deploy_labels(judged.iter().map(|(deploy, _)| *deploy));
     judged
         .iter()
-        .filter(|(_, reading)| *reading == Reading::Regressed)
-        .map(|(deploy, _)| {
+        .zip(labels)
+        .filter(|((_, reading), _)| *reading == Reading::Regressed)
+        .map(|((deploy, _), label)| {
             let regressed: Vec<&str> = Until::ALL
                 .into_iter()
                 .filter(|checkpoint| result_and_gaps(deploy, *checkpoint).0 == Some("REGRESSED"))
@@ -765,7 +968,7 @@ fn causes(judged: &[(&CommitDeploy, Reading)]) -> String {
                 (false, false) => format!("recorded REGRESSED at {}", regressed.join(", ")),
                 (false, true) => "recorded REGRESSED".to_owned(),
             };
-            format!("{} {cause}", label(deploy))
+            format!("{label} {cause}")
         })
         .collect::<Vec<_>>()
         .join("; ")
@@ -774,10 +977,12 @@ fn causes(judged: &[(&CommitDeploy, Reading)]) -> String {
 /// Each deploy that reads a state the CLI does not know, by its label and
 /// that state.
 fn unknown_states(judged: &[(&CommitDeploy, Reading)]) -> String {
+    let labels = deploy_labels(judged.iter().map(|(deploy, _)| *deploy));
     judged
         .iter()
-        .filter(|(_, reading)| *reading == Reading::UnknownState)
-        .map(|(deploy, _)| format!("{} reads {}", label(deploy), text::one_line(&deploy.state)))
+        .zip(labels)
+        .filter(|((_, reading), _)| *reading == Reading::UnknownState)
+        .map(|((deploy, _), label)| format!("{label} reads {}", text::one_line(&deploy.state)))
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -823,7 +1028,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use axum::response::IntoResponse;
-    use axum::routing::get;
+    use axum::routing::{get, post};
     use axum::{Json, Router};
     use clap::Parser as _;
     use secrecy::SecretString;
@@ -837,6 +1042,14 @@ mod tests {
     const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
     const REPOSITORY: &str = "0190f3a0-0000-7000-8000-0000000000f0";
     const COMMIT: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+    fn write_single_deploy(
+        out: &mut Vec<u8>,
+        deploy: &CommitDeploy,
+        until: Until,
+    ) -> std::io::Result<()> {
+        write_lines(out, deploy, until, &label(deploy))
+    }
 
     fn args(flags: &[&str]) -> CiDeployArgs {
         let mut line = vec!["proofline", "ci", "deploy", "--repo", "acme/app"];
@@ -884,12 +1097,9 @@ mod tests {
     }
 
     /// Serves the repository and, on each read of the commit's deploys, the
-    /// next of `answers`, repeating the last. Returns the origin and a count
+    /// next of `answers`, repeating the last. Returns the routes and a count
     /// of the reads.
-    async fn console(
-        answers: Vec<(u16, Value)>,
-        last_delay: Duration,
-    ) -> (String, Arc<Mutex<usize>>) {
+    fn console(answers: Vec<(u16, Value)>, last_delay: Duration) -> (Router, Arc<Mutex<usize>>) {
         let reads = Arc::new(Mutex::new(0_usize));
         let counted = Arc::clone(&reads);
         let app = Router::new()
@@ -921,10 +1131,24 @@ mod tests {
                     }
                 }),
             );
+        (app, reads)
+    }
+
+    async fn serve(app: Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (origin, reads)
+        origin
+    }
+
+    fn tick_clock() -> tokio::task::JoinHandle<()> {
+        // A paused clock jumps to the next timer whenever the runtime waits,
+        // even on a loopback socket about to answer. Bound each jump.
+        tokio::spawn(async {
+            for _ in 0..10_000_000 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
     }
 
     /// Runs `ci deploy` with `flags` against a console that answers as
@@ -955,15 +1179,9 @@ mod tests {
         answers: Vec<(u16, Value)>,
         last_delay: Duration,
     ) -> (anyhow::Result<Verdict>, usize, Duration, Vec<u8>) {
-        // A paused clock jumps to the next timer whenever the runtime waits,
-        // even on a loopback socket about to answer, which would fire the
-        // client's request timeout. A 10 ms ticker bounds each jump.
-        let ticker = tokio::spawn(async {
-            for _ in 0..10_000_000 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        });
-        let (origin, reads) = console(answers, last_delay).await;
+        let ticker = tick_clock();
+        let (app, reads) = console(answers, last_delay);
+        let origin = serve(app).await;
         let http = Http::new(Origin::parse(&origin).unwrap()).unwrap();
         let organization: Uuid = ORG.parse().unwrap();
         let api = Api::new(http, SecretString::from("plp_stored"), organization);
@@ -974,6 +1192,218 @@ mod tests {
         ticker.abort();
         let reads = *reads.lock().unwrap();
         (verdict, reads, took, stdout)
+    }
+
+    /// Starts with a lease that renews after four seconds, between the first
+    /// and second deploy polls. The issuer repeats its last response.
+    async fn wait_through_issuer(
+        statuses: &'static [u16],
+    ) -> (anyhow::Result<Verdict>, usize, usize) {
+        let ticker = tick_clock();
+        let pending = recorded(&[deploy("deploy:api", &[1], &["HEALTHY"], &[])]);
+        let complete = recorded(&[deploy("deploy:api", &[1], &["HEALTHY", "HEALTHY"], &[])]);
+        let (app, reads) = console(vec![pending, complete], Duration::ZERO);
+        let issuances = Arc::new(Mutex::new(0_usize));
+        let counted = Arc::clone(&issuances);
+        let app = app
+            .route(
+                "/issuer",
+                get(move || {
+                    let counted = Arc::clone(&counted);
+                    async move {
+                        let mut count = counted.lock().unwrap();
+                        let status = statuses[(*count).min(statuses.len() - 1)];
+                        *count += 1;
+                        (
+                            axum::http::StatusCode::from_u16(status).unwrap(),
+                            Json(json!({ "value": "job-identity" })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/ci/github-actions/credentials",
+                post(|| async {
+                    let now = i64::try_from(crate::device::now()).unwrap();
+                    Json(json!({
+                        "organization_id": ORG,
+                        "token": "test-credential",
+                        "expires_at": crate::tests::rfc3339(now + 8),
+                    }))
+                }),
+            );
+        let origin = serve(app).await;
+        let http = Http::new(Origin::parse(&origin).unwrap()).unwrap();
+        let issuer = crate::github_actions::Issuer::new(
+            format!("{origin}/issuer").parse().unwrap(),
+            SecretString::from("runner-test-token"),
+        );
+        let api = crate::github_actions::api(http, &issuer, None, None)
+            .await
+            .unwrap();
+        let verdict = wait_with_output(
+            &api,
+            &args(&["--until", "20m", "--timeout", "4"]),
+            COMMIT,
+            None,
+            &mut Vec::new(),
+        )
+        .await;
+        ticker.abort();
+        let issuances = *issuances.lock().unwrap();
+        let reads = *reads.lock().unwrap();
+        (verdict, issuances, reads)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn issuer_renewal_recovers_at_the_next_poll() {
+        let (verdict, issuances, reads) = wait_through_issuer(&[200, 502, 200]).await;
+        assert_eq!(verdict.unwrap(), Verdict::Done);
+        assert_eq!((issuances, reads), (3, 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn issuer_renewal_outage_ends_after_five_failed_polls() {
+        let (verdict, issuances, reads) = wait_through_issuer(&[200, 502]).await;
+        assert_eq!(
+            verdict.as_ref().unwrap_err().to_string(),
+            "5 reads in a row failed"
+        );
+        assert_eq!(crate::ci_ending(verdict).unwrap(), Verdict::Unavailable);
+        assert_eq!((issuances, reads), (6, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn issuer_renewal_refusal_ends_the_wait_immediately() {
+        let (verdict, issuances, reads) = wait_through_issuer(&[200, 403]).await;
+        let refusal = crate::ci_ending(verdict).unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            "could not renew this job's credential: GitHub Actions refused to issue the job's OIDC token with HTTP 403 Forbidden"
+        );
+        assert_eq!((issuances, reads), (2, 1));
+    }
+
+    const PRODUCTION_ENVIRONMENT: &str = "0190f3a0-0000-7000-8000-0000000000a1";
+
+    fn healthy_staging_and_production() -> [Value; 2] {
+        let mut staging = deploy("deploy:api", &[1], &["HEALTHY"], &[]);
+        staging["github_environment"] = json!("staging");
+        let mut production = deploy("deploy:api", &[1], &["HEALTHY"], &[]);
+        production["environment_id"] = json!(PRODUCTION_ENVIRONMENT);
+        [staging, production]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unscoped_read_refuses_multiple_environments() {
+        let (verdict, reads, _, out) = run_args_with_delay(
+            None,
+            &args(&["--json"]),
+            vec![recorded(&healthy_staging_and_production())],
+            Duration::ZERO,
+        )
+        .await;
+        let error = verdict.unwrap_err().to_string();
+        for expected in [
+            "--github-environment",
+            "--environment-id",
+            "--aws-run",
+            "--deployment",
+            "--run",
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(
+            error.ends_with(". See https://proofline.sh/help/ci-deploy-refused-read/"),
+            "{error}"
+        );
+        assert_eq!(reads, 1);
+        assert!(out.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unscoped_single_environment_and_a_selected_environment_still_conclude() {
+        let deploys = healthy_staging_and_production();
+        let (verdict, reads, _) = run(None, &["--json"], vec![recorded(&deploys[..1])]).await;
+        assert_eq!(verdict.unwrap(), Verdict::Done);
+        assert_eq!(reads, 1);
+
+        let (verdict, reads, _) = run(
+            None,
+            &["--environment-id", PRODUCTION_ENVIRONMENT],
+            vec![recorded(&deploys)],
+        )
+        .await;
+        assert_eq!(verdict.unwrap(), Verdict::Done);
+        assert_eq!(reads, 1);
+    }
+
+    /// `--environment` still selects by GitHub Environment, so pipelines
+    /// written before `--github-environment` keep their deploy.
+    #[tokio::test(start_paused = true)]
+    async fn both_github_environment_spellings_select_the_same_deploy() {
+        let [mut staging, production] = healthy_staging_and_production();
+        staging["checkpoints"][0]["result"] = json!("REGRESSED");
+        let deploys = [staging, production];
+        let mut outputs = Vec::new();
+        for flag in ["--github-environment", "--environment"] {
+            let (verdict, reads, _, out) = run_args_with_delay(
+                None,
+                &args(&[flag, "production"]),
+                vec![recorded(&deploys)],
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(verdict.unwrap(), Verdict::Done, "{flag}");
+            assert_eq!(reads, 1, "{flag}");
+            outputs.push(String::from_utf8(out).unwrap());
+        }
+        assert!(outputs[0].starts_with("production "), "{}", outputs[0]);
+        assert_eq!(outputs[0], outputs[1]);
+    }
+
+    /// A commit read without verification evidence gets the private beta line,
+    /// including an unverified selected deploy even when another deploy on the
+    /// commit has recorded verification. A selector mismatch when another
+    /// deploy on the commit already has a recorded checkpoint gets none.
+    #[test]
+    fn only_a_commit_without_checks_names_the_private_beta() {
+        let verified_json = deploy("deploy:api", &[1], &["HEALTHY"], &[]);
+        let mut unverified_json = deploy("deploy:api", &[1], &[], &[]);
+        unverified_json["state"] = json!("UNVERIFIED");
+        let parsed = |value: &Value| serde_json::from_value::<CommitDeploy>(value.clone()).unwrap();
+
+        assert_eq!(private_beta_note(&[], &[]), Some(PRIVATE_BETA));
+        assert_eq!(
+            private_beta_note(&[], &[parsed(&unverified_json)]),
+            Some(PRIVATE_BETA)
+        );
+        assert_eq!(private_beta_note(&[], &[parsed(&verified_json)]), None);
+        assert_eq!(
+            private_beta_note(
+                &[Reading::Unverified],
+                &[parsed(&verified_json), parsed(&unverified_json)]
+            ),
+            Some(PRIVATE_BETA)
+        );
+        assert_eq!(
+            private_beta_note(
+                &[Reading::NoRegression, Reading::Unverified],
+                &[parsed(&verified_json), parsed(&unverified_json)]
+            ),
+            Some(PRIVATE_BETA)
+        );
+        for verified in [
+            Reading::NoRegression,
+            Reading::Regressed,
+            Reading::Waiting,
+            Reading::Superseded,
+        ] {
+            assert_eq!(
+                private_beta_note(&[verified], &[parsed(&verified_json)]),
+                None
+            );
+        }
     }
 
     /// Each exit code from a stub console: 0 for a healthy landing with no
@@ -1175,7 +1605,7 @@ mod tests {
         assert_eq!(known, documented);
         let unknown: CommitDeploy = serde_json::from_value(unknown).unwrap();
         let mut output = Vec::new();
-        write_lines(&mut output, &unknown, Until::Landing).unwrap();
+        write_single_deploy(&mut output, &unknown, Until::Landing).unwrap();
         let ended = ending(
             Verdict::NotComplete,
             &[(&unknown, judge(&unknown, Until::Landing))],
@@ -1189,7 +1619,7 @@ mod tests {
             assert!(shown.contains("ROLLING_OUT"), "{shown}");
         }
         let mut output = Vec::new();
-        write_lines(
+        write_single_deploy(
             &mut output,
             &serde_json::from_value(later_gap).unwrap(),
             Until::Minutes20,
@@ -1200,7 +1630,7 @@ mod tests {
         // check and the deploy.
         let mut printed = Vec::new();
         let finished: CommitDeploy = serde_json::from_value(finished).unwrap();
-        write_lines(&mut printed, &finished, Until::Hour1).unwrap();
+        write_single_deploy(&mut printed, &finished, Until::Hour1).unwrap();
         let printed = String::from_utf8(printed).unwrap();
         assert!(printed.contains("HOUR_1 NOT_RECORDED"), "{printed}");
         let last = ending(
@@ -1262,7 +1692,7 @@ mod tests {
         let (verdict, ..) = run(None, &[], vec![recorded(std::slice::from_ref(&rollback))]).await;
         assert_eq!(verdict.unwrap(), Verdict::Done);
         let mut printed = Vec::new();
-        write_lines(
+        write_single_deploy(
             &mut printed,
             &serde_json::from_value(rollback.clone()).unwrap(),
             Until::Landing,
@@ -1290,7 +1720,7 @@ mod tests {
         assert_eq!(verdict.unwrap(), Verdict::Regressed);
         let lines = |deploy: &Value| {
             let mut printed = Vec::new();
-            write_lines(
+            write_single_deploy(
                 &mut printed,
                 &serde_json::from_value(deploy.clone()).unwrap(),
                 Until::Landing,
@@ -1312,7 +1742,58 @@ mod tests {
         assert!(!lines(&observed).contains("rolled back;"));
         let older = deploy("deploy", &[1], &["HEALTHY"], &[]);
         assert!(older.get("rolled_back").is_none());
+        assert!(older.get("rolled_back_by").is_none());
         assert_eq!(lines(&older).lines().count(), 1);
+        // A regressed deploy rolled back by a later rollback deploy prints one
+        // `rolled back by` line before its checks, naming the rollback deploy
+        // by its page or by its landing time when no page is returned, without
+        // changing exit code, `--json` output or any other line (#52774).
+        let mut by_page = deploy("deploy", &[1], &["HEALTHY", "REGRESSED"], &[]);
+        by_page["rolled_back_by"] = json!({
+            "commit_sha": COMMIT,
+            "landed_at": "2026-11-19T11:30:00Z",
+            "deploy_url": "https://console.proofline.example/deploys/10",
+        });
+        let (verdict, _, _, json_out) = run_args_with_delay(
+            None,
+            &args(&["--json"]),
+            vec![recorded(std::slice::from_ref(&by_page))],
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(verdict.unwrap(), Verdict::Regressed);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&json_out).unwrap(),
+            recorded(std::slice::from_ref(&by_page)).1
+        );
+        let printed = lines(&by_page);
+        let printed_lines: Vec<&str> = printed.lines().collect();
+        assert_eq!(printed_lines.len(), 3, "{printed_lines:?}");
+        assert_eq!(
+            printed_lines[0],
+            "production deploy run 7 attempt 1: rolled back by the deploy of \
+             https://console.proofline.example/deploys/10"
+        );
+        assert!(
+            printed_lines[1].contains("LANDING HEALTHY"),
+            "{printed_lines:?}"
+        );
+        assert!(
+            printed_lines[2].contains("MINUTES_20 REGRESSED"),
+            "{printed_lines:?}"
+        );
+        let mut by_landing = by_page.clone();
+        by_landing["rolled_back_by"]["deploy_url"] = Value::Null;
+        assert_eq!(
+            lines(&by_landing).lines().next(),
+            Some(
+                "production deploy run 7 attempt 1: rolled back by the deploy of 2026-11-19T11:30:00Z"
+            )
+        );
+        let mut absent = by_page;
+        absent.as_object_mut().unwrap().remove("rolled_back_by");
+        assert!(!lines(&absent).contains("rolled back by"));
+        assert_eq!(lines(&absent).lines().count(), 2);
         for (status, exit_four) in [(401, false), (403, false), (503, true)] {
             let (verdict, ..) = run(None, &[], vec![(status, json!({ "detail": "no" }))]).await;
             let error = verdict.unwrap_err();
@@ -1407,7 +1888,11 @@ mod tests {
         assert!(stdout.is_empty());
 
         let (verdict, reads, _) = run(Some(7), &["--until", "20m"], vec![landed.clone()]).await;
-        assert!(verdict.is_err());
+        let error = verdict.unwrap_err().to_string();
+        assert!(
+            error.ends_with(". See https://proofline.sh/help/ci-deploy-refused-read/"),
+            "{error}"
+        );
         assert_eq!(reads, 1);
         let (verdict, reads, _) = run(Some(7), &[], vec![landed.clone()]).await;
         assert_eq!(verdict.unwrap(), Verdict::Done);
@@ -1543,6 +2028,15 @@ mod tests {
                 34,
                 30,
             ),
+            (
+                "explicit --deployment",
+                Some("failure"),
+                &["--deployment", "102"][..],
+                vec![none.clone()],
+                Verdict::NotComplete,
+                34,
+                30,
+            ),
         ] {
             let (verdict, reads, took) =
                 run_args(None, &followed(conclusion, flags), answers).await;
@@ -1658,6 +2152,38 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_default_deadline_counts_only_checks_still_waiting() {
+        for (case, pending_polls) in [("already ended", 0), ("ends during the wait", 34)] {
+            let now = i64::try_from(crate::device::now()).unwrap();
+            let due_in = |task, minutes: i64| {
+                let mut pending = deploy(task, &[1], &["HEALTHY", "HEALTHY"], &[]);
+                pending["checkpoints"][2]["due_at"] =
+                    json!(crate::tests::rfc3339(now + minutes * 60));
+                pending
+            };
+            let earlier = due_in("deploy:web", 31);
+            let pending = due_in("deploy:api", 32);
+            let latest = due_in("deploy:worker", 36);
+            // In the transition case, even the 34th poll, just after the
+            // 30-minute floor, still sees all three checks as pending.
+            let mut answers =
+                vec![recorded(&[earlier.clone(), pending.clone(), latest.clone()]); pending_polls];
+            let mut ended = latest;
+            ended["state"] = json!("UNRECORDED");
+            ended["verification_ended"] = json!(true);
+            answers.push(recorded(&[earlier, pending, ended]));
+
+            let (verdict, _, took) = run(None, &["--until", "1h"], answers).await;
+            assert_eq!(verdict.unwrap(), Verdict::NotComplete, "{case}");
+            assert!(
+                (Duration::from_secs(32 * 60 - 5)..Duration::from_secs(32 * 60 + 5))
+                    .contains(&took),
+                "{case}: {took:?}"
+            );
+        }
+    }
+
     /// `--task` takes one task's deploy of a commit deployed by two, and
     /// `--run` with `--attempt` takes the deploy that holds that attempt; a
     /// deploy that lists no attempts never matches.
@@ -1761,7 +2287,7 @@ mod tests {
         }
         let api: CommitDeploy = serde_json::from_value(api).unwrap();
         let mut printed = Vec::new();
-        write_lines(&mut printed, &api, Until::Landing).unwrap();
+        write_single_deploy(&mut printed, &api, Until::Landing).unwrap();
         let printed = String::from_utf8(printed).unwrap();
         let regressed: Vec<&str> = printed
             .lines()
@@ -1853,14 +2379,14 @@ mod tests {
             ),
             (
                 "A failed, B healthy",
-                &["--deployment", "102", "--environment", "production"][..],
+                &["--deployment", "102", "--github-environment", "production"][..],
                 vec![recorded(&[a_failed.clone(), standalone(102, &["HEALTHY"])])],
                 Verdict::Done,
             ),
             (
                 "A failed, B healthy, unfiltered",
                 &[][..],
-                vec![recorded(&[a_failed, standalone(102, &["HEALTHY"])])],
+                vec![recorded(&[a_failed.clone(), standalone(102, &["HEALTHY"])])],
                 Verdict::Regressed,
             ),
             (
@@ -1945,13 +2471,38 @@ mod tests {
         followed.follow(&produced, false);
         assert_eq!(followed.commit.as_deref(), Some(COMMIT));
         assert_eq!((followed.run, followed.attempt), (Some(7), Some(3)));
-        let newer = recorded(&[deploy("deploy", &[3], &["HEALTHY"], &[]), {
-            let mut newer = deploy("deploy", &[1], &["REGRESSED"], &[]);
-            newer["workflow_run_id"] = json!(8);
-            newer
-        }]);
-        let (verdict, ..) = run(None, &["--run", "7", "--attempt", "3"], vec![newer]).await;
+        let newer = recorded(&[
+            deploy("deploy", &[3], &["HEALTHY"], &[]),
+            deploy("deploy", &[1], &["REGRESSED"], &[]),
+            {
+                let mut newer = deploy("deploy", &[3], &["REGRESSED"], &[]);
+                newer["workflow_run_id"] = json!(8);
+                newer
+            },
+        ]);
+        let (verdict, ..) = run_args(None, &followed, vec![newer]).await;
         assert_eq!(verdict.unwrap(), Verdict::Done);
+
+        let mut by_deployment = args(&["--deployment", "102"]);
+        by_deployment.follow(&produced, false);
+        assert_eq!(by_deployment.commit.as_deref(), Some(COMMIT));
+        let (verdict, ..) = run_args(
+            None,
+            &by_deployment,
+            vec![recorded(&[a_failed, standalone(102, &["HEALTHY"])])],
+        )
+        .await;
+        assert_eq!(verdict.unwrap(), Verdict::Done);
+
+        let mut combined = args(&["--deployment", "103", "--run", "8", "--attempt", "2"]);
+        combined.follow(&produced, false);
+        assert_eq!((combined.run, combined.attempt), (Some(8), Some(2)));
+        let mut in_run = deploy("deploy", &[2], &["HEALTHY"], &[]);
+        in_run["workflow_run_id"] = json!(8);
+        in_run["github_deployment_ids"] = json!([103]);
+        let (verdict, ..) = run_args(None, &combined, vec![recorded(&[in_run])]).await;
+        assert_eq!(verdict.unwrap(), Verdict::Done);
+
         let mut explicit = args(&[
             "--commit",
             "0123456789abcdef0123456789abcdef01234567",
@@ -1964,6 +2515,12 @@ mod tests {
             Some("0123456789abcdef0123456789abcdef01234567")
         );
         assert_eq!((explicit.run, explicit.attempt), (Some(8), None));
+        assert!(!explicit.needs_producing_run(false));
+        assert!(!args(&["--commit", COMMIT, "--aws-run", execution]).needs_producing_run(false));
+        assert!(!args(&["--run", "8"]).needs_producing_run(true));
+        assert!(args(&["--run", "8"]).needs_producing_run(false));
+        assert!(args(&["--commit", COMMIT]).needs_producing_run(true));
+        assert!(!args(&["--commit", COMMIT, "--deployment", "9"]).needs_producing_run(false));
         let mut aws_reader = args(&["--aws-run", execution]);
         aws_reader.follow(&produced, false);
         assert_eq!((aws_reader.run, aws_reader.attempt), (None, None));
@@ -1975,6 +2532,320 @@ mod tests {
             json!({ "workflow_run": { "head_sha": "", "id": 7 } }),
         ] {
             assert!(ProducingRun::parse(unreadable.to_string().as_bytes()).is_err());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn colliding_deploy_labels_identify_the_regressed_deploy() {
+        let a = "0190f3a0-0000-7000-8000-0000000000a1";
+        let b = "0190f3a0-0000-7000-8000-0000000000b2";
+        let healthy = || deploy("deploy:api", &[1], &["HEALTHY"], &[]);
+        let regressed = || deploy("deploy:api", &[1], &["REGRESSED"], &[]);
+        let in_environment = |mut deploy: Value, environment: &str| {
+            deploy["environment_id"] = json!(environment);
+            deploy["github_deployment_ids"] = json!([101]);
+            deploy
+        };
+        let standalone = |mut deploy: Value, id: i64| {
+            deploy["workflow_run_id"] = Value::Null;
+            deploy["workflow_run_attempt"] = Value::Null;
+            deploy["workflow_run_attempts"] = json!([]);
+            deploy["github_deployment_ids"] = json!([id]);
+            deploy
+        };
+        let aws = |mut deploy: Value, environment: &str| {
+            deploy["environment_id"] = json!(environment);
+            deploy["aws_provider"] = json!("AWS_CODEPIPELINE");
+            deploy["aws_run_id"] = json!("execution-1");
+            deploy
+        };
+        // Amplify reuses a job ID on another branch of the same app, so two
+        // jobs share the run ID and environment; only their pages differ.
+        let amplify = |mut deploy: Value, page: u32| {
+            deploy["aws_provider"] = json!("AWS_AMPLIFY");
+            deploy["aws_run_id"] = json!("d1abc:main:7");
+            deploy["deploy_url"] =
+                json!(format!("https://console.proofline.example/deploys/{page}"));
+            deploy
+        };
+        // Pre-grouping Actions jobs of one run, attempt and task were
+        // recorded as separate deploys, each with its own GitHub deployment.
+        let legacy = |mut deploy: Value, id: i64| {
+            deploy["github_deployment_ids"] = json!([id]);
+            deploy
+        };
+        for (pair, base, suffixes) in [
+            (
+                [in_environment(healthy(), a), in_environment(regressed(), b)],
+                "production deploy:api run 7 attempt 1",
+                [
+                    format!(" [Proofline environment {a}]"),
+                    format!(" [Proofline environment {b}]"),
+                ],
+            ),
+            (
+                [standalone(healthy(), 101), standalone(regressed(), 102)],
+                "production deploy:api",
+                [
+                    " [GitHub deployment 101]".to_owned(),
+                    " [GitHub deployment 102]".to_owned(),
+                ],
+            ),
+            (
+                [aws(healthy(), a), aws(regressed(), b)],
+                "CodePipeline run execution-1",
+                [
+                    format!(" [Proofline environment {a}]"),
+                    format!(" [Proofline environment {b}]"),
+                ],
+            ),
+            (
+                [amplify(healthy(), 11), amplify(regressed(), 12)],
+                "Amplify run d1abc:main:7",
+                [
+                    " [deploy https://console.proofline.example/deploys/11]".to_owned(),
+                    " [deploy https://console.proofline.example/deploys/12]".to_owned(),
+                ],
+            ),
+            (
+                [legacy(healthy(), 201), legacy(regressed(), 202)],
+                "production deploy:api run 7 attempt 1",
+                [
+                    " [GitHub deployment 201]".to_owned(),
+                    " [GitHub deployment 202]".to_owned(),
+                ],
+            ),
+        ] {
+            let [healthy, regressed] = suffixes.map(|suffix| format!("{base}{suffix}"));
+            let (verdict, _, _, out) =
+                run_args_with_delay(None, &args(&[]), vec![recorded(&pair)], Duration::ZERO).await;
+            assert_eq!(verdict.unwrap(), Verdict::Regressed);
+            let out = String::from_utf8(out).unwrap();
+            let mut lines = out.lines();
+            assert!(
+                lines
+                    .next()
+                    .unwrap()
+                    .starts_with(&format!("{healthy}: LANDING HEALTHY")),
+                "{out}"
+            );
+            assert!(
+                lines
+                    .next()
+                    .unwrap()
+                    .starts_with(&format!("{regressed}: LANDING REGRESSED")),
+                "{out}"
+            );
+            assert!(lines.next().is_none(), "{out}");
+
+            let pair = pair.map(|deploy| serde_json::from_value::<CommitDeploy>(deploy).unwrap());
+            let judged = pair
+                .each_ref()
+                .map(|deploy| (deploy, judge(deploy, Until::Landing)));
+            let last = ending(
+                Verdict::Regressed,
+                &judged,
+                2,
+                "acme/app",
+                COMMIT,
+                "LANDING",
+                30,
+            );
+            assert_eq!(
+                last,
+                format!(
+                    "A deploy of acme/app at {COMMIT} failed or recorded REGRESSED: {regressed} recorded REGRESSED at LANDING."
+                )
+            );
+            assert_eq!(
+                causes(&judged[1..]),
+                format!("{base} recorded REGRESSED at LANDING")
+            );
+        }
+    }
+
+    /// Deploys of several tasks that can no longer record the check for
+    /// different reasons each keep their reason and page in the last line,
+    /// beside a healthy sibling; a sibling still waiting keeps the poll alive.
+    #[tokio::test(start_paused = true)]
+    async fn mixed_terminal_reasons_name_each_deploy() {
+        let at = |mut deploy: Value, page: u32, state: Option<&str>| {
+            deploy["deploy_url"] =
+                json!(format!("https://console.proofline.example/deploys/{page}"));
+            if let Some(state) = state {
+                deploy["state"] = json!(state);
+            }
+            deploy
+        };
+        let healthy = at(deploy("deploy", &[1], &["HEALTHY"], &[]), 1, None);
+        let superseded = at(deploy("deploy:api", &[1], &["SUPERSEDED"], &[]), 2, None);
+        let inactive = at(deploy("deploy:web", &[1], &[], &[]), 3, Some("INACTIVE"));
+        let unverified = at(deploy("deploy:jobs", &[1], &[], &[]), 4, Some("UNVERIFIED"));
+        let waiting = at(deploy("deploy:worker", &[1], &[], &[]), 5, None);
+
+        let mixed = [
+            healthy.clone(),
+            superseded.clone(),
+            inactive.clone(),
+            unverified,
+        ];
+        let (verdict, reads, _) = run(None, &[], vec![recorded(&mixed)]).await;
+        assert_eq!(verdict.unwrap(), Verdict::NotComplete);
+        assert_eq!(reads, 1, "no deploy can still record the check");
+        let mixed = mixed.map(|deploy| serde_json::from_value::<CommitDeploy>(deploy).unwrap());
+        let judged: Vec<_> = mixed
+            .iter()
+            .map(|deploy| (deploy, judge(deploy, Until::Landing)))
+            .collect();
+        assert_eq!(
+            ending(
+                Verdict::NotComplete,
+                &judged,
+                4,
+                "acme/app",
+                COMMIT,
+                "LANDING",
+                0
+            ),
+            format!(
+                "The LANDING check will not be recorded for 3 deploys of acme/app at {COMMIT}. \
+                 A later deploy replaced the deploy before the check: https://console.proofline.example/deploys/2. \
+                 The deploy never landed: https://console.proofline.example/deploys/3. \
+                 Proofline has no Verify result for the deploy: https://console.proofline.example/deploys/4. \
+                 The result is not established."
+            )
+        );
+        // One reason keeps its own message, healthy sibling or not.
+        let single = [healthy, inactive.clone()]
+            .map(|deploy| serde_json::from_value::<CommitDeploy>(deploy).unwrap());
+        let judged: Vec<_> = single
+            .iter()
+            .map(|deploy| (deploy, judge(deploy, Until::Landing)))
+            .collect();
+        assert!(
+            ending(
+                Verdict::NotComplete,
+                &judged,
+                2,
+                "acme/app",
+                COMMIT,
+                "LANDING",
+                0
+            )
+            .starts_with("The LANDING check will not be recorded, because the deploy of acme/app"),
+        );
+
+        let (verdict, reads, _) = run(
+            None,
+            &["--timeout", "1"],
+            vec![recorded(&[superseded, inactive, waiting])],
+        )
+        .await;
+        assert_eq!(verdict.unwrap(), Verdict::NotComplete);
+        assert!(reads > 1, "a waiting deploy keeps the poll alive: {reads}");
+    }
+
+    #[test]
+    fn timeout_ending_names_deploys_whose_check_cannot_arrive() {
+        let at = |mut deploy: Value, page: u32| {
+            deploy["deploy_url"] =
+                json!(format!("https://console.proofline.example/deploys/{page}"));
+            serde_json::from_value::<CommitDeploy>(deploy).unwrap()
+        };
+        let waiting = at(deploy("deploy:worker", &[1], &[], &[]), 1);
+        let superseded = at(deploy("deploy:api", &[1], &["SUPERSEDED"], &[]), 2);
+        let mut inactive = deploy("deploy:web", &[1], &[], &[]);
+        inactive["state"] = json!("INACTIVE");
+        let inactive = at(inactive, 3);
+        let mut ended = deploy("deploy:batch", &[1], &[], &[]);
+        ended["verification_ended"] = json!(true);
+        let ended = at(ended, 4);
+        let mut unverified = deploy("deploy:jobs", &[1], &[], &[]);
+        unverified["state"] = json!("UNVERIFIED");
+        let unverified = at(unverified, 5);
+        let healthy = at(deploy("deploy:cron", &[1], &["HEALTHY"], &[]), 6);
+
+        for (selected, reasons) in [
+            (
+                &[&waiting, &superseded][..],
+                "A later deploy replaced the deploy before the check: https://console.proofline.example/deploys/2. ",
+            ),
+            (
+                &[&inactive, &waiting, &superseded, &healthy][..],
+                "A later deploy replaced the deploy before the check: https://console.proofline.example/deploys/2. \
+                 The deploy never landed: https://console.proofline.example/deploys/3. ",
+            ),
+            (
+                &[&ended, &unverified, &waiting][..],
+                "Verify stopped checking the deploy before the check: https://console.proofline.example/deploys/4. \
+                 Proofline has no Verify result for the deploy: https://console.proofline.example/deploys/5. ",
+            ),
+            (&[&waiting][..], ""),
+        ] {
+            let judged: Vec<_> = selected
+                .iter()
+                .map(|&deploy| (deploy, judge(deploy, Until::Landing)))
+                .collect();
+            assert_eq!(
+                ending(
+                    Verdict::NotComplete,
+                    &judged,
+                    judged.len(),
+                    "acme/app",
+                    COMMIT,
+                    "LANDING",
+                    5,
+                ),
+                format!(
+                    "The LANDING check was not recorded after 5 minutes. {reasons}The result is not established."
+                )
+            );
+        }
+    }
+
+    /// A deploy whose Verify checks stopped before the checkpoint reads
+    /// differently from one with no Verify result at all.
+    #[test]
+    fn single_ending_tells_an_ended_verify_from_none() {
+        let at = |mut deploy: Value| {
+            deploy["deploy_url"] = json!("https://console.proofline.example/deploys/1");
+            serde_json::from_value::<CommitDeploy>(deploy).unwrap()
+        };
+        let mut ended = deploy("deploy", &[1], &[], &[]);
+        ended["verification_ended"] = json!(true);
+        let mut unverified = deploy("deploy", &[1], &[], &[]);
+        unverified["state"] = json!("UNVERIFIED");
+        for (selected, expected) in [
+            (
+                at(ended),
+                format!(
+                    "Verify stopped checking the deploy of acme/app at {COMMIT} before the LANDING check, \
+                     so that check will not be recorded: https://console.proofline.example/deploys/1. \
+                     The result is not established."
+                ),
+            ),
+            (
+                at(unverified),
+                format!(
+                    "Proofline has no Verify result for the deploy of acme/app at {COMMIT}, \
+                     as when Verify was off at its landing: https://console.proofline.example/deploys/1. \
+                     The result is not established."
+                ),
+            ),
+        ] {
+            let judged = [(&selected, judge(&selected, Until::Landing))];
+            assert_eq!(
+                ending(
+                    Verdict::NotComplete,
+                    &judged,
+                    1,
+                    "acme/app",
+                    COMMIT,
+                    "LANDING",
+                    0
+                ),
+                expected
+            );
         }
     }
 

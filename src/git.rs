@@ -1,4 +1,4 @@
-//! What the current checkout names: its GitHub repository, its commit and its
+//! What the current checkout names: its source repository, its commit and its
 //! local changes.
 
 use std::path::{Path, PathBuf};
@@ -15,8 +15,10 @@ pub enum GitError {
     Unavailable(String),
     #[error("git {command} failed: {stderr}")]
     Failed { command: String, stderr: String },
-    #[error("the remote URL {0:?} does not name an owner/repository; pass --repo owner/name")]
-    UnknownRemote(String),
+    #[error(
+        "the Git remote does not name a hosted repository; pass --repo with its connected repository name or clone URL"
+    )]
+    UnknownRemote,
     #[error("{0:?} is not a full commit SHA")]
     NotSha(String),
     #[error(
@@ -39,6 +41,10 @@ pub enum GitError {
     NoParent(String),
     #[error("{0:?} is not a range; write it as BASE..HEAD")]
     NotRange(String),
+    #[error("the Git refs changed while resolving {0:?}. Retry the review.")]
+    RangeChanged(String),
+    #[error("Git could not confirm the base of {0:?}. Retry the review.")]
+    UnverifiedRange(String),
     #[error("name between 1 and 20 exact repository-relative file paths")]
     FileCount,
     #[error("{0:?} is not one exact repository-relative tracked file; no review was requested")]
@@ -48,8 +54,8 @@ pub enum GitError {
 }
 
 /// Two exact commits of a pushed change: the head, and the base it is
-/// compared with. Resolved once from what the person named; the server
-/// verifies both on GitHub and resolves nothing.
+/// compared with. Pinned from what the person named; the server
+/// verifies both on the connected source repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushedChange {
     pub base_commit_sha: String,
@@ -144,9 +150,23 @@ pub async fn pushed_range(dir: &Path, range: &str) -> Result<PushedChange, GitEr
         .split_once("..")
         .filter(|(base, head)| !base.is_empty() && !head.is_empty() && !head.starts_with('.'))
         .ok_or_else(|| GitError::NotRange(range.to_owned()))?;
+    let base_commit_sha = resolve(dir, base).await?;
+    let head_commit_sha = resolve(dir, head).await?;
+    // Bracket the head read with the same base. If either input already
+    // names its immutable commit, that pair needs no second observation.
+    if !base.eq_ignore_ascii_case(&base_commit_sha) && !head.eq_ignore_ascii_case(&head_commit_sha)
+    {
+        let confirmed = resolve(dir, base).await.map_err(|error| match error {
+            GitError::UnknownRevision(_) => GitError::UnverifiedRange(range.to_owned()),
+            error => error,
+        })?;
+        if confirmed != base_commit_sha {
+            return Err(GitError::RangeChanged(range.to_owned()));
+        }
+    }
     Ok(PushedChange {
-        base_commit_sha: resolve(dir, base).await?,
-        head_commit_sha: resolve(dir, head).await?,
+        base_commit_sha,
+        head_commit_sha,
     })
 }
 
@@ -529,10 +549,14 @@ pub async fn hooks_dir(dir: &Path) -> Result<PathBuf, GitError> {
     .map(PathBuf::from)
 }
 
-/// `owner/name` of the remote, read from its URL.
+/// The full repository path of the remote.
 pub async fn repository(remote: &str) -> Result<String, GitError> {
-    let url = git(&["remote", "get-url", remote]).await?;
-    full_name(&url).ok_or(GitError::UnknownRemote(url))
+    Ok(remote_repository(remote).await?.full_name)
+}
+
+pub(crate) async fn remote_repository(remote: &str) -> Result<RemoteRepository, GitError> {
+    let url = git(&["remote", "get-url", "--", remote]).await?;
+    RemoteRepository::parse(&url).ok_or(GitError::UnknownRemote)
 }
 
 /// The checkout's `HEAD` commit.
@@ -552,21 +576,61 @@ pub fn commit_sha(raw: &str) -> Result<String, GitError> {
     }
 }
 
-/// `owner/name` from an HTTPS, SSH or scp-style remote URL.
+/// Coordinates from a clone URL. Only the server can establish whether this
+/// host and project belong to the selected organization.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RemoteRepository {
+    pub(crate) host: String,
+    pub(crate) full_name: String,
+}
+
+impl RemoteRepository {
+    pub(crate) fn parse(remote: &str) -> Option<Self> {
+        // Parse the authority separately so URL normalization cannot turn a
+        // different repository path (for example, one containing "..") into
+        // a valid project. Credentials are neither retained nor displayed.
+        let (scheme, authority, path) = match remote.split_once("://") {
+            Some((scheme @ ("https" | "http" | "ssh" | "git"), rest)) => {
+                let (authority, path) = rest.split_once('/')?;
+                (scheme, authority, path)
+            }
+            Some(_) => return None,
+            None => {
+                let (authority, path) = remote.split_once(':')?;
+                ("ssh", authority, path)
+            }
+        };
+        if authority.is_empty()
+            || authority.contains(['/', '\\', '?', '#'])
+            || remote.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let url = url::Url::parse(&format!("{scheme}://{authority}/")).ok()?;
+        let hostname = url.host_str()?.to_ascii_lowercase();
+        let host = match (scheme, url.port()) {
+            ("ssh", Some(22)) | ("git", Some(9418)) | (_, None) => hostname,
+            (_, Some(port)) => format!("{hostname}:{port}"),
+        };
+        let path = path.trim_end_matches('/');
+        let full_name = path.strip_suffix(".git").unwrap_or(path);
+        if full_name.contains(['?', '#', '\\', '%'])
+            || full_name
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+        {
+            return None;
+        }
+        Some(Self {
+            host,
+            full_name: full_name.to_owned(),
+        })
+    }
+}
+
+/// Full repository path from an HTTPS, SSH or scp-style remote URL.
 pub fn full_name(url: &str) -> Option<String> {
-    let path = url
-        .split_once("://")
-        .map_or_else(
-            // scp style: git@github.com:owner/name.git
-            || url.split_once(':').map(|(_, path)| path),
-            |(_, rest)| rest.split_once('/').map(|(_, path)| path),
-        )?
-        .trim_end_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    let mut parts = path.rsplit('/');
-    let name = parts.next().filter(|part| !part.is_empty())?;
-    let owner = parts.next().filter(|part| !part.is_empty())?;
-    Some(format!("{owner}/{name}"))
+    Some(RemoteRepository::parse(url)?.full_name)
 }
 
 #[cfg(test)]
@@ -585,6 +649,20 @@ mod tests {
         ] {
             assert_eq!(full_name(url).as_deref(), Some("acme/web"), "{url}");
         }
+        assert_eq!(
+            RemoteRepository::parse("git@gitlab.com:Group/Team/web.git"),
+            Some(RemoteRepository {
+                host: "gitlab.com".to_owned(),
+                full_name: "Group/Team/web".to_owned()
+            })
+        );
+        assert_eq!(
+            RemoteRepository::parse("https://git.example:8443/Group/Team/web.git")
+                .unwrap()
+                .host,
+            "git.example:8443"
+        );
+        assert!(RemoteRepository::parse("https://gitlab.com/group/../web.git").is_none());
         assert_eq!(full_name("https://github.com/"), None);
         assert_eq!(full_name("/srv/repo"), None);
     }
@@ -611,7 +689,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pushed_changes_resolve_names_once_to_exact_commits() {
+    async fn pushed_changes_pin_exact_commits() {
         let repo = tempfile::tempdir().unwrap();
         let dir = repo.path();
         run(dir, &["init", "-q", "-b", "main"]);

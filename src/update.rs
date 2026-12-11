@@ -12,6 +12,9 @@ use sha2::{Digest as _, Sha256};
 
 const RELEASES: &str = "https://proofline.sh/cli";
 const WINDOWS_ARCHIVE: &str = "proofline-x86_64-pc-windows-msvc.tar.gz";
+const WINDOWS_VERIFICATION: &str = "Compare the archive's SHA-256 with SHA256SUMS and verify its build attestation with \
+     'gh attestation verify' before extracting it. Follow the Windows instructions at \
+     https://proofline.sh/docs/cli/#windows";
 const DAY: u64 = 86_400;
 const MAX_ARCHIVE: usize = 64 * 1024 * 1024;
 
@@ -109,9 +112,10 @@ pub fn on_invocation() {
 
 /// Arguments whose commands print for a script, Git or a long-running
 /// session, so an update notice there would corrupt what they read.
-const QUIET_ARGUMENTS: [&str; 20] = [
+const QUIET_ARGUMENTS: [&str; 21] = [
     "reviews",
     "routing",
+    "rules-applied",
     "run",
     "session",
     "wiki",
@@ -165,7 +169,10 @@ fn updater() -> Updater {
         let directory = installer_directory().ok()?;
         install_path(&std::env::current_exe().ok()?, &directory).ok()
     };
-    if release_os().is_ok() && release_arch(std::env::consts::ARCH) && installed().is_some() {
+    if release_os(std::env::consts::OS).is_ok()
+        && release_arch(std::env::consts::ARCH)
+        && installed().is_some()
+    {
         Updater::Command
     } else {
         Updater::Original
@@ -176,7 +183,8 @@ fn notice(latest: &str, updater: Updater) -> String {
     match updater {
         Updater::Command => format!("proofline {latest} is available; run 'proofline update'"),
         Updater::WindowsDownload => format!(
-            "proofline {latest} is available; download {RELEASES}/download/{latest}/{WINDOWS_ARCHIVE} and check it against SHA256SUMS beside it"
+            "proofline {latest} is available. Download {RELEASES}/download/{latest}/{WINDOWS_ARCHIVE} \
+             and the SHA256SUMS file beside it. {WINDOWS_VERIFICATION}"
         ),
         Updater::Original => {
             format!("proofline {latest} is available; update this binary the way it was installed")
@@ -377,12 +385,14 @@ fn destination() -> anyhow::Result<PathBuf> {
 
 /// The release target's operating system part. Windows releases exist, but
 /// only as an archive the user verifies and extracts.
-fn release_os() -> anyhow::Result<&'static str> {
-    Ok(match std::env::consts::OS {
+fn release_os(os: &str) -> anyhow::Result<&'static str> {
+    Ok(match os {
         "linux" => "unknown-linux-musl",
         "macos" => "apple-darwin",
         "windows" => bail!(
-            "proofline update does not install Windows binaries; download {WINDOWS_ARCHIVE} and SHA256SUMS from {RELEASES}/download/VERSION/, with VERSION from {RELEASES}/latest, compare the archive's SHA-256 with Get-FileHash, and replace proofline.exe with the one it holds"
+            "proofline update does not install Windows binaries. To replace proofline.exe, download \
+             {WINDOWS_ARCHIVE} and SHA256SUMS for the version shown at {RELEASES}/latest. \
+             {WINDOWS_VERIFICATION}"
         ),
         os => bail!(
             "no official Proofline release is built for {os}; build https://github.com/prooflinedev/cli from source"
@@ -395,7 +405,7 @@ fn release_arch(arch: &str) -> bool {
 }
 
 fn target() -> anyhow::Result<String> {
-    let os = release_os()?;
+    let os = release_os(std::env::consts::OS)?;
     let mut arch = std::env::consts::ARCH;
     if cfg!(target_os = "macos") && arch == "x86_64" {
         let output = Command::new("/usr/sbin/sysctl")

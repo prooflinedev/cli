@@ -8,7 +8,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Stdin, Stdo
 use uuid::Uuid;
 
 use crate::api::{Http, McpHttpError};
-use crate::credentials::Credential;
+use crate::credentials::{Credential, McpSignIn};
 
 const FRAME_LIMIT: usize = 8192;
 const PROTOCOL: &str = "2025-11-25";
@@ -39,6 +39,10 @@ pub(crate) enum McpError {
     Organization,
     #[error("MCP output could not be written")]
     Output,
+    /// The bridge's credential got HTTP 401; the text names the step that
+    /// replaces it, and never the token or the server's answer.
+    #[error("{0}")]
+    SignIn(String),
 }
 
 impl McpError {
@@ -47,6 +51,7 @@ impl McpError {
             Self::Utf8 | Self::Parse => -32700,
             Self::TooLarge | Self::Incomplete | Self::Envelope | Self::Organization => -32600,
             Self::Http(_)
+            | Self::SignIn(_)
             | Self::Input
             | Self::Lifecycle
             | Self::Version
@@ -58,6 +63,7 @@ impl McpError {
     fn category(&self) -> &'static str {
         match self {
             Self::Http(error) => error.category(),
+            Self::SignIn(_) => "http",
             Self::TooLarge | Self::Utf8 | Self::Incomplete | Self::Input | Self::Organization => {
                 "input"
             }
@@ -70,8 +76,10 @@ impl McpError {
 
     fn response(&self, id: Option<&RequestId>) -> Value {
         let mut data = json!({"category": self.category()});
-        if let Self::Http(McpHttpError::Http(status)) = self {
-            data["http_status"] = json!(status);
+        match self {
+            Self::Http(McpHttpError::Http(status)) => data["http_status"] = json!(status),
+            Self::SignIn(_) => data["http_status"] = json!(401),
+            _ => {}
         }
         json!({
             "jsonrpc": "2.0",
@@ -323,7 +331,17 @@ async fn write(output: &mut Stdout, response: &Value) -> Result<(), McpError> {
     output.flush().await.map_err(|_| McpError::Output)
 }
 
-pub(crate) async fn run(http: &Http, token: &SecretString) -> Result<(), McpError> {
+/// Runs the stdio bridge with `sign_in`, whose `renew` message answers a
+/// request Proofline refuses with HTTP 401. Once a Clerk sign-in's expiry has
+/// passed, the bridge takes a new one from `select` before it sends the next
+/// message, so the expired token is never sent and a refused request is never
+/// repeated. When none can be had, that message gets the reason and the
+/// bridge stops.
+pub(crate) async fn run(
+    http: &Http,
+    mut sign_in: McpSignIn,
+    select: impl AsyncFn() -> anyhow::Result<McpSignIn>,
+) -> Result<(), McpError> {
     let mut input = BufReader::with_capacity(FRAME_LIMIT, tokio::io::stdin());
     let mut output = tokio::io::stdout();
     let mut session = Session::New;
@@ -345,21 +363,45 @@ pub(crate) async fn run(http: &Http, token: &SecretString) -> Result<(), McpErro
                 return Err(error);
             }
         };
-        match relay(http, token, &mut session, &message, frame).await {
-            Ok(Some(response)) => write(&mut output, &response).await?,
-            Ok(None) => {}
-            // A client may probe before the handshake, as Claude Code does with
-            // `server/discover`. Refuse that message and keep the session.
-            Err(error @ McpError::Lifecycle) => {
-                if let Some(id) = &message.id {
-                    write(&mut output, &error.response(Some(id))).await?;
+        if sign_in
+            .clerk_expires_at
+            .is_some_and(|expires_at| expires_at <= crate::device::now())
+        {
+            match select().await {
+                Ok(renewed) => sign_in = renewed,
+                Err(error) => {
+                    let error =
+                        McpError::SignIn(format!("{error:#}, then restart the agent's MCP server"));
+                    if let Some(id) = &message.id {
+                        write(&mut output, &error.response(Some(id))).await?;
+                    }
+                    return Err(error);
                 }
             }
+        }
+        match relay(http, &sign_in.token, &mut session, &message, frame).await {
+            Ok(Some(response)) => write(&mut output, &response).await?,
+            Ok(None) => {}
             Err(error) => {
+                // An expired or revoked sign-in is the common 401. Name its
+                // remedy here, where `proofline status` is out of the agent's sight.
+                let error = match error {
+                    McpError::Http(McpHttpError::Http(401)) => {
+                        McpError::SignIn(sign_in.renew.clone())
+                    }
+                    error => error,
+                };
                 if let Some(id) = &message.id {
                     write(&mut output, &error.response(Some(id))).await?;
                 }
-                return Err(error);
+                // A probe before the handshake or a timed-out request does not
+                // invalidate the session. A timeout does not replay the POST.
+                let keep_session = matches!(error, McpError::Lifecycle)
+                    || (message.id.is_some()
+                        && matches!(error, McpError::Http(McpHttpError::Timeout)));
+                if !keep_session {
+                    return Err(error);
+                }
             }
         }
     }

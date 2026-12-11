@@ -19,7 +19,16 @@
     "test_marker",
     "removed_assertion",
     "debug_residue",
-    "committed_secret"
+    "committed_secret",
+    "architecture_rule",
+    "deleted_test",
+    "duplicate_logic",
+    "license_policy",
+    "migration_compatibility",
+    "removed_import",
+    "repository_rule",
+    "stale_doc_comment",
+    "workflow_injection"
   ],
   "environment": [
     "artifact_identity",

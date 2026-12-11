@@ -1,11 +1,12 @@
 //! Real checkout collection and the local refusal boundary before any HTTP.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Output;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Request, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -29,6 +30,20 @@ struct Fixture {
     file_requests: Arc<Mutex<Vec<Value>>>,
     authorized: bool,
     findings: Vec<Value>,
+    /// With a value, a partial CODE assessment holds `findings`; see
+    /// `settled_review`.
+    partial_code: Option<PartialCode>,
+}
+
+/// The review around a partial CODE assessment.
+#[derive(Clone, Copy, Debug)]
+struct PartialCode {
+    /// One complete environment assessment without findings sits beside it.
+    environment: bool,
+    /// It is of the review's head commit, not another.
+    same_head: bool,
+    /// It is of the review's base commit, not another.
+    same_base: bool,
 }
 
 async fn observe(State(fixture): State<Fixture>, request: Request, next: Next) -> Response {
@@ -77,12 +92,16 @@ async fn upload(
     }))
 }
 
-/// A settled patch review that re-verified `FINDING` against the patch.
+/// A settled review that re-verified `FINDING`: of the pushed commit once one
+/// was requested, else of the patch. Its environment assessment holds the
+/// fixture's findings. With `partial_code` set, an `INCOMPLETE` code-only
+/// assessment holds them instead, as `PartialCode` describes.
 async fn settled_review(State(fixture): State<Fixture>, headers: HeaderMap) -> Json<Value> {
     assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {TOKEN}"));
-    Json(json!({
+    let commit = !fixture.commit_requests.lock().unwrap().is_empty();
+    let mut document = json!({
         "id": REVIEW,
-        "kind": "PATCH",
+        "kind": if commit { "COMMIT" } else { "PATCH" },
         "status": "COMPLETED",
         "assessment_count": 1,
         "assessments": [{
@@ -118,7 +137,28 @@ async fn settled_review(State(fixture): State<Fixture>, headers: HeaderMap) -> J
                 },
             },
         }],
-    }))
+    });
+    if let Some(PartialCode {
+        environment,
+        same_head,
+        same_base,
+    }) = fixture.partial_code
+    {
+        document["code_assessment"] = json!({
+            "id": FINDING,
+            "status": "INCOMPLETE",
+            "base_commit_sha": if same_base { "b" } else { "f" }.repeat(40),
+            "head_commit_sha": if same_head { "c" } else { "e" }.repeat(40),
+            "findings": fixture.findings,
+        });
+        if environment {
+            document["assessments"][0]["findings"] = json!([]);
+        } else {
+            document["assessments"] = json!([]);
+        }
+        document["assessment_count"] = json!(document["assessments"].as_array().unwrap().len());
+    }
+    Json(document)
 }
 
 async fn commit_review(
@@ -155,6 +195,14 @@ impl Server {
     }
 
     async fn with_findings(authorized: bool, findings: Vec<Value>) -> Self {
+        Self::serve(authorized, findings, None).await
+    }
+
+    async fn serve(
+        authorized: bool,
+        findings: Vec<Value>,
+        partial_code: Option<PartialCode>,
+    ) -> Self {
         let fixture = Fixture {
             requests: Arc::default(),
             uploads: Arc::default(),
@@ -162,11 +210,31 @@ impl Server {
             file_requests: Arc::default(),
             authorized,
             findings,
+            partial_code,
         };
         let app = Router::new()
             .route(
                 &format!("/api/v1/organizations/{ORG}/repository-names"),
                 get(repositories),
+            )
+            .route(
+                &format!("/api/v1/organizations/{ORG}/review-repository-source"),
+                get(|Query(query): Query<HashMap<String, String>>| async move {
+                    let admitted = matches!(
+                        (query["provider"].as_str(), query["host"].as_str()),
+                        ("git", "source.example")
+                            | ("gitlab", "gitlab.com")
+                            | ("github", "ghe.example")
+                    );
+                    if admitted
+                        && (query["full_name"] == "engineering/payments/web"
+                            || (query["host"] == "ghe.example" && query["full_name"] == "acme/web"))
+                    {
+                        Json(json!({"repository_id": REPOSITORY})).into_response()
+                    } else {
+                        StatusCode::NOT_FOUND.into_response()
+                    }
+                }),
             )
             .route(
                 &format!("/api/v1/organizations/{ORG}/repositories/{REPOSITORY}/patch-reviews"),
@@ -697,7 +765,70 @@ async fn a_sensitive_rename_requires_both_exact_endpoints() {
     server.close().await;
 }
 
-/// Pushed commits are named once in the checkout and sent as two exact SHAs:
+/// A writer advances topic just before Git reads the head. At either tip
+/// the range spans a single commit, so sending the mixed pair would be wrong.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_branch_advance_during_range_resolution_refuses_before_http() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let checkout = Checkout::new(&[("kept.txt", "base\n")]).await;
+    checkout
+        .git(&["commit", "--allow-empty", "-qm", "middle"])
+        .await;
+    checkout.git(&["branch", "topic"]).await;
+    checkout
+        .git(&["commit", "--allow-empty", "-qm", "tip"])
+        .await;
+    let bin = checkout.temporary.path().join("bin");
+    tokio::fs::create_dir(&bin).await.unwrap();
+    let wrapper = bin.join("git");
+    tokio::fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+PATH=${PATH#*:}
+export PATH
+case "$*" in
+  *'topic^{commit}') git update-ref refs/heads/topic HEAD || exit $? ;;
+esac
+exec git "$@"
+"#,
+    )
+    .await
+    .unwrap();
+    tokio::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+        .await
+        .unwrap();
+    let paths = std::env::var_os("PATH").unwrap();
+    let paths =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&paths))).unwrap();
+    let server = Server::start(true).await;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .current_dir(checkout.root())
+        .env("PATH", paths)
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .args([
+            "--base-url",
+            &server.origin,
+            "--org",
+            ORG,
+            "review",
+            "--repo",
+            "acme/web",
+            "--range",
+            "topic~1..topic",
+            "--no-wait",
+        ]);
+    checkout.git_environment(&mut command);
+    let output = command.output().await.unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("changed"));
+    server.assert_no_requests();
+    server.close().await;
+}
+
+/// Pushed commits are pinned in the checkout and sent as two exact SHAs:
 /// no patch leaves the machine, and a conflicting selection or a name the
 /// checkout cannot resolve is refused before any request.
 #[tokio::test]
@@ -718,6 +849,8 @@ async fn pushed_commits_send_two_exact_shas_and_no_patch() {
         vec!["--commit", "HEAD", "--staged"],
         vec!["--range", "main~1..main", "--pr", "7"],
         vec!["--range", "main...main~1"],
+        vec!["--range", "main..missing"],
+        vec!["--range", "missing..main"],
         vec!["--commit", "no-such-branch"],
         vec!["--commit", "HEAD~1"],
     ] {
@@ -732,18 +865,69 @@ async fn pushed_commits_send_two_exact_shas_and_no_patch() {
     assert_eq!(output.status.code(), Some(1));
     server.assert_no_requests();
 
-    for flags in [vec!["--commit", "HEAD"], vec!["--range", "main~1..main"]] {
+    let expected = json!({ "base_commit_sha": checkout.base, "head_commit_sha": head });
+    let exact = format!("{}..{head}", checkout.base);
+    for flags in [
+        vec!["--commit", "HEAD"],
+        vec!["--range", "main~1..main"],
+        vec!["--range", &exact],
+    ] {
+        let start = server.fixture.commit_requests.lock().unwrap().len();
         let output = checkout.review(&server, &[], &flags).await;
         assert!(
             output.status.success(),
             "{flags:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        assert_eq!(
+            &server.fixture.commit_requests.lock().unwrap()[start..],
+            std::slice::from_ref(&expected)
+        );
     }
-    let expected = json!({ "base_commit_sha": checkout.base, "head_commit_sha": head });
+    for (remote, provider, accepted) in [
+        ("git@gitlab.com:engineering/payments/web.git", None, true),
+        ("git@ghe.example:acme/web.git", None, true),
+        (
+            "https://source.example/engineering/payments/web.git",
+            Some("git"),
+            true,
+        ),
+        (
+            "https://other.example/engineering/payments/web.git",
+            Some("git"),
+            false,
+        ),
+    ] {
+        checkout.git(&["config", "remote.origin.url", remote]).await;
+        let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command
+            .current_dir(checkout.root())
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .args([
+                "--base-url",
+                &server.origin,
+                "--org",
+                ORG,
+                "review",
+                "--range",
+                "main~1..main",
+                "--no-wait",
+            ]);
+        if let Some(provider) = provider {
+            command.args(["--source-provider", provider]);
+        }
+        checkout.git_environment(&mut command);
+        let result = command.output().await.unwrap();
+        assert_eq!(
+            result.status.success(),
+            accepted,
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
     assert_eq!(
         *server.fixture.commit_requests.lock().unwrap(),
-        vec![expected.clone(), expected]
+        vec![expected; 6]
     );
     assert!(server.fixture.uploads.lock().unwrap().is_empty());
     server.close().await;
@@ -787,6 +971,67 @@ async fn fail_on_exits_three_for_a_pushed_commit_finding_at_the_threshold() {
             "{flags:?}: {stderr}"
         );
         assert_eq!(server.fixture.commit_requests.lock().unwrap().len(), 1);
+        server.close().await;
+    }
+    // A partial CODE assessment's open finding counts once an environment
+    // completes the review; alone, the review stays incomplete. One of
+    // another head or base commit counts for nothing.
+    for (partial, code) in [
+        (
+            PartialCode {
+                environment: true,
+                same_head: true,
+                same_base: true,
+            },
+            3,
+        ),
+        (
+            PartialCode {
+                environment: false,
+                same_head: true,
+                same_base: true,
+            },
+            2,
+        ),
+        (
+            PartialCode {
+                environment: true,
+                same_head: false,
+                same_base: true,
+            },
+            0,
+        ),
+        (
+            PartialCode {
+                environment: true,
+                same_head: true,
+                same_base: false,
+            },
+            0,
+        ),
+    ] {
+        let same_commits = partial.same_head && partial.same_base;
+        let partial = Some(partial);
+        let server = Server::serve(true, vec![finding("SERIOUS")], partial).await;
+        let flags = ["--fail-on", "serious", "--commit", "HEAD"];
+        let output = checkout.review_and_wait(&server, &[], &flags).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{partial:?}: {stderr}");
+        if !same_commits {
+            server.close().await;
+            continue;
+        }
+        // Either way the output keeps the partial record, its gap and the
+        // finding it recorded.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("Code-only: INCOMPLETE"),
+            "{partial:?}: {stdout}"
+        );
+        assert!(
+            stdout.contains("The pool outgrows the database's connection limit."),
+            "{partial:?}: {stdout}"
+        );
         server.close().await;
     }
     let server = Server::start(true).await;

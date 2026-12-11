@@ -1,6 +1,6 @@
-//! Requests a whole-repository scan of one ref or commit.
+//! Requests a whole-repository review of one ref or commit.
 //!
-//! A scan spends credits, so the budget has no default, the request carries an
+//! A whole-repository review spends credits, so the budget has no default, the request carries an
 //! identity the caller can reuse, and the CLI never repeats the POST itself.
 
 use std::io::Write as _;
@@ -16,7 +16,7 @@ use crate::{OutputArgs, OutputFormat, RepositoryArgs, Verdict, git, say, show, t
 #[derive(Debug, Args)]
 pub(crate) struct ScanArgs {
     /// Branch, tag or other ref. GitHub resolves it once, when the request
-    /// arrives, and the scan records that commit.
+    /// arrives, and the review records that commit.
     #[arg(
         long = "ref",
         value_name = "REF",
@@ -24,10 +24,10 @@ pub(crate) struct ScanArgs {
         required_unless_present = "commit"
     )]
     git_ref: Option<String>,
-    /// Exact full SHA to scan; never a branch.
+    /// Exact full SHA to review; never a branch.
     #[arg(long, value_name = "SHA")]
     commit: Option<String>,
-    /// Credits the whole scan may spend. Required, so a scan never spends
+    /// Credits the whole review may spend. Required, so a review never spends
     /// without a number you chose. The organization's on-demand limit caps it.
     #[arg(
         long,
@@ -36,10 +36,10 @@ pub(crate) struct ScanArgs {
     )]
     budget: i64,
     /// Identity of this request. Repeating it returns the first resolution
-    /// instead of scanning again. Omit it to get a fresh one, printed first.
+    /// instead of starting another review. Omit it to get a fresh one, printed first.
     #[arg(long, value_name = "UUID")]
     request_id: Option<Uuid>,
-    /// Return the scan's link without waiting for its result.
+    /// Return the review's link without waiting for its result.
     #[arg(long)]
     no_wait: bool,
     #[command(flatten)]
@@ -63,20 +63,37 @@ pub(crate) fn request(args: &ScanArgs) -> anyhow::Result<ScanRequest> {
     })
 }
 
-const SCAN_SIGN_IN: &str = "this sign-in cannot request scans; run `proofline login --scope reviews:read --scope findings:read --scope reviews:request --scope scans:request`, and have the token's repositories include this one";
+/// A whole-repository review refusal that more scope or repository access fixes, and the fix.
+fn scan_sign_in(error: impl Into<anyhow::Error>) -> anyhow::Error {
+    crate::hinted(
+        error,
+        "this sign-in cannot request whole-repository reviews",
+        "run `proofline login --add-scope scans:request`, and have the token's repositories include this one",
+    )
+}
 
-/// The scan request's 403, explained by the cause its problem `code` names.
+/// The whole-repository review request's 403, explained by the cause its problem `code` names.
 /// Only a refusal without a known code is the sign-in's: signing in again
 /// cannot raise the organization's limit or grant GitHub write access.
 fn scan_refused(error: ApiError) -> anyhow::Error {
+    // A server that predates `private_beta_required` sends this refusal
+    // without a code, and only this detail tells it from a scope failure.
+    const LEGACY_PRIVATE_BETA_REASON: &str = "Scans and audits are in private beta. An organization administrator can request access in Settings → Private beta.";
+    if error.is_private_beta_required()
+        || matches!(&error, ApiError::Problem { detail, .. } if detail == LEGACY_PRIVATE_BETA_REASON)
+    {
+        return anyhow::anyhow!(
+            "Whole-repository reviews are part of the Scheduled scans private beta. An organization administrator can request access in Settings → Organization → Private beta."
+        );
+    }
     match error.code() {
         Some("on_demand_scans_off") => anyhow::anyhow!(
-            "{error}. Ask an organization administrator to raise the on-demand scan limit in review settings."
+            "{error}. Ask an organization administrator to raise the on-demand whole-repository review limit in review settings."
         ),
         Some("repository_write_access_required") => {
             anyhow::anyhow!("{error}. Ask a repository administrator on GitHub for write access.")
         }
-        _ => anyhow::Error::new(error).context(SCAN_SIGN_IN),
+        _ => scan_sign_in(error),
     }
 }
 
@@ -85,12 +102,17 @@ pub(crate) async fn run(
     args: &ScanArgs,
     request: &ScanRequest,
 ) -> anyhow::Result<Verdict> {
-    let (name, repository_id) = match crate::scannable_repository(api, &args.repository).await {
-        Err(error) if error.downcast_ref::<ApiError>().and_then(ApiError::status) == Some(403) => {
-            return Err(error.context(SCAN_SIGN_IN));
-        }
-        resolved => resolved?,
-    };
+    let (name, repository_id) =
+        match crate::resolve_repository(api, &args.repository, crate::RepositoryRead::Scan).await {
+            Err(error)
+                if error.downcast_ref::<ApiError>().is_some_and(|error| {
+                    error.status() == Some(403) && !error.is_private_beta_required()
+                }) =>
+            {
+                return Err(scan_sign_in(error));
+            }
+            resolved => resolved?,
+        };
     let name = text::terminal_safe(&name);
     let target = request
         .commit_sha
@@ -99,20 +121,20 @@ pub(crate) async fn run(
         .map(text::terminal_safe)
         .unwrap_or_default();
     // Said before the request, so a timeout still leaves the caller an
-    // identity that cannot start a second scan.
+    // identity that cannot start a second review.
     say(&format!(
-        "Requesting a scan of {name} at {target} with a budget of {} credits (request {}).",
+        "Requesting a whole-repository review of {name} at {target} with a budget of {} credits (request {}).",
         request.budget_credits, request.request_id
     ));
     let response = match api.request_scan(repository_id, request).await {
         Ok(response) => response,
         Err(error) if error.status() == Some(403) => return Err(scan_refused(error)),
-        // The scan may have started, so the caller gets the one retry that
+        // The review may have started, so the caller gets the one retry that
         // cannot start a second one, and an exit code that says "unknown".
         Err(error) if uncertain(&error) => {
             say(&format!("proofline: {error}"));
             say(&format!(
-                "The scan may have started. Repeat with --request-id {} to read its first resolution instead of starting a second scan.",
+                "The whole-repository review may have started. Repeat with --request-id {} to read its first resolution instead of starting a second one.",
                 request.request_id
             ));
             return Ok(Verdict::Unavailable);
@@ -121,12 +143,12 @@ pub(crate) async fn run(
         Err(error) => return Err(error.into()),
     };
     if args.output.json && response.review_id.is_none() {
-        // Scripts read the resolution from stdout even when no scan started.
+        // Scripts read the resolution from stdout even when no review started.
         tools::json(&serde_json::to_value(&response)?)?;
     }
     let review_id = resolved(&response, request)?;
     say(&format!(
-        "{} scan, resolution {}.",
+        "{} whole-repository review, resolution {}.",
         if response.outcome == "EXISTING" {
             "Found the existing"
         } else {
@@ -147,11 +169,12 @@ pub(crate) async fn run(
     )
     .await
     {
-        // A sign-in that may request scans need not read reviews. The scan
+        // A sign-in that may request whole-repository reviews need not read
+        // reviews. The review
         // has started, so the caller gets its link instead of an error.
         Err(error) if error.downcast_ref::<ApiError>().and_then(ApiError::status) == Some(403) => {
             say(
-                "This sign-in cannot read reviews, so the CLI does not wait for the result; open the scan's link instead.",
+                "This sign-in cannot read reviews, so the CLI does not wait for the result; open the whole-repository review's link instead.",
             );
             link(api, args, &response, review_id)
         }
@@ -159,7 +182,7 @@ pub(crate) async fn run(
     }
 }
 
-/// The started scan's link, as `--no-wait` prints it.
+/// The started review's link, as `--no-wait` prints it.
 fn link(
     api: &Api,
     args: &ScanArgs,
@@ -190,21 +213,21 @@ const fn uncertain(error: &ApiError) -> bool {
     }
 }
 
-/// The scan's review, or the reason there is none.
+/// The whole-repository review's id, or the reason there is none.
 fn resolved(response: &ScanResponse, request: &ScanRequest) -> anyhow::Result<Uuid> {
     match (response.outcome.as_str(), response.review_id) {
         ("CREATED" | "EXISTING", Some(review_id)) => Ok(review_id),
         ("CREATED" | "EXISTING", None) => bail!(
-            "the server reported a scan but named no review for resolution {}",
+            "the server reported a whole-repository review but named no review for resolution {}",
             response.resolution_id
         ),
         ("REPOSITORY_UNAVAILABLE", _) => bail!(
-            "GitHub could not resolve the request, so no scan started and nothing was spent (resolution {}). Repeating request {} returns this same answer; omit --request-id to ask again",
+            "GitHub could not resolve the request, so no whole-repository review started and nothing was spent (resolution {}). Repeating request {} returns this same answer; omit --request-id to ask again",
             response.resolution_id,
             request.request_id
         ),
         (other, _) => bail!(
-            "the server answered with the unknown scan outcome {}; update this CLI with `proofline update`",
+            "the server answered with the unknown whole-repository review outcome {}; update this CLI with `proofline update`",
             text::one_line(other)
         ),
     }

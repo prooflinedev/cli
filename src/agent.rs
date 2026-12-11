@@ -28,6 +28,10 @@ enum AgentCommand {
 }
 
 #[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent command-line flag"
+)]
 struct InstallArgs {
     /// Coding agent whose user configuration receives the MCP server.
     #[arg(value_enum)]
@@ -38,6 +42,12 @@ struct InstallArgs {
     /// Save the previewed entry without an interactive confirmation.
     #[arg(long, conflicts_with = "print")]
     yes: bool,
+    /// Write nothing, and succeed, when the agent's configuration is not in the user home.
+    #[arg(long, conflicts_with = "print")]
+    if_present: bool,
+    /// Skip the preview and report the result in one line; requires --yes.
+    #[arg(long, requires = "yes")]
+    quiet: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -61,6 +71,27 @@ impl Client {
             Self::Kiro => ".kiro/settings/mcp.json",
             Self::Windsurf => ".codeium/windsurf/mcp_config.json",
         }
+    }
+
+    /// Entries in the user home that show the agent is set up on this machine.
+    const fn markers(self) -> &'static [&'static str] {
+        match self {
+            Self::ClaudeCode => &[".claude.json", ".claude"],
+            Self::Codex => &[".codex"],
+            Self::Cursor => &[".cursor"],
+            Self::Gemini => &[".gemini"],
+            Self::Kiro => &[".kiro"],
+            Self::Windsurf => &[".codeium/windsurf"],
+        }
+    }
+
+    /// An entry that exists but cannot be inspected counts as present, so the
+    /// installer's own checks report it.
+    fn present(self, home: &Path) -> bool {
+        self.markers().iter().any(|marker| {
+            std::fs::symlink_metadata(home.join(marker))
+                .map_or_else(|error| error.kind() != io::ErrorKind::NotFound, |_| true)
+        })
     }
 }
 
@@ -108,31 +139,23 @@ enum InstallError {
         "the configuration exceeds the 1 MiB installer limit; use --print and add the entry manually"
     )]
     TooLarge,
-    #[error("refusing to write a configuration inside a Git working tree: {0:?}")]
+    #[error("refusing to write a configuration inside a Git working tree: {}", .0.display())]
     Repository(PathBuf),
-    #[error(
-        "could not determine whether {0:?} is inside a Git working tree; no configuration was written"
-    )]
+    #[error("could not determine whether {} is inside a Git working tree; no configuration was written", .0.display())]
     GitProbe(PathBuf),
-    #[error(
-        "git is not installed or not on PATH, and Proofline needs it to check that {0:?} is outside a Git working tree; install Git and run this command again. No configuration was written"
-    )]
+    #[error("git is not installed or not on PATH, and Proofline needs it to check that {} is outside a Git working tree; install Git and run this command again. No configuration was written", .0.display())]
     GitMissing(PathBuf),
-    #[error("refusing a symlink or non-directory configuration path: {0:?}")]
+    #[error("refusing a symlink or non-directory configuration path: {}", .0.display())]
     Directory(PathBuf),
-    #[error("refusing a symlink or non-regular configuration file: {0:?}")]
+    #[error("refusing a symlink or non-regular configuration file: {}", .0.display())]
     File(PathBuf),
-    #[error("the configuration is read-only: {0:?}")]
+    #[error("the configuration is read-only: {}", .0.display())]
     ReadOnly(PathBuf),
-    #[error(
-        "another Proofline installer holds the configuration lock: {0:?}; retry after it finishes"
-    )]
+    #[error("another Proofline installer holds the configuration lock: {}; retry after it finishes", .0.display())]
     Busy(PathBuf),
-    #[error(
-        "the configuration or its directory changed during installation: {0:?}; run the command again for a fresh preview"
-    )]
+    #[error("the configuration or its directory changed during installation: {}; run the command again for a fresh preview", .0.display())]
     Changed(PathBuf),
-    #[error("could not {operation} {path:?}: {source}")]
+    #[error("could not {operation} {}: {source}", .path.display())]
     Io {
         operation: &'static str,
         path: PathBuf,
@@ -167,6 +190,7 @@ enum Outcome {
     Cancelled,
     Existing,
     Installed,
+    Absent,
 }
 
 pub(crate) async fn run(args: AgentArgs, origin: Origin) -> anyhow::Result<()> {
@@ -183,11 +207,20 @@ pub(crate) async fn run(args: AgentArgs, origin: Origin) -> anyhow::Result<()> {
         let stdin = io::stdin();
         let stdout = io::stdout();
         let stderr = io::stderr();
+        let runtime = tokio::runtime::Handle::current();
+        let signed_in = || {
+            // The hint only chooses which sign-in to name, so an unreadable
+            // store names the commands rather than failing the saved install.
+            runtime
+                .block_on(crate::credentials::has_mcp_sign_in(&origin))
+                .unwrap_or(false)
+        };
         install(
             &home,
             codex_home.as_deref(),
             &args,
             &origin,
+            &signed_in,
             &mut stdin.lock(),
             &mut stdout.lock(),
             &mut stderr.lock(),
@@ -203,6 +236,7 @@ fn install(
     codex_home: Option<&OsStr>,
     args: &InstallArgs,
     origin: &Origin,
+    signed_in: &dyn Fn() -> bool,
     input: &mut impl BufRead,
     output: &mut impl Write,
     diagnostics: &mut impl Write,
@@ -222,6 +256,18 @@ fn install(
     {
         return Err(InstallError::CustomCodexHome);
     }
+    if args.if_present && !args.client.present(home) {
+        if !args.quiet {
+            writeln!(
+                diagnostics,
+                "No {} configuration in {}; nothing was written.",
+                args.client,
+                home.display()
+            )
+            .map_err(|error| InstallError::console("report the absent agent", error))?;
+        }
+        return Ok(Outcome::Absent);
+    }
     let layout = store::Layout::new(home, args.client)?;
     let before = layout.read()?;
     let config::Update::Change(bytes) = config::prepare(args.client, before.bytes(), origin)?
@@ -230,13 +276,15 @@ fn install(
         return Ok(Outcome::Existing);
     };
     layout.writable(&before)?;
-    writeln!(
-        diagnostics,
-        "Add this {0} server to {1:?}:\n{snippet}",
-        args.client,
-        layout.target()
-    )
-    .map_err(|error| InstallError::console("show the proposed server entry", error))?;
+    if !args.quiet {
+        writeln!(
+            diagnostics,
+            "Add this {0} server to {1}:\n{snippet}",
+            args.client,
+            layout.target().display()
+        )
+        .map_err(|error| InstallError::console("show the proposed server entry", error))?;
+    }
     if !args.yes {
         write!(diagnostics, "Write this entry? [y/N] ")
             .and_then(|()| diagnostics.flush())
@@ -261,9 +309,32 @@ fn install(
             existing(&layout, diagnostics)?;
             Ok(Outcome::Existing)
         }
+        store::Saved::Installed if args.quiet => {
+            writeln!(
+                diagnostics,
+                "Added Proofline to {}.",
+                layout.target().display()
+            )
+            .map_err(|error| InstallError::console("report the saved configuration", error))?;
+            Ok(Outcome::Installed)
+        }
         store::Saved::Installed => {
-            writeln!(diagnostics, "Added Proofline to {:?}. Sign in to the same console with `{}`, using the same `--base-url`; the coding agent uses the CLI's existing credential.", layout.target(), crate::config::LOGIN)
-                .map_err(|error| InstallError::console("report the saved configuration", error))?;
+            let target = layout.target().display();
+            if signed_in() {
+                writeln!(
+                    diagnostics,
+                    "Added Proofline to {target}. The coding agent uses this CLI's sign-in to {origin}."
+                )
+            } else {
+                // `init` asks for the administrator's setup scopes and replaces
+                // a sign-in without them, so a member signs in with `login`.
+                let proofline = crate::setup::command_prefix(Some(origin), None);
+                writeln!(
+                    diagnostics,
+                    "Added Proofline to {target}. The coding agent uses this CLI's sign-in to {origin}, and none is stored yet. Run `{proofline}login` for review access, or `{proofline}init` if you are an administrator setting up the organization."
+                )
+            }
+            .map_err(|error| InstallError::console("report the saved configuration", error))?;
             Ok(Outcome::Installed)
         }
     }
@@ -272,8 +343,8 @@ fn install(
 fn existing(layout: &store::Layout, diagnostics: &mut impl Write) -> Result<(), InstallError> {
     writeln!(
         diagnostics,
-        "A proofline entry already exists in {:?}; it stays unchanged.",
-        layout.target()
+        "A proofline entry already exists in {}; it stays unchanged.",
+        layout.target().display()
     )
     .map_err(|error| InstallError::console("report the existing entry", error))
 }

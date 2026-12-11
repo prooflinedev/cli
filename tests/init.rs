@@ -1,0 +1,612 @@
+//! `proofline init` against a stubbed MCP endpoint: its exit codes and its
+//! installed and not-installed paths. The scoped sign-in case also exercises
+//! the device flow and credential file for a host without a keychain.
+
+use std::path::Path;
+use std::process::Output;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse as _, Response};
+use axum::routing::post;
+use serde_json::{Value, json};
+
+const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
+const TOKEN: &str = "pld_CLI_INIT_SYNTHETIC_TOKEN";
+const INSTALL: &str = "https://github.com/apps/proofline/installations/new";
+const GUIDE: &str = include_str!("../src/setup_guide.md");
+const APPROVAL: &str = "https://proofline.example/auth/device";
+const ENDED: &str = "The browser sign-in that approved this agent has ended; sign in to Proofline in the browser, then reconnect the agent and approve setup:write again.";
+const RENEWED: &str = "fixture-renewed";
+/// The scopes `proofline init` asks for; a stored sign-in holding them all is reused.
+const SETUP_SCOPES: &str =
+    "reviews:read findings:read guidance:read reviews:request setup:write org:configure";
+
+/// One answer to a `tools/call`: an HTTP failure, or a tool result.
+#[derive(Clone)]
+enum Answer {
+    Http(StatusCode),
+    Result(Value),
+}
+
+fn status(blockers: &Value) -> Answer {
+    Answer::Result(json!({
+        "isError": false,
+        "content": [],
+        "structuredContent": {"ok": true, "data": {"blockers": blockers, "refresh_after_ms": 10}},
+    }))
+}
+
+fn tool_error(code: &str, message: &str, retryable: bool) -> Answer {
+    Answer::Result(json!({
+        "isError": true,
+        "content": [],
+        "structuredContent": {"ok": false, "error": {
+            "code": code, "message": message, "retryable": retryable}},
+    }))
+}
+
+fn not_installed() -> Answer {
+    status(&json!([{
+        "code": "GITHUB_NOT_INSTALLED",
+        "action": {"label": "Install the GitHub App", "external_url": INSTALL},
+    }]))
+}
+
+const PENDING: &str =
+    "An approval request is out. Setup moves the moment a GitHub organization owner approves it.";
+
+fn approval_pending() -> Answer {
+    status(&json!([{
+        "code": "GITHUB_APPROVAL_PENDING",
+        "owner": "GITHUB_OWNER",
+        "detail": PENDING,
+        "action": {"label": "Install the GitHub App", "external_url": INSTALL},
+    }]))
+}
+
+fn installed() -> Answer {
+    status(&json!([{"code": "MODEL_MISSING"}]))
+}
+
+struct StatusRead {
+    params: Value,
+    authorization: String,
+}
+
+async fn serve(answers: Vec<Answer>) -> (String, Arc<Mutex<Vec<StatusRead>>>) {
+    serve_with(Router::new(), answers).await
+}
+
+/// Serves `answers` in order, repeating the last, and records the calls.
+async fn serve_with(app: Router, answers: Vec<Answer>) -> (String, Arc<Mutex<Vec<StatusRead>>>) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&calls);
+    let app = app.route(
+        "/mcp",
+        post(move |headers: HeaderMap, body: axum::Json<Value>| {
+            let seen = Arc::clone(&seen);
+            let answers = answers.clone();
+            async move { answer(&headers, &body.0, &seen, &answers) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (origin, calls)
+}
+
+fn answer(
+    headers: &HeaderMap,
+    body: &Value,
+    seen: &Mutex<Vec<StatusRead>>,
+    answers: &[Answer],
+) -> Response {
+    match body["method"].as_str().unwrap() {
+        "initialize" => axum::Json(json!({"jsonrpc": "2.0", "id": 1,
+            "result": {"protocolVersion": "2025-11-25"}}))
+        .into_response(),
+        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+        "tools/call" => {
+            let mut seen = seen.lock().unwrap();
+            seen.push(StatusRead {
+                params: body["params"].clone(),
+                authorization: headers[header::AUTHORIZATION].to_str().unwrap().to_owned(),
+            });
+            match &answers[(seen.len() - 1).min(answers.len() - 1)] {
+                Answer::Http(status) => status.into_response(),
+                Answer::Result(result) => {
+                    axum::Json(json!({"jsonrpc": "2.0", "id": 2, "result": result})).into_response()
+                }
+            }
+        }
+        method => panic!("unexpected MCP method {method}"),
+    }
+}
+
+async fn init(origin: &str, args: &[&str]) -> Output {
+    let home = tempfile::tempdir().unwrap();
+    let mut command = init_command(origin, home.path());
+    command
+        .args(["--org", ORG])
+        .args(args)
+        .env("PROOFLINE_TOKEN", TOKEN);
+    run_init(command).await
+}
+
+fn init_command(origin: &str, home: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command.args(["--base-url", origin, "init", "--no-browser"]);
+    isolate(&mut command, home);
+    command
+}
+
+/// Keeps a run away from the developer's sign-ins, keychain and update check.
+fn isolate(command: &mut tokio::process::Command, home: &Path) {
+    command
+        .env_remove("PROOFLINE_TOKEN")
+        .env_remove("PROOFLINE_ORGANIZATION_ID")
+        .env_remove("PROOFLINE_CLERK_DISCOVERY")
+        .env_remove("PROOFLINE_CLERK_ISSUER")
+        .env_remove("PROOFLINE_CLERK_CLIENT_ID")
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        // An environment token must work without a reachable keychain bus.
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/proofline-test-unavailable-bus",
+        )
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .env("PATH", "")
+        .current_dir(home);
+}
+
+async fn run_init(mut command: tokio::process::Command) -> Output {
+    tokio::time::timeout(Duration::from_secs(15), command.kill_on_drop(true).output())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[tokio::test]
+async fn an_installed_organization_gets_the_brief_and_exit_zero() {
+    let (origin, calls) = serve(vec![installed()]).await;
+    let output = init(&origin, &[]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let brief = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(brief, GUIDE);
+    assert!(brief.contains("proofline config plan --file change.yaml --repo REPOSITORY_ID"));
+    assert!(brief.contains("proofline config approval APPROVAL_ID"));
+    assert!(brief.contains("`--wait SECONDS`"));
+    // The apply continues the plan example: same file and target, the plan's
+    // revision and one request UUID kept for an exact retry.
+    for target in ["", " --repo REPOSITORY_ID"] {
+        assert!(brief.contains(&format!(
+            "proofline config apply --file change.yaml --revision REVISION --idempotency-key \
+             00000000-0000-0000-0000-000000000000{target}\n"
+        )));
+    }
+    assert!(brief.contains("`revision_mismatch`"));
+    assert!(brief.contains("file, revision and UUID to recover a recorded outcome"));
+    assert!(brief.contains("proofline config propose change.json"));
+    assert!(!stderr(&output).contains(INSTALL));
+    let calls = calls.lock().unwrap();
+    let [read] = calls.as_slice() else {
+        panic!("expected exactly one setup status read");
+    };
+    assert_eq!(
+        read.params,
+        json!({"name": "get_setup_status", "arguments": {"organization_id": ORG}})
+    );
+    assert_eq!(read.authorization, format!("Bearer {TOKEN}"));
+}
+
+#[tokio::test]
+async fn brief_prints_the_brief_and_exit_zero() {
+    let (origin, _) = serve(vec![installed()]).await;
+    let output = init(&origin, &["--brief"]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), GUIDE);
+}
+
+/// Runs init under `script`, so its standard output is a terminal, and
+/// returns the exit code and what the terminal showed.
+#[cfg(target_os = "linux")]
+async fn init_in_terminal(origin: &str, flags: &str) -> (Option<i32>, String) {
+    let home = tempfile::tempdir().unwrap();
+    let line = format!(
+        "'{}' --base-url '{origin}' init --no-browser --org {ORG} {flags}",
+        env!("CARGO_BIN_EXE_proofline")
+    );
+    let mut command = tokio::process::Command::new("/usr/bin/script");
+    command.args(["--quiet", "--return", "--command", &line, "/dev/null"]);
+    isolate(&mut command, home.path());
+    command
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env("SHELL", "/bin/sh");
+    let output = run_init(command).await;
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_terminal_gets_a_short_summary_unless_brief_is_set() {
+    let (origin, _) = serve(vec![Answer::Result(json!({
+        "isError": false,
+        "content": [],
+        "structuredContent": {"ok": true, "data": {"blockers": [], "gaps": [{
+            "scope": {"kind": "organization"},
+            "sentence": "No repository is enabled for review.",
+            "command": "proofline setup status --json"}]}},
+    }))])
+    .await;
+    let (code, shown) = init_in_terminal(&origin, "").await;
+    assert_eq!(code, Some(0), "{shown}");
+    // The test service is a non-default origin given only on the command
+    // line, so each copied command names it and the organization.
+    let target = format!("proofline --base-url {origin} --org {ORG} ");
+    let summary = format!(
+        "Signed in to Proofline organization {ORG}.\n\
+         The GitHub App is installed.\n\
+         Setup gaps:\n  \
+         Organization  No repository is enabled for review.  {target}setup status --json\n\
+         \n\
+         Next steps:\n"
+    );
+    assert!(shown.contains(&summary), "{shown}");
+    for command in [
+        format!("{target}review "),
+        format!("{target}setup status "),
+        "proofline setup guide ".to_owned(),
+    ] {
+        assert!(shown.contains(&format!("  {command}")), "{shown}");
+    }
+    assert!(!shown.contains(TOKEN), "{shown}");
+    assert!(!shown.contains("Brief version"), "{shown}");
+
+    let (code, shown) = init_in_terminal(&origin, "--brief").await;
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(shown.contains(&GUIDE.replace("\r\n", "\n")), "{shown}");
+}
+
+#[tokio::test]
+async fn a_missing_installation_prints_its_link_and_continues_once_recorded() {
+    let (origin, calls) = serve(vec![not_installed(), not_installed(), installed()]).await;
+    let output = init(&origin, &[]).await;
+    let stderr = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), GUIDE);
+    // The address stands alone on its line, once, however long the wait.
+    assert_eq!(stderr.lines().filter(|line| *line == INSTALL).count(), 1);
+    assert_eq!(calls.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn an_installation_not_recorded_in_time_exits_two_without_the_brief() {
+    let (origin, _) = serve(vec![not_installed()]).await;
+    let output = init(&origin, &["--timeout", "0"]).await;
+    let stderr = stderr(&output);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert!(stderr.lines().any(|line| line == INSTALL), "{stderr}");
+    assert!(stderr.contains("rerun the same init command"), "{stderr}");
+}
+
+#[tokio::test]
+async fn a_refused_token_exits_three() {
+    for (answer, reason) in [
+        (Answer::Http(StatusCode::UNAUTHORIZED), "HTTP 401"),
+        (
+            tool_error("NOT_AUTHORIZED", "setup:write is required", false),
+            "setup:write is required",
+        ),
+        (tool_error("NOT_AUTHENTICATED", ENDED, false), ENDED),
+    ] {
+        let challenges = Arc::new(Mutex::new(Vec::new()));
+        let (origin, _) = serve_with(device_routes(ORG, &challenges), vec![answer]).await;
+        let output = init(&origin, &[]).await;
+        let stderr = stderr(&output);
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        assert!(output.stdout.is_empty());
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(stderr.contains("proofline setup guide"), "{stderr}");
+        assert!(!stderr.contains(TOKEN));
+        assert!(challenges.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_api_failure_exits_four() {
+    for answer in [
+        Answer::Http(StatusCode::SERVICE_UNAVAILABLE),
+        tool_error("BACKEND_UNAVAILABLE", "setup status failed", true),
+    ] {
+        let (origin, _) = serve(vec![answer]).await;
+        let output = init(&origin, &[]).await;
+        assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+        assert!(output.stdout.is_empty());
+    }
+
+    let output = init(&closed_origin(), &[]).await;
+    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+}
+
+/// Nothing listens on a port the listener released.
+fn closed_origin() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    closed
+}
+
+/// A token without an organization ID asks the server for its organization;
+/// an outage there is a retry, not a refusal.
+#[tokio::test]
+async fn an_unavailable_organization_lookup_exits_four() {
+    let run = |origin: String| async move {
+        let home = tempfile::tempdir().unwrap();
+        let mut command = init_command(&origin, home.path());
+        command.env("PROOFLINE_TOKEN", TOKEN);
+        run_init(command).await
+    };
+    let mut origins = Vec::new();
+    for status in [
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        origins.push(serve(vec![Answer::Http(status)]).await.0);
+    }
+    origins.push(closed_origin());
+    for origin in origins {
+        let output = run(origin).await;
+        let stderr = stderr(&output);
+        assert_eq!(output.status.code(), Some(4), "{stderr}");
+        assert!(output.stdout.is_empty());
+        assert!(stderr.contains("try again later"), "{stderr}");
+        assert!(!stderr.contains(TOKEN));
+    }
+
+    let (origin, _) = serve(vec![Answer::Http(StatusCode::UNAUTHORIZED)]).await;
+    let output = run(origin).await;
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+}
+
+/// A fresh sign-in reads the deployment's sign-in configuration first; an
+/// outage there is a retry, while a 404 still selects the device flow.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_unavailable_sign_in_configuration_exits_four() {
+    let mut origins = Vec::new();
+    for status in [
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        let challenges = Arc::new(Mutex::new(Vec::new()));
+        let routes = device_routes(ORG, &challenges).route(
+            "/auth/clerk/cli-config",
+            axum::routing::get(move || async move { status }),
+        );
+        origins.push(serve_with(routes, vec![installed()]).await.0);
+    }
+    origins.push(closed_origin());
+    for origin in origins {
+        let home = tempfile::tempdir().unwrap();
+        let mut command = init_command(&origin, home.path());
+        command.args(["--org", ORG]);
+        let output = run_init(command).await;
+        assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+        assert!(output.stdout.is_empty());
+    }
+
+    // An older deployment without Clerk discovery answers 404 and signs in
+    // through the device flow.
+    let challenges = Arc::new(Mutex::new(Vec::new()));
+    let (origin, _) = serve_with(device_routes(ORG, &challenges), vec![installed()]).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut command = init_command(&origin, home.path());
+    command.args(["--org", ORG]);
+    let output = run_init(command).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(challenges.lock().unwrap().len(), 1);
+}
+
+fn device_routes(approved_org: &'static str, challenges: &Arc<Mutex<Vec<Value>>>) -> Router {
+    let seen = Arc::clone(challenges);
+    Router::new()
+        .route(
+            "/auth/device/code",
+            post(move |body: axum::Json<Value>| {
+                seen.lock().unwrap().push(body.0);
+                async {
+                    axum::Json(json!({
+                        "device_code": "fixture", "user_code": "TEST-CODE",
+                        "verification_uri": APPROVAL,
+                        "expires_in": 300, "interval": 1
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/auth/device/token",
+            post(move || async move {
+                axum::Json(
+                    json!({"access_token": RENEWED, "organization_id": approved_org,
+                "scope": "setup:write", "expires_in": 300}),
+                )
+            }),
+        )
+}
+
+#[cfg(target_os = "linux")]
+fn store_sign_in(home: &Path, origin: &str, org: &str) -> (std::path::PathBuf, String) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = home.join("proofline");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = directory.join("credentials.json");
+    let stored = json!({(origin): {
+        "token": "fixture-stored", "organization_id": org, "scope": SETUP_SCOPES,
+        "expires_at": proofline_cli::device::now() + 3600
+    }})
+    .to_string();
+    std::fs::write(&file, &stored).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    (file, stored)
+}
+
+/// A scoped signup must leave another team's valid sign-in untouched if the
+/// browser returns a credential for the wrong team.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn scoped_init_refuses_another_organization_before_status_or_storage() {
+    const OTHER: &str = "0190f3a0-0000-7000-8000-000000000002";
+    let challenges = Arc::new(Mutex::new(Vec::new()));
+    let (origin, status_calls) =
+        serve_with(device_routes(OTHER, &challenges), vec![installed()]).await;
+    let home = tempfile::tempdir().unwrap();
+    let (file, stored) = store_sign_in(home.path(), &origin, OTHER);
+    let mut command = init_command(&origin, home.path());
+    command.args(["--org", ORG, "--organization", "github/Northstar"]);
+    let output = run_init(command).await;
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let challenges = challenges.lock().unwrap();
+    assert_eq!(challenges.len(), 1);
+    assert_eq!(challenges[0]["organization"], "github/Northstar");
+    assert!(status_calls.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), stored);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_ended_setup_session_renews_a_stored_sign_in_only_once() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for (second, exit) in [
+        (installed(), 0),
+        (tool_error("NOT_AUTHENTICATED", ENDED, false), 3),
+    ] {
+        let challenges = Arc::new(Mutex::new(Vec::new()));
+        let (origin, reads) = serve_with(
+            device_routes(ORG, &challenges),
+            vec![tool_error("NOT_AUTHENTICATED", ENDED, false), second],
+        )
+        .await;
+        let home = tempfile::tempdir().unwrap();
+        store_sign_in(home.path(), &origin, ORG);
+        let browser = home.path().join("browser");
+        std::fs::write(&browser, "#!/bin/sh\n: > opened-address\n").unwrap();
+        std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = init_command(&origin, home.path());
+        command
+            .args(["--org", ORG, "--organization", "github/Northstar"])
+            .env("BROWSER", &browser);
+        let output = run_init(command).await;
+        let stderr = stderr(&output);
+        assert_eq!(output.status.code(), Some(exit), "{stderr}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            if exit == 0 { GUIDE } else { "" }
+        );
+        assert!(stderr.lines().any(|line| line == APPROVAL), "{stderr}");
+        assert!(!home.path().join("opened-address").exists());
+        if exit == 3 {
+            assert!(
+                stderr
+                    .lines()
+                    .any(|line| line == format!("proofline: {ENDED}")),
+                "{stderr}"
+            );
+        }
+        let challenges = challenges.lock().unwrap();
+        assert_eq!(challenges.len(), 1);
+        assert_eq!(challenges[0]["organization"], "github/Northstar");
+        let reads = reads.lock().unwrap();
+        let [first, retry] = reads.as_slice() else {
+            panic!("expected an initial check and one retry")
+        };
+        assert_eq!(first.authorization, "Bearer fixture-stored");
+        assert_eq!(retry.authorization, format!("Bearer {RENEWED}"));
+        assert_eq!(retry.params, first.params);
+        assert_eq!(retry.params["arguments"]["organization_id"], ORG);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn renewal_cannot_replace_the_stored_organization_when_no_org_flag_was_set() {
+    const OTHER: &str = "0190f3a0-0000-7000-8000-000000000002";
+    let challenges = Arc::new(Mutex::new(Vec::new()));
+    let (origin, reads) = serve_with(
+        device_routes(OTHER, &challenges),
+        vec![tool_error("NOT_AUTHENTICATED", ENDED, false), installed()],
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let (file, stored) = store_sign_in(home.path(), &origin, ORG);
+    let output = run_init(init_command(&origin, home.path())).await;
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(output.stdout.is_empty());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), stored);
+    assert_eq!(reads.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_pending_request_names_the_owner_and_continues_once_approved() {
+    let (origin, calls) = serve(vec![approval_pending(), approval_pending(), installed()]).await;
+    let output = init(&origin, &[]).await;
+    let stderr = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), GUIDE);
+    assert!(stderr.contains("organization owner to approve"), "{stderr}");
+    assert!(
+        !stderr.contains("has no GitHub App installation"),
+        "{stderr}"
+    );
+    // The request's address and the server's sentence appear once.
+    assert_eq!(stderr.lines().filter(|line| *line == INSTALL).count(), 1);
+    assert_eq!(stderr.matches(PENDING).count(), 1, "{stderr}");
+    assert_eq!(calls.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_pending_request_not_approved_in_time_exits_two_naming_the_owner() {
+    let (origin, _) = serve(vec![approval_pending()]).await;
+    let output = init(&origin, &["--timeout", "0"]).await;
+    let stderr = stderr(&output);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert!(stderr.lines().any(|line| line == INSTALL), "{stderr}");
+    assert!(
+        stderr.contains("Ask an organization owner to approve it at the address above, then rerun the same init command."),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("Install it at the address above"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn a_request_made_during_the_wait_turns_the_instruction_to_the_owner() {
+    let (origin, _) = serve(vec![not_installed(), approval_pending(), installed()]).await;
+    let output = init(&origin, &[]).await;
+    let stderr = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let missing = stderr
+        .find("has no GitHub App installation")
+        .expect(&stderr);
+    let pending = stderr.find("organization owner to approve").expect(&stderr);
+    assert!(missing < pending, "{stderr}");
+    // The same address is printed again under the owner's instruction.
+    assert_eq!(stderr.lines().filter(|line| *line == INSTALL).count(), 2);
+}

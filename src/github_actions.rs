@@ -15,6 +15,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::api::{Api, ApiError, Http};
+use crate::deploy::READ_REFUSAL_HELP;
 
 const REQUEST_URL: &str = "ACTIONS_ID_TOKEN_REQUEST_URL";
 const REQUEST_TOKEN: &str = "ACTIONS_ID_TOKEN_REQUEST_TOKEN";
@@ -27,6 +28,13 @@ const EVENT_PATH: &str = "GITHUB_EVENT_PATH";
 pub struct Issuer {
     url: url::Url,
     token: SecretString,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}")]
+pub(crate) struct IssuerError {
+    reason: String,
+    transient: bool,
 }
 
 impl Issuer {
@@ -48,7 +56,7 @@ impl Issuer {
     }
 
     /// A newly issued OIDC token whose audience is this origin's CI routes.
-    async fn token(&self, http: &Http) -> anyhow::Result<SecretString> {
+    pub(crate) async fn token(&self, http: &Http) -> Result<SecretString, IssuerError> {
         let mut request_url = self.url.clone();
         request_url
             .query_pairs_mut()
@@ -60,20 +68,37 @@ impl Issuer {
             )
             .await
             .map_err(|error| {
+                let transient = matches!(error, ApiError::Transport { .. });
                 let reason = match error {
                     ApiError::Transport { reason, .. } => reason,
                     other => other.to_string(),
                 };
-                anyhow!("GitHub Actions could not issue the job's OIDC token: {reason}")
+                IssuerError {
+                    reason: format!(
+                        "GitHub Actions could not issue the job's OIDC token: {reason}"
+                    ),
+                    transient,
+                }
             })?;
         if !reply.status.is_success() {
-            bail!(
-                "GitHub Actions refused to issue the job's OIDC token with HTTP {}",
-                reply.status
-            );
+            let transient = reply.status.is_server_error();
+            let outcome = if transient {
+                "could not issue"
+            } else {
+                "refused to issue"
+            };
+            return Err(IssuerError {
+                reason: format!(
+                    "GitHub Actions {outcome} the job's OIDC token with HTTP {}",
+                    reply.status
+                ),
+                transient,
+            });
         }
-        let issued: IssuedToken = serde_json::from_slice(&reply.body)
-            .map_err(|_| anyhow!("GitHub Actions sent a malformed OIDC token response"))?;
+        let issued: IssuedToken = serde_json::from_slice(&reply.body).map_err(|_| IssuerError {
+            reason: "GitHub Actions sent a malformed OIDC token response".into(),
+            transient: false,
+        })?;
         Ok(SecretString::from(issued.value))
     }
 }
@@ -146,8 +171,9 @@ struct WorkflowRun {
     conclusion: Option<String>,
 }
 
-const WORKFLOW_RUN_UNREADABLE: &str =
-    "the workflow_run event payload names no completed run; name it with --commit and --run";
+const WORKFLOW_RUN_UNREADABLE: &str = "the workflow_run event payload names no completed run. Set the commit with --commit \
+     or COMMIT_SHA and select the deploy with --deployment for a GitHub deployment, \
+     --aws-run for a CodePipeline or Amplify run, or --run for a GitHub Actions run";
 
 impl ProducingRun {
     /// Reads the completed run from a `workflow_run` event payload.
@@ -165,6 +191,12 @@ impl ProducingRun {
             conclusion: run.conclusion,
         })
     }
+
+    fn read() -> anyhow::Result<Self> {
+        let path = std::env::var_os(EVENT_PATH).context(WORKFLOW_RUN_UNREADABLE)?;
+        let payload = std::fs::read(path).context(WORKFLOW_RUN_UNREADABLE)?;
+        Self::parse(&payload)
+    }
 }
 
 /// The completed run this job follows on a `workflow_run` event, from the
@@ -174,9 +206,10 @@ pub fn producing_run() -> anyhow::Result<Option<ProducingRun>> {
     if std::env::var(EVENT_NAME).unwrap_or_default() != "workflow_run" {
         return Ok(None);
     }
-    let path = std::env::var_os(EVENT_PATH).context(WORKFLOW_RUN_UNREADABLE)?;
-    let payload = std::fs::read(path).context(WORKFLOW_RUN_UNREADABLE)?;
-    ProducingRun::parse(&payload).map(Some)
+    // Keep file and parser details ahead of the help link.
+    ProducingRun::read()
+        .map(Some)
+        .map_err(|error| anyhow!("{error:#}. See {READ_REFUSAL_HELP}"))
 }
 
 /// The events whose signed `ref` is the pull request's merge ref. The exchange
@@ -308,7 +341,8 @@ impl Renewal {
                     .token(&self.http)
                     .await
                     .map_err(|error| ApiError::Renewal {
-                        reason: format!("{error:#}"),
+                        reason: error.reason,
+                        transient: error.transient,
                     })?;
             let (organization_id, renewed) =
                 exchange(&self.http, &identity, self.pull_request_head.as_deref()).await?;
@@ -318,6 +352,7 @@ impl Renewal {
                         "the exchange named organization {organization_id}, not {}",
                         self.organization_id
                     ),
+                    transient: false,
                 });
             }
             *lease = renewed;
@@ -405,5 +440,21 @@ impl ReviewRequest {
                 .protocol("the review request response is malformed")
         })?;
         Ok(requested.review_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProducingRun;
+
+    #[test]
+    fn unreadable_workflow_run_payload_names_all_deploy_selectors() {
+        let error = ProducingRun::parse(b"{}").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the workflow_run event payload names no completed run. Set the commit with --commit \
+             or COMMIT_SHA and select the deploy with --deployment for a GitHub deployment, \
+             --aws-run for a CodePipeline or Amplify run, or --run for a GitHub Actions run"
+        );
     }
 }

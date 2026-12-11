@@ -1,33 +1,57 @@
 //! Setup from a shell: the hosted setup reads, and the setup instructions.
 
-use clap::Subcommand;
-use serde_json::{Value, json};
+use std::io::{IsTerminal as _, Write as _};
 
-/// The setup loop that both agent plugins share, below the commands that stand
-/// for its hosted tools. `tools/ci/check_onboarding_skill.py` keeps the loop
-/// equal to the plugins', so the text matches this release.
+use anyhow::Context as _;
+use clap::Subcommand;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    Verdict,
+    api::Http,
+    credentials::{self, Credential, Source},
+    mcp,
+    origin::{DEFAULT_ORIGIN, Origin},
+    render,
+    style::Style,
+    text::one_line,
+    tools,
+};
+
+/// The versioned brief both coding-agent plugins read from this CLI release.
 pub(crate) const GUIDE: &str = include_str!("setup_guide.md");
+const STATUS_TOOL: &str = "get_setup_status";
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// Read the current setup step, readiness and blockers as JSON.
-    Status,
-    /// List the repositories and deployments a setup answer may name, as JSON.
+    /// List setup gaps and the commands that close them.
+    Status {
+        /// Print the complete hosted setup status as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the repositories and environments a setup answer may name.
     Candidates {
         /// Keep the candidates whose name matches, 1 to 100 characters.
         #[arg(long)]
         query: Option<String>,
+        /// Print the JSON tool result instead of the list. Output that is not
+        /// a terminal is always JSON.
+        #[arg(long)]
+        json: bool,
     },
-    /// Print the setup instructions for a coding agent. Needs no sign-in.
+    /// Print this release's setup brief for a coding agent. Needs no sign-in.
     Guide,
 }
 
 impl Command {
     /// The hosted tool and arguments of a read, or `None` for the guide.
-    pub(crate) fn request(self) -> Option<(&'static str, Value)> {
+    pub(crate) fn request(&self) -> Option<(&'static str, Value)> {
         match self {
-            Self::Status => Some(("get_setup_status", json!({}))),
-            Self::Candidates { query } => {
+            Self::Status { .. } => Some((STATUS_TOOL, json!({}))),
+            Self::Candidates { query, .. } => {
                 let mut arguments = json!({});
                 if let Some(query) = query {
                     arguments["query"] = json!(query);
@@ -35,6 +59,716 @@ impl Command {
                 Some(("list_setup_candidates", arguments))
             }
             Self::Guide => None,
+        }
+    }
+
+    /// Prints a read's answer. `target` is the organization a printed
+    /// command must name with `--org`: `None` when a stored sign-in already
+    /// selects it. `style` paints the candidate list.
+    pub(crate) fn print_result(
+        &self,
+        result: &Value,
+        verdict: Verdict,
+        origin: &Origin,
+        target: Option<Uuid>,
+        style: Style,
+    ) -> anyhow::Result<Verdict> {
+        if let Self::Candidates { query, json } = self
+            && verdict == Verdict::Done
+            && !tools::prints_json(*json, std::io::stdout().is_terminal())
+        {
+            let lines = render::setup_candidates(result, query.as_deref(), style)?;
+            let mut stdout = std::io::stdout().lock();
+            for line in lines {
+                writeln!(stdout, "{line}")?;
+            }
+        } else if matches!(self, Self::Status { json: false })
+            && verdict == Verdict::Done
+            && let Some(lines) = status_command_lines(
+                status_data(result),
+                &command_prefix(Some(origin), target),
+                Layout::for_stdout(),
+            )?
+        {
+            let mut stdout = std::io::stdout().lock();
+            for line in lines {
+                writeln!(stdout, "{line}")?;
+            }
+        } else {
+            // Older servers omit gaps. Their original status still carries readiness and blockers.
+            tools::json(result)?;
+        }
+        Ok(verdict)
+    }
+}
+
+/// How a gap list is laid out on standard output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// One line per gap, for scripts and pipes.
+    Lines,
+    /// A block per gap, for a person at a terminal.
+    Blocks,
+}
+
+impl Layout {
+    pub(crate) fn for_stdout() -> Self {
+        if std::io::stdout().is_terminal() {
+            Self::Blocks
+        } else {
+            Self::Lines
+        }
+    }
+}
+
+/// Read the hosted setup status for the already resolved sign-in. The hosted
+/// tool authorizes the read again, even if the earlier delegation check
+/// reported an active grant.
+pub(crate) async fn read_status(http: &Http, credential: &Credential) -> anyhow::Result<Value> {
+    let token = (credential.source == Source::Environment).then(|| credential.token.clone());
+    let credential =
+        credentials::mcp_credential(http.origin(), token, Some(credential.organization_id)).await?;
+    let result = mcp::call(http, &credential, STATUS_TOOL, json!({})).await?;
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        anyhow::bail!("the server refused setup status");
+    }
+    anyhow::ensure!(
+        result
+            .pointer("/structuredContent/ok")
+            .and_then(Value::as_bool)
+            == Some(true),
+        "the server did not confirm setup status"
+    );
+    anyhow::ensure!(
+        status_data(&result).get("gaps").is_some(),
+        "the server returned no setup gap list"
+    );
+    Ok(result)
+}
+
+/// The `data` object of a setup status read, or `null` when it has none.
+pub(crate) fn status_data(result: &Value) -> &Value {
+    result
+        .pointer("/structuredContent/data")
+        .unwrap_or(&Value::Null)
+}
+
+/// The gaps of a status read's data, after the GitHub repository import when
+/// one is running or failed. The server emits no gap for either, so an empty
+/// gap list then means "wait" or "relay the failure", never "ready". `None`
+/// when an older server sends no gap list. `prefix` starts each printed
+/// command, from [`command_prefix`].
+pub(crate) fn status_lines(
+    status: &Value,
+    prefix: &str,
+    layout: Layout,
+) -> anyhow::Result<Option<Vec<String>>> {
+    let Some(gaps) = status.get("gaps") else {
+        return Ok(None);
+    };
+    let access_url = status
+        .get(ACCESS_URL_FIELD)
+        .and_then(Value::as_str)
+        .filter(|url| url.starts_with("https://"));
+    let blockers = status
+        .get("blockers")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let approval = blockers
+        .iter()
+        .find(|blocker| blocker["code"] == "GITHUB_APPROVAL_PENDING");
+    let pending_gaps = approval.map(|blocker| awaiting_approval(gaps, blocker));
+    let mut gaps = gap_lines(
+        pending_gaps.as_ref().unwrap_or(gaps),
+        access_url,
+        prefix,
+        layout,
+    )?;
+    let Some(import) = blockers.iter().find(|blocker| {
+        matches!(
+            blocker["code"].as_str(),
+            Some("GITHUB_IMPORT_RUNNING" | "GITHUB_IMPORT_FAILED")
+        )
+    }) else {
+        return Ok(Some(gaps));
+    };
+    let failed = import["code"] == "GITHUB_IMPORT_FAILED";
+    let state = if failed { "failed" } else { "is running" };
+    let mut heading = format!("GitHub repository import {state}");
+    if let Some(detail) = import["detail"].as_str() {
+        heading = format!("{heading}: {}", one_line(detail));
+    }
+    let mut lines = vec![heading];
+    if let Some(label) = import.pointer("/action/label").and_then(Value::as_str) {
+        let mut line = format!("Action  {}", one_line(label));
+        let url = import
+            .pointer("/action/external_url")
+            .and_then(Value::as_str);
+        match (url, layout) {
+            (Some(url), Layout::Lines) => line = format!("{line}  {}", one_line(url)),
+            (Some(url), Layout::Blocks) => {
+                lines.push(line);
+                line = format!("    {}", one_line(url));
+            }
+            (None, _) => {}
+        }
+        lines.push(line);
+    } else if !failed {
+        lines.push("Read setup status again once the import finishes.".to_owned());
+    }
+    let no_gaps = status
+        .get("gaps")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    if !no_gaps {
+        if layout == Layout::Blocks {
+            lines.push(String::new());
+        }
+        lines.append(&mut gaps);
+    }
+    Ok(Some(lines))
+}
+
+/// What `proofline setup status` prints: the recorded first-review activity
+/// ahead of [`status_lines`]. An empty gap list beside that activity reads as
+/// the activity alone, never "Setup has no gaps." `None` when an older server
+/// sends no gap list.
+fn status_command_lines(
+    status: &Value,
+    prefix: &str,
+    layout: Layout,
+) -> anyhow::Result<Option<Vec<String>>> {
+    let Some(mut lines) = status_lines(status, prefix, layout)? else {
+        return Ok(None);
+    };
+    let mut review = first_review_lines(status, prefix, layout);
+    if review.is_empty() {
+        return Ok(Some(lines));
+    }
+    let no_gaps = status
+        .get("gaps")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    if !(no_gaps && lines == ["Setup has no gaps."]) {
+        if layout == Layout::Blocks {
+            review.push(String::new());
+        }
+        review.append(&mut lines);
+    }
+    Ok(Some(review))
+}
+
+/// The first pull request review the status records, with the setup prompt's
+/// precedence: a recorded completion shows nothing, a running review or
+/// retry comes next, then the latest review that failed or ended incomplete,
+/// with the command that opens it. Empty when none applies.
+fn first_review_lines(status: &Value, prefix: &str, layout: Layout) -> Vec<String> {
+    if status["first_pull_request_review_complete"] == true {
+        return Vec::new();
+    }
+    let running = status
+        .get("blockers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|blocker| blocker["code"] == "FIRST_REVIEW_RUNNING");
+    if let Some(running) = running {
+        let detail = running["detail"].as_str().map_or_else(
+            || "Proofline is reviewing a pull request.".to_owned(),
+            one_line,
+        );
+        let wait = "Read setup status again once the review finishes.";
+        return match layout {
+            Layout::Lines => vec![format!("First review  {detail}  {wait}")],
+            Layout::Blocks => vec![
+                "First review  FIRST_REVIEW_RUNNING".to_owned(),
+                format!("  {detail}"),
+                format!("  {wait}"),
+            ],
+        };
+    }
+    let stopped = &status["stopped_first_review"];
+    let (Some(review), Some(outcome)) = (
+        stopped["review_id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok()),
+        stopped["outcome"].as_str(),
+    ) else {
+        return Vec::new();
+    };
+    let mut sentence = match outcome {
+        "FAILED" => "Proofline could not finish reviewing the first pull request.",
+        "INCOMPLETE" => "Proofline reviewed the first pull request but could not finish.",
+        _ => return Vec::new(),
+    }
+    .to_owned();
+    if status["deployments_only_reviews"] != true {
+        sentence
+            .push_str(" It reviews the next pull request in a repository the GitHub App can read.");
+    }
+    let command = format!("{prefix}findings --review {review}");
+    match layout {
+        Layout::Lines => vec![format!("First review {review}  {sentence}  {command}")],
+        Layout::Blocks => vec![
+            format!("First review {review}  {outcome}"),
+            format!("  {sentence}"),
+            format!("    {command}"),
+        ],
+    }
+}
+
+/// The gaps with the missing-App gap turned into the owner's step while a
+/// GitHub App request waits for approval. The status keeps reporting the
+/// missing App until an owner approves, and running `proofline init` again
+/// does not replace the request (#64369). The recorded request address, HTTPS
+/// only, takes the command's place; without one the gap names the owner's
+/// action alone.
+fn awaiting_approval(gaps: &Value, approval: &Value) -> Value {
+    let request = approval
+        .pointer("/action/external_url")
+        .and_then(Value::as_str)
+        .filter(|address| address.starts_with("https://"));
+    let mut gaps = gaps.clone();
+    for gap in gaps.as_array_mut().into_iter().flatten() {
+        if gap["code"] != "GITHUB_APP_NOT_INSTALLED" {
+            continue;
+        }
+        gap["sentence"] = json!(
+            "A GitHub organization owner must approve the existing GitHub App request. Installing it again does not replace that approval."
+        );
+        gap["command"] = json!(
+            request.unwrap_or("Ask a GitHub organization owner to approve the request on GitHub.")
+        );
+    }
+    gaps
+}
+
+/// The start of a printed command, `proofline ` with the global options that
+/// make it reach the same service and organization when it runs from the same
+/// shell: `--base-url` when `origin` is not the default service, and `--org`
+/// when `organization` is given. Pass `None` for what the environment or a
+/// stored sign-in already selects. The prefix carries no credential.
+pub(crate) fn command_prefix(origin: Option<&Origin>, organization: Option<Uuid>) -> String {
+    let mut parts = vec!["proofline".to_owned()];
+    if let Some(origin) = origin.map(Origin::as_key)
+        && origin != DEFAULT_ORIGIN
+    {
+        // An origin is ASCII; quote one that a shell would not read literally,
+        // such as an IPv6 host in brackets.
+        let literal = origin
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'/' | b'.' | b'-'));
+        parts.push("--base-url".to_owned());
+        parts.push(if literal {
+            origin
+        } else {
+            format!("'{}'", origin.replace('\'', r"'\''"))
+        });
+    }
+    if let Some(organization) = organization {
+        parts.extend(["--org".to_owned(), organization.to_string()]);
+    }
+    parts.push(String::new());
+    parts.join(" ")
+}
+
+/// Each gap's scope, sentence and closing command, or the empty-set line for
+/// a confirmed empty list. [`Layout::Lines`] puts a gap on one line;
+/// [`Layout::Blocks`] puts the scope and gap code on the item line, the
+/// sentence below it and the command on its own indented line. A command
+/// that reads the organization starts with `prefix`, from [`command_prefix`].
+pub(crate) fn gap_list_lines(
+    gaps: &Value,
+    prefix: &str,
+    layout: Layout,
+) -> anyhow::Result<Vec<String>> {
+    gap_lines(gaps, None, prefix, layout)
+}
+
+/// The status field that holds the GitHub App installation settings address.
+/// The server sentences of the gaps a GitHub organization owner closes name
+/// this field where the address belongs.
+const ACCESS_URL_FIELD: &str = "github_repository_access_url";
+
+/// A server gap command that reads the organization, so it takes the
+/// sign-in's prefix. The server fills a repository gap's `OWNER/REPO` with the
+/// repository's full name when that name is one shell word.
+fn reads_the_organization(command: &str) -> bool {
+    matches!(
+        command,
+        "proofline init"
+            | "proofline setup status --json"
+            | "proofline doctor --status"
+            | "proofline config get"
+            | "proofline config get --repo OWNER/REPO"
+    ) || command
+        .strip_prefix("proofline config get --repo ")
+        .is_some_and(is_shell_word)
+}
+
+/// A repository full name that a shell reads as one literal argument.
+fn is_shell_word(full_name: &str) -> bool {
+    full_name.contains('/')
+        && !full_name.starts_with('-')
+        && full_name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.'))
+}
+
+/// [`gap_list_lines`], with the field name in each sentence replaced by
+/// `access_url` when the same read carries the address.
+fn gap_lines(
+    gaps: &Value,
+    access_url: Option<&str>,
+    prefix: &str,
+    layout: Layout,
+) -> anyhow::Result<Vec<String>> {
+    let gaps = Vec::<Gap>::deserialize(gaps).context("could not read setup gaps")?;
+    if gaps.is_empty() {
+        return Ok(vec!["Setup has no gaps.".to_owned()]);
+    }
+    let mut lines = Vec::new();
+    for gap in gaps {
+        let mut command = if reads_the_organization(&gap.command) {
+            gap.command.replacen("proofline ", prefix, 1)
+        } else {
+            gap.command
+        };
+        let scope = match gap.scope {
+            Scope::Organization => "Organization".to_owned(),
+            Scope::Repository { full_name } => {
+                // Only insert a name that will be one literal shell argument.
+                if command.contains("OWNER/REPO") && is_shell_word(&full_name) {
+                    command = command.replace("OWNER/REPO", &full_name);
+                }
+                one_line(&full_name)
+            }
+        };
+        let sentence = match access_url {
+            Some(url) => gap.sentence.replace(ACCESS_URL_FIELD, url),
+            None => gap.sentence,
+        };
+        let (sentence, command) = (one_line(&sentence), one_line(&command));
+        match layout {
+            Layout::Lines => lines.push(format!("{scope}  {sentence}  {command}")),
+            Layout::Blocks => {
+                if !lines.is_empty() {
+                    lines.push(String::new());
+                }
+                lines.push(match &gap.code {
+                    Some(code) => format!("{scope}  {}", one_line(code)),
+                    None => scope,
+                });
+                lines.push(format!("  {sentence}"));
+                lines.push(format!("    {command}"));
+            }
+        }
+    }
+    Ok(lines)
+}
+
+#[derive(Deserialize)]
+struct Gap {
+    code: Option<String>,
+    scope: Scope,
+    sentence: String,
+    command: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Scope {
+    Organization,
+    Repository { full_name: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use super::{
+        DEFAULT_ORIGIN, GUIDE, Layout, Origin, command_prefix, gap_list_lines,
+        status_command_lines, status_data, status_lines,
+    };
+    use crate::Cli;
+
+    const ORG: Uuid = Uuid::from_u128(1);
+
+    #[test]
+    fn a_terminal_puts_the_stopped_first_review_in_a_block_above_the_gaps() {
+        let review = Uuid::from_u128(9);
+        let status = json!({
+            "gaps":[{"code":"CODE_REVIEWS_OFF", "scope":{"kind":"organization"},
+                     "sentence":"Enable code reviews.", "command":"proofline config get"}],
+            "blockers":[], "first_pull_request_review_complete":false,
+            "stopped_first_review":{"review_id":review, "outcome":"FAILED"},
+        });
+        let lines = status_command_lines(&status, "proofline ", Layout::Blocks)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lines,
+            [
+                format!("First review {review}  FAILED"),
+                "  Proofline could not finish reviewing the first pull request. It reviews the next pull request in a repository the GitHub App can read.".to_owned(),
+                format!("    proofline findings --review {review}"),
+                String::new(),
+                "Organization  CODE_REVIEWS_OFF".to_owned(),
+                "  Enable code reviews.".to_owned(),
+                "    proofline config get".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn copied_commands_name_only_a_service_other_than_the_default() {
+        let default = Origin::parse(DEFAULT_ORIGIN).unwrap();
+        assert_eq!(
+            command_prefix(Some(&default), Some(ORG)),
+            format!("proofline --org {ORG} ")
+        );
+        assert_eq!(command_prefix(Some(&default), None), "proofline ");
+        let development = Origin::parse("https://dev.example").unwrap();
+        assert_eq!(
+            command_prefix(Some(&development), None),
+            "proofline --base-url https://dev.example "
+        );
+    }
+
+    fn gaps() -> serde_json::Value {
+        json!([
+            {"code":"GITHUB_APP_NOT_INSTALLED", "scope":{"kind":"organization"},
+             "sentence":"Install the GitHub App.", "command":"proofline init"},
+            {"code":"CODE_REVIEWS_OFF",
+             "scope":{"kind":"repository","full_name":"acme/web"},
+             "sentence":"Enable code reviews.", "command":"proofline config get --repo OWNER/REPO"}
+        ])
+    }
+
+    #[test]
+    fn a_terminal_gets_a_block_per_gap_and_a_pipe_one_line() {
+        assert_eq!(
+            gap_list_lines(&gaps(), "proofline ", Layout::Blocks).unwrap(),
+            [
+                "Organization  GITHUB_APP_NOT_INSTALLED",
+                "  Install the GitHub App.",
+                "    proofline init",
+                "",
+                "acme/web  CODE_REVIEWS_OFF",
+                "  Enable code reviews.",
+                "    proofline config get --repo acme/web",
+            ]
+        );
+        assert_eq!(
+            gap_list_lines(&gaps(), "proofline ", Layout::Lines).unwrap(),
+            [
+                "Organization  Install the GitHub App.  proofline init",
+                "acme/web  Enable code reviews.  proofline config get --repo acme/web",
+            ]
+        );
+    }
+
+    #[test]
+    fn copied_commands_name_the_organization_only_when_the_sign_in_does_not() {
+        let org = ORG.to_string();
+        for layout in [Layout::Lines, Layout::Blocks] {
+            let named = gap_list_lines(&gaps(), &command_prefix(None, Some(ORG)), layout).unwrap();
+            assert!(
+                named
+                    .iter()
+                    .any(|line| line.ends_with(&format!("proofline --org {org} init"))),
+                "{named:?}"
+            );
+            let stored = gap_list_lines(&gaps(), "proofline ", layout).unwrap();
+            assert!(
+                !stored.iter().any(|line| line.contains("--org")),
+                "{stored:?}"
+            );
+        }
+        // A gap without a code still gets its scope line.
+        let uncoded = json!([{"scope":{"kind":"organization"},
+            "sentence":"Install the GitHub App.", "command":"proofline init"}]);
+        assert_eq!(
+            gap_list_lines(&uncoded, "proofline ", Layout::Blocks).unwrap()[0],
+            "Organization"
+        );
+    }
+
+    /// A server that fills `OWNER/REPO` itself prints the same lines as one
+    /// that sends the placeholder, including the sign-in's prefix. A command
+    /// with more than one repository word is not a known command.
+    #[test]
+    fn a_filled_repository_command_prints_like_the_placeholder() {
+        let prefix = command_prefix(None, Some(ORG));
+        let mut filled = gaps();
+        for (full_name, command) in [
+            ("acme/web", "proofline config get --repo acme/web"),
+            (
+                "group/sub/tools",
+                "proofline config get --repo group/sub/tools",
+            ),
+        ] {
+            filled[1]["scope"]["full_name"] = json!(full_name);
+            filled[1]["command"] = json!(command);
+            let mut placeholder = filled.clone();
+            placeholder[1]["command"] = json!("proofline config get --repo OWNER/REPO");
+            for layout in [Layout::Lines, Layout::Blocks] {
+                let lines = gap_list_lines(&filled, &prefix, layout).unwrap();
+                assert_eq!(
+                    lines,
+                    gap_list_lines(&placeholder, &prefix, layout).unwrap()
+                );
+                assert!(
+                    lines.iter().any(|line| line.ends_with(&format!(
+                        "proofline --org {ORG} config get --repo {full_name}"
+                    ))),
+                    "{lines:?}"
+                );
+            }
+        }
+        filled[1]["command"] = json!("proofline config get --repo acme/web --json");
+        let lines = gap_list_lines(&filled, &prefix, Layout::Lines).unwrap();
+        assert!(!lines[1].contains("--org"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_block_layout_puts_the_import_link_on_its_own_line() {
+        let result = json!({"structuredContent": {"data": {
+            "gaps": gaps(),
+            "blockers": [{"code":"GITHUB_IMPORT_FAILED", "detail":"GitHub refused.",
+                "action":{"label":"Retry the import", "external_url":"https://a.example/retry"}}],
+        }}});
+        let lines = status_lines(status_data(&result), "proofline ", Layout::Blocks)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lines[..4],
+            [
+                "GitHub repository import failed: GitHub refused.",
+                "Action  Retry the import",
+                "    https://a.example/retry",
+                "",
+            ]
+        );
+        let lines = status_lines(status_data(&result), "proofline ", Layout::Lines)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lines[1],
+            "Action  Retry the import  https://a.example/retry"
+        );
+    }
+
+    #[test]
+    fn owner_gaps_print_the_installation_settings_address_from_the_same_read() {
+        let gaps = json!(["GITHUB_APP_SUSPENDED", "GITHUB_PERMISSIONS_PENDING",
+            "NO_REPOSITORY_ACCESS", "REPOSITORY_ACCESS_LOST"].map(|code| json!({
+            "code": code, "scope": {"kind": "organization"}, "command": "proofline setup status",
+            "sentence": "An owner fixes it in the installation settings at github_repository_access_url.",
+        })));
+        let url = "https://github.com/organizations/acme/settings/installations/42";
+        let read = |address: &str| {
+            let data = json!({"gaps": gaps, "github_repository_access_url": address});
+            status_lines(&data, "proofline ", Layout::Blocks)
+                .unwrap()
+                .unwrap()
+        };
+        let lines = read(url);
+        let sentences: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("settings at"))
+            .collect();
+        assert_eq!(sentences.len(), 4, "{lines:?}");
+        for line in sentences {
+            assert_eq!(
+                line,
+                &format!("  An owner fixes it in the installation settings at {url}.")
+            );
+        }
+        // Only an HTTPS address replaces the field name.
+        assert!(
+            read("javascript:alert(1)")
+                .iter()
+                .any(|line| line.ends_with("settings at github_repository_access_url.")),
+        );
+    }
+
+    #[test]
+    fn a_pending_app_request_shows_the_owner_step_in_both_layouts() {
+        let pending = |action: serde_json::Value| {
+            json!({"structuredContent": {"data": {
+                "gaps": gaps(),
+                "blockers": [{"code":"GITHUB_APPROVAL_PENDING", "action": action}],
+            }}})
+        };
+        let sentence = "A GitHub organization owner must approve the existing GitHub App request. \
+                        Installing it again does not replace that approval.";
+        let linked = pending(json!({"external_url":"https://github.com/requests/1"}));
+        let lines = status_lines(status_data(&linked), "proofline ", Layout::Blocks)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lines[..3],
+            [
+                "Organization  GITHUB_APP_NOT_INSTALLED".to_owned(),
+                format!("  {sentence}"),
+                "    https://github.com/requests/1".to_owned(),
+            ]
+        );
+        assert_eq!(lines[4], "acme/web  CODE_REVIEWS_OFF");
+        // A non-HTTPS address is never printed; the owner's action stands alone.
+        let unsafe_link = pending(json!({"external_url":"javascript:alert(1)"}));
+        let lines = status_lines(status_data(&unsafe_link), "proofline ", Layout::Lines)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lines,
+            [
+                format!(
+                    "Organization  {sentence}  Ask a GitHub organization owner to approve the request on GitHub."
+                ),
+                "acme/web  Enable code reviews.  proofline config get --repo acme/web".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn setup_brief_commands_are_available_in_this_release() {
+        let (_, reference) = GUIDE
+            .split_once("## Commands available today\n")
+            .expect("the brief distinguishes shipped commands from the gap-list contract");
+        assert!(GUIDE.lines().any(|line| {
+            line.strip_prefix("Brief version ")
+                .and_then(|version| version.parse::<u32>().ok())
+                .is_some_and(|version| version > 0)
+        }));
+        let mut rows = reference
+            .lines()
+            .filter_map(|line| line.strip_prefix("| `"))
+            .peekable();
+        assert!(rows.peek().is_some(), "the command reference is empty");
+        for row in rows {
+            let (tool, example) = row.split_once("` | `").unwrap();
+            let example = example.strip_suffix("` |").unwrap();
+            assert!(example.starts_with("proofline "), "{example}");
+            let args = example.split_ascii_whitespace().map(|arg| match arg {
+                "REPOSITORY_ID" | "APPROVAL_ID" | "CHANGE_ID" | "REVIEW_ID" => {
+                    "00000000-0000-0000-0000-000000000003"
+                }
+                other => other,
+            });
+            let cli =
+                Cli::try_parse_from(args).unwrap_or_else(|error| panic!("{example}: {error}"));
+            if let crate::Command::Setup {
+                command: Some(setup),
+                ..
+            } = cli.command
+            {
+                assert_eq!(setup.request().map(|(name, _)| name), Some(tool));
+            }
         }
     }
 }

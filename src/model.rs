@@ -98,6 +98,33 @@ pub struct ReviewDetail {
     /// every other review.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_reverifications: Vec<LocalReverification>,
+    /// Whether the review checked its environments. An older server omits
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_coverage: Option<EnvironmentCoverage>,
+}
+
+/// The review-wide environment state the server derives from the recorded
+/// selection and its qualified assessments.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EnvironmentCoverage {
+    Checked,
+    NotChecked,
+    /// A check is running or the record cannot establish coverage. A value
+    /// this CLI does not know reads as unknown, never as checked.
+    #[serde(other)]
+    Unknown,
+}
+
+impl EnvironmentCoverage {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Checked => "checked",
+            Self::NotChecked => "not checked",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// One finding a patch review re-verified against the local changes. The
@@ -260,6 +287,25 @@ pub struct Finding {
     pub lifecycle_state: String,
     pub remediation: Option<String>,
     pub evidence_refs: Vec<EvidenceRef>,
+    /// The bound review rules the reviewer cited. An older server omits it.
+    #[serde(default)]
+    pub rule_refs: Vec<FindingRuleRef>,
+}
+
+/// One review rule a finding cites, by key and the revisions its assessment
+/// showed the reviewer.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct FindingRuleRef {
+    pub key: String,
+    pub revisions: Vec<FindingRuleRevision>,
+}
+
+/// One cited layer of a rule key. The CLI reads only what it prints; `--json`
+/// prints the server document unchanged.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct FindingRuleRevision {
+    #[serde(default)]
+    pub blocks_merge: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -282,6 +328,19 @@ pub struct RunNowResponse {
     pub run_number: i64,
     pub existing: bool,
     pub automatic_reviews_paused: bool,
+    /// Present when the new review runs without its model and checks fixed
+    /// rules only. A review that already owned the head carries none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_warning: Option<ModelWarning>,
+}
+
+/// Why a review runs without its model, as the run-now response states it.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ModelWarning {
+    /// `MODEL_<cause>`, the code a finished review's read carries too.
+    pub reason_code: String,
+    /// Proofline's sentence naming the cause and its fix.
+    pub cause: String,
 }
 
 /// A whole-repository scan of one ref or exact commit. Sending the same
@@ -446,6 +505,11 @@ pub struct CommitDeploy {
     /// deploy again. Absent from older servers, which read as false.
     #[serde(default)]
     pub rolled_back: bool,
+    /// Present on a regressed deploy when a later rollback deploy of the same
+    /// task rolled it back within 30 days. Absent from older servers and when
+    /// no recorded rollback deploy rolled this deploy back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolled_back_by: Option<RollbackDeploy>,
     /// Whether the deploy's verification ended, so a check it has not
     /// recorded never will be. Absent from older servers, which read as
     /// false and leave a missing check to the wait.

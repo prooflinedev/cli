@@ -5,51 +5,64 @@
 mod agent;
 mod annotations;
 pub mod api;
+pub mod clerk_pkce;
+pub mod clerk_sign_in;
 mod config;
+mod connections;
 mod coverage;
 pub mod credentials;
 mod deploy;
 pub mod device;
+mod doctor;
 pub mod git;
 mod github_actions;
 mod hooks;
+mod init;
 mod mcp;
 pub mod model;
+mod notifications;
 pub mod origin;
 pub mod outcome;
+mod postgres_catalog;
 mod preflight;
+mod progress;
 pub mod render;
+mod repositories;
 mod result;
 mod sarif;
 mod scan;
+mod secret;
 mod setup;
 mod severity;
+pub mod style;
 pub mod text;
 mod tls;
 pub mod update;
 
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use clap::{Args, Parser, Subcommand};
 use secrecy::{ExposeSecret as _, SecretString};
+use serde::Deserialize as _;
 use uuid::Uuid;
 
 use crate::api::{Api, ApiError, DelegationState, Http};
-use crate::credentials::{Credential, Source};
+use crate::credentials::{Credential, Resource, Source};
 mod fixes;
 mod knowledge;
 mod tools;
 
 use crate::model::{
-    CommitReviewRequest, FileReviewRequest, OpenItems, PatchReviewRequest, RepositoryNames,
-    ReviewDetail, ReviewFilters, ReviewSummary,
+    CommitReviewRequest, FileReviewRequest, ModelWarning, OpenItems, PatchReviewRequest,
+    RepositoryNames, ReviewDetail, ReviewFilters, ReviewSummary,
 };
 use crate::origin::{DEFAULT_ORIGIN, Origin};
 use crate::outcome::Outcome;
 use crate::severity::Severity;
+use crate::style::{Color, Sgr, Style};
 
 const FIRST_POLL_SECONDS: u64 = 5;
 const LONGEST_POLL_SECONDS: u64 = 60;
@@ -57,6 +70,189 @@ const SEARCH_PAGES: usize = 10;
 /// What `findings`, `review` and `stop` need. The approval page shows each one
 /// and can narrow them.
 const DEFAULT_SCOPES: [&str; 3] = ["reviews:read", "findings:read", "reviews:request"];
+
+/// An error layer that names what failed and, apart from it, the one thing
+/// to run next. The binary prints the hint on its own line; elsewhere it reads
+/// as `what; hint`.
+#[derive(Debug)]
+pub struct Hinted {
+    /// `None` when the layer beneath already says what failed.
+    what: Option<String>,
+    hint: String,
+    source: Option<anyhow::Error>,
+}
+
+impl std::fmt::Display for Hinted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.what {
+            Some(what) => write!(formatter, "{what}; {}", self.hint),
+            None => formatter.write_str(&self.hint),
+        }
+    }
+}
+
+impl std::error::Error for Hinted {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        let source: &(dyn std::error::Error + 'static) = self.source.as_ref()?.as_ref();
+        Some(source)
+    }
+}
+
+/// `error`, explained by `what` and followed by `hint`.
+pub(crate) fn hinted(
+    error: impl Into<anyhow::Error>,
+    what: impl Into<String>,
+    hint: impl Into<String>,
+) -> anyhow::Error {
+    anyhow::Error::new(Hinted {
+        what: Some(what.into()),
+        hint: hint.into(),
+        source: Some(error.into()),
+    })
+}
+
+/// `error`, which already says what failed, followed by `hint`.
+pub(crate) fn hint_after(
+    error: impl Into<anyhow::Error>,
+    hint: impl Into<String>,
+) -> anyhow::Error {
+    anyhow::Error::new(Hinted {
+        what: None,
+        hint: hint.into(),
+        source: Some(error.into()),
+    })
+}
+
+/// A failure with nothing beneath it, and its next step.
+pub(crate) fn hint_only(what: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(Hinted {
+        what: Some(what.into()),
+        hint: hint.into(),
+        source: None,
+    })
+}
+
+/// Names `command` as the sign-in for `what` when a new sign-in is what the
+/// credential lacks. Any other credential failure keeps its own next step,
+/// so the two never disagree.
+pub(crate) fn sign_in_for(error: anyhow::Error, what: &str, command: &str) -> anyhow::Error {
+    match error.downcast_ref::<credentials::CredentialError>() {
+        Some(credentials::CredentialError::Missing(_) | credentials::CredentialError::Corrupt) => {
+            hinted(
+                error,
+                format!("could not sign in for {what}"),
+                format!("run `{command}`"),
+            )
+        }
+        _ => error,
+    }
+}
+
+/// Splits `error` into what failed, its causes joined by `: `, and at most
+/// one hint: the outermost layer's, which knows the command being run.
+pub fn present(error: &anyhow::Error) -> (String, Option<String>) {
+    let mut what = Vec::new();
+    let mut hint = None;
+    for cause in error.chain() {
+        let (message, own) = match (
+            cause.downcast_ref::<Hinted>(),
+            cause.downcast_ref::<credentials::CredentialError>(),
+        ) {
+            (Some(layer), _) => (layer.what.clone(), Some(layer.hint.clone())),
+            (None, Some(credential)) => (Some(credential.what()), credential.hint()),
+            (None, None) => (Some(cause.to_string()), None),
+        };
+        what.extend(message);
+        hint = hint.or(own);
+    }
+    (what.join(": "), hint)
+}
+
+/// The hint for a command line clap refused, when the mistake is a common one:
+/// `--setup` is the installer's flag, not the CLI's.
+pub fn parse_hint(error: &clap::Error) -> Option<&'static str> {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+
+    let setup = error.kind() == ErrorKind::UnknownArgument
+        && matches!(
+            error.get(ContextKind::InvalidArg),
+            Some(ContextValue::String(argument)) if argument == "--setup"
+        );
+    setup.then_some(
+        "`--setup` is the installer's option; run `proofline init` for first-time setup, or `proofline setup` for browser onboarding",
+    )
+}
+
+/// The scopes `login --add-scope` asks for: the stored sign-in's, or the
+/// default review scopes without one, followed by each added scope it lacks.
+fn merged_scopes(stored: Option<&str>, added: &[String]) -> Vec<String> {
+    let mut scopes: Vec<String> = stored
+        .map(|scope| scope.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default();
+    if scopes.is_empty() {
+        scopes = DEFAULT_SCOPES.map(str::to_owned).to_vec();
+    }
+    for scope in added {
+        if !scopes.contains(scope) {
+            scopes.push(scope.clone());
+        }
+    }
+    scopes
+}
+
+/// The heading of the options every command accepts, listed after a
+/// command's own options.
+const GLOBAL_OPTIONS: &str = "Global options";
+
+/// The top-level help lists commands under these headings, everyday work
+/// first. Every visible command belongs to exactly one.
+const COMMAND_GROUPS: [(&str, &[&str]); 5] = [
+    (
+        "Get started",
+        &["init", "login", "logout", "status", "setup", "doctor"],
+    ),
+    (
+        "Reviews",
+        &[
+            "review", "findings", "reviews", "history", "rerun", "stop", "ci", "hooks",
+        ],
+    ),
+    (
+        "Configuration",
+        &[
+            "config",
+            "repos",
+            "rules",
+            "learnings",
+            "connections",
+            "connect",
+            "disconnect",
+            "notifications",
+            "follows",
+            "secret",
+        ],
+    ),
+    ("Tools", &["agent", "mcp", "update", "completions", "help"]),
+    (
+        "Private beta & advanced",
+        &[
+            "fix",
+            "fix-prompt",
+            "recheck",
+            "session",
+            "ask",
+            "scan",
+            "export",
+            "coverage",
+            "postgres-catalog",
+            "routing",
+            "rules-applied",
+            "run",
+            "guidance",
+            "architecture",
+        ],
+    ),
+];
 
 #[derive(Debug, Parser)]
 #[command(
@@ -66,20 +262,58 @@ const DEFAULT_SCOPES: [&str; 3] = ["reviews:read", "findings:read", "reviews:req
 )]
 pub struct Cli {
     /// Proofline console origin.
-    #[arg(long, global = true, env = "PROOFLINE_BASE_URL", default_value = DEFAULT_ORIGIN)]
+    #[arg(
+        long,
+        global = true,
+        env = "PROOFLINE_BASE_URL",
+        default_value = DEFAULT_ORIGIN,
+        help_heading = GLOBAL_OPTIONS
+    )]
     base_url: String,
 
-    /// Organization ID. Required for a token from the environment; a browser sign-in
-    /// already names its organization. Native knowledge, fix and config commands
-    /// send this target per MCP call; the server authorizes it. The raw mcp bridge
-    /// preserves the caller's per-call target.
-    #[arg(long, global = true, env = "PROOFLINE_ORGANIZATION_ID")]
+    /// Organization ID, a UUID, to act in.
+    ///
+    /// With a token from the environment and no ID,
+    /// the CLI asks the server for the token's organizations and uses the only
+    /// one; pass an ID when the token reaches several or the lookup fails. A
+    /// given ID always takes precedence. A browser sign-in already names its
+    /// organization and refuses a different ID. Native knowledge, fix and
+    /// config commands send this target per MCP call; the server authorizes
+    /// it. The raw mcp bridge relays each call's own target and only checks
+    /// this one against a stored sign-in.
+    #[arg(
+        long,
+        global = true,
+        env = "PROOFLINE_ORGANIZATION_ID",
+        help_heading = GLOBAL_OPTIONS
+    )]
     org: Option<Uuid>,
 
     /// PEM file of extra root certificates to trust beside the existing
     /// roots, such as the root of a TLS-inspecting corporate proxy.
-    #[arg(long, global = true, env = "PROOFLINE_CA_CERT", value_name = "FILE")]
+    #[arg(
+        long,
+        global = true,
+        env = "PROOFLINE_CA_CERT",
+        value_name = "FILE",
+        help_heading = GLOBAL_OPTIONS
+    )]
     ca_cert: Option<PathBuf>,
+
+    /// Color for terminal text.
+    ///
+    /// Auto styles each terminal stream unless `TERM=dumb`. A non-empty,
+    /// nonzero `CLICOLOR_FORCE` forces styling in auto, even through a pipe.
+    /// A non-empty `NO_COLOR` takes precedence in auto. Always and never
+    /// override the environment.
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        default_value = "auto",
+        help_heading = "Global options"
+    )]
+    color: Color,
 
     #[command(subcommand)]
     command: Command,
@@ -90,27 +324,103 @@ enum Command {
     /// Read, propose and apply configuration through the hosted tools.
     #[command(subcommand)]
     Config(config::Command),
+    /// Read organization or enterprise rule documents.
+    ///
+    /// Needs an `org:read` grant.
+    #[command(subcommand)]
+    Rules(config::RulesCommand),
+    /// List learnings and request browser confirmation for a repository decision.
+    ///
+    /// Needs an `org:read` grant.
+    #[command(subcommand)]
+    Learnings(config::LearningsCommand),
+    /// Read the organization's provider connections.
+    ///
+    /// Needs an `org:read` grant.
+    #[command(subcommand)]
+    Connections(connections::Command),
+    /// List the organization's linked repositories.
+    ///
+    /// Needs an `org:read` grant.
+    #[command(subcommand)]
+    Repos(repositories::Command),
+    /// Propose verifying a recorded cloud connection.
+    ///
+    /// Needs an `org:configure` grant.
+    #[command(subcommand)]
+    Connect(connections::ConnectCommand),
+    /// Ask an administrator to approve removal of a recorded connection.
+    Disconnect(connections::DisconnectArgs),
+    /// Read and change your own notification choices in the organization.
+    #[command(subcommand)]
+    Notifications(notifications::NotificationsCommand),
+    /// List and change how closely you follow repositories and environments.
+    #[command(subcommand)]
+    Follows(notifications::FollowsCommand),
     /// Read fix context and verify fixes at an explicitly pushed commit.
+    ///
+    /// Fixes (`fix context`, `fix verify` and `fix status`) are in private
+    /// beta (`beta-fixes`). An organization administrator can request access
+    /// in Settings → Organization → Private beta in the Proofline console.
     #[command(subcommand)]
     Fix(fixes::FixCommand),
+    /// Store secrets that configuration refers to by name.
+    #[command(subcommand)]
+    Secret(secret::Command),
     /// List one page of reviews, retaining its continuation cursor.
-    Reviews(tools::ListArgs),
-    /// Read the routing decisions of a review as JSON.
-    Routing { review_id: Uuid },
+    ///
+    /// `reviews candidates` lists the open pull requests a first review can
+    /// run on.
+    #[command(args_conflicts_with_subcommands = true)]
+    Reviews {
+        #[command(flatten)]
+        list: tools::ListArgs,
+        #[command(subcommand)]
+        command: Option<tools::ReviewsCommand>,
+    },
+    /// Read the routing decisions of a review.
+    Routing {
+        review_id: Uuid,
+        /// Print the service's JSON document instead of the decisions.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read every rule and guideline file a review used or skipped.
+    RulesApplied {
+        review_id: Uuid,
+        /// Print the JSON document instead of the lists. Output that is not
+        /// a terminal is always JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Read a specific recorded pull-request run.
     Run(tools::RunArgs),
     /// Preview, start or inspect a vendor coding-agent session.
+    ///
+    /// Vendor fix sessions are in private beta (`beta-fixes`). An organization
+    /// administrator can request access in Settings → Organization → Private
+    /// beta in the Proofline console.
     #[command(subcommand)]
     Session(tools::SessionCommand),
     /// Read published wiki pages.
-    #[command(subcommand)]
+    #[command(subcommand, hide = true)]
     Wiki(knowledge::WikiCommand),
-    /// Ask a codebase question at an optional indexed commit.
+    /// Ask about code or investigate a question about a linked environment.
+    ///
+    /// Environment investigations are in private beta. An organization
+    /// administrator asks for access on the Private beta page of the
+    /// organization's settings in the Proofline console.
     Ask(knowledge::AskArgs),
     /// Read an environment's published architecture document.
-    Architecture { environment_id: Uuid },
+    Architecture {
+        environment_id: Uuid,
+        /// Print the JSON tool result instead of the document text. Output
+        /// that is not a terminal is always JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Read a plan or start and inspect its approved implementation.
-    #[command(subcommand)]
+    #[command(subcommand, hide = true)]
     Plan(knowledge::PlanCommand),
     /// Open browser onboarding, or read setup and its instructions from a shell.
     ///
@@ -129,15 +439,47 @@ enum Command {
     },
     /// Rerun the original immutable review subject.
     Rerun(tools::RerunArgs),
-    /// Scan the whole repository at one ref or commit, within a credit budget.
+    /// Check a finding or a fix pull request again, or list its re-checks.
+    ///
+    /// Works only when the organization has re-checks enabled; until then the
+    /// server answers as if the finding or fix were not found. Evidence is
+    /// re-checked from the console, not with this command.
+    Recheck(tools::RecheckArgs),
+    /// Request a whole-repository review at one ref or commit, within a credit
+    /// budget.
+    ///
+    /// Whole-repository reviews are in private beta. An organization
+    /// administrator asks for access on the Private beta page of the
+    /// organization's settings in the Proofline console.
     Scan(scan::ScanArgs),
     /// List the recorded runs of a pull request.
     History(tools::HistoryArgs),
-    /// Read the repository review guidance as JSON.
-    Guidance(RepositoryArgs),
+    /// Read the repository review guidance.
+    ///
+    /// `rules` lists the enterprise and organization rules a review that
+    /// begins now applies, in the order the review applies them. Each rule's
+    /// text is untrusted. Repository rules are not listed: read them from the
+    /// repository's own files.
+    Guidance {
+        #[command(flatten)]
+        repository: RepositoryArgs,
+        /// Print the service's JSON document instead of the rule blocks.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Name each invalid key in the checkout's `.proofline.yaml` before it is pushed.
+    Doctor(doctor::DoctorArgs),
     /// Read a bounded, untrusted finding fix prompt as JSON.
+    ///
+    /// Fix prompts are in private beta (`beta-fixes`). An organization
+    /// administrator can request access in Settings → Organization → Private
+    /// beta in the Proofline console.
     FixPrompt { finding_id: Uuid },
     /// Export one page of analytics as CSV or NDJSON.
+    ///
+    /// Analytics exports are in private beta (`beta-pr-automation`). An
+    /// organization administrator can request access in Settings →
+    /// Organization → Private beta in the Proofline console.
     Export(tools::ExportArgs),
     /// Print a shell completion script to standard output.
     ///
@@ -156,14 +498,58 @@ enum Command {
     UpdateCheck,
     /// Configure a coding agent to use the existing local MCP bridge.
     Agent(agent::AgentArgs),
+    /// Sign in, wait for the GitHub App installation and print the setup brief
+    ///
+    /// Uses `PROOFLINE_TOKEN` when set, then a stored sign-in that holds
+    /// `setup:write`, and otherwise signs in through the browser with the
+    /// setup scopes. When the organization has no GitHub App installation, it
+    /// prints the install address and waits for setup status to record one.
+    /// The setup brief for a coding agent goes to standard output when that is
+    /// not a terminal or `--brief` is set. In a terminal, a short summary of
+    /// the setup gaps and next steps takes its place. Progress goes to
+    /// standard error.
+    ///
+    /// Exit codes:
+    ///   0  signed in, the GitHub App is installed, and the brief or summary
+    ///      is printed
+    ///   2  the GitHub App installation was not recorded within `--timeout`
+    ///   3  sign-in was refused, expired, cannot be kept on this host, or the
+    ///      token was refused for setup
+    ///   4  Proofline could not be reached or failed
+    ///   1  any other error, such as a malformed command line
+    #[command(verbatim_doc_comment)]
+    Init(init::InitArgs),
     /// Sign in through the browser and keep the token in the OS keychain.
+    ///
+    /// When the keychain cannot be reached, the token is kept in the credential
+    /// file instead. On Linux and macOS, when the keychain cannot be reached, such as over
+    /// SSH or in a container with no Secret Service bus, the sign-in is kept in
+    /// the owner-only file `$XDG_CONFIG_HOME/proofline/credentials.json`, or
+    /// `~/.config/proofline/credentials.json`, and login says so. A locked or
+    /// refusing keychain is not bypassed, and Windows has no credential file:
+    /// then, and when the file cannot be used either, login refuses before any
+    /// approval and names a personal token or browser setup instead.
     Login(LoginArgs),
-    /// Remove the stored token from the OS keychain.
+    /// Remove this console's stored sign-ins.
+    ///
+    /// Removes the device sign-in and both Clerk sign-ins kept for the
+    /// `--base-url` console, from the keychain and from the owner-only
+    /// credential file. Other consoles' sign-ins stay. A removed token stays
+    /// valid until it expires unless you revoke it in the console. A locked or
+    /// refusing keychain is reported, and nothing is removed.
     Logout,
     /// Show which organization and token the CLI uses.
-    Status,
-    /// Review the checkout's local changes, pushed commits, or an open pull
-    /// request's current head.
+    ///
+    /// Without a sign-in, it says how to sign in and exits 1.
+    Status {
+        /// Print the account, server and setup readout as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Review local changes, pushed commits or an open pull request.
+    ///
+    /// Reviews the checkout's local changes, its pushed commits, or an open
+    /// pull request's current head.
     Review(ReviewArgs),
     /// Stop your own pending or running local patch, pushed-commit or named-file review.
     Stop(StopArgs),
@@ -175,11 +561,24 @@ enum Command {
     #[command(subcommand)]
     Ci(CiCommand),
     /// Upload coverage reports produced by your CI.
+    ///
+    /// Coverage uploads are in private beta (`beta-pr-automation`). An
+    /// organization administrator can request access in Settings →
+    /// Organization → Private beta in the Proofline console.
     #[command(subcommand)]
     Coverage(coverage::Command),
+    /// Capture a PostgreSQL catalog snapshot in CI and upload it.
+    ///
+    /// The snapshot holds schema metadata, approximate row and byte counts
+    /// and connection limits, never rows or index and constraint expressions.
+    /// psql connects with the job's own libpq environment, so the database
+    /// credential stays in CI.
+    #[command(subcommand)]
+    PostgresCatalog(postgres_catalog::Command),
     /// Install or remove Git hooks that review each commit and push.
     Hooks(hooks::HooksArgs),
-    /// Run an installed Git hook. Git calls this from the hook script.
+    /// Run an installed Git hook; Git calls this from the hook script.
+    #[command(hide = true)]
     Hook(hooks::HookArgs),
 }
 
@@ -196,24 +595,55 @@ enum CiCommand {
     /// Wait for Proofline to record a check of the deploys of the commit
     /// under test and exit by what the checks recorded.
     ///
+    /// Verify is in private beta. An organization administrator
+    /// asks for access on the Private beta page of the organization's
+    /// settings in the Proofline console. Until then, Proofline records no
+    /// checks for the organization's deploys: they read UNVERIFIED and the
+    /// command exits 2.
+    ///
     /// It reads the deploys of the commit in the repository, keeps those that
-    /// `--environment`, `--task`, `--deployment`, `--run` and `--attempt` select, and waits
-    /// until each has recorded the `--until` check. It then prints one line for
-    /// each deploy and check through `--until`: the checkpoint, its result, the
-    /// checkpoint's gap codes and the deploy's page. Older servers supply
-    /// the deploy-wide gaps for every check. Authentication is as for
-    /// `ci review`, so a GitHub Actions job granted `id-token: write` needs no
-    /// stored secret.
+    /// `--github-environment`, `--environment-id`, `--aws-run`, `--task`,
+    /// `--deployment`, `--run` and `--attempt` select, and waits until each
+    /// has recorded the `--until` check. It then prints one line for each
+    /// deploy and check through `--until`, and for each later check that
+    /// recorded REGRESSED: the checkpoint, its result, the checkpoint's gap
+    /// codes and the deploy's page. A rollback deploy first gets a line
+    /// naming the deploys it restores and rolls back, and a deploy whose
+    /// newest check found an earlier deploy serving again first gets a
+    /// `rolled back` line. A `rolled back by the deploy of` line names a later
+    /// rollback by its page or landing time. When selected deploys share a
+    /// label, a `[Proofline environment UUID]`, `[GitHub deployment ID]` or
+    /// `[deploy PAGE]` suffix can distinguish them. Older servers supply the
+    /// deploy-wide gaps for every check. A last line on stderr names the
+    /// reason for the exit.
+    /// Authentication is as for `ci review`, so a GitHub Actions job granted
+    /// `id-token: write` needs no stored secret.
+    ///
+    /// Outside a `workflow_run` event, name the deploy with
+    /// `--github-environment`, `--environment-id`, `--aws-run`, `--deployment`
+    /// or `--run`. A read without one exits 1 if it finds deploys in more
+    /// than one Proofline environment, unless a failure or regression already
+    /// gives exit 3.
+    /// On `workflow_run`, the run and attempt default to the completed run's
+    /// when `--run`, `--deployment` and `--aws-run` are omitted.
     ///
     /// Exit codes:
     ///   0  each check through `--until` recorded HEALTHY with no gap
     ///      on every selected deploy: no regression observed
     ///   3  a selected deploy failed or recorded REGRESSED
     ///   2  not established: a check through `--until` is INCOMPLETE,
-    ///      SUPERSEDED or names a gap, the check is not recorded by `--timeout`, or no
-    ///      selected deploy is recorded
-    ///   1  a usage, authentication or authorization error
-    ///   4  Proofline could not be reached or failed
+    ///      SUPERSEDED or names a gap, a selected deploy is UNVERIFIED,
+    ///      INACTIVE or in an unknown state, a deploy's verification ended
+    ///      before recording the `--until` check, the check is not recorded
+    ///      by `--timeout`, `--timeout` passed before any read answered, no
+    ///      selected deploy is recorded, or the followed run did not succeed
+    ///      and recorded no selected deploy
+    ///   1  a usage, authentication or authorization error, including a
+    ///      reader waiting for its own GitHub Actions run, or a read Proofline
+    ///      still refused with 429 after the retries
+    ///   4  Proofline or, during credential renewal, GitHub's OIDC issuer
+    ///      could not be reached or failed transiently on the first read
+    ///      or on five reads in a row
     #[command(verbatim_doc_comment)]
     Deploy(deploy::CiDeployArgs),
 }
@@ -250,10 +680,22 @@ struct CiReviewArgs {
 
 #[derive(Debug, Args)]
 struct LoginArgs {
-    /// Review API scope to ask for; repeat for several. The approval page can
-    /// narrow them.
+    /// Sign in separately for the shared MCP resource (Clerk browser sign-in).
+    #[arg(long, conflicts_with_all = ["scopes", "no_browser"])]
+    mcp: bool,
+    /// Review API scope to ask for; repeat for several. Replaces the stored
+    /// sign-in's scopes. The approval page can narrow them.
     #[arg(long = "scope", value_name = "SCOPE", default_values_t = DEFAULT_SCOPES.map(str::to_owned))]
     scopes: Vec<String>,
+    /// Scope to ask for in addition to the stored sign-in's scopes, or to the
+    /// default review scopes without one; repeat for several.
+    #[arg(long = "add-scope", value_name = "SCOPE", conflicts_with_all = ["scopes", "mcp"])]
+    add_scopes: Vec<String>,
+    /// Whether `--scope` was given rather than defaulted, which
+    /// [`Cli::try_parse_command_line`] records. A Clerk sign-in then exchanges
+    /// its token for one limited to those scopes.
+    #[arg(skip)]
+    scoped: bool,
     /// Print the approval address instead of opening a browser.
     #[arg(long)]
     no_browser: bool,
@@ -265,16 +707,105 @@ struct LoginArgs {
 
 #[derive(Debug, Args)]
 struct RepositoryArgs {
-    /// GitHub repository as owner/name. Defaults to the checkout's remote.
-    #[arg(long, value_name = "OWNER/NAME")]
+    /// Connected repository name or clone URL. Defaults to the checkout's remote.
+    #[arg(long, value_name = "NAME_OR_URL")]
     repo: Option<String>,
+    /// Source provider. Defaults to GitLab on gitlab.com and GitHub on other hosts.
+    #[arg(long, env = "PROOFLINE_SOURCE_PROVIDER")]
+    source_provider: Option<SourceProvider>,
     /// Git remote that names the repository.
     #[arg(long, default_value = "origin")]
     remote: String,
 }
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum SourceProvider {
+    Github,
+    Gitlab,
+    Git,
+}
+
+impl SourceProvider {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Github => "github",
+            Self::Gitlab => "gitlab",
+            Self::Git => "git",
+        }
+    }
+
+    /// The provider of a remote on `host`: the one `--source-provider`
+    /// chose, else GitLab on gitlab.com and GitHub on any other host.
+    fn for_host(chosen: Option<Self>, host: &str) -> Self {
+        match (chosen, host) {
+            (Some(provider), _) => provider,
+            (None, "gitlab.com") => Self::Gitlab,
+            (None, _) => Self::Github,
+        }
+    }
+
+    /// What this provider calls a proposed change. A plain Git server has
+    /// no change requests, so its reviews are of a change.
+    const fn change_request(self) -> &'static str {
+        match self {
+            Self::Github => "pull request",
+            Self::Gitlab => "merge request",
+            Self::Git => "change",
+        }
+    }
+
+    /// Why `proofline findings` found no review whose head is `sha`, and how
+    /// to get one.
+    fn no_head_review(self, name: &str, sha: &str) -> String {
+        match self {
+            Self::Git => format!(
+                "no review of {name} has head commit {sha}; request one with `proofline review --commit {sha}`"
+            ),
+            Self::Github | Self::Gitlab => format!(
+                "no review of {name} has head commit {sha}; push it and open a {}, or name one with --pr",
+                self.change_request()
+            ),
+        }
+    }
+
+    /// What `proofline ci review` says when no review of `commit` appeared
+    /// within `minutes`.
+    fn no_ci_review(self, name: &str, commit: &str, minutes: u64) -> String {
+        match self {
+            Self::Git => format!(
+                "No review of {name} has head commit {commit} after {minutes} minutes. Proofline reviews a commit on its own only as the head of an open pull or merge request, which a plain Git server does not have."
+            ),
+            Self::Github | Self::Gitlab => {
+                let change = self.change_request();
+                format!(
+                    "No {} review of {name} has head commit {commit} after {minutes} minutes. Proofline reviews a commit once it is the head of an open {change}.",
+                    change.replace(' ', "-")
+                )
+            }
+        }
+    }
+}
+
+enum RepositorySelector {
+    Name(String),
+    Remote(SourceProvider, git::RemoteRepository),
+}
+
+impl RepositorySelector {
+    /// The provider whose nouns the command's messages use. A bare name
+    /// takes GitHub, as a remote on any host but gitlab.com does.
+    const fn provider(&self) -> SourceProvider {
+        match self {
+            Self::Name(_) => SourceProvider::Github,
+            Self::Remote(provider, _) => *provider,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 struct OutputArgs {
+    #[arg(from_global)]
+    color: Option<Color>,
     /// Print JSON instead of text.
     #[arg(long)]
     json: bool,
@@ -314,7 +845,7 @@ struct ReviewArgs {
     #[command(flatten)]
     local_selection: LocalSelectionArgs,
     /// Review the change this pushed commit makes against its first parent.
-    /// The name is resolved once in the checkout; GitHub must have both commits.
+    /// The checkout resolves the name once. Both commits must be on the remote.
     /// With --files, review complete selected files at that commit instead.
     #[arg(
         long,
@@ -327,7 +858,8 @@ struct ReviewArgs {
         conflicts_with_all = ["pr", "range", "staged", "include_untracked", "allow_path"])]
     files: Vec<String>,
     /// Review the change from BASE to HEAD, both pushed, BASE an ancestor of
-    /// HEAD. The names are resolved once in the checkout.
+    /// HEAD. If both names are symbolic, Git confirms the base again after
+    /// resolving the head.
     #[arg(
         long,
         value_name = "BASE..HEAD",
@@ -423,10 +955,91 @@ pub enum Verdict {
     Unavailable,
     /// A complete review has an open finding at or above `--fail-on`.
     ThresholdReached,
-    /// A Git hook's exit policy refuses the commit or push.
+    /// A Git hook's exit policy refuses the commit or push, or `status`
+    /// found no sign-in.
     Blocked,
     /// A deploy failed or one of its checks recorded a regression.
     Regressed,
+    /// `init`: the sign-in was refused or the token was refused for setup.
+    Refused,
+}
+
+impl Cli {
+    pub fn stderr_style(&self) -> Style {
+        self.color.stderr()
+    }
+
+    /// These writes contact only the organization API.
+    pub fn check_for_updates(&self) {
+        if !matches!(
+            self.command,
+            Command::Secret(_)
+                | Command::Disconnect(_)
+                | Command::Config(
+                    config::Command::Apply { file: Some(_), .. } | config::Command::Set { .. }
+                )
+        ) {
+            update::on_invocation();
+        }
+    }
+
+    /// The command-line definition, with the top-level help listing commands
+    /// under [`COMMAND_GROUPS`]. Clap lists all subcommands under one
+    /// heading, so the grouped list replaces it in the help template.
+    #[must_use]
+    pub fn grouped_command() -> clap::Command {
+        let mut command = <Self as clap::CommandFactory>::command();
+        // Building adds clap's own `help` subcommand to the list.
+        command.build();
+        let styles = command.get_styles();
+        let (header, literal) = (*styles.get_header(), *styles.get_literal());
+        let about = |name: &str| {
+            command
+                .find_subcommand(name)
+                .and_then(clap::Command::get_about)
+                .map(ToString::to_string)
+                .unwrap_or_default()
+        };
+        let width = COMMAND_GROUPS
+            .iter()
+            .flat_map(|(_, names)| names.iter())
+            .map(|name| name.len())
+            .max()
+            .unwrap_or_default();
+        let groups: String = COMMAND_GROUPS
+            .iter()
+            .map(|(heading, names)| {
+                let rows: String = names
+                    .iter()
+                    .map(|name| {
+                        let pad = width - name.len();
+                        format!("  {literal}{name}{literal:#}{:pad$}  {}\n", "", about(name))
+                    })
+                    .collect();
+                format!("{header}{heading}:{header:#}\n{rows}\n")
+            })
+            .collect();
+        let template = format!(
+            "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{groups}\
+             {header}Options:{header:#}\n{{options}}{{after-help}}"
+        );
+        command.help_template(template)
+    }
+
+    /// Parses the process's command line as `try_parse` does, and records
+    /// whether `login` was given `--scope` or took its default scopes.
+    pub fn try_parse_command_line() -> Result<Self, clap::Error> {
+        let mut command = Self::grouped_command();
+        let matches = command.try_get_matches_from_mut(std::env::args_os())?;
+        let mut cli = <Self as clap::FromArgMatches>::from_arg_matches(&matches)
+            .map_err(|error| error.format(&mut command))?;
+        if let Command::Login(args) = &mut cli.command {
+            args.scoped = matches.subcommand_matches("login").is_some_and(|login| {
+                login.value_source("scopes") == Some(clap::parser::ValueSource::CommandLine)
+            });
+        }
+        Ok(cli)
+    }
 }
 
 /// Runs one command. `token` is `PROOFLINE_TOKEN`, read by the caller.
@@ -455,6 +1068,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         _ => {}
     }
     let origin = Origin::parse(&cli.base_url)?;
+    let color = cli.color;
     match cli.command {
         Command::Completions { shell } => {
             completions(shell, &mut std::io::stdout().lock())?;
@@ -470,7 +1084,18 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             ..
         } => {
             if let Some((name, arguments)) = command.request() {
-                config::call(origin, token, cli.org, name, arguments).await
+                // A stored sign-in selects its own organization, so its
+                // commands need no --org.
+                let stored = token.is_none();
+                let (result, verdict, organization) =
+                    config::call(origin.clone(), token, cli.org, name, arguments).await?;
+                command.print_result(
+                    &result,
+                    verdict,
+                    &origin,
+                    (!stored).then_some(organization),
+                    color.stdout(),
+                )
             } else {
                 write!(std::io::stdout().lock(), "{}", setup::GUIDE)?;
                 Ok(Verdict::Done)
@@ -491,12 +1116,81 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             }
             Ok(Verdict::Done)
         }
-        Command::Config(command) => config::run(origin, token, cli.org, command).await,
+        Command::Rules(command) => {
+            config::read_rules(origin, token, cli.org, command, color.stdout()).await
+        }
+        Command::Learnings(command) => config::learnings(origin, token, cli.org, command).await,
+        Command::Connections(command) => {
+            connections::run(origin, token, cli.org, command, color.stdout()).await
+        }
+        Command::Repos(command) => {
+            repositories::run(origin, token, cli.org, command, color.stdout()).await
+        }
+        Command::Connect(command) => connections::verify(origin, token, cli.org, command).await,
+        Command::Disconnect(args) => {
+            connections::disconnect(origin, token, cli.org, args, color.stdout()).await
+        }
+        Command::Notifications(command) => {
+            notifications::notifications(origin, token, cli.org, command, color.stdout()).await
+        }
+        Command::Follows(command) => {
+            notifications::follows(origin, token, cli.org, command, color.stdout()).await
+        }
+        Command::Config(command) => {
+            config::run(origin, token, cli.org, command, color.stdout()).await
+        }
+        Command::Secret(secret::Command::Set(args)) => {
+            let value = secret::value(&args)?;
+            if token.is_some() && cli.org.is_none() {
+                bail!(
+                    "`secret set` with PROOFLINE_TOKEN needs the organization: pass --org ORGANIZATION_ID or set PROOFLINE_ORGANIZATION_ID"
+                );
+            }
+            let scope = secret::scope()?;
+            let api = connect(Http::new(origin)?, token, cli.org)
+                .await
+                .map_err(|error| {
+                    sign_in_for(
+                        error,
+                        "`proofline secret set`",
+                        &format!("proofline login --add-scope {scope}"),
+                    )
+                })?;
+            secret::set(&api, &args, &value).await
+        }
+        Command::Fix(command @ fixes::FixCommand::List { pr, json, .. }) => {
+            knowledge::read(
+                origin,
+                token,
+                cli.org,
+                command.request()?,
+                (
+                    |value, style| render::open_fixable_findings(value, pr, style),
+                    json,
+                    color.stdout(),
+                ),
+            )
+            .await
+        }
         Command::Fix(command) => knowledge::run(origin, token, cli.org, command.request()?).await,
-        Command::Wiki(command) => knowledge::run(origin, token, cli.org, command.request()?).await,
-        Command::Ask(args) => knowledge::run(origin, token, cli.org, args.request()?).await,
-        Command::Architecture { environment_id } => {
-            knowledge::run(
+        Command::Wiki(command) => {
+            let (view, json) = command.view();
+            let request = command.request()?;
+            knowledge::read(
+                origin,
+                token,
+                cli.org,
+                request,
+                (view, json, color.stdout()),
+            )
+            .await
+        }
+        Command::Ask(args) => knowledge::ask(origin, token, cli.org, args, color.stdout()).await,
+        Command::Architecture {
+            environment_id,
+            json,
+        } => {
+            knowledge::read(
                 origin,
                 token,
                 cli.org,
@@ -504,57 +1198,104 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                     "get_architecture_document",
                     serde_json::json!({"environment_id": environment_id}),
                 ),
+                (render::architecture, json, color.stdout()),
             )
             .await
         }
         Command::Plan(command) => knowledge::run(origin, token, cli.org, command.request()).await,
-        Command::Reviews(args) => {
+        Command::Reviews {
+            command: Some(tools::ReviewsCommand::Candidates { search, json }),
+            ..
+        } => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
-            tools::json(
-                &api.list_page(
-                    args.repository_id,
-                    args.search.as_deref(),
-                    args.cursor.as_deref(),
-                )
-                .await?,
+            tools::read(
+                &api.list_review_candidates(search.as_deref()).await?,
+                json,
+                |document| render::candidates(document, search.as_deref()),
             )
         }
-        Command::Routing { review_id } => {
+        Command::Reviews { list: args, .. } => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
-            tools::json(
-                &api.get(api.url_get_review_routing(&review_id.to_string()))
+            // One repository without a search or cursor is the bounded
+            // lookup the setup chat's `find_reviews` makes; a search or a
+            // cursor pages the listing.
+            let found = match args.repository_id {
+                Some(repository) if args.search.is_none() && args.cursor.is_none() => {
+                    api.find_repository_reviews(repository, args.pr, args.head_sha.as_deref())
+                        .await?
+                }
+                repository => {
+                    api.list_page(repository, args.search.as_deref(), args.cursor.as_deref())
+                        .await?
+                }
+            };
+            tools::read(&found, args.json, render::reviews)
+        }
+        Command::Routing { review_id, json } => {
+            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            let document = api
+                .get(api.url_get_review_routing(&review_id.to_string()))
+                .await?;
+            if tools::prints_json(json, std::io::IsTerminal::is_terminal(&std::io::stdout())) {
+                return tools::json(&document);
+            }
+            let mut out = std::io::stdout().lock();
+            for line in render::routing(&document, color.stdout())? {
+                writeln!(out, "{line}")?;
+            }
+            Ok(Verdict::Done)
+        }
+        Command::RulesApplied { review_id, json } => {
+            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            tools::read(
+                &api.get(api.url_get_review_rules_applied(&review_id.to_string()))
                     .await?,
+                json,
+                render::rules_applied,
             )
         }
         Command::Run(args) => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
-            let runs = pull_request_runs(&api, &args.repository, args.pr).await?;
-            tools::json(
-                &api.get(api.url_get_pull_request_review(
-                    route_name(&runs.full_name),
-                    &args.pr.to_string(),
-                    &args.run.to_string(),
-                ))
-                .await?,
-            )
+            let document = retained_run(&api, &args).await?;
+            if tools::prints_json(
+                args.json,
+                std::io::IsTerminal::is_terminal(&std::io::stdout()),
+            ) {
+                return tools::json(&document);
+            }
+            let lines = render::run(&document, |id| api.review_url(id), color.stdout())?;
+            let mut out = std::io::stdout().lock();
+            for line in lines {
+                writeln!(out, "{line}")?;
+            }
+            Ok(Verdict::Done)
         }
         Command::Session(command) => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             tools::session(&api, command).await
         }
         Command::Agent(args) => agent::run(args, origin).await.map(|()| Verdict::Done),
-        Command::Login(args) => {
+        Command::Init(args) => init::run(Http::new(origin)?, token, cli.org, &args).await,
+        Command::Login(mut args) => {
             let http = Http::new(origin)?;
+            if !args.add_scopes.is_empty() {
+                // Merge before `login` refuses an environment token, so the
+                // stored sign-in it replaces is the one read here.
+                let stored = credentials::load(http.origin(), None, None).await.ok();
+                args.scopes = merged_scopes(
+                    stored.as_ref().and_then(|stored| stored.scope.as_deref()),
+                    &args.add_scopes,
+                );
+                args.scoped = true;
+            }
             login(&http, &args, cli.org, token.is_some())
                 .await
-                .map(|()| Verdict::Done)
+                .map(|_| Verdict::Done)
         }
         Command::Logout => logout(&origin, token.is_some())
             .await
             .map(|()| Verdict::Done),
-        Command::Status => status(Http::new(origin)?, token, cli.org)
-            .await
-            .map(|()| Verdict::Done),
+        Command::Status { json } => status(Http::new(origin)?, token, cli.org, json).await,
         Command::Review(args) => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             review(&api, &args).await
@@ -574,6 +1315,19 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             tools::rerun(&api, &args).await
         }
+        Command::Recheck(args) => {
+            let scope = args.scope()?;
+            let api = connect(Http::new(origin)?, token, cli.org)
+                .await
+                .map_err(|error| {
+                    sign_in_for(
+                        error,
+                        "`proofline recheck`",
+                        &format!("proofline login --add-scope {scope}"),
+                    )
+                })?;
+            tools::recheck(&api, &args, color.stdout()).await
+        }
         Command::Scan(args) => {
             let request = scan::request(&args)?;
             let api = connect(Http::new(origin)?, token, cli.org).await?;
@@ -581,16 +1335,27 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         }
         Command::History(args) => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
-            tools::json(
-                &pull_request_runs(&api, &args.repository, args.pr)
-                    .await?
-                    .raw,
-            )
+            let runs =
+                pull_request_runs(&api, &args.repository, args.pr, args.cursor.as_deref()).await?;
+            tools::read(&runs.raw, args.json, |document| {
+                render::history(document, runs.provider.change_request())
+            })
         }
-        Command::Guidance(args) => {
+        Command::Doctor(args) => {
+            doctor::run(Http::new(origin)?, token, cli.org, &args, color.stdout()).await
+        }
+        Command::Guidance { repository, json } => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
-            let (_, repository) = connected_repository(&api, &args).await?;
-            tools::json(&api.guidance(repository).await?)
+            let (_, repository) = connected_repository(&api, &repository).await?;
+            let document = api.guidance(repository).await?;
+            if tools::prints_json(json, std::io::IsTerminal::is_terminal(&std::io::stdout())) {
+                return tools::json(&document);
+            }
+            let mut out = std::io::stdout().lock();
+            for line in render::guidance(&document, color.stdout())? {
+                writeln!(out, "{line}")?;
+            }
+            Ok(Verdict::Done)
         }
         Command::FixPrompt { finding_id } => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
@@ -609,8 +1374,9 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         }
         Command::Mcp => {
             let http = Http::new(origin)?;
-            let credential = credentials::load(http.origin(), token, cli.org).await?;
-            mcp::run(&http, &credential.token).await?;
+            let sign_in = credentials::mcp_token(http.origin(), token, cli.org).await?;
+            let select = async || credentials::mcp_token(http.origin(), None, cli.org).await;
+            mcp::run(&http, sign_in, select).await?;
             Ok(Verdict::Done)
         }
         Command::Ci(CiCommand::Review(args)) => {
@@ -618,13 +1384,14 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let http = Http::new(origin)?;
             let event = std::env::var(github_actions::EVENT_NAME).unwrap_or_default();
             let issuer = github_actions::Issuer::from_environment();
-            let result = ci_job(http, token, issuer, &event, cli.org, &args, &commit).await;
+            let result = ci_job(http, token, issuer, &event, cli.org, &args, &commit, color).await;
             ci_ending(result)
         }
         Command::Ci(CiCommand::Deploy(mut args)) => {
-            if let Some(produced) = github_actions::producing_run()? {
-                let cloud_build =
-                    std::env::var("COMMIT_SHA").is_ok_and(|sha| !sha.trim().is_empty());
+            let cloud_build = std::env::var("COMMIT_SHA").is_ok_and(|sha| !sha.trim().is_empty());
+            if args.needs_producing_run(cloud_build)
+                && let Some(produced) = github_actions::producing_run()?
+            {
                 args.follow(&produced, cloud_build);
             }
             let reader_run = github_actions::current_run_id();
@@ -652,6 +1419,14 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             coverage::upload(&api, &args, &request).await?;
             Ok(Verdict::Done)
         }
+        Command::PostgresCatalog(postgres_catalog::Command::Capture(args)) => {
+            postgres_catalog::capture_command(&args).await?;
+            Ok(Verdict::Done)
+        }
+        Command::PostgresCatalog(postgres_catalog::Command::Upload(args)) => {
+            postgres_catalog::upload_command(Http::new(origin)?, &args).await?;
+            Ok(Verdict::Done)
+        }
         Command::Hook(args) => hooks::run(args, origin, token, cli.org).await,
     }
 }
@@ -661,7 +1436,9 @@ async fn connect(
     token: Option<SecretString>,
     org: Option<Uuid>,
 ) -> anyhow::Result<Api> {
-    let credential = credentials::load(http.origin(), token, org).await?;
+    let credential = credentials::load_api(http.origin(), token, org)
+        .await?
+        .credential;
     Ok(Api::new(http, credential.token, credential.organization_id))
 }
 
@@ -687,34 +1464,105 @@ fn completions(shell: clap_complete::Shell, out: &mut dyn std::io::Write) -> any
 
 fn say(line: &str) {
     // Progress goes to standard error so standard output stays the result.
-    let mut stderr = std::io::stderr().lock();
-    if writeln!(stderr, "{line}").is_err() {
-        // A closed standard error leaves nothing to report the failure to.
-    }
+    progress::say(line);
 }
+
+/// What `proofline login` prints while it waits for approval. The address
+/// stands alone on its line, so a terminal or a coding agent relaying it takes
+/// no surrounding words or full stop as part of the link.
+#[must_use]
+pub fn sign_in_lines(
+    code: &str,
+    address: &str,
+    opened: bool,
+    organization: Option<&str>,
+) -> Vec<String> {
+    vec![
+        format!("Your sign-in code is {code}."),
+        if opened {
+            "Approve it in the browser window that opened. If none did, open this address and enter the code:".to_owned()
+        } else {
+            "Open this address in a browser and enter the code:".to_owned()
+        },
+        address.to_owned(),
+        organization.map_or_else(
+            || "Choose the organization, scopes and repositories there. Waiting for approval...".to_owned(),
+            |organization| {
+                format!("Approve it for {organization} there, and choose the scopes and repositories. Waiting for approval...")
+            },
+        ),
+    ]
+}
+
+/// What `proofline login` says when this host cannot keep a sign-in, such as
+/// a coding agent's shell over SSH or in a container. A personal token can
+/// carry review scopes, so it names where to make one. It cannot carry
+/// `setup:write` or `org:configure`, which only a browser-approved CLI sign-in
+/// holds, so a request for either sends the person to guided setup in the
+/// browser and to a host with working credential storage instead. Each
+/// address stands alone on its line.
+#[must_use]
+pub fn storage_refusal(origin: &Origin, scopes: &[String], detail: &str) -> String {
+    let delegated: Vec<&str> = scopes
+        .iter()
+        .map(String::as_str)
+        .filter(|scope| matches!(*scope, "setup:write" | "org:configure"))
+        .collect();
+    if delegated.is_empty() {
+        return format!(
+            "no sign-in can be kept here: the operating system keychain is unavailable ({detail}). Create a personal token with the scopes {} at\n{}\nand set it as PROOFLINE_TOKEN in the environment this CLI runs in.",
+            scopes.join(", "),
+            origin.join(["account", "tokens"]),
+        );
+    }
+    let (named, verb) = match delegated.as_slice() {
+        [scope] => ((*scope).to_owned(), "requires"),
+        scopes => (scopes.join(" and "), "require"),
+    };
+    format!(
+        "no sign-in can be kept here: the operating system keychain is unavailable ({detail}). \
+         {named} {verb} a CLI sign-in approved in the browser and kept in usable credential storage, \
+         and a personal token cannot carry {}. Continue setup in the browser at\n{}\n\
+         To set up from the CLI, run this proofline login again on a host whose operating system keychain works, such as a signed-in desktop session.",
+        if delegated.len() == 1 { "it" } else { "them" },
+        origin.join(["setup"]),
+    )
+}
+
+/// `login` refused before asking for a code: this host cannot keep a sign-in.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct StorageRefused(String);
 
 async fn login(
     http: &Http,
     args: &LoginArgs,
     org: Option<Uuid>,
     environment: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Credential> {
+    let clerk = clerk_sign_in::Config::from_environment()?;
     if environment {
         bail!("PROOFLINE_TOKEN is set, and it takes precedence over a sign-in; unset it first");
     }
     // Refuse before the person approves anything if the token cannot be kept.
-    // A host without one, such as a coding agent's shell over SSH or in a
-    // container, signs in with a personal token instead; name where to make it.
     if let Err(error) = credentials::probe(http.origin()).await {
+        let detail = match error {
+            credentials::CredentialError::Keychain(detail) => detail,
+            other => other.to_string(),
+        };
+        return Err(StorageRefused(storage_refusal(http.origin(), &args.scopes, &detail)).into());
+    }
+    if let Some(settings) = clerk.for_sign_in(http).await? {
+        return clerk_login(http, &settings, args, org).await;
+    }
+    if args.mcp {
         bail!(
-            "no sign-in can be kept here: {error}. Create one with the scopes {} at\n{}",
-            args.scopes.join(", "),
-            http.origin().join(["account", "tokens"]),
+            "{} does not sign in through Clerk by default, and login --mcp needs it; set PROOFLINE_CLERK_DISCOVERY=1, or both PROOFLINE_CLERK_ISSUER and PROOFLINE_CLERK_CLIENT_ID",
+            http.origin()
         );
     }
     let challenge = device::start(http, &args.scopes, args.organization.as_deref()).await?;
     let code = challenge.user_code.expose_secret();
-    say(&format!("Your sign-in code is {code}."));
     let opened = !args.no_browser
         && challenge
             .verification_uri_complete
@@ -724,151 +1572,861 @@ async fn login(
             })
             .parse::<url::Url>()
             .is_ok_and(|address| webbrowser::open(address.as_str()).is_ok());
-    if opened {
-        say(&format!(
-            "Approve it in the browser window that opened. If none did, open {} and enter the code.",
-            challenge.verification_uri
-        ));
-    } else {
-        say(&format!(
-            "Open {} in a browser and enter the code.",
-            challenge.verification_uri
-        ));
+    for line in sign_in_lines(
+        code,
+        &challenge.verification_uri,
+        opened,
+        args.organization.as_deref(),
+    ) {
+        say(&line);
     }
-    say(&args.organization.as_ref().map_or_else(
-        || "Choose the organization, scopes and repositories there. Waiting for approval...".to_owned(),
-        |organization| {
-            format!("Approve it for {organization} there, and choose the scopes and repositories. Waiting for approval...")
-        },
-    ));
-    let credential = device::finish(http, &challenge, org).await?;
-    credentials::store(http.origin(), &credential).await?;
-    say(&format!(
-        "Signed in to {} for organization {}{}.",
+    let credential = progress::Wait::start("Waiting for approval")
+        .during(device::finish(http, &challenge, org))
+        .await?;
+    let kept = credentials::store(http.origin(), &credential).await?;
+    say(&signed_in_line(
         http.origin(),
-        credential.organization_id,
-        credential
+        &credential,
+        std::io::stderr().is_terminal(),
+    ));
+    if kept == Source::File {
+        say(
+            "The operating system keychain is unavailable, so the token is kept in an owner-only credential file under your configuration directory.",
+        );
+    }
+    Ok(credential)
+}
+
+/// The confirmation after a sign-in that stored a Proofline token. A terminal
+/// gets the console, the organization and a summary of what the token can do.
+/// Redirected standard error keeps the exact scopes that scripts and agents
+/// read.
+fn signed_in_line(origin: &Origin, credential: &Credential, terminal: bool) -> String {
+    let organization = credential.organization_id;
+    if !terminal {
+        let scopes = credential
             .scope
             .as_deref()
             .map(|scope| format!(" with {}", text::one_line(scope)))
-            .unwrap_or_default()
-    ));
-    Ok(())
+            .unwrap_or_default();
+        return format!("Signed in to {origin} for organization {organization}{scopes}.");
+    }
+    let access = credential
+        .scope
+        .as_deref()
+        .map(|scope| format!(" It can use {}.", access_summary(scope)))
+        .unwrap_or_default();
+    format!("Signed in to {origin} for organization {organization}.{access}")
+}
+
+/// The confirmation after an unscoped Clerk sign-in. A terminal gets the
+/// organization's name when the organization listing gave one; redirected
+/// standard error keeps the organization ID.
+fn clerk_signed_in_line(
+    origin: &Origin,
+    organization_id: Uuid,
+    organization_name: Option<&str>,
+    mcp: bool,
+    terminal: bool,
+) -> String {
+    let resource = if mcp {
+        " on the shared MCP resource"
+    } else {
+        ""
+    };
+    match organization_name.filter(|_| terminal) {
+        Some(name) => format!(
+            "Signed in to {origin} through Clerk for {}, with your full access{resource}.",
+            text::one_line(name)
+        ),
+        None if terminal => format!(
+            "Signed in to {origin} through Clerk for organization {organization_id}, with your full access{resource}."
+        ),
+        None => format!(
+            "Signed in to {origin} through Clerk for organization {organization_id} with your full access{resource}."
+        ),
+    }
+}
+
+const WHOLE_REPOSITORY_REVIEWS: &str = "whole-repository reviews";
+
+/// What a space-separated scope list lets a token do, in a person's words.
+/// `status --json` keeps the exact scopes.
+fn access_summary(scope: &str) -> String {
+    const NAMES: [(&str, &str); 8] = [
+        ("reviews:read", "reviews"),
+        ("findings:read", "findings"),
+        ("reviews:request", "review requests"),
+        ("scans:request", WHOLE_REPOSITORY_REVIEWS),
+        ("guidance:read", "guidance"),
+        ("setup:write", "setup"),
+        ("org:read", "organization settings"),
+        ("org:configure", "organization changes"),
+    ];
+    let granted: Vec<&str> = scope.split_whitespace().collect();
+    let mut names: Vec<String> = NAMES
+        .iter()
+        .filter(|(scope, _)| granted.contains(scope))
+        .map(|(_, name)| (*name).to_owned())
+        .collect();
+    names.extend(
+        granted
+            .iter()
+            .filter(|scope| !NAMES.iter().any(|(known, _)| known == *scope))
+            .map(|scope| text::one_line(scope)),
+    );
+    match names.as_slice() {
+        [] => "nothing".to_owned(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// How long a token has left, as a person reads it.
+fn time_left(seconds: u64) -> String {
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+    let (count, unit) = match seconds {
+        0 => return "expired".to_owned(),
+        1..MINUTE => return "< 1 minute".to_owned(),
+        MINUTE..HOUR => (seconds / MINUTE, "minute"),
+        HOUR..DAY => (seconds / HOUR, "hour"),
+        _ => (seconds / DAY, "day"),
+    };
+    format!("in {count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
+/// The one organization an unscoped Clerk sign-in can act in. With several,
+/// a person at a terminal picks one by number; otherwise, or with none,
+/// nothing is stored and the person is told what to pass.
+async fn only_organization(
+    http: &Http,
+    token: &SecretString,
+) -> anyhow::Result<clerk_sign_in::Organization> {
+    use std::io::IsTerminal as _;
+
+    let mut listed = clerk_sign_in::organizations(http, token).await?;
+    if listed.len() == 1 {
+        return Ok(listed.remove(0));
+    }
+    match listed.as_slice() {
+        [] => bail!(
+            "your account belongs to no organization on {} that admits CLI sign-in through Clerk; nothing was stored",
+            http.origin()
+        ),
+        several if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() => {
+            // The sign-in has finished, so nothing else waits on this thread.
+            let chosen =
+                choose_organization(several, std::io::stdin().lock(), std::io::stderr().lock())?
+                    .ok_or_else(|| several_organizations(several))?;
+            Ok(listed.swap_remove(chosen))
+        }
+        several => Err(several_organizations(several)),
+    }
+}
+
+/// The refusal for an account in several organizations, listing their IDs.
+fn several_organizations(several: &[clerk_sign_in::Organization]) -> anyhow::Error {
+    anyhow::anyhow!(
+        "your account can act in several organizations; nothing was stored. Pass --org with one of these IDs:\n{}",
+        several
+            .iter()
+            .map(|organization| format!(
+                "  {}  {}",
+                organization.id,
+                text::one_line(&organization.name)
+            ))
+            .collect::<Vec<_>>()
+            .join("\n")
+    )
+}
+
+/// Asks on `output` which of `several` organizations to sign in to, and reads
+/// its number from `input` until one is valid. Returns its index in
+/// `several`, or `None` when input ends.
+fn choose_organization(
+    several: &[clerk_sign_in::Organization],
+    mut input: impl std::io::BufRead,
+    mut output: impl std::io::Write,
+) -> anyhow::Result<Option<usize>> {
+    writeln!(output, "Your account can act in several organizations:")?;
+    for (number, organization) in several.iter().enumerate() {
+        writeln!(
+            output,
+            "  {}) {}  {}",
+            number + 1,
+            text::one_line(&organization.name),
+            organization.id
+        )?;
+    }
+    loop {
+        write!(output, "Organization number (1-{}): ", several.len())?;
+        output.flush()?;
+        let mut answer = String::new();
+        if input.read_line(&mut answer)? == 0 {
+            writeln!(output)?;
+            return Ok(None);
+        }
+        match answer.trim().parse::<usize>() {
+            Ok(number) if (1..=several.len()).contains(&number) => {
+                return Ok(Some(number - 1));
+            }
+            _ => writeln!(output, "Enter a number from 1 to {}.", several.len())?,
+        }
+    }
+}
+
+/// Signs in through Clerk. With `--scope` (and for `init`), the Clerk token is
+/// exchanged for a Proofline token limited to those scopes and then dropped;
+/// without it, the Clerk token is kept for the selected resource.
+async fn clerk_login(
+    http: &Http,
+    clerk: &clerk_sign_in::Settings,
+    args: &LoginArgs,
+    org: Option<Uuid>,
+) -> anyhow::Result<Credential> {
+    // A Clerk token names no organization, and the stored credential records
+    // the one its commands act in. Without --org, an API sign-in asks which
+    // organizations it can act in once it holds the token.
+    if !args.scoped && args.mcp && org.is_none() {
+        bail!(
+            "a Clerk sign-in without --scope does not say which organization it acts in; pass --org with the organization ID"
+        );
+    }
+    let (signed, resource) = if args.mcp {
+        (
+            clerk_sign_in::sign_in_mcp(http.origin(), clerk, say).await?,
+            Resource::Mcp,
+        )
+    } else {
+        (
+            clerk_sign_in::sign_in(
+                http.origin(),
+                clerk,
+                !args.no_browser,
+                if args.scoped {
+                    clerk_sign_in::approved_scopes(&args.scopes)
+                } else {
+                    &[]
+                },
+                say,
+            )
+            .await?,
+            Resource::Api,
+        )
+    };
+    let (credential, kept) = if !args.scoped {
+        // Only the organization list names the organization; --org skips it.
+        let (organization_id, organization_name) = if let Some(org) = org {
+            (org, None)
+        } else {
+            let only = only_organization(http, &signed.access_token).await?;
+            (only.id, Some(only.name))
+        };
+        // Only an unscoped sign-in keeps Clerk's refresh token, filed with the
+        // issuer and client that renew it.
+        let renewal = signed
+            .refresh_token
+            .map(|refresh_token| clerk.renewal(refresh_token));
+        let credential = Credential {
+            token: signed.access_token,
+            organization_id,
+            scope: None,
+            expires_at: signed.expires_at,
+            source: Source::Keychain,
+        };
+        let kept = credentials::store_clerk(
+            http.origin(),
+            resource,
+            &credential,
+            renewal.as_ref(),
+            organization_name.as_deref(),
+        )
+        .await?;
+        say(&clerk_signed_in_line(
+            http.origin(),
+            organization_id,
+            organization_name.as_deref(),
+            args.mcp,
+            std::io::stderr().is_terminal(),
+        ));
+        (credential, kept)
+    } else {
+        let organization = args
+            .organization
+            .clone()
+            .or_else(|| org.map(|org| org.to_string()));
+        let credential = clerk_sign_in::exchange(
+            http,
+            &signed.access_token,
+            organization.as_deref(),
+            &args.scopes,
+            org,
+        )
+        .await?;
+        drop(signed);
+        let kept = credentials::store(http.origin(), &credential).await?;
+        say(&signed_in_line(
+            http.origin(),
+            &credential,
+            std::io::stderr().is_terminal(),
+        ));
+        (credential, kept)
+    };
+    if kept == Source::File {
+        say(
+            "The operating system keychain is unavailable, so the token is kept in an owner-only credential file under your configuration directory.",
+        );
+    }
+    Ok(credential)
 }
 
 async fn logout(origin: &Origin, environment: bool) -> anyhow::Result<()> {
-    if credentials::remove(origin).await? {
-        say(&format!(
-            "Removed the {origin} token from this computer. It stays valid until it expires unless you revoke it under Personal tokens in the console."
-        ));
-    } else {
-        say(&format!("No {origin} token is stored on this computer."));
-    }
-    if environment {
-        say("PROOFLINE_TOKEN is still set in this shell.");
+    let removed = credentials::remove(origin).await?;
+    for line in logout_notes(
+        origin,
+        removed,
+        environment,
+        std::io::stderr().is_terminal(),
+    ) {
+        say(&line);
     }
     Ok(())
 }
 
-async fn status(http: Http, token: Option<SecretString>, org: Option<Uuid>) -> anyhow::Result<()> {
-    let Credential {
-        token,
-        organization_id,
-        scope,
-        expires_at,
-        source,
-    } = credentials::load(http.origin(), token, org).await?;
+/// What `logout` tells the person. Logout only deletes local records, so each
+/// note names the console control that ends the removed sign-in's access: a
+/// Proofline-issued token is revoked under Personal tokens, while a Clerk token
+/// works only through the connection the person made for each organization,
+/// which Connected apps disconnects. A terminal gets one confirmation line;
+/// redirected standard error keeps one line for each removed sign-in.
+fn logout_notes(
+    origin: &Origin,
+    removed: credentials::Removed,
+    environment: bool,
+    terminal: bool,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if !terminal {
+        if removed.proofline {
+            notes.push(format!(
+                "Removed the {origin} token from this computer. It stays valid until it expires unless you revoke it under Personal tokens in the console."
+            ));
+        }
+        if removed.clerk {
+            notes.push(format!(
+                "Removed the {origin} Clerk sign-in from this computer. Its access token stays valid until it expires unless you disconnect the CLI under Connected apps on each organization's API tokens settings page."
+            ));
+        }
+        if !removed.proofline && !removed.clerk {
+            notes.push(format!("No {origin} token is stored on this computer."));
+        }
+    } else if removed.proofline && removed.clerk {
+        notes.push(format!(
+            "Signed out of {origin}. Both tokens stay valid until they expire; to end them sooner, revoke the Proofline token under Personal tokens and disconnect the CLI under Connected apps on each organization's API tokens page."
+        ));
+    } else if removed.proofline {
+        notes.push(format!(
+            "Signed out of {origin}. The token stays valid until it expires; to end it sooner, revoke it under Personal tokens in the console."
+        ));
+    } else if removed.clerk {
+        notes.push(format!(
+            "Signed out of {origin}. The Clerk token stays valid until it expires; to end it sooner, disconnect the CLI under Connected apps on each organization's API tokens page."
+        ));
+    } else {
+        notes.push(format!(
+            "No sign-in for {origin} is stored on this computer."
+        ));
+    }
+    if environment {
+        notes.push(
+            "PROOFLINE_TOKEN is still set in this shell, so commands still use it.".to_owned(),
+        );
+    }
+    notes
+}
+
+/// What `status` reports, printed as aligned text or, with `--json`, as is.
+#[derive(serde::Serialize)]
+struct StatusReport {
+    signed_in: bool,
+    console: String,
+    organization: StatusOrganization,
+    credential: StatusCredential,
+    /// The scopes a stored sign-in recorded; `null` when the token's scopes
+    /// are not recorded here (`PROOFLINE_TOKEN`, or a Clerk sign-in with the
+    /// account's full access).
+    scopes: Option<Vec<String>>,
+    /// Unix seconds, when the sign-in recorded an expiry.
+    expires_at: Option<u64>,
+    expired: bool,
+    server: StatusServer,
+    /// Present only when the sign-in may hold the browser-delegated setup grants.
+    setup: Option<StatusSetup>,
+    /// The command that renews this sign-in, when it needs one.
+    #[serde(skip)]
+    renew: String,
+    /// The sign-in command for its scopes, which a piped expiry line names.
+    #[serde(skip)]
+    login: &'static str,
+    /// The gap list on a terminal; on a pipe, the delegation and gap lines.
+    #[serde(skip)]
+    setup_lines: Vec<String>,
+}
+
+/// Where `status` prints its report. Scripts that read a pipe keep the
+/// `key: value` lines that predate the terminal readout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusView {
+    Terminal,
+    Pipe,
+    Json,
+}
+
+#[derive(serde::Serialize)]
+struct StatusOrganization {
+    id: Uuid,
+    name: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct StatusCredential {
+    /// `environment`, `keychain` or `file`.
+    source: &'static str,
+    /// `proofline` for a device, scoped or personal token; `clerk` for a
+    /// Clerk sign-in.
+    kind: &'static str,
+}
+
+#[derive(serde::Serialize)]
+struct StatusServer {
+    /// JSON probe value: `reviews`, or `scans` for a sign-in narrowed to whole-repository reviews.
+    probe: &'static str,
+    /// Whether the console answered at all.
+    reachable: bool,
+    accepted: bool,
+    http_status: Option<u16>,
+    error: Option<String>,
+}
+
+impl StatusServer {
+    fn probe_label(&self) -> &'static str {
+        if self.probe == "scans" {
+            WHOLE_REPOSITORY_REVIEWS
+        } else {
+            self.probe
+        }
+    }
+}
+
+#[derive(serde::Serialize, Default)]
+struct StatusSetup {
+    delegation: Option<StatusDelegation>,
+    delegation_error: Option<String>,
+    /// The hosted setup status's gaps and blockers, read only while
+    /// `setup:write` is delegated and active.
+    gaps: Option<serde_json::Value>,
+    blockers: Option<serde_json::Value>,
+    gaps_error: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct StatusDelegation {
+    /// `active` or `ended`.
+    state: &'static str,
+    scopes: Vec<String>,
+}
+
+async fn status(
+    http: Http,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    json: bool,
+) -> anyhow::Result<Verdict> {
+    use std::io::IsTerminal as _;
+
+    let view = if json {
+        StatusView::Json
+    } else if std::io::stdout().is_terminal() {
+        StatusView::Terminal
+    } else {
+        StatusView::Pipe
+    };
+    let loaded = match credentials::load_api(http.origin(), token, org).await {
+        Ok(loaded) => loaded,
+        // A pipe keeps the earlier contract: empty stdout and the error.
+        Err(error)
+            if view != StatusView::Pipe
+                && matches!(
+                    error.downcast_ref::<credentials::CredentialError>(),
+                    Some(credentials::CredentialError::Missing(_))
+                ) =>
+        {
+            let mut stdout = std::io::stdout().lock();
+            if json {
+                serde_json::to_writer_pretty(
+                    &mut stdout,
+                    &serde_json::json!({ "signed_in": false, "console": http.origin().to_string() }),
+                )?;
+                writeln!(stdout)?;
+            } else {
+                writeln!(stdout, "{}", signed_out_lines(http.origin()).join("\n"))?;
+            }
+            return Ok(Verdict::Blocked);
+        }
+        Err(error) => return Err(error),
+    };
+    let (report, result) = status_report(&http, loaded, view).await;
+    let mut stdout = std::io::stdout().lock();
+    match view {
+        StatusView::Json => {
+            serde_json::to_writer_pretty(&mut stdout, &report)?;
+            writeln!(stdout)?;
+        }
+        StatusView::Terminal => writeln!(stdout, "{}", status_lines(&report).join("\n"))?,
+        StatusView::Pipe => writeln!(stdout, "{}", piped_status_lines(&report).join("\n"))?,
+    }
+    result?;
+    Ok(Verdict::Done)
+}
+
+/// What `status` prints without a sign-in.
+fn signed_out_lines(origin: &Origin) -> [String; 2] {
+    [
+        format!("Not signed in to {origin}."),
+        "Run `proofline init` to sign in and set up an organization, or `proofline login` to sign in to one that is set up. A personal token in PROOFLINE_TOKEN also works.".to_owned(),
+    ]
+}
+
+/// Probes the server with the loaded sign-in and, when it may hold the
+/// delegated setup grants, reads them and the setup gaps.
+async fn status_report(
+    http: &Http,
+    loaded: credentials::ApiCredential,
+    view: StatusView,
+) -> (StatusReport, Result<(), ApiError>) {
+    let credentials::ApiCredential {
+        credential,
+        from_clerk,
+        organization_name,
+    } = loaded;
+    let organization_id = credential.organization_id;
+    let scopes: Option<Vec<String>> = credential
+        .scope
+        .as_deref()
+        .map(|scope| scope.split_whitespace().map(str::to_owned).collect());
+    let holds = |wanted: &str| {
+        scopes
+            .as_ref()
+            .is_some_and(|scopes| scopes.iter().any(|scope| scope == wanted))
+    };
     // A stored sign-in names its scopes; an environment token may hold any.
-    let delegates = scope.as_deref().is_none_or(|scope| {
-        scope
-            .split_whitespace()
-            .any(|scope| matches!(scope, "setup:write" | "org:configure"))
-    });
-    let origin = http.origin().clone();
+    let has_setup_grant = holds("setup:write") || holds("org:configure");
+    let delegates = scopes.is_none() || has_setup_grant;
+    let login = if has_setup_grant {
+        config::LOGIN
+    } else {
+        "proofline login"
+    };
+    let expired = credential
+        .expires_at
+        .is_some_and(|expires_at| expires_at <= device::now());
+    // A sign-in narrowed to scans cannot read reviews, so the probe reads the
+    // route that scope opens instead (#33149).
+    let scans_only = !holds("reviews:read") && holds("scans:request");
+    let api = Api::new(http.clone(), credential.token.clone(), organization_id);
+    let (result, probe) = if scans_only {
+        (api.scan_repository_names().await.map(drop), "scans")
+    } else {
+        (api.review_filters().await.map(drop), "reviews")
+    };
+    let renew = match &result {
+        Err(error) if error.status() == Some(401) && from_clerk => {
+            format!("proofline login --org {organization_id}")
+        }
+        _ => login.to_owned(),
+    };
+    let server = StatusServer {
+        probe,
+        reachable: result
+            .as_ref()
+            .map_or_else(|error| error.status().is_some(), |()| true),
+        accepted: result.is_ok(),
+        http_status: result.as_ref().err().and_then(ApiError::status),
+        error: result.as_ref().err().map(ToString::to_string),
+    };
+    let mut setup_lines = Vec::new();
+    let setup = if result.is_ok() && !from_clerk && delegates {
+        Some(setup_diagnostics(&api, http, &credential, view, &mut setup_lines).await)
+    } else {
+        None
+    };
+    let report = StatusReport {
+        signed_in: true,
+        console: http.origin().to_string(),
+        organization: StatusOrganization {
+            id: organization_id,
+            name: organization_name,
+        },
+        credential: StatusCredential {
+            source: match credential.source {
+                Source::Environment => "environment",
+                Source::Keychain => "keychain",
+                Source::File => "file",
+            },
+            kind: if from_clerk { "clerk" } else { "proofline" },
+        },
+        scopes,
+        expires_at: credential.expires_at,
+        expired,
+        server,
+        setup,
+        renew,
+        login,
+        setup_lines,
+    };
+    (report, result)
+}
+
+/// The human `status` readout: aligned account and server lines, then any
+/// setup gaps under their own heading.
+fn status_lines(report: &StatusReport) -> Vec<String> {
+    let organization = report.organization.name.as_deref().map_or_else(
+        || report.organization.id.to_string(),
+        |name| format!("{} ({})", text::one_line(name), report.organization.id),
+    );
+    let token = match report.credential.source {
+        "environment" => "PROOFLINE_TOKEN",
+        "keychain" => "OS keychain",
+        _ => "credential file",
+    };
+    let token = if report.credential.kind == "clerk" {
+        format!("{token} (Clerk sign-in)")
+    } else {
+        token.to_owned()
+    };
+    let access = match (
+        &report.scopes,
+        report.credential.source,
+        report.credential.kind,
+    ) {
+        (Some(scopes), ..) => access_summary(&scopes.join(" ")),
+        (None, "environment", _) => "whatever PROOFLINE_TOKEN grants".to_owned(),
+        (None, ..) => "your full account access".to_owned(),
+    };
+    let mut fields = vec![
+        ("Console", report.console.clone()),
+        ("Organization", organization),
+        ("Token", token),
+        ("Access", access),
+    ];
+    if let Some(expires_at) = report.expires_at {
+        fields.push((
+            "Expires",
+            if report.expired {
+                format!("expired; run `{}`", report.renew)
+            } else {
+                time_left(expires_at.saturating_sub(device::now()))
+            },
+        ));
+    }
+    let server = &report.server;
+    fields.push((
+        "Server",
+        match (&server.error, server.http_status) {
+            (None, _) => format!("accepted the token for {}", server.probe_label()),
+            (Some(_), Some(401)) => format!(
+                "the token is expired, revoked or malformed; run `{}`",
+                report.renew
+            ),
+            (Some(error), _) => error.clone(),
+        },
+    ));
+    if let Some(setup) = &report.setup {
+        if let Some(error) = &setup.delegation_error {
+            fields.push((
+                "Setup",
+                format!("the delegation could not be read: {error}"),
+            ));
+        } else if let Some(delegation) = &setup.delegation {
+            let granted = access_summary(&delegation.scopes.join(" "));
+            fields.push((
+                "Setup",
+                if delegation.state == "active" {
+                    format!("delegated for {granted}")
+                } else {
+                    format!(
+                        "delegation ended for {granted} because the approving browser sign-in ended; review access still works. Run `{}` and approve it in the browser",
+                        config::LOGIN
+                    )
+                },
+            ));
+        }
+        if let Some(error) = &setup.gaps_error {
+            fields.push(("Setup gaps", format!("unavailable ({error})")));
+        }
+    }
+    let width = fields.iter().map(|(key, _)| key.len()).max().unwrap_or(0) + 3;
+    let mut lines: Vec<String> = fields
+        .into_iter()
+        .map(|(key, value)| format!("{:width$}{value}", format!("{key}:")))
+        .collect();
+    if !report.setup_lines.is_empty() {
+        lines.push(String::new());
+        lines.push("Setup gaps:".to_owned());
+        lines.extend(report.setup_lines.iter().map(|line| {
+            if line.is_empty() {
+                String::new()
+            } else {
+                format!("  {line}")
+            }
+        }));
+    }
+    lines
+}
+
+/// The `status` lines a pipe receives: the lowercase `key: value` lines,
+/// exact scopes and hour count that scripts read before the terminal
+/// readout, followed by the delegation and gap lines.
+fn piped_status_lines(report: &StatusReport) -> Vec<String> {
     let mut lines = vec![
-        format!("console: {origin}"),
-        format!("organization: {organization_id}"),
+        format!("console: {}", report.console),
+        format!("organization: {}", report.organization.id),
         format!(
             "token: {}",
-            match source {
-                Source::Environment => "PROOFLINE_TOKEN",
-                Source::Keychain => "OS keychain",
+            match report.credential.source {
+                "environment" => "PROOFLINE_TOKEN",
+                "keychain" => "OS keychain",
+                _ => "credential file",
             }
         ),
     ];
-    if let Some(scope) = &scope {
-        lines.push(format!("scopes: {}", text::one_line(scope)));
+    if let Some(scopes) = &report.scopes {
+        lines.push(format!("scopes: {}", text::one_line(&scopes.join(" "))));
     }
-    if let Some(expires_at) = expires_at {
-        let left = expires_at.saturating_sub(device::now());
-        lines.push(if left == 0 {
-            "expires: expired; run `proofline login`".to_owned()
+    if let Some(expires_at) = report.expires_at {
+        lines.push(if report.expired {
+            format!("expires: expired; run `{}`", report.login)
         } else {
-            format!("expires: in {} hours", left.div_ceil(3600))
+            format!(
+                "expires: in {} hours",
+                expires_at.saturating_sub(device::now()).div_ceil(3600)
+            )
         });
     }
-    // A sign-in narrowed to scans cannot read reviews, so the probe reads the
-    // route that scope opens instead (#33149).
-    let scans_only = scope.as_deref().is_some_and(|scope| {
-        let mut scopes = scope.split_whitespace();
-        !scopes.clone().any(|scope| scope == "reviews:read")
-            && scopes.any(|scope| scope == "scans:request")
+    let server = &report.server;
+    lines.push(match (&server.error, server.http_status) {
+        (None, _) => format!("server: accepted the token for {}", server.probe_label()),
+        (Some(_), Some(401)) => format!(
+            "server: the token is expired, revoked or malformed; run `{}`",
+            report.renew
+        ),
+        (Some(error), _) => format!("server: {error}"),
     });
-    let api = Api::new(http, token, organization_id);
-    let (result, accepted) = if scans_only {
-        (
-            api.scan_repository_names().await.map(drop),
-            "server: accepted the token for scans",
-        )
-    } else {
-        (
-            api.review_filters().await.map(drop),
-            "server: accepted the token for reviews",
-        )
-    };
-    lines.push(match &result {
-        Ok(()) => accepted.to_owned(),
-        Err(error) if error.status() == Some(401) => {
-            "server: the token is expired, revoked or malformed; run `proofline login`".to_owned()
-        }
-        Err(error) => format!("server: {error}"),
-    });
-    if result.is_ok() && delegates {
-        lines.extend(delegation(&api).await);
-    }
-    writeln!(std::io::stdout().lock(), "{}", lines.join("\n"))?;
-    result?;
-    Ok(())
+    lines.extend(report.setup_lines.iter().cloned());
+    lines
 }
 
-/// Whether the token's setup and configuration grants still work: they act
-/// for the browser session that approved them and end with it, while review
-/// access continues. `None` for a token that holds neither grant.
-async fn delegation(api: &Api) -> Option<String> {
+/// Reports the browser-delegated grants, and reads setup only while its
+/// grant is active. `lines` receives the gap list a person reads or, for a
+/// pipe, the delegation and gap lines.
+async fn setup_diagnostics(
+    api: &Api,
+    http: &Http,
+    credential: &Credential,
+    view: StatusView,
+    lines: &mut Vec<String>,
+) -> StatusSetup {
+    let pipe = view == StatusView::Pipe;
     let delegation = match api.agent_delegation().await {
         Ok(delegation) => delegation,
-        Err(error) => return Some(format!("setup delegation: could not be read: {error}")),
+        Err(error) => {
+            if pipe {
+                lines.push(format!("setup delegation: could not be read: {error}"));
+            }
+            return StatusSetup {
+                delegation_error: Some(error.to_string()),
+                ..StatusSetup::default()
+            };
+        }
     };
     if delegation.scopes.is_empty() {
-        return None;
+        return StatusSetup::default();
     }
-    let scopes = text::one_line(&delegation.scopes.join(", "));
-    Some(match delegation.state {
-        Some(DelegationState::Active) => {
+    let active = delegation.state == Some(DelegationState::Active);
+    if pipe {
+        let scopes = text::one_line(&delegation.scopes.join(", "));
+        lines.push(if active {
             format!("setup delegation: active for {scopes}")
+        } else {
+            format!(
+                "setup delegation: ended for {scopes} because the approving browser sign-in ended; review access still works. Run `{}` and approve it in the browser",
+                config::LOGIN
+            )
+        });
+    }
+    let mut setup = StatusSetup::default();
+    if active && delegation.scopes.iter().any(|scope| scope == "setup:write") {
+        let read = setup::read_status(http, credential)
+            .await
+            .and_then(|result| {
+                // A pipe keeps one line per gap, each naming the organization.
+                let (target, layout) = if pipe {
+                    (Some(credential.organization_id), setup::Layout::Lines)
+                } else {
+                    (
+                        (credential.source == Source::Environment)
+                            .then_some(credential.organization_id),
+                        setup::Layout::Blocks,
+                    )
+                };
+                let gaps = setup::status_lines(
+                    setup::status_data(&result),
+                    &setup::command_prefix(Some(http.origin()), target),
+                    layout,
+                )?
+                .context("the server returned no setup gap list")?;
+                Ok((result, gaps))
+            });
+        match read {
+            Ok((result, gaps)) => {
+                setup.gaps = result.pointer("/structuredContent/data/gaps").cloned();
+                setup.blockers = result.pointer("/structuredContent/data/blockers").cloned();
+                lines.extend(gaps);
+            }
+            Err(error) => {
+                if pipe {
+                    lines.push(format!("setup gaps: unavailable ({error})"));
+                }
+                setup.gaps_error = Some(format!("{error:#}"));
+            }
         }
-        Some(DelegationState::Ended) | None => format!(
-            "setup delegation: ended for {scopes} because the approving browser sign-in ended; review access still works. Run `{}` and approve it in the browser",
-            config::LOGIN
-        ),
-    })
+    }
+    setup.delegation = Some(StatusDelegation {
+        state: if active { "active" } else { "ended" },
+        scopes: delegation.scopes,
+    });
+    setup
 }
 
-async fn repository_name(args: &RepositoryArgs) -> anyhow::Result<String> {
-    match &args.repo {
-        Some(name) => Ok(name.clone()),
-        None => Ok(git::repository(&args.remote).await?),
-    }
+async fn repository_selector(args: &RepositoryArgs) -> anyhow::Result<RepositorySelector> {
+    let remote = match &args.repo {
+        Some(value) if value.contains(':') => {
+            git::RemoteRepository::parse(value).ok_or(git::GitError::UnknownRemote)?
+        }
+        Some(name) if args.source_provider.is_none() && name.split('/').count() <= 2 => {
+            return Ok(RepositorySelector::Name(name.clone()));
+        }
+        Some(name) => {
+            let mut remote = git::remote_repository(&args.remote).await?;
+            remote.full_name.clone_from(name);
+            remote
+        }
+        None => git::remote_repository(&args.remote).await?,
+    };
+    let provider = SourceProvider::for_host(args.source_provider, &remote.host);
+    Ok(RepositorySelector::Remote(provider, remote))
 }
 
 /// The one candidate whose name is `name`, ignoring case, with the name as
@@ -891,19 +2449,46 @@ fn unique(
     }
 }
 
-/// A connected repository, for requesting a review: it need not have one yet.
-async fn connected_repository(api: &Api, args: &RepositoryArgs) -> anyhow::Result<(String, Uuid)> {
-    let name = repository_name(args).await?;
-    let names = api.repository_names().await?;
-    connected(api, name, names)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RepositoryRead {
+    Connected,
+    Scan,
+    History,
 }
 
-/// A connected repository, for requesting a scan, resolved through the route
-/// a sign-in holding only `scans:request` can read.
-async fn scannable_repository(api: &Api, args: &RepositoryArgs) -> anyhow::Result<(String, Uuid)> {
-    let name = repository_name(args).await?;
-    let names = api.scan_repository_names().await?;
-    connected(api, name, names)
+/// A connected repository, for requesting a review: it need not have one yet.
+async fn connected_repository(api: &Api, args: &RepositoryArgs) -> anyhow::Result<(String, Uuid)> {
+    resolve_repository(api, args, RepositoryRead::Connected).await
+}
+
+async fn resolve_repository(
+    api: &Api,
+    args: &RepositoryArgs,
+    read: RepositoryRead,
+) -> anyhow::Result<(String, Uuid)> {
+    let (name, id, _) = locate_repository(api, args, read).await?;
+    Ok((name, id))
+}
+
+/// [`resolve_repository`], with the provider whose nouns its messages use.
+async fn locate_repository(
+    api: &Api,
+    args: &RepositoryArgs,
+    read: RepositoryRead,
+) -> anyhow::Result<(String, Uuid, SourceProvider)> {
+    let selector = repository_selector(args).await?;
+    let provider = selector.provider();
+    let (name, id) = match selector {
+        RepositorySelector::Remote(provider, remote) => {
+            api.resolve_source(provider.as_str(), &remote, read).await?
+        }
+        RepositorySelector::Name(name) => match read {
+            RepositoryRead::Connected => connected(api, name, api.repository_names().await?)?,
+            RepositoryRead::Scan => connected(api, name, api.scan_repository_names().await?)?,
+            RepositoryRead::History => reviewed(api, &name, api.review_filters().await?)?,
+        },
+    };
+    Ok((name, id, provider))
 }
 
 fn connected(api: &Api, name: String, names: RepositoryNames) -> anyhow::Result<(String, Uuid)> {
@@ -918,15 +2503,6 @@ fn connected(api: &Api, name: String, names: RepositoryNames) -> anyhow::Result<
         )
     })?;
     Ok((name, id))
-}
-
-/// A repository with reviews the token can read, for finding one of them, as
-/// its full name and ID. A repository that has since left the installation
-/// keeps its reviews, so this reads the review collection's repositories, not
-/// the connected ones.
-async fn reviewed_repository(api: &Api, args: &RepositoryArgs) -> anyhow::Result<(String, Uuid)> {
-    let name = repository_name(args).await?;
-    reviewed(api, &name, api.review_filters().await?)
 }
 
 /// The repository named `name` among the review collection's filter choices.
@@ -949,26 +2525,105 @@ fn reviewed(api: &Api, name: &str, filters: ReviewFilters) -> anyhow::Result<(St
 struct PullRequestRuns {
     full_name: String,
     repository_id: Uuid,
+    provider: SourceProvider,
     raw: serde_json::Value,
+    scoped: bool,
 }
 
 /// Reads pull request `number`'s runs through its own route rather than the
 /// organization's review list (#34229). The route matches the name without
 /// its owner, so the response's filters must name the repository under its
-/// full name before anything it returned is used.
+/// full name before anything it returned is used. A `cursor` reads the
+/// later page it names, never the first.
 async fn pull_request_runs(
     api: &Api,
     args: &RepositoryArgs,
     number: u64,
+    cursor: Option<&str>,
 ) -> anyhow::Result<PullRequestRuns> {
-    let name = repository_name(args).await?;
-    let (raw, filters) = api.pull_request_reviews(route_name(&name), number).await?;
-    let (full_name, repository_id) = reviewed(api, &name, filters)?;
+    let selector = repository_selector(args).await?;
+    let provider = selector.provider();
+    let (full_name, repository_id) = match selector {
+        RepositorySelector::Remote(provider, remote) => {
+            api.resolve_source(provider.as_str(), &remote, RepositoryRead::History)
+                .await?
+        }
+        RepositorySelector::Name(name) => {
+            let (raw, filters) = api
+                .pull_request_reviews(route_name(&name), number, cursor)
+                .await?;
+            let ambiguous = filters
+                .repositories
+                .iter()
+                .filter(|repo| route_name(&repo.name).eq_ignore_ascii_case(route_name(&name)))
+                .count()
+                > 1;
+            let (full_name, repository_id) = reviewed(api, &name, filters)?;
+            if !ambiguous {
+                return Ok(PullRequestRuns {
+                    full_name,
+                    repository_id,
+                    provider,
+                    raw,
+                    scoped: false,
+                });
+            }
+            (full_name, repository_id)
+        }
+    };
+    let raw = api
+        .scoped_history(route_name(&full_name), number, repository_id, cursor)
+        .await?;
+    let filters = ReviewFilters::deserialize(&raw["filters"])?;
+    if !filters
+        .repositories
+        .iter()
+        .any(|choice| choice.id == repository_id)
+    {
+        bail!(
+            "{full_name} has no reviews in organization {} that this token can read",
+            api.organization_id()
+        );
+    }
     Ok(PullRequestRuns {
         full_name,
         repository_id,
+        provider,
         raw,
+        scoped: true,
     })
+}
+
+async fn retained_run(api: &Api, args: &tools::RunArgs) -> anyhow::Result<serde_json::Value> {
+    let runs = pull_request_runs(api, &args.repository, args.pr, None).await?;
+    let name = route_name(&runs.full_name);
+    if !runs.scoped {
+        return Ok(api
+            .get(api.url_get_pull_request_review(name, &args.pr.to_string(), &args.run.to_string()))
+            .await?);
+    }
+    let mut raw = runs.raw;
+    loop {
+        let page: model::ReviewPage = serde_json::from_value(raw)?;
+        if let Some(run) = page.items.iter().find(|item| {
+            item.repository_id == Some(runs.repository_id)
+                && item.pull_request_number.and_then(|n| u64::try_from(n).ok()) == Some(args.pr)
+                && item.run_number.and_then(|n| u64::try_from(n).ok()) == Some(args.run)
+        }) {
+            return Ok(api.get(api.url_get_review(&run.id.to_string())).await?);
+        }
+        let Some(cursor) = page.next_cursor else {
+            bail!(
+                "{} #{} has no review run {}",
+                runs.full_name,
+                args.pr,
+                args.run
+            );
+        };
+        raw = api
+            .scoped_history(name, args.pr, runs.repository_id, Some(&cursor))
+            .await?;
+    }
 }
 
 /// The newest review of pull request `number`, counting only runs of the
@@ -978,7 +2633,7 @@ async fn pull_request_review(
     args: &RepositoryArgs,
     number: u64,
 ) -> anyhow::Result<Uuid> {
-    let runs = pull_request_runs(api, args, number).await?;
+    let runs = pull_request_runs(api, args, number, None).await?;
     let page = serde_json::from_value::<model::ReviewPage>(runs.raw)
         .with_context(|| format!("{} returned an unreadable review list", api.origin()))?;
     page.items
@@ -1035,7 +2690,8 @@ async fn review(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
         }
         return review_local(api, args).await;
     };
-    let (name, repository_id) = connected_repository(api, &args.repository).await?;
+    let (name, repository_id, provider) =
+        locate_repository(api, &args.repository, RepositoryRead::Connected).await?;
     let request = if args.full {
         api.request_full_review(repository_id, number).await
     } else {
@@ -1043,13 +2699,17 @@ async fn review(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
     };
     let requested = match request {
         Ok(requested) => requested,
-        Err(error) if error.status() == Some(403) => {
+        Err(error) if error.status() == Some(403) && !error.is_private_beta_required() => {
             return Err(anyhow::Error::new(error).context(
                 "this sign-in cannot request reviews; run `proofline login` and keep the reviews:request permission",
             ));
         }
         Err(error) => return Err(error.into()),
     };
+    let paused = format!(
+        "; automatic reviews are stopped on this {}",
+        provider.change_request()
+    );
     say(&format!(
         "{} review run {} of {name} #{}{}.",
         match (requested.existing, args.full) {
@@ -1060,12 +2720,29 @@ async fn review(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
         requested.run_number,
         number,
         if requested.automatic_reviews_paused {
-            "; automatic reviews are stopped on this pull request"
+            paused.as_str()
         } else {
             ""
         }
     ));
-    finish(api, requested.review_id, args).await
+    if let Some(warning) = &requested.model_warning {
+        say(&format!(
+            "{} {}",
+            args.output
+                .color
+                .unwrap_or_default()
+                .stderr()
+                .paint(Sgr::Yellow, "This review checks fixed rules only:"),
+            text::terminal_safe(&warning.cause)
+        ));
+    }
+    finish(
+        api,
+        requested.review_id,
+        requested.model_warning.as_ref(),
+        args,
+    )
+    .await
 }
 
 /// Reviews the checkout's local changes against the commit they build on.
@@ -1124,7 +2801,7 @@ async fn review_local(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
             verifying.finding_id, verifying.iteration
         ));
     }
-    finish(api, requested.review_id, args).await
+    finish(api, requested.review_id, None, args).await
 }
 
 async fn review_files(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
@@ -1147,12 +2824,12 @@ async fn review_files(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
         request.paths.len(),
         request.commit_sha
     ));
-    finish(api, requested.review_id, args).await
+    finish(api, requested.review_id, None, args).await
 }
 
 /// Reviews pushed commits: one commit against its parent, or a range. The
-/// names are resolved to exact commits once, here; nothing leaves the
-/// machine but the two SHAs, because GitHub already has the code.
+/// names are pinned to exact commits here; nothing leaves the
+/// machine but the two SHAs; the connected repository holds the code.
 async fn review_pushed(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
     let checkout = std::path::Path::new(".");
     let change = match (&args.commit, &args.range) {
@@ -1176,19 +2853,29 @@ async fn review_pushed(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> 
         request.base_commit_sha,
         request.head_commit_sha
     ));
-    finish(api, requested.review_id, args).await
+    finish(api, requested.review_id, None, args).await
 }
 
 /// Prints the requested review's link, or waits for it and prints its result.
-async fn finish(api: &Api, review_id: Uuid, args: &ReviewArgs) -> anyhow::Result<Verdict> {
+/// A rules-only warning joins the JSON acknowledgment; the caller already
+/// stated it to a person.
+async fn finish(
+    api: &Api,
+    review_id: Uuid,
+    model_warning: Option<&ModelWarning>,
+    args: &ReviewArgs,
+) -> anyhow::Result<Verdict> {
     if args.no_wait {
         let mut stdout = std::io::stdout().lock();
         let url = api.review_url(review_id);
         if args.output.json {
-            let acknowledgment = serde_json::json!({
+            let mut acknowledgment = serde_json::json!({
                 "review_id": review_id,
                 "review_url": url.as_str(),
             });
+            if let Some(warning) = model_warning {
+                acknowledgment["model_warning"] = serde_json::to_value(warning)?;
+            }
             writeln!(stdout, "{}", serde_json::to_string_pretty(&acknowledgment)?)?;
         } else {
             writeln!(stdout, "{url}")?;
@@ -1215,14 +2902,15 @@ async fn findings(api: &Api, args: &FindingsArgs) -> anyhow::Result<Verdict> {
                 Some(raw) => git::commit_sha(raw)?,
                 None => git::head().await?,
             };
-            let (name, repository_id) = reviewed_repository(api, &args.repository).await?;
+            let (name, repository_id, provider) =
+                locate_repository(api, &args.repository, RepositoryRead::History).await?;
             // An audit is a revision scan of this commit too, but its
             // findings are in its report, so it never answers for the head.
             latest(api, repository_id, &sha, |item| {
                 item.audit_mode.is_none() && item.head_commit_sha.as_deref() == Some(sha.as_str())
             })
-                .await?
-                .with_context(|| format!("no review of {name} has head commit {sha}; push it and open a pull request, or name one with --pr"))?
+            .await?
+            .with_context(|| provider.no_head_review(&name, &sha))?
         }
     };
     let format = if args.sarif {
@@ -1269,26 +2957,57 @@ async fn read_review(
         Some(deadline) if tokio::time::Instant::now() < deadline => deadline,
         _ => return read_review_once(api, review_id, sarif).await.map(Some),
     };
+    poll_until(
+        deadline,
+        || read_review_once(api, review_id, sarif),
+        |read: &ReviewRead| read.2.is_some(),
+        |read: &ReviewRead| format!("Review is {}", text::one_line(&read.1.status)),
+    )
+    .await
+}
+
+/// Reads until `done` holds or `deadline` passes, waiting 5 seconds after the
+/// first read and twice as long after each later one, up to a minute. No read
+/// starts at or after the deadline. A read still pending then is dropped and
+/// the last answer before it stands; `None` means no read answered. After an
+/// unfinished read, the status line shows the `phase` it names.
+async fn poll_until<T, F>(
+    deadline: tokio::time::Instant,
+    mut read: impl FnMut() -> F,
+    done: impl Fn(&T) -> bool,
+    phase: impl Fn(&T) -> String,
+) -> anyhow::Result<Option<T>>
+where
+    F: Future<Output = anyhow::Result<T>>,
+{
     let mut delay = FIRST_POLL_SECONDS;
+    // A request the deadline cuts off leaves the last read standing.
+    let mut last = None;
+    // Shown only once a read is unfinished, so a finished review prints none.
+    let mut wait: Option<progress::Wait> = None;
     loop {
-        let Ok(read) =
-            tokio::time::timeout_at(deadline, read_review_once(api, review_id, sarif)).await
-        else {
-            return Ok(None);
+        let reading = tokio::time::timeout_at(deadline, read());
+        let reading = match &wait {
+            Some(wait) => wait.during(reading).await,
+            None => reading.await,
         };
-        let read = read?;
+        let Ok(answer) = reading else {
+            return Ok(last);
+        };
+        let answer = answer?;
         let now = tokio::time::Instant::now();
-        if read.2.is_some() || now >= deadline {
-            return Ok(Some(read));
+        if done(&answer) || now >= deadline {
+            return Ok(Some(answer));
         }
-        say(&format!(
-            "Review is {}; checking again in {delay} seconds.",
-            text::one_line(&read.1.status)
-        ));
-        tokio::time::sleep_until(deadline.min(now + Duration::from_secs(delay))).await;
+        let wait = progress::show(&mut wait, phase(&answer));
+        wait.during(tokio::time::sleep_until(
+            deadline.min(now + Duration::from_secs(delay)),
+        ))
+        .await;
         if tokio::time::Instant::now() >= deadline {
-            return Ok(Some(read));
+            return Ok(Some(answer));
         }
+        last = Some(answer);
         delay = (delay * 2).min(LONGEST_POLL_SECONDS);
     }
 }
@@ -1320,6 +3039,7 @@ async fn show(
     format: OutputFormat,
     fail_on: Option<Severity>,
 ) -> anyhow::Result<Verdict> {
+    let color = output.color.unwrap_or_default();
     let deadline = if wait {
         Some(poll_deadline(output.timeout)?)
     } else {
@@ -1332,10 +3052,10 @@ async fn show(
     };
     // `audit_mode` marks an audit, as on a listed review (`ReviewSummary`).
     if raw.get("audit_mode").is_some_and(|mode| !mode.is_null()) {
-        print_audit(api, raw, &detail, format)?;
+        print_audit(api, raw, &detail, format, color.stdout())?;
         return Ok(Verdict::NotComplete);
     }
-    print_review(api, review_id, raw, &detail, state, format)?;
+    print_review(api, review_id, raw, &detail, state, format, color.stdout())?;
     match state {
         Some(Outcome::Completed) => {
             let verdict = review_verdict(&detail, fail_on);
@@ -1346,28 +3066,45 @@ async fn show(
                 Verdict::Unavailable => say(
                     "Proofline returned the completed review without `open_items`, so --fail-on could not be measured. It is not a pass.",
                 ),
-                Verdict::Done | Verdict::NotComplete | Verdict::Blocked | Verdict::Regressed => {}
+                Verdict::Done
+                | Verdict::NotComplete
+                | Verdict::Blocked
+                | Verdict::Regressed
+                | Verdict::Refused => {}
             }
             return Ok(verdict);
         }
-        Some(ended) => say_not_complete(ended),
+        Some(ended) => say_not_complete(ended, color.stderr()),
         None if wait => say(&format!(
-            "The review was still {} after {} minutes; it continues at {}",
-            text::one_line(&detail.status),
+            "After {} minutes the review was {} when last read; see its current status at {}",
             output.timeout,
+            text::one_line(&detail.status),
             api.review_url(review_id)
         )),
-        None => say("The review has not finished; pass --wait to wait for its result."),
+        None => say(&format!(
+            "{} pass {} to wait for its result.",
+            color
+                .stderr()
+                .paint(Sgr::Yellow, "The review has not finished;"),
+            color.stderr().paint(Sgr::Bold, "--wait")
+        )),
     }
     Ok(Verdict::NotComplete)
 }
 
-fn say_not_complete(ended: Outcome) {
-    say(if ended == Outcome::Incomplete {
-        "The result is incomplete: a code or environment assessment is unavailable or incomplete."
+fn say_not_complete(ended: Outcome, style: Style) {
+    let (prefix, detail) = if ended == Outcome::Incomplete {
+        (
+            "The result is incomplete:",
+            "a code or environment assessment is unavailable or incomplete.",
+        )
     } else {
-        "The review did not finish, so it has no complete result."
-    });
+        (
+            "The review did not finish,",
+            "so it has no complete result.",
+        )
+    };
+    say(&format!("{} {detail}", style.paint(Sgr::Yellow, prefix)));
 }
 
 /// The commit a CI job tests: `--commit`, else the runner's `COMMIT_SHA`
@@ -1392,7 +3129,10 @@ fn ci_commit(flag: Option<&str>) -> anyhow::Result<String> {
 fn ci_ending(result: anyhow::Result<Verdict>) -> anyhow::Result<Verdict> {
     match result {
         Err(error) if unavailable(&error) => {
-            say(&format!("proofline: {error:#}"));
+            say(&format!(
+                "proofline: {}",
+                text::terminal_safe(&format!("{error:#}"))
+            ));
             Ok(Verdict::Unavailable)
         }
         result => result,
@@ -1418,6 +3158,7 @@ async fn ci_job(
     org: Option<Uuid>,
     args: &CiReviewArgs,
     commit: &str,
+    color: Color,
 ) -> anyhow::Result<Verdict> {
     let (api, request) = match (token, issuer) {
         (None, Some(issuer)) => {
@@ -1428,7 +3169,7 @@ async fn ci_job(
         }
         (token, _) => (connect(http, token, org).await?, None),
     };
-    ci_review(&api, args, commit, request.as_ref()).await
+    ci_review(&api, args, commit, request.as_ref(), color).await
 }
 
 /// How long a pull-request job waits for the App's review of its head before
@@ -1491,13 +3232,16 @@ async fn ci_review(
     args: &CiReviewArgs,
     commit: &str,
     request: Option<&github_actions::ReviewRequest>,
+    color: Color,
 ) -> anyhow::Result<Verdict> {
     let started = tokio::time::Instant::now();
     let deadline = poll_deadline(args.timeout)?;
-    let (name, repository_id) = connected_repository(api, &args.repository).await?;
+    let (name, repository_id, provider) =
+        locate_repository(api, &args.repository, RepositoryRead::Connected).await?;
     let Some(review_id) = wait_for_head_review(
         api,
         &name,
+        provider,
         repository_id,
         commit,
         args.timeout,
@@ -1530,9 +3274,18 @@ async fn ci_review(
         &detail,
         state,
         OutputFormat::from_json(args.json),
+        color.stdout(),
     )?;
     let verdict = ci_verdict(state, detail.open_items.as_ref(), args.fail_on);
-    say_ci_ending(api, review_id, &detail, state, verdict, args.timeout);
+    say_ci_ending(
+        api,
+        review_id,
+        &detail,
+        state,
+        verdict,
+        args.timeout,
+        color.stderr(),
+    );
     Ok(verdict)
 }
 
@@ -1542,6 +3295,7 @@ async fn ci_review(
 async fn wait_for_head_review(
     api: &Api,
     name: &str,
+    provider: SourceProvider,
     repository_id: Uuid,
     commit: &str,
     timeout_minutes: u64,
@@ -1551,19 +3305,21 @@ async fn wait_for_head_review(
 ) -> anyhow::Result<Option<Uuid>> {
     let request_at = started + REQUEST_AFTER;
     let mut delay = FIRST_POLL_SECONDS;
+    let mut wait: Option<progress::Wait> = None;
     loop {
-        let found = latest(api, repository_id, commit, |item| {
+        let listing = latest(api, repository_id, commit, |item| {
             item.kind == "PULL_REQUEST" && item.head_commit_sha.as_deref() == Some(commit)
-        })
-        .await?;
+        });
+        let found = match &wait {
+            Some(wait) => wait.during(listing).await,
+            None => listing.await,
+        }?;
         if found.is_some() {
             return Ok(found);
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            say(&format!(
-                "No pull-request review of {name} has head commit {commit} after {timeout_minutes} minutes. Proofline reviews a commit once it is the head of an open pull request."
-            ));
+            say(&provider.no_ci_review(name, commit, timeout_minutes));
             return Ok(None);
         }
         if now >= request_at
@@ -1572,11 +3328,16 @@ async fn wait_for_head_review(
         {
             return Ok(Some(id));
         }
-        say(&format!(
-            "No review of {name} at {commit} yet; checking again in {delay} seconds."
-        ));
+        let short = commit.get(..12).unwrap_or(commit);
+        let wait = progress::show(
+            &mut wait,
+            format!("Waiting for a review of {name} at {short}"),
+        );
         let pending = request.is_some().then_some(request_at);
-        tokio::time::sleep(next_pause(delay, now, deadline, pending)).await;
+        wait.during(tokio::time::sleep(next_pause(
+            delay, now, deadline, pending,
+        )))
+        .await;
         delay = (delay * 2).min(LONGEST_POLL_SECONDS);
     }
 }
@@ -1642,10 +3403,11 @@ fn say_ci_ending(
     state: Option<Outcome>,
     verdict: Verdict,
     timeout_minutes: u64,
+    style: Style,
 ) {
     match state {
         None => say(&format!(
-            "The review was still {} after {timeout_minutes} minutes; it continues at {}",
+            "The {timeout_minutes}-minute limit has passed. The review was {} when last read and continues at {}",
             text::one_line(&detail.status),
             api.review_url(review_id)
         )),
@@ -1656,9 +3418,13 @@ fn say_ci_ending(
             Verdict::Unavailable => say(
                 "Proofline returned the completed review without `open_items`, so --fail-on could not be measured. It is not a pass.",
             ),
-            Verdict::Done | Verdict::NotComplete | Verdict::Blocked | Verdict::Regressed => {}
+            Verdict::Done
+            | Verdict::NotComplete
+            | Verdict::Blocked
+            | Verdict::Regressed
+            | Verdict::Refused => {}
         },
-        Some(ended) => say_not_complete(ended),
+        Some(ended) => say_not_complete(ended, style),
     }
 }
 
@@ -1716,13 +3482,14 @@ fn review_verdict(detail: &ReviewDetail, fail_on: Option<Severity>) -> Verdict {
     }
 }
 
-/// A repository audit read as a review: its findings are in its report, which
+/// A whole-repository review read as a review: its findings are in its report, which
 /// the review page links, so it is never a result to read as complete.
 fn print_audit(
     api: &Api,
     raw: serde_json::Value,
     detail: &ReviewDetail,
     format: OutputFormat,
+    style: Style,
 ) -> anyhow::Result<()> {
     let url = api.review_url(detail.id);
     let mut stdout = std::io::stdout().lock();
@@ -1738,7 +3505,7 @@ fn print_audit(
         }
         // `read_review` refuses SARIF for any review but a pull request's.
         OutputFormat::Sarif | OutputFormat::Text => {
-            write!(stdout, "{}", render::audit(&url))?;
+            write!(stdout, "{}", render::styled_audit(&url, style))?;
         }
     }
     Ok(())
@@ -1751,6 +3518,7 @@ fn print_review(
     detail: &ReviewDetail,
     state: Option<Outcome>,
     format: OutputFormat,
+    style: Style,
 ) -> anyhow::Result<()> {
     let mut stdout = std::io::stdout().lock();
     match format {
@@ -1778,7 +3546,7 @@ fn print_review(
             write!(
                 stdout,
                 "{}",
-                render::review(detail, state, &api.review_url(detail.id))
+                render::styled_review(detail, state, &api.review_url(detail.id), style)
             )?;
         }
     }
@@ -1800,6 +3568,249 @@ mod tests {
     use super::*;
 
     const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
+
+    /// The provider of a remote on gitlab.com, on an Enterprise Server host,
+    /// on github.com, and of a plain Git server chosen with
+    /// `--source-provider git`.
+    fn providers() -> [(&'static str, SourceProvider); 4] {
+        [
+            ("gitlab.com", SourceProvider::for_host(None, "gitlab.com")),
+            ("ghe", SourceProvider::for_host(None, "github.example.com")),
+            ("github.com", SourceProvider::for_host(None, "github.com")),
+            (
+                "git",
+                SourceProvider::for_host(Some(SourceProvider::Git), "git.example.com"),
+            ),
+        ]
+    }
+
+    #[test]
+    fn review_request_names_the_providers_change_request() {
+        let said: Vec<_> = providers()
+            .map(|(host, provider)| (host, provider.change_request()))
+            .into();
+        assert_eq!(
+            said,
+            [
+                ("gitlab.com", "merge request"),
+                ("ghe", "pull request"),
+                ("github.com", "pull request"),
+                ("git", "change"),
+            ]
+        );
+    }
+
+    #[test]
+    fn findings_for_an_unreviewed_head_names_the_providers_change_request() {
+        let sha = "a".repeat(40);
+        let said = providers().map(|(_, provider)| provider.no_head_review("acme/api", &sha));
+        assert_eq!(
+            said[0],
+            format!(
+                "no review of acme/api has head commit {sha}; push it and open a merge request, or name one with --pr"
+            )
+        );
+        for github in &said[1..3] {
+            assert_eq!(
+                *github,
+                format!(
+                    "no review of acme/api has head commit {sha}; push it and open a pull request, or name one with --pr"
+                )
+            );
+        }
+        assert_eq!(
+            said[3],
+            format!(
+                "no review of acme/api has head commit {sha}; request one with `proofline review --commit {sha}`"
+            )
+        );
+    }
+
+    #[test]
+    fn ci_review_timeout_names_the_providers_change_request() {
+        let said = providers().map(|(_, provider)| provider.no_ci_review("acme/api", "abc", 20));
+        assert_eq!(
+            said[0],
+            "No merge-request review of acme/api has head commit abc after 20 minutes. Proofline reviews a commit once it is the head of an open merge request."
+        );
+        for github in &said[1..3] {
+            assert_eq!(
+                github,
+                "No pull-request review of acme/api has head commit abc after 20 minutes. Proofline reviews a commit once it is the head of an open pull request."
+            );
+        }
+        assert!(!said[3].contains("open a"), "{}", said[3]);
+        assert!(said[3].starts_with("No review of acme/api has head commit abc after 20 minutes."));
+    }
+
+    #[test]
+    fn empty_history_names_the_providers_change_request() {
+        let empty = json!({"items": [], "truncated": false});
+        let said = providers()
+            .map(|(_, provider)| render::history(&empty, provider.change_request()).unwrap());
+        assert_eq!(said[0], ["No runs recorded for this merge request."]);
+        assert_eq!(said[1], ["No runs recorded for this pull request."]);
+        assert_eq!(said[2], ["No runs recorded for this pull request."]);
+        assert_eq!(said[3], ["No runs recorded for this change."]);
+    }
+
+    #[test]
+    fn a_bare_repository_name_takes_githubs_nouns() {
+        assert_eq!(
+            RepositorySelector::Name("acme/api".to_owned())
+                .provider()
+                .change_request(),
+            "pull request"
+        );
+    }
+
+    #[test]
+    fn add_scope_keeps_the_stored_scopes_and_adds_only_new_ones() {
+        let added = ["org:read".to_owned(), "setup:write".to_owned()];
+        assert_eq!(
+            merged_scopes(Some("reviews:read findings:read setup:write"), &added),
+            ["reviews:read", "findings:read", "setup:write", "org:read"]
+        );
+        assert_eq!(
+            merged_scopes(None, &added[..1]),
+            [
+                "reviews:read",
+                "findings:read",
+                "reviews:request",
+                "org:read"
+            ]
+        );
+        assert_eq!(merged_scopes(Some(" "), &added[..1]).len(), 4);
+    }
+
+    #[test]
+    fn add_scope_is_repeatable_and_refuses_scope_and_mcp() {
+        let parsed = Cli::try_parse_from([
+            "proofline",
+            "login",
+            "--add-scope",
+            "org:read",
+            "--add-scope",
+            "org:configure",
+        ])
+        .expect("parses");
+        let Command::Login(args) = parsed.command else {
+            panic!("not login");
+        };
+        assert_eq!(args.add_scopes, ["org:read", "org:configure"]);
+        for other in [["--scope", "org:read"], ["--mcp", "--org=x"]] {
+            let mut line = vec!["proofline", "login", "--add-scope", "org:read"];
+            line.extend(&other[..1]);
+            if other[0] == "--scope" {
+                line.push(other[1]);
+            }
+            assert!(Cli::try_parse_from(line).is_err(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn present_splits_what_failed_from_the_outermost_hint() {
+        let missing = anyhow::Error::new(credentials::CredentialError::Missing(
+            "https://proofline.sh".to_owned(),
+        ));
+        assert_eq!(
+            present(&missing),
+            (
+                "not signed in to https://proofline.sh".to_owned(),
+                Some("run `proofline login`, or set PROOFLINE_TOKEN".to_owned())
+            )
+        );
+        let wrapped = sign_in_for(
+            missing,
+            "`proofline secret set`",
+            "proofline login --add-scope secrets:write",
+        );
+        let (what, hint) = present(&wrapped);
+        assert_eq!(
+            what,
+            "could not sign in for `proofline secret set`: not signed in to https://proofline.sh"
+        );
+        assert_eq!(
+            hint.as_deref(),
+            Some("run `proofline login --add-scope secrets:write`")
+        );
+        assert!(!what.contains("run `"), "{what}");
+
+        // A failure a sign-in does not fix keeps its own hint.
+        let keychain = sign_in_for(
+            credentials::CredentialError::Keychain("no bus".to_owned()).into(),
+            "`proofline recheck`",
+            "proofline login --add-scope reviews:request",
+        );
+        assert_eq!(
+            present(&keychain).1.as_deref(),
+            Some("set PROOFLINE_TOKEN to a personal token instead")
+        );
+
+        // A plain context above a hinted layer keeps the hint beneath it.
+        let outer = hint_only("the approval read needs org:read", "run `x`").context("reading");
+        assert_eq!(
+            present(&outer),
+            (
+                "reading: the approval read needs org:read".to_owned(),
+                Some("run `x`".to_owned())
+            )
+        );
+    }
+
+    #[test]
+    fn setup_at_the_root_points_to_init_and_setup() {
+        let error = Cli::try_parse_from(["proofline", "--setup"]).expect_err("refused");
+        let hint = parse_hint(&error).expect("hint");
+        assert!(hint.contains("`proofline init`"), "{hint}");
+        assert!(hint.contains("`proofline setup`"), "{hint}");
+        let other = Cli::try_parse_from(["proofline", "--bogus"]).expect_err("refused");
+        assert_eq!(parse_hint(&other), None);
+    }
+
+    fn organizations() -> Vec<clerk_sign_in::Organization> {
+        ["acme", "staging"]
+            .iter()
+            .enumerate()
+            .map(|(index, name)| clerk_sign_in::Organization {
+                id: Uuid::from_u128(index as u128 + 1),
+                name: (*name).to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_terminal_picks_an_organization_by_number() {
+        let several = organizations();
+        let mut output = Vec::new();
+        let chosen = choose_organization(&several, &b"3\nx\n2\n"[..], &mut output).expect("reads");
+        assert_eq!(chosen, Some(1));
+        let shown = String::from_utf8(output).expect("utf-8");
+        assert!(shown.contains("  1) acme  "), "{shown}");
+        assert!(shown.contains("  2) staging  "), "{shown}");
+        assert_eq!(
+            shown.matches("Enter a number from 1 to 2.").count(),
+            2,
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn ended_input_picks_no_organization() {
+        let several = organizations();
+        let chosen = choose_organization(&several, &b""[..], Vec::new()).expect("reads");
+        assert_eq!(chosen, None);
+        let refusal = several_organizations(&several).to_string();
+        assert!(
+            refusal.contains("Pass --org with one of these IDs"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains(&format!("  {}  acme", several[0].id)),
+            "{refusal}"
+        );
+    }
+
     const REPOSITORY: &str = "0190f3a0-0000-7000-8000-0000000000f0";
     const REQUESTED: &str = "0190f3a0-0000-7000-8000-0000000000f1";
     const HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
@@ -2058,14 +4069,24 @@ mod tests {
                 fail_on: None,
                 repository: RepositoryArgs {
                     repo: Some("acme/app".to_owned()),
+                    source_provider: None,
                     remote: "origin".to_owned(),
                 },
             };
             let token = stored_token.then(|| SecretString::from("plp_stored"));
             let org = stored_token.then(|| ORG.parse().unwrap());
-            let ended = ci_job(http, token, Some(issuer), event, org, &args, HEAD)
-                .await
-                .unwrap();
+            let ended = ci_job(
+                http,
+                token,
+                Some(issuer),
+                event,
+                org,
+                &args,
+                HEAD,
+                Color::Never,
+            )
+            .await
+            .unwrap();
             assert_eq!(ended, verdict, "{case}");
 
             let received = received.lock().unwrap().clone();
@@ -2129,10 +4150,21 @@ mod tests {
             fail_on: None,
             repository: RepositoryArgs {
                 repo: Some("acme/app".to_owned()),
+                source_provider: None,
                 remote: "origin".to_owned(),
             },
         };
-        let verdict = ci_job(http, None, Some(issuer), "pull_request", None, &args, HEAD).await;
+        let verdict = ci_job(
+            http,
+            None,
+            Some(issuer),
+            "pull_request",
+            None,
+            &args,
+            HEAD,
+            Color::Never,
+        )
+        .await;
         ticker.abort();
         let received = received.lock().unwrap().clone();
         (verdict, received)
@@ -2187,6 +4219,57 @@ mod tests {
                 "{ended:?}"
             );
         }
+    }
+
+    /// Two reads answer, each with its own run, and the deadline cuts off
+    /// the third: the second answer is the one that stands. A hook measures
+    /// its findings; CI reports a review that did not finish as unavailable.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_the_deadline_cuts_off_leaves_the_latest_answer() {
+        let ticker = tokio::spawn(async {
+            for _ in 0..1_000_000 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let reads = Arc::new(Mutex::new(0_u64));
+        let counted = Arc::clone(&reads);
+        let app = Router::new().route(
+            &format!("/api/v1/organizations/{ORG}/reviews/{REQUESTED}"),
+            get(move || {
+                let reads = Arc::clone(&counted);
+                async move {
+                    let read = {
+                        let mut reads = reads.lock().unwrap();
+                        *reads += 1;
+                        *reads
+                    };
+                    if read > 2 {
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                    }
+                    Json(json!({
+                        "id": REQUESTED, "kind": "PULL_REQUEST", "status": "RUNNING",
+                        "head_commit_sha": HEAD, "pull_request_number": 12,
+                        "run_number": read, "assessment_count": 0, "assessments": [],
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = Http::new(Origin::parse(&origin).unwrap()).unwrap();
+        let api = Api::new(http, SecretString::from("token"), ORG.parse().unwrap());
+        // Reads start at 0, 5 and 15 seconds; the client's own request
+        // timeout is 30 seconds, so the deadline is what ends the third.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        let read = read_review(&api, REQUESTED.parse().unwrap(), Some(deadline), false).await;
+        ticker.abort();
+        let (raw, detail, state) = read.unwrap().expect("an answered read stands");
+        assert_eq!(*reads.lock().unwrap(), 3);
+        assert_eq!(detail.run_number, Some(2));
+        // JSON output prints the raw document, which must be the same read.
+        assert_eq!(raw["run_number"], 2);
+        assert!(state.is_none());
     }
 
     /// A credential granted for 100 seconds is renewed at the first read past
@@ -2371,6 +4454,504 @@ mod tests {
         assert_eq!(
             ci_verdict(Some(Outcome::Incomplete), None, serious),
             Verdict::NotComplete
+        );
+    }
+
+    #[test]
+    fn audit_text_names_a_whole_repository_review() {
+        let url = url::Url::parse("https://app.proofline.sh/reviews/1").unwrap();
+        assert_eq!(
+            render::audit(&url),
+            "Whole-repository review: its findings are in its report, not in this review.\n\
+             https://app.proofline.sh/reviews/1\n"
+        );
+    }
+
+    #[test]
+    fn ci_deploy_help_names_exit_four_causes() {
+        let help = Cli::try_parse_from(["proofline", "ci", "deploy", "--help"]).unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = help.to_string();
+        let (_, exit_four) = help.split_once("\n  4  ").unwrap();
+        let exit_four = exit_four.split_once("\n\n").unwrap().0;
+        let exit_four = exit_four.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "Proofline",
+            "during credential renewal, GitHub's OIDC issuer",
+            "could not be reached or failed transiently",
+            "on the first read or on five reads in a row",
+        ] {
+            assert!(exit_four.contains(expected), "{exit_four}");
+        }
+    }
+
+    #[test]
+    fn parked_knowledge_commands_stay_out_of_help_and_completions() {
+        let help = Cli::grouped_command()
+            .try_get_matches_from(["proofline", "--help"])
+            .unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = help.to_string();
+        let mut shell = Vec::new();
+        completions(clap_complete::Shell::Bash, &mut shell).unwrap();
+        let shell = String::from_utf8(shell).unwrap();
+        let help_has = |name| {
+            help.lines()
+                .any(|line| line.split_whitespace().next() == Some(name))
+        };
+        // A top-level command completes as `proofline__subcmd__NAME`; a
+        // nested one such as `config plan` carries its parent's name too.
+        let completion_has = |name: &str| {
+            let command = format!("proofline__subcmd__{name}");
+            shell
+                .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+                .any(|word| word == command)
+        };
+        for name in ["wiki", "plan"] {
+            assert!(!help_has(name), "{name} appeared in help");
+            assert!(!completion_has(name), "{name} appeared in completions");
+        }
+        for name in ["ask", "config", "fix"] {
+            assert!(help_has(name), "{name} was missing from help");
+            assert!(completion_has(name), "{name} was missing from completions");
+        }
+        assert!(Cli::try_parse_from(["proofline", "wiki", "list", "--repo", "owner/name"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "proofline",
+                "plan",
+                "get",
+                "018f5605-5308-79fd-8c99-d6601e941b31",
+            ])
+            .is_ok()
+        );
+    }
+
+    /// Each read that prints a table on a terminal takes `--json`.
+    #[test]
+    fn table_reads_take_json() {
+        const REVIEW: &str = "018f5605-5308-79fd-8c99-d6601e941b31";
+        for args in [
+            &["reviews", "--json"][..],
+            &["reviews", "candidates", "--json"],
+            &["history", "--pr", "7", "--json"],
+            &["rules-applied", REVIEW, "--json"],
+            &["config", "get", "--explain", "--json"],
+            &["learnings", "list", "--json"],
+        ] {
+            let parsed =
+                Cli::try_parse_from(std::iter::once("proofline").chain(args.iter().copied()));
+            assert!(parsed.is_ok(), "{args:?}: {parsed:?}");
+        }
+    }
+
+    /// A new command cannot drop out of the grouped top-level help, and a
+    /// group cannot name a hidden or removed command.
+    #[test]
+    fn every_visible_command_is_in_exactly_one_help_group() {
+        let command = Cli::grouped_command();
+        let mut grouped: Vec<&str> = COMMAND_GROUPS
+            .iter()
+            .flat_map(|(_, names)| names.iter().copied())
+            .collect();
+        for name in &grouped {
+            let subcommand = command.find_subcommand(name);
+            assert!(
+                subcommand.is_some_and(|subcommand| !subcommand.is_hide_set()),
+                "{name} is grouped but is not a visible command"
+            );
+        }
+        let mut visible: Vec<&str> = command
+            .get_subcommands()
+            .filter(|subcommand| !subcommand.is_hide_set())
+            .map(clap::Command::get_name)
+            .collect();
+        grouped.sort_unstable();
+        visible.sort_unstable();
+        assert_eq!(grouped, visible);
+    }
+
+    /// Every visible long flag says what it takes in `--help`, so a new flag
+    /// cannot ship without a description. Clap's own `--help` and
+    /// `--version` describe themselves.
+    #[test]
+    fn every_visible_long_flag_has_help() {
+        fn walk(command: &clap::Command, path: &str, missing: &mut Vec<String>) {
+            for arg in command.get_arguments() {
+                let Some(long) = arg.get_long() else { continue };
+                if arg.is_hide_set() || matches!(long, "help" | "version") {
+                    continue;
+                }
+                if arg.get_help().is_none() && arg.get_long_help().is_none() {
+                    missing.push(format!("{path} --{long}"));
+                }
+            }
+            for child in command
+                .get_subcommands()
+                .filter(|child| !child.is_hide_set())
+            {
+                walk(child, &format!("{path} {}", child.get_name()), missing);
+            }
+        }
+        let mut command = <Cli as clap::CommandFactory>::command();
+        command.build();
+        let mut missing = Vec::new();
+        walk(&command, "proofline", &mut missing);
+        assert!(
+            missing.is_empty(),
+            "flags without help:\n{}",
+            missing.join("\n")
+        );
+    }
+
+    /// Polls `script` against a deadline `seconds` away on a paused clock.
+    /// Each read takes its seconds, then answers; "finished" ends the review.
+    /// Returns the second each read started at and the answer kept.
+    async fn poll_script(
+        seconds: u64,
+        script: &[(u64, &'static str)],
+    ) -> (Vec<u64>, Option<&'static str>) {
+        let start = tokio::time::Instant::now();
+        let started = Mutex::new(Vec::new());
+        let reads = std::cell::Cell::new(0);
+        let kept = poll_until(
+            start + Duration::from_secs(seconds),
+            || {
+                let (takes, answer) = script[reads.get().min(script.len() - 1)];
+                reads.set(reads.get() + 1);
+                started.lock().unwrap().push(start.elapsed().as_secs());
+                async move {
+                    tokio::time::sleep(Duration::from_secs(takes)).await;
+                    anyhow::Ok(answer)
+                }
+            },
+            |answer: &&str| *answer == "finished",
+            |answer: &&str| (*answer).to_owned(),
+        )
+        .await
+        .unwrap();
+        (started.into_inner().unwrap(), kept)
+    }
+
+    // A read the deadline cuts off leaves the earlier one standing, so a
+    // finding that read recorded still decides.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_the_deadline_cuts_off_keeps_the_earlier_answer() {
+        let (started, kept) = poll_script(8, &[(0, "finding"), (10, "later")]).await;
+        // The deadline cut off the second read, not the pause before it.
+        assert_eq!(started, [0, 5]);
+        assert_eq!(kept, Some("finding"));
+    }
+
+    // A read that answers before the deadline replaces the earlier one, so a
+    // finding first recorded there decides.
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_keeps_the_latest_answer() {
+        let (started, kept) = poll_script(8, &[(0, "running"), (1, "finding")]).await;
+        assert_eq!(started, [0, 5]);
+        assert_eq!(kept, Some("finding"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn polling_waits_longer_after_each_read_and_stops_when_finished() {
+        let (started, kept) = poll_script(100, &[(0, "running")]).await;
+        assert_eq!(started, [0, 5, 15, 35, 75]);
+        assert_eq!(kept, Some("running"));
+        let (started, kept) =
+            poll_script(100, &[(0, "running"), (0, "running"), (2, "finished")]).await;
+        assert_eq!(started, [0, 5, 15]);
+        assert_eq!(kept, Some("finished"));
+        // No read answered before the deadline.
+        let (started, kept) = poll_script(8, &[(9, "late")]).await;
+        assert_eq!(started, [0]);
+        assert_eq!(kept, None);
+    }
+
+    #[test]
+    fn time_left_reads_as_a_person_counts() {
+        for (seconds, expected) in [
+            (0, "expired"),
+            (59, "< 1 minute"),
+            (60, "in 1 minute"),
+            (3599, "in 59 minutes"),
+            (3600, "in 1 hour"),
+            (3 * 3600 + 59, "in 3 hours"),
+            (86_400, "in 1 day"),
+            (7 * 86_400 - 1, "in 6 days"),
+        ] {
+            assert_eq!(time_left(seconds), expected, "{seconds}");
+        }
+    }
+
+    #[test]
+    fn access_summary_names_capabilities_instead_of_scopes() {
+        assert_eq!(
+            access_summary("reviews:read findings:read reviews:request"),
+            "reviews, findings and review requests"
+        );
+        assert_eq!(
+            access_summary(
+                "reviews:read findings:read guidance:read reviews:request setup:write org:configure"
+            ),
+            "reviews, findings, review requests, guidance, setup and organization changes"
+        );
+        assert_eq!(access_summary("scans:request"), "whole-repository reviews");
+        assert_eq!(
+            access_summary("reviews:read future:thing"),
+            "reviews and future:thing"
+        );
+    }
+
+    fn report(name: Option<&str>, setup_lines: Vec<String>) -> StatusReport {
+        StatusReport {
+            signed_in: true,
+            console: "https://a.example".to_owned(),
+            organization: StatusOrganization {
+                id: Uuid::from_u128(1),
+                name: name.map(str::to_owned),
+            },
+            credential: StatusCredential {
+                source: "keychain",
+                kind: "proofline",
+            },
+            scopes: Some(vec!["reviews:read".to_owned(), "setup:write".to_owned()]),
+            expires_at: Some(device::now() + 6 * 86_400 + 600),
+            expired: false,
+            server: StatusServer {
+                probe: "reviews",
+                reachable: true,
+                accepted: true,
+                http_status: None,
+                error: None,
+            },
+            setup: Some(StatusSetup {
+                delegation: Some(StatusDelegation {
+                    state: "active",
+                    scopes: vec!["setup:write".to_owned()],
+                }),
+                ..StatusSetup::default()
+            }),
+            renew: "proofline login".to_owned(),
+            login: "proofline login",
+            setup_lines,
+        }
+    }
+
+    #[test]
+    fn a_pipe_keeps_the_key_value_status_lines() {
+        let gaps = vec![
+            "setup delegation: active for setup:write".to_owned(),
+            "Organization  Install the GitHub App.  proofline --org 00000000-0000-0000-0000-000000000001 init".to_owned(),
+        ];
+        let mut piped = report(Some("Acme"), gaps.clone());
+        piped.expires_at = Some(device::now() + 90 * 60);
+        assert_eq!(
+            piped_status_lines(&piped),
+            [
+                "console: https://a.example",
+                "organization: 00000000-0000-0000-0000-000000000001",
+                "token: OS keychain",
+                "scopes: reviews:read setup:write",
+                "expires: in 2 hours",
+                "server: accepted the token for reviews",
+                &gaps[0],
+                &gaps[1],
+            ]
+        );
+
+        // An expired token names the scope's sign-in, and a refused probe the renewal.
+        let mut refused = report(None, Vec::new());
+        refused.expired = true;
+        refused.renew = "proofline login --org 00000000-0000-0000-0000-000000000001".to_owned();
+        refused.server.accepted = false;
+        refused.server.http_status = Some(401);
+        refused.server.error = Some("unauthorized".to_owned());
+        let lines = piped_status_lines(&refused);
+        assert_eq!(lines[4], "expires: expired; run `proofline login`");
+        assert_eq!(
+            lines[5],
+            "server: the token is expired, revoked or malformed; run `proofline login --org 00000000-0000-0000-0000-000000000001`"
+        );
+        refused.server.http_status = Some(503);
+        assert_eq!(piped_status_lines(&refused)[5], "server: unauthorized");
+
+        // `--json` serializes the same report and none of the text views.
+        let json = serde_json::to_value(&piped).unwrap();
+        assert_eq!(
+            json["scopes"],
+            serde_json::json!(["reviews:read", "setup:write"])
+        );
+        assert_eq!(json["organization"]["name"], "Acme");
+        for text_only in ["renew", "login", "setup_lines"] {
+            assert!(json.get(text_only).is_none(), "{json}");
+        }
+    }
+
+    #[test]
+    fn status_aligns_the_account_and_puts_gaps_under_a_heading() {
+        let gaps = vec![
+            "Organization  GITHUB_APP_NOT_INSTALLED".to_owned(),
+            "  Install the GitHub App.".to_owned(),
+            "    proofline init".to_owned(),
+            String::new(),
+            "acme/web  CODE_REVIEWS_OFF".to_owned(),
+        ];
+        assert_eq!(
+            status_lines(&report(Some("Acme\u{1b}[2J"), gaps)),
+            [
+                "Console:       https://a.example",
+                "Organization:  Acme\u{fffd}[2J (00000000-0000-0000-0000-000000000001)",
+                "Token:         OS keychain",
+                "Access:        reviews and setup",
+                "Expires:       in 6 days",
+                "Server:        accepted the token for reviews",
+                "Setup:         delegated for setup",
+                "",
+                "Setup gaps:",
+                "  Organization  GITHUB_APP_NOT_INSTALLED",
+                "    Install the GitHub App.",
+                "      proofline init",
+                "",
+                "  acme/web  CODE_REVIEWS_OFF",
+            ]
+        );
+        // Without a recorded name the ID stands alone, and no gaps add no heading.
+        let lines = status_lines(&report(None, Vec::new()));
+        assert_eq!(
+            lines[1],
+            "Organization:  00000000-0000-0000-0000-000000000001"
+        );
+        assert!(!lines.iter().any(|line| line.starts_with("Setup gaps")));
+
+        let mut scan = report(None, Vec::new());
+        scan.scopes = Some(vec!["scans:request".to_owned()]);
+        scan.server.probe = "scans";
+        scan.setup = None;
+        let lines = status_lines(&scan);
+        assert_eq!(lines[3], "Access:        whole-repository reviews");
+        assert_eq!(
+            lines[5],
+            "Server:        accepted the token for whole-repository reviews"
+        );
+    }
+
+    #[test]
+    fn sign_in_lines_summarize_access_and_signed_out_names_both_commands() {
+        let origin = Origin::parse("https://a.example").unwrap();
+        let mut credential = Credential {
+            token: SecretString::from("t"),
+            organization_id: Uuid::from_u128(1),
+            scope: Some(
+                "reviews:read findings:read guidance:read reviews:request setup:write org:configure"
+                    .to_owned(),
+            ),
+            expires_at: None,
+            source: Source::Keychain,
+        };
+        assert_eq!(
+            signed_in_line(&origin, &credential, true),
+            "Signed in to https://a.example for organization 00000000-0000-0000-0000-000000000001. It can use reviews, findings, review requests, guidance, setup and organization changes."
+        );
+        // Redirected standard error keeps the exact scopes.
+        assert_eq!(
+            signed_in_line(&origin, &credential, false),
+            "Signed in to https://a.example for organization 00000000-0000-0000-0000-000000000001 with reviews:read findings:read guidance:read reviews:request setup:write org:configure."
+        );
+        credential.scope = Some("scans:request".to_owned());
+        assert!(
+            signed_in_line(&origin, &credential, true)
+                .ends_with("It can use whole-repository reviews.")
+        );
+        let [first, second] = signed_out_lines(&origin);
+        assert_eq!(first, "Not signed in to https://a.example.");
+        assert!(second.contains("`proofline init`") && second.contains("`proofline login`"));
+    }
+
+    #[test]
+    fn a_clerk_sign_in_names_the_organization_only_at_a_terminal() {
+        let origin = Origin::parse("https://a.example").unwrap();
+        let id = Uuid::from_u128(1);
+        assert_eq!(
+            clerk_signed_in_line(&origin, id, Some("Acme"), false, true),
+            "Signed in to https://a.example through Clerk for Acme, with your full access."
+        );
+        assert_eq!(
+            clerk_signed_in_line(&origin, id, None, true, true),
+            "Signed in to https://a.example through Clerk for organization 00000000-0000-0000-0000-000000000001, with your full access on the shared MCP resource."
+        );
+        for name in [Some("Acme"), None] {
+            assert_eq!(
+                clerk_signed_in_line(&origin, id, name, false, false),
+                "Signed in to https://a.example through Clerk for organization 00000000-0000-0000-0000-000000000001 with your full access."
+            );
+        }
+    }
+
+    #[test]
+    fn logout_names_the_console_control_for_each_removed_sign_in() {
+        use credentials::Removed;
+        let origin = Origin::parse("https://a.example").unwrap();
+        let proofline = Removed {
+            proofline: true,
+            clerk: false,
+        };
+        let clerk = Removed {
+            proofline: false,
+            clerk: true,
+        };
+        let both = Removed {
+            proofline: true,
+            clerk: true,
+        };
+
+        // A terminal gets one line naming the console and the control that
+        // ends each removed token.
+        assert_eq!(
+            logout_notes(&origin, proofline, false, true),
+            [
+                "Signed out of https://a.example. The token stays valid until it expires; to end it sooner, revoke it under Personal tokens in the console."
+            ]
+        );
+        let notes = logout_notes(&origin, clerk, false, true);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("Signed out of https://a.example. The Clerk token"));
+        assert!(notes[0].contains("disconnect the CLI under Connected apps"));
+        assert!(!notes[0].contains("Personal tokens"));
+        let notes = logout_notes(&origin, both, true, true);
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].contains("Personal tokens") && notes[0].contains("Connected apps"));
+        assert_eq!(
+            notes[1],
+            "PROOFLINE_TOKEN is still set in this shell, so commands still use it."
+        );
+
+        // Redirected standard error keeps one line for each removed sign-in.
+        assert_eq!(
+            logout_notes(&origin, both, false, false),
+            [
+                "Removed the https://a.example token from this computer. It stays valid until it expires unless you revoke it under Personal tokens in the console.",
+                "Removed the https://a.example Clerk sign-in from this computer. Its access token stays valid until it expires unless you disconnect the CLI under Connected apps on each organization's API tokens settings page.",
+            ]
+        );
+
+        // Nothing was revoked, so no note claims a remote change.
+        for terminal in [true, false] {
+            for removed in [proofline, clerk, both] {
+                let notes = logout_notes(&origin, removed, false, terminal);
+                assert!(notes.iter().all(|note| note.contains("valid until")));
+            }
+        }
+
+        assert_eq!(
+            logout_notes(&origin, Removed::default(), true, true),
+            [
+                "No sign-in for https://a.example is stored on this computer.",
+                "PROOFLINE_TOKEN is still set in this shell, so commands still use it.",
+            ]
+        );
+        assert_eq!(
+            logout_notes(&origin, Removed::default(), false, false),
+            ["No https://a.example token is stored on this computer."]
         );
     }
 }

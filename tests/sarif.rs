@@ -132,9 +132,27 @@ async fn serve(console: Console) -> String {
 }
 
 async fn cli(origin: &str, organization: &str, token: &str, args: &[&str]) -> Output {
+    invoke(origin, organization, token, args, None).await
+}
+
+async fn invoke(
+    origin: &str,
+    organization: &str,
+    token: &str,
+    args: &[&str],
+    no_color: Option<&str>,
+) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("TERM", "xterm");
+    if let Some(value) = no_color {
+        command.env("NO_COLOR", value);
+    }
     tokio::time::timeout(
         Duration::from_secs(15),
-        Command::new(env!("CARGO_BIN_EXE_proofline"))
+        command
             .args(["--base-url", origin, "--org", organization])
             .args(args)
             .env("PROOFLINE_TOKEN", token)
@@ -148,6 +166,42 @@ async fn cli(origin: &str, organization: &str, token: &str, args: &[&str]) -> Ou
     .await
     .unwrap()
     .unwrap()
+}
+
+#[tokio::test]
+async fn findings_style_only_cli_chrome_and_keep_machine_output_plain() {
+    let mut raw = review(vec![finding(1, "CRITICAL", vec![])]);
+    raw["assessments"][0]["findings"][0]["claim"] = json!("Claim\u{1b}[2Jwith controls");
+    let origin = serve(Console::new(raw)).await;
+    let args = ["findings", "--review", REVIEW];
+
+    let output = cli(&origin, ORG, TOKEN, &args).await;
+    let plain = std::str::from_utf8(&output.stdout).unwrap();
+    assert!(plain.contains("Claim\u{fffd}[2Jwith controls"), "{plain}");
+    assert!(!plain.contains('\u{1b}'), "{plain}");
+
+    let forced = [args.as_slice(), &["--color", "always"]].concat();
+    let output = cli(&origin, ORG, TOKEN, &forced).await;
+    let styled = std::str::from_utf8(&output.stdout).unwrap();
+    assert!(
+        styled.contains("\u{1b}[1;31mCRITICAL\u{1b}[0m"),
+        "{output:?}"
+    );
+    assert!(styled.contains("Claim\u{fffd}[2Jwith controls"), "{styled}");
+    assert!(!styled.contains("\u{1b}[2J"), "{styled}");
+    for (mode, no_color) in [("never", None), ("auto", Some("1"))] {
+        let options = [args.as_slice(), &["--color", mode]].concat();
+        let output = invoke(&origin, ORG, TOKEN, &options, no_color).await;
+        assert_eq!(output.stdout, plain.as_bytes());
+    }
+
+    let json_args = [forced.as_slice(), &["--json"]].concat();
+    let output = cli(&origin, ORG, TOKEN, &json_args).await;
+    assert!(!output.stdout.contains(&0x1b), "{output:?}");
+    assert!(
+        serde_json::from_slice::<Value>(&output.stdout).is_ok(),
+        "{output:?}"
+    );
 }
 
 async fn export(origin: &str) -> Output {
@@ -271,8 +325,9 @@ async fn code_results_keep_their_identity_and_cannot_complete_environment_assess
         1,
         true,
     ));
-    let catalog: Value = serde_json::from_str(include_str!("fixtures/risk-domains.json")).unwrap();
-    let categories: Vec<&str> = catalog["code"]
+    let vocabulary: Value =
+        serde_json::from_str(include_str!("fixtures/finding-vocabulary.json")).unwrap();
+    let categories: Vec<&str> = vocabulary["code_domains"]
         .as_array()
         .unwrap()
         .iter()
@@ -597,6 +652,63 @@ async fn code_results_keep_their_identity_and_cannot_complete_environment_assess
 }
 
 #[tokio::test]
+async fn sarif_carries_the_review_environment_coverage() {
+    let schema = schema();
+    let export_run = |document: Value| {
+        let schema = &schema;
+        async move {
+            let origin = serve(Console::new(document)).await;
+            let output = export(&origin).await;
+            (
+                output.status.code(),
+                report(&output, schema)["runs"][0].clone(),
+            )
+        }
+    };
+    // An older server omits the field; an unrecognized value never reads as
+    // checked.
+    for (label, recorded, exported) in [
+        ("omitted", None, "UNKNOWN"),
+        ("checked", Some("CHECKED"), "CHECKED"),
+        ("not checked", Some("NOT_CHECKED"), "NOT_CHECKED"),
+        ("unknown", Some("UNKNOWN"), "UNKNOWN"),
+        ("unrecognized", Some("PARTIALLY_CHECKED"), "UNKNOWN"),
+    ] {
+        let mut document = review(vec![finding(1, "WARNING", Vec::new())]);
+        if let Some(recorded) = recorded {
+            document["environment_coverage"] = json!(recorded);
+        }
+        let (code, run) = export_run(document).await;
+        assert_eq!(code, Some(0), "{label}");
+        assert_eq!(
+            run["properties"]["environmentCoverage"], exported,
+            "{label}"
+        );
+    }
+
+    // A code-only review with no findings exports NOT_CHECKED and keeps the
+    // invocation, results and assessment projections it had without the field.
+    let mut code_only = code_review();
+    code_only["code_assessment"]["findings"] = json!([]);
+    let (code_before, mut before) = export_run(code_only.clone()).await;
+    code_only["environment_coverage"] = json!("NOT_CHECKED");
+    let (code_after, mut after) = export_run(code_only).await;
+    assert_eq!(code_after, code_before);
+    assert_eq!(after["properties"]["environmentCoverage"], "NOT_CHECKED");
+    assert_eq!(after["invocations"], before["invocations"]);
+    assert_eq!(after["invocations"][0]["executionSuccessful"], true);
+    assert_eq!(after["results"], json!([]));
+    assert_eq!(after["properties"]["codeAssessment"]["status"], "COMPLETED");
+    // Each export has its own server, so only the review link's origin differs.
+    for run in [&mut before, &mut after] {
+        let properties = run["properties"].as_object_mut().unwrap();
+        properties.remove("environmentCoverage");
+        properties.remove("reviewUrl");
+    }
+    assert_eq!(after["properties"], before["properties"]);
+}
+
+#[tokio::test]
 async fn sarif_retains_identity_and_filters_locations_at_the_recorded_head() {
     let mut references = vec![
         code("src/orders #100%.rs", 10, Some(14)),
@@ -914,6 +1026,44 @@ async fn sarif_authentication_and_scope_refusals_emit_no_result_or_fallback() {
 }
 
 #[tokio::test]
+async fn sarif_exports_the_four_level_severities() {
+    let vocabulary: Value =
+        serde_json::from_str(include_str!("fixtures/finding-vocabulary.json")).unwrap();
+    let severities = vocabulary["severities"].as_array().unwrap();
+    let levels = ["note", "warning", "error", "error"];
+    assert_eq!(severities.len(), levels.len());
+    let findings: Vec<_> = (0_u128..)
+        .zip(severities)
+        .map(|(index, level)| finding(index, level.as_str().unwrap(), Vec::new()))
+        .collect();
+    let expected: Vec<_> = findings
+        .iter()
+        .zip(levels)
+        .map(|(finding, level)| (finding["id"].as_str().unwrap().to_owned(), level))
+        .collect();
+    let console = Console::new(review(findings));
+    let output = export(&serve(console).await).await;
+    assert_eq!(output.status.code(), Some(0));
+    let document = report(&output, &schema());
+    let mut levels: Vec<(String, &str)> = document["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| {
+            (
+                result["properties"]["findingId"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                result["level"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    levels.sort();
+    assert_eq!(levels, expected);
+}
+
+#[tokio::test]
 async fn sarif_refuses_unpinned_or_unrecognized_records_before_writing_output() {
     let mut records = Vec::new();
     let mut wrong_review = review(Vec::new());
@@ -928,7 +1078,7 @@ async fn sarif_refuses_unpinned_or_unrecognized_records_before_writing_output() 
     deployment["kind"] = json!("DEPLOYMENT_GATE");
     records.push((deployment, "requires a retained pull-request review"));
     for (field, value, expected) in [
-        ("severity", "CRITICAL", "unsupported severity"),
+        ("severity", "BLOCKER", "unsupported severity"),
         (
             "risk_domain",
             "unrecognized_domain",

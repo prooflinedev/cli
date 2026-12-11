@@ -3,12 +3,14 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use tokio::process::Command;
 
 const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
@@ -17,6 +19,9 @@ const REVIEW: &str = "0190f3a0-0000-7000-8000-000000000033";
 const TOKEN: &str = "hook-test-token";
 
 type Uploads = Arc<Mutex<Vec<Value>>>;
+/// Hook settings, the console's origin, the expected exit code and the
+/// messages the output must hold.
+type HookCase<'a> = (Vec<(&'a str, &'a str)>, &'a str, i32, &'a [&'a str]);
 
 /// One finding of `severity` in `lifecycle_state`, in the CODE lane's domain
 /// catalog when `code_only`.
@@ -60,11 +65,38 @@ async fn serve_review(
     findings: Value,
     code_status: Option<&'static str>,
 ) -> String {
+    serve_reads(
+        uploads,
+        status,
+        assessment_count,
+        findings,
+        code_status,
+        None,
+    )
+    .await
+}
+
+/// As [`serve_review`], but with `script` read `n` returns the findings at
+/// `script.1[n]` in place of `findings`, every read past that list waits past
+/// any hook timeout, and `script.0` counts the reads that started.
+async fn serve_reads(
+    uploads: Uploads,
+    status: &'static str,
+    assessment_count: u8,
+    findings: Value,
+    code_status: Option<&'static str>,
+    script: Option<(Arc<AtomicUsize>, Vec<Value>)>,
+) -> String {
+    let (reads, script) = script.unzip();
+    let reads = reads.unwrap_or_default();
     let app = Router::new()
         .route(
-            &format!("/api/v1/organizations/{ORG}/repository-names"),
-            get(|| async {
-                Json(json!({ "repositories": [{ "id": REPOSITORY, "full_name": "acme/web" }] }))
+            &format!("/api/v1/organizations/{ORG}/review-repository-source"),
+            get(|Query(query): Query<HashMap<String, String>>| async move {
+                assert_eq!(query["host"], "github.com");
+                assert_eq!(query["provider"], "github");
+                assert_eq!(query["full_name"], "acme/web");
+                Json(json!({ "repository_id": REPOSITORY }))
             }),
         )
         .route(
@@ -79,8 +111,18 @@ async fn serve_review(
         .route(
             &format!("/api/v1/organizations/{ORG}/reviews/{REVIEW}"),
             get(move || {
-                let findings = findings.clone();
+                let read = reads.fetch_add(1, Ordering::SeqCst);
+                // No script serves the default findings, each step its own, and a
+                // script that has run out stalls the read.
+                let (findings, stall) = match script.as_ref().map(|script| script.get(read)) {
+                    None => (findings.clone(), false),
+                    Some(Some(step)) => (step.clone(), false),
+                    Some(None) => (findings.clone(), true),
+                };
                 async move {
+                    if stall {
+                        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                    }
                     let mut document = json!({
                         "id": REVIEW,
                         "kind": "PATCH",
@@ -357,6 +399,14 @@ async fn the_exit_policy_blocks_only_on_request_and_never_reads_a_gap_as_clean()
         Some("COMPLETED"),
     )
     .await;
+    let resolved = serve_review(
+        Uploads::default(),
+        "COMPLETED",
+        1,
+        findings("SERIOUS", false, "RESOLVED"),
+        None,
+    )
+    .await;
     let code_partial = serve_review(
         Uploads::default(),
         "COMPLETED",
@@ -373,111 +423,145 @@ async fn the_exit_policy_blocks_only_on_request_and_never_reads_a_gap_as_clean()
         Some("INCOMPLETE"),
     )
     .await;
-    for (settings, server, code, expected) in [
+    let cases: Vec<HookCase<'_>> = vec![
         (
             vec![],
             origin.as_str(),
             0,
-            "SERIOUS  orders.rs:1  Orders are dropped on retry.",
+            &["SERIOUS  orders.rs:1  Orders are dropped on retry."],
         ),
         (
             vec![],
             code_origin.as_str(),
             0,
-            "Code-only: COMPLETED, 1 findings",
+            &["Code-only: COMPLETED, 1 findings"],
         ),
         (
             vec![("mode", "block")],
             code_origin.as_str(),
             1,
-            "a finding at or above SERIOUS",
+            &["a finding at or above SERIOUS"],
         ),
         (
             vec![("mode", "block")],
             code_warning.as_str(),
             0,
-            "Code-only: COMPLETED, 1 findings",
+            &["Code-only: COMPLETED, 1 findings"],
         ),
         (
             vec![("mode", "block"), ("failOn", "WARNING")],
             code_warning.as_str(),
             1,
-            "a finding at or above WARNING",
+            &["a finding at or above WARNING"],
         ),
         // As in `ci review`, a resolved CODE finding prints but is not open.
         (
             vec![("mode", "block")],
             code_resolved.as_str(),
             0,
-            "Code-only: COMPLETED, 1 findings",
+            &["Code-only: COMPLETED, 1 findings"],
         ),
-        // Severity blocks only a complete review. A partial CODE finding
-        // prints, and the commit proceeds unless `onIncomplete` is `block`.
+        // So does a resolved environment finding.
+        (
+            vec![("mode", "block")],
+            resolved.as_str(),
+            0,
+            &["COMPLETED, 1 findings"],
+        ),
+        // A partial CODE assessment cannot prove the code clean, but the
+        // open finding it recorded blocks as a complete one's does, whatever
+        // `onIncomplete` says.
         (
             vec![("mode", "block"), ("onIncomplete", "warn")],
             code_partial.as_str(),
-            0,
-            "SERIOUS  orders.rs:1  Orders are dropped on retry.",
+            1,
+            &["blocked this commit: a finding at or above SERIOUS."],
         ),
         (
             vec![("mode", "block"), ("onIncomplete", "block")],
             code_partial.as_str(),
             1,
-            "blocked this commit: no complete review.",
+            &["a finding at or above SERIOUS and no complete review."],
         ),
-        // A complete environment completes the review. The partial CODE
-        // finding beside it prints and still blocks nothing.
+        // A complete environment completes the review, so even
+        // `onIncomplete=block` names no gap. The partial CODE finding beside
+        // it prints and still blocks.
         (
-            vec![("mode", "block"), ("onIncomplete", "warn")],
+            vec![("mode", "block"), ("onIncomplete", "block")],
             code_partial_beside_environment.as_str(),
+            1,
+            &[
+                "Code-only: INCOMPLETE (incomplete: CODE_ASSESSMENT_STATE_UNAVAILABLE)",
+                "blocked this commit: a finding at or above SERIOUS.",
+            ],
+        ),
+        // In `warn` mode the partial finding prints and the commit proceeds.
+        (
+            vec![("onIncomplete", "warn")],
+            code_partial.as_str(),
             0,
-            "Code-only: INCOMPLETE (incomplete: CODE_ASSESSMENT_STATE_UNAVAILABLE)",
+            &["SERIOUS  orders.rs:1"],
         ),
         (
             vec![("mode", "block")],
             origin.as_str(),
             1,
-            "git commit --no-verify",
+            &["git commit --no-verify"],
         ),
         (
             vec![("failOn", "WARNING")],
             origin.as_str(),
             0,
-            "COMPLETED, 1 findings",
+            &["COMPLETED, 1 findings"],
         ),
         (
             vec![],
             unreachable,
             0,
-            "The commit proceeds without a complete review.",
+            &["The commit proceeds without a complete review."],
         ),
         (
             vec![("onIncomplete", "block")],
             unreachable,
             1,
-            "no complete review",
+            &["no complete review"],
         ),
         // A finding below `failOn` does not block.
         (
             vec![("mode", "block")],
             warning.as_str(),
             0,
-            "WARNING  orders.rs:1",
+            &["WARNING  orders.rs:1"],
         ),
         (
             vec![("mode", "block"), ("failOn", "WARNING")],
             warning.as_str(),
             1,
-            "a finding at or above WARNING",
+            &["a finding at or above WARNING"],
+        ),
+        // `failOn` names one of the two thresholds; the API's other
+        // finding levels are refused.
+        (
+            vec![("failOn", "NOTE")],
+            origin.as_str(),
+            1,
+            &["proofline.hook.pre-commit.failOn is \"NOTE\"; set it to SERIOUS or WARNING"],
+        ),
+        (
+            vec![("failOn", "CRITICAL")],
+            origin.as_str(),
+            1,
+            &["proofline.hook.pre-commit.failOn is \"CRITICAL\"; set it to SERIOUS or WARNING"],
         ),
         // A severity this CLI does not know is never below `failOn`.
         (
             vec![("mode", "block")],
             unknown.as_str(),
             1,
-            "a finding at or above SERIOUS",
+            &["a finding at or above SERIOUS"],
         ),
-    ] {
+    ];
+    for (settings, server, code, expected) in cases {
         // Fails harmlessly when the section is absent.
         let mut reset = Command::new("git");
         reset.args(["config", "--remove-section", "proofline.hook.pre-commit"]);
@@ -490,7 +574,9 @@ async fn the_exit_policy_blocks_only_on_request_and_never_reads_a_gap_as_clean()
         let output = checkout.proofline(server, &run, "").await;
         let text = stderr(&output);
         assert_eq!(output.status.code(), Some(code), "{settings:?}: {text}");
-        assert!(text.contains(expected), "{settings:?}: {text}");
+        for expected in expected {
+            assert!(text.contains(expected), "{settings:?}: {text}");
+        }
         // No CODE record here reads as clean. Only the complete environment
         // beside the partial CODE record has no findings.
         assert!(
@@ -503,6 +589,50 @@ async fn the_exit_policy_blocks_only_on_request_and_never_reads_a_gap_as_clean()
         .unwrap()
         .to_owned();
     assert!(staged.contains("+fn main() { retry() }"));
+}
+
+// The hook's deadline ends the wait for a running review, and the finding its
+// last read recorded still blocks. Which read the deadline keeps is tested on
+// a paused clock beside `poll_until` in `src/lib.rs`.
+#[tokio::test]
+async fn a_finding_read_before_the_timeout_still_blocks() {
+    let checkout = Checkout::new().await;
+    tokio::fs::write(checkout.root().join("orders.rs"), "fn main() { retry() }\n")
+        .await
+        .unwrap();
+    checkout.git(&["add", "orders.rs"]).await;
+    // The first read starts at once; the next would start at 5 seconds.
+    for (key, value) in [
+        ("timeout", "1"),
+        ("mode", "block"),
+        ("onIncomplete", "warn"),
+    ] {
+        let key = format!("proofline.hook.pre-commit.{key}");
+        checkout.git(&["config", &key, value]).await;
+    }
+    let reads = Arc::new(AtomicUsize::new(0));
+    let origin = serve_reads(
+        Uploads::default(),
+        "RUNNING",
+        0,
+        json!([]),
+        Some("RUNNING"),
+        Some((reads.clone(), vec![findings("SERIOUS", true, "ACTIVE")])),
+    )
+    .await;
+    let output = checkout
+        .proofline(&origin, &["hook", "run", "pre-commit"], "")
+        .await;
+    let text = stderr(&output);
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "{text}");
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("Review is RUNNING (0s)...\n"), "{text}");
+    assert!(!text.contains('\r'), "{text:?}");
+    assert!(
+        text.contains("blocked this commit: a finding at or above SERIOUS."),
+        "{text}"
+    );
+    assert!(text.contains("was still running when last read"), "{text}");
 }
 
 #[tokio::test]
@@ -608,6 +738,90 @@ async fn each_pushed_branch_is_reviewed_against_the_commit_the_remote_has() {
             .as_str()
             .unwrap()
             .contains("-fn main() { pushed() }")
+    );
+}
+
+/// Real pushes through the installed hook: the destination ref, not the
+/// source, says whether a line is a branch to review or a tag to skip.
+#[tokio::test]
+async fn a_push_reviews_the_branches_it_updates_and_skips_tags_and_deletions() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "SERIOUS", false).await;
+    let remote = checkout.temporary.path().join("remote.git");
+    checkout
+        .git(&["init", "-q", "--bare", remote.to_str().unwrap()])
+        .await;
+    checkout
+        .git(&[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            remote.to_str().unwrap(),
+        ])
+        .await;
+    checkout
+        .git(&["push", "-q", "--no-verify", "origin", "main"])
+        .await;
+    let bin = checkout.temporary.path().join("bin");
+    tokio::fs::create_dir_all(&bin).await.unwrap();
+    tokio::fs::copy(
+        env!("CARGO_BIN_EXE_proofline"),
+        bin.join(format!("proofline{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .await
+    .unwrap();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    let install = checkout
+        .proofline(&origin, &["hooks", "install", "--pre-push"], "")
+        .await;
+    assert!(install.status.success(), "{}", stderr(&install));
+    checkout
+        .git(&["config", "proofline.hook.pre-push.onIncomplete", "block"])
+        .await;
+    let head = checkout
+        .commit("orders.rs", "fn main() { pushed() }\n")
+        .await;
+    checkout.git(&["tag", "v3", &head]).await;
+    let push = async |refspecs: &[&str]| {
+        uploads.lock().unwrap().clear();
+        let mut command = Command::new("git");
+        command
+            .args(["push", "-q", "origin"])
+            .args(refspecs)
+            .env("PATH", &path)
+            .env("PROOFLINE_BASE_URL", &origin)
+            .env("PROOFLINE_ORGANIZATION_ID", ORG)
+            .env("PROOFLINE_TOKEN", TOKEN);
+        checkout.environment(&mut command);
+        let output = command.output().await.unwrap();
+        assert!(output.status.success(), "{refspecs:?}: {}", stderr(&output));
+        uploads
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|upload| upload["base_commit_sha"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    // A revision pushed to a tag is no review, beside a branch or alone.
+    assert_eq!(push(&["HEAD:refs/tags/v1"]).await, Vec::<String>::new());
+    assert_eq!(
+        push(&["HEAD:refs/heads/feature", "HEAD:refs/tags/v2"]).await,
+        std::slice::from_ref(&checkout.base)
+    );
+    // A lightweight tag pushed as a new branch is reviewed as a new branch.
+    assert_eq!(
+        push(&["refs/tags/v3:refs/heads/release"]).await,
+        std::slice::from_ref(&checkout.base)
+    );
+    assert_eq!(
+        push(&[":refs/tags/v1", ":refs/heads/feature"]).await,
+        Vec::<String>::new()
     );
 }
 

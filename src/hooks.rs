@@ -109,8 +109,10 @@ enum HooksAction {
 /// Which hooks to act on; neither flag means both.
 #[derive(Debug, Args)]
 struct Selection {
+    /// The pre-commit hook.
     #[arg(long)]
     pre_commit: bool,
+    /// The pre-push hook.
     #[arg(long)]
     pre_push: bool,
 }
@@ -130,6 +132,9 @@ impl Selection {
 
 #[derive(Debug, Args)]
 pub(crate) struct HookArgs {
+    /// Source provider. Defaults to GitLab on gitlab.com and GitHub on other hosts.
+    #[arg(long, env = "PROOFLINE_SOURCE_PROVIDER")]
+    source_provider: Option<crate::SourceProvider>,
     #[command(subcommand)]
     action: HookAction,
 }
@@ -283,7 +288,7 @@ async fn settings(dir: &Path, hook: Hook) -> anyhow::Result<Settings> {
     let (key_fail_on, fail_on) = value("failOn").await?;
     let fail_on = match fail_on {
         None => Severity::Serious,
-        Some(raw) => Severity::parse(&raw).with_context(|| {
+        Some(raw) => Severity::parse_threshold(&raw).with_context(|| {
             format!(
                 "{key_fail_on} is {:?}; set it to SERIOUS or WARNING",
                 one_line(&raw)
@@ -315,7 +320,7 @@ async fn settings(dir: &Path, hook: Hook) -> anyhow::Result<Settings> {
 /// One ref line of Git's pre-push input that a push creates or updates.
 #[derive(Debug, PartialEq, Eq)]
 struct PushedRef {
-    local_ref: String,
+    remote_ref: String,
     local_sha: String,
     remote_sha: String,
 }
@@ -324,23 +329,26 @@ fn is_zero(sha: &str) -> bool {
     !sha.is_empty() && sha.bytes().all(|byte| byte == b'0')
 }
 
-/// The branches a push sends, from `<local ref> <local sha> <remote ref>
-/// <remote sha>` lines. Deletions and tags carry no change to review.
+/// The refs a push creates or updates, from `<local ref> <local sha> <remote
+/// ref> <remote sha>` lines, without deletions and pushes to tags, which
+/// carry no change to review. The remote ref says what a line updates:
+/// `HEAD:refs/tags/v1` pushes a tag, and a tag pushed to `refs/heads/release`
+/// creates a branch.
 fn pushed_refs(input: &str) -> anyhow::Result<Vec<PushedRef>> {
     let mut refs = Vec::new();
     for line in input.lines().filter(|line| !line.trim().is_empty()) {
         let fields: Vec<&str> = line.split(' ').collect();
-        let [local_ref, local_sha, _, remote_sha] = fields.as_slice() else {
+        let [_, local_sha, remote_ref, remote_sha] = fields.as_slice() else {
             bail!(
                 "Git's pre-push input has a line Proofline cannot read: {:?}",
                 one_line(line)
             );
         };
-        if is_zero(local_sha) || local_ref.starts_with("refs/tags/") {
+        if is_zero(local_sha) || remote_ref.starts_with("refs/tags/") {
             continue;
         }
         refs.push(PushedRef {
-            local_ref: (*local_ref).to_owned(),
+            remote_ref: (*remote_ref).to_owned(),
             local_sha: (*local_sha).to_owned(),
             remote_sha: (*remote_sha).to_owned(),
         });
@@ -402,9 +410,9 @@ async fn subjects(hook: Hook, here: &Path, remote: &str) -> anyhow::Result<(Vec<
                 };
                 subjects.push(Subject {
                     label: pushed
-                        .local_ref
+                        .remote_ref
                         .strip_prefix("refs/heads/")
-                        .unwrap_or(&pushed.local_ref)
+                        .unwrap_or(&pushed.remote_ref)
                         .to_owned(),
                     changes,
                 });
@@ -420,6 +428,7 @@ pub(crate) async fn run(
     token: Option<SecretString>,
     org: Option<Uuid>,
 ) -> anyhow::Result<Verdict> {
+    let source_provider = args.source_provider;
     let HookAction::Run { hook, args } = args.action;
     let action = hook.action();
     if std::env::var("PROOFLINE_HOOK").is_ok_and(|value| value == "off") {
@@ -435,7 +444,8 @@ pub(crate) async fn run(
     // repository even when the push goes to a URL rather than a remote.
     let remote = args.first().map_or("origin", String::as_str);
     let repository = RepositoryArgs {
-        repo: args.get(1).and_then(|url| git::full_name(url)),
+        repo: args.get(1).filter(|url| url.contains(':')).cloned(),
+        source_provider,
         remote: remote.to_owned(),
     };
     let (subjects, skipped) = subjects(hook, here, remote).await?;
@@ -566,20 +576,6 @@ fn assessment_line(assessment: &Assessment, complete: bool) -> String {
     }
 }
 
-/// Whether the review has a finding at or above `fail_on`. A hook's review
-/// has no finding decisions, so its findings decide: a CODE finding counts
-/// only in a complete review and while it is not `RESOLVED`; an environment
-/// finding counts in any review.
-fn reaches_fail_on(detail: &ReviewDetail, complete: bool, fail_on: Severity) -> bool {
-    let code = outcome::code_assessment(detail)
-        .is_some_and(|code| complete && outcome::code_reaches(code, fail_on));
-    code || detail
-        .assessments
-        .iter()
-        .flat_map(|assessment| &assessment.findings)
-        .any(|finding| fail_on.reached_by(&finding.severity))
-}
-
 /// Prints a read review: its status, its CODE result and each environment,
 /// each followed by its findings.
 fn print_read(
@@ -592,7 +588,7 @@ fn print_read(
 ) {
     match state {
         None => say(&format!(
-            "Review of {label} still running: {url}. Read it later with `proofline findings --review {review_id}`."
+            "Review of {label} was still running when last read: {url}. Read it later with `proofline findings --review {review_id}`."
         )),
         Some(state) => say(&format!(
             "Proofline reviewed {label}: {} {url}",
@@ -658,7 +654,9 @@ fn conclude(
                 let complete = *state == Some(Outcome::Completed);
                 gap |= !complete;
                 print_read(label, *review_id, url, detail, *state, complete);
-                failing |= reaches_fail_on(detail, complete, settings.fail_on);
+                // A hook's review has no finding decisions, so its unresolved
+                // findings decide, whether or not the review is complete.
+                failing |= outcome::findings_reach(detail, settings.fail_on);
             }
         }
     }
@@ -754,23 +752,22 @@ mod tests {
     }
 
     #[test]
-    fn a_code_finding_reaches_fail_on_only_in_a_complete_review_and_while_open() {
+    fn an_open_code_finding_reaches_fail_on_even_when_the_code_lane_is_partial() {
         let open = review(
             Some(code("COMPLETED", None, &[finding("SERIOUS", "OPEN")])),
             &[],
         );
-        assert!(reaches_fail_on(&open, true, Severity::Serious));
-        assert!(!reaches_fail_on(&open, false, Severity::Serious));
+        assert!(outcome::findings_reach(&open, Severity::Serious));
         let warning = review(
             Some(code("COMPLETED", None, &[finding("WARNING", "OPEN")])),
             &[],
         );
-        assert!(!reaches_fail_on(&warning, true, Severity::Serious));
+        assert!(!outcome::findings_reach(&warning, Severity::Serious));
         let resolved = review(
             Some(code("COMPLETED", None, &[finding("SERIOUS", "RESOLVED")])),
             &[],
         );
-        assert!(!reaches_fail_on(&resolved, true, Severity::Warning));
+        assert!(!outcome::findings_reach(&resolved, Severity::Warning));
         let partial = review(
             Some(code(
                 "COMPLETED",
@@ -779,11 +776,23 @@ mod tests {
             )),
             &[],
         );
-        assert!(!reaches_fail_on(&partial, true, Severity::Warning));
+        assert!(outcome::findings_reach(&partial, Severity::Serious));
+        let partial_resolved = review(
+            Some(code(
+                "COMPLETED",
+                Some("TIME_BUDGET_EXHAUSTED"),
+                &[finding("SERIOUS", "RESOLVED")],
+            )),
+            &[],
+        );
+        assert!(!outcome::findings_reach(
+            &partial_resolved,
+            Severity::Warning
+        ));
     }
 
     #[test]
-    fn an_environment_finding_reaches_fail_on_in_any_review() {
+    fn an_open_environment_finding_reaches_fail_on_in_any_review() {
         let detail = review(
             None,
             &[environment(
@@ -792,13 +801,21 @@ mod tests {
                 &[finding("SERIOUS", "OPEN")],
             )],
         );
-        assert!(reaches_fail_on(&detail, false, Severity::Serious));
-        assert!(reaches_fail_on(&detail, true, Severity::Serious));
+        assert!(outcome::findings_reach(&detail, Severity::Serious));
         let warning = review(
             None,
             &[environment("COMPLETED", &[], &[finding("WARNING", "OPEN")])],
         );
-        assert!(!reaches_fail_on(&warning, true, Severity::Serious));
+        assert!(!outcome::findings_reach(&warning, Severity::Serious));
+        let resolved = review(
+            None,
+            &[environment(
+                "COMPLETED",
+                &[],
+                &[finding("SERIOUS", "RESOLVED")],
+            )],
+        );
+        assert!(!outcome::findings_reach(&resolved, Severity::Warning));
     }
 
     #[test]
@@ -837,20 +854,29 @@ mod tests {
             "refs/heads/new {a} refs/heads/new {zero}\n\
              refs/heads/main {b} refs/heads/main {a}\n\
              (delete) {zero} refs/heads/old {b}\n\
-             refs/tags/v1 {a} refs/tags/v1 {zero}\n"
+             (delete) {zero} refs/tags/v0 {b}\n\
+             refs/tags/v1 {a} refs/tags/v1 {zero}\n\
+             refs/tags/v1 {b} refs/tags/v1 {a}\n\
+             HEAD {a} refs/tags/v2 {zero}\n\
+             refs/tags/v1 {b} refs/heads/release {zero}\n"
         );
         assert_eq!(
             pushed_refs(&input).unwrap(),
             vec![
                 PushedRef {
-                    local_ref: "refs/heads/new".to_owned(),
+                    remote_ref: "refs/heads/new".to_owned(),
                     local_sha: a.clone(),
-                    remote_sha: zero,
+                    remote_sha: zero.clone(),
                 },
                 PushedRef {
-                    local_ref: "refs/heads/main".to_owned(),
-                    local_sha: b,
+                    remote_ref: "refs/heads/main".to_owned(),
+                    local_sha: b.clone(),
                     remote_sha: a,
+                },
+                PushedRef {
+                    remote_ref: "refs/heads/release".to_owned(),
+                    local_sha: b,
+                    remote_sha: zero,
                 },
             ]
         );

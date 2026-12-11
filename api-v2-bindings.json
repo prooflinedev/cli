@@ -1,0 +1,3007 @@
+{
+  "bindings": {
+    "config apply": [
+      {
+        "method": "PUT",
+        "operation_id": "replace_config",
+        "parameters": [
+          {
+            "description": "A UUID identifying this request.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The exact quoted ETag of the configuration to change.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/config",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigurationReplacement"
+              }
+            }
+          },
+          "description": "The complete override map at the target layer.",
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:configure",
+        "write_shape": "replace"
+      },
+      {
+        "method": "PATCH",
+        "operation_id": "patch_config",
+        "parameters": [
+          {
+            "description": "A UUID identifying this request.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The exact quoted ETag of the configuration to change.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/config",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigurationPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:configure",
+        "write_shape": "patch"
+      },
+      {
+        "method": "PUT",
+        "operation_id": "replace_repo_config",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "A UUID identifying this request.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The exact quoted ETag of the configuration to change.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/repos/{repo_id}/config",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigurationReplacement"
+              }
+            }
+          },
+          "description": "The complete override map at the target layer.",
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "repository",
+        "token_scope": "org:configure",
+        "write_shape": "replace"
+      },
+      {
+        "method": "PATCH",
+        "operation_id": "patch_repo_config",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "A UUID identifying this request.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The exact quoted ETag of the configuration to change.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/repos/{repo_id}/config",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigurationPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "repository",
+        "token_scope": "org:configure",
+        "write_shape": "patch"
+      }
+    ],
+    "config approval": [
+      {
+        "method": "GET",
+        "operation_id": "read_enterprise_approval",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "approval_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "enterprise",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/enterprises/{enterprise}/approvals/{approval_id}",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "enterprise",
+        "token_scope": "org:read"
+      },
+      {
+        "method": "GET",
+        "operation_id": "get_configuration_approval",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "approval_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/approvals/{approval_id}",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "config describe": [
+      {
+        "method": "GET",
+        "operation_id": "describe_configuration_operation",
+        "parameters": [
+          {
+            "description": "A catalog operation name, as the list returns it.",
+            "in": "path",
+            "name": "operation",
+            "required": true,
+            "schema": {
+              "description": "A catalog operation name, as the list returns it.",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The parameters the list names for the operation, each sent as its own query pair, such as `?env_id=UUID`: its path parameters other than `org_id`, and any that select the value it changes. Each value is an ID or a slug.",
+            "explode": true,
+            "in": "query",
+            "name": "parameters",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "title": "Map_of_string",
+              "type": "object"
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/config/operations/{operation}",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "config get": [
+      {
+        "method": "GET",
+        "operation_id": "read_enterprise_config",
+        "parameters": [
+          {
+            "description": "Include the source of each effective setting and the owner of any lock.",
+            "in": "query",
+            "name": "explain",
+            "schema": {
+              "default": false,
+              "description": "Include the source of each effective setting and the owner of any lock.",
+              "type": "boolean"
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "enterprise",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/enterprises/{enterprise}/config",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "enterprise",
+        "token_scope": "org:read"
+      },
+      {
+        "method": "GET",
+        "operation_id": "get_config",
+        "parameters": [
+          {
+            "description": "Also return the source of each effective value.",
+            "in": "query",
+            "name": "explain",
+            "schema": {
+              "default": false,
+              "description": "Also return the source of each effective value.",
+              "type": "boolean"
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/config",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      },
+      {
+        "method": "GET",
+        "operation_id": "get_repo_config",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "Also return the source of each effective value.",
+            "in": "query",
+            "name": "explain",
+            "schema": {
+              "default": false,
+              "description": "Also return the source of each effective value.",
+              "type": "boolean"
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/repos/{repo_id}/config",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "repository",
+        "token_scope": "org:read"
+      },
+      {
+        "method": "GET",
+        "operation_id": "get_repo_config_by_name",
+        "parameters": [
+          {
+            "description": "Also return the source of each effective value.",
+            "in": "query",
+            "name": "explain",
+            "schema": {
+              "default": false,
+              "description": "Also return the source of each effective value.",
+              "type": "boolean"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Full repository name, `OWNER/NAME`. This selects a repository within the caller's grant.",
+            "in": "query",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "description": "Full repository name, `OWNER/NAME`. This selects a repository within the caller's grant.",
+              "type": "string"
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/repos/config",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "repository_name",
+        "token_scope": "org:read"
+      }
+    ],
+    "config operations": [
+      {
+        "method": "GET",
+        "operation_id": "list_configuration_operations",
+        "parameters": [
+          {
+            "description": "Only operations an agent reaches this way: `apply` for those it\n applies itself, `approval` for those an administrator approves, or\n `console_only` for those a person makes in the Proofline console.",
+            "in": "query",
+            "name": "agent_access",
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/AgentAccess"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only operations an agent reaches this way: `apply` for those it\n applies itself, `approval` for those an administrator approves, or\n `console_only` for those a person makes in the Proofline console."
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only operations in this area, such as `REPOSITORY_REVIEW_SETTINGS`.",
+            "in": "query",
+            "name": "area",
+            "schema": {
+              "description": "Only operations in this area, such as `REPOSITORY_REVIEW_SETTINGS`.",
+              "maxLength": 60,
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only operations about this subject: `organization`, `environment`,\n `repository`, `person` or `review`.",
+            "in": "query",
+            "name": "subject",
+            "schema": {
+              "description": "Only operations about this subject: `organization`, `environment`,\n `repository`, `person` or `review`.",
+              "maxLength": 20,
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/config/operations",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "config plan": [
+      {
+        "method": "POST",
+        "operation_id": "plan_enterprise_configuration",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "enterprise_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/api/v2/enterprises/{enterprise_id}/config:plan",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnterpriseConfigurationPlanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "enterprise",
+        "token_scope": "org:configure"
+      },
+      {
+        "method": "POST",
+        "operation_id": "plan_organization_configuration",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/config:plan",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigurationPlanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:configure"
+      },
+      {
+        "method": "POST",
+        "operation_id": "plan_repository_configuration",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/repos/{repo_id}/config:plan",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigurationPlanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "repository",
+        "token_scope": "org:configure"
+      }
+    ],
+    "config propose": [
+      {
+        "method": "POST",
+        "operation_id": "propose_configuration_change",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/config/proposals",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProposeChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:configure"
+      }
+    ],
+    "config set": [
+      {
+        "method": "PATCH",
+        "operation_id": "patch_config",
+        "parameters": [
+          {
+            "description": "A UUID identifying this request.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The exact quoted ETag of the configuration to change.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/config",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigurationPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:configure",
+        "write_shape": "patch"
+      },
+      {
+        "method": "PATCH",
+        "operation_id": "patch_repo_config",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "A UUID identifying this request.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The exact quoted ETag of the configuration to change.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/repos/{repo_id}/config",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigurationPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "repository",
+        "token_scope": "org:configure",
+        "write_shape": "patch"
+      }
+    ],
+    "connect verify": [
+      {
+        "method": "POST",
+        "operation_id": "verify_connection",
+        "parameters": [
+          {
+            "description": "A UUID identifying this request.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/connections:verify",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerifyConnectionRequest"
+              }
+            }
+          },
+          "description": "The organization comes from the authorized path. The provider and ID select\n its recorded connection, which owns all account and credential coordinates.",
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:configure"
+      }
+    ],
+    "connections list": [
+      {
+        "method": "GET",
+        "operation_id": "list_organization_connections",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/connections",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "disconnect": [
+      {
+        "method": "DELETE",
+        "operation_id": "disconnect_connection",
+        "parameters": [
+          {
+            "description": "Recorded connection ID, or the shared installation ID for Slack.",
+            "in": "path",
+            "name": "connection_id",
+            "required": true,
+            "schema": {
+              "description": "Recorded connection ID, or the shared installation ID for Slack.",
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "Organization in which the caller may propose the disconnect.",
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "description": "Organization in which the caller may propose the disconnect.",
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "A UUID identifying this request.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/connections/{connection_id}",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DisconnectConnectionRequest"
+              }
+            }
+          },
+          "description": "The provider must match the recorded target. AWS also needs the confirmations\n required by its existing removal preview.",
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:configure"
+      }
+    ],
+    "doctor": [
+      {
+        "method": "POST",
+        "operation_id": "validate_repo_config",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/repos/{repo_id}/config:validate",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidateRepositoryConfiguration"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "repository",
+        "token_scope": "org:read"
+      },
+      {
+        "method": "POST",
+        "operation_id": "validate_named_repo_config",
+        "parameters": [
+          {
+            "description": "Full path including every namespace segment.",
+            "in": "query",
+            "name": "full_name",
+            "required": true,
+            "schema": {
+              "description": "Full path including every namespace segment.",
+              "type": "string"
+            },
+            "style": "form"
+          },
+          {
+            "in": "query",
+            "name": "host",
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "For a clone URL, supply both its provider and host.",
+            "in": "query",
+            "name": "provider",
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/SourceProvider"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "For a clone URL, supply both its provider and host."
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/repos/config:validate",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidateRepositoryConfiguration"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "repository_name",
+        "token_scope": "org:read"
+      }
+    ],
+    "doctor --status": [
+      {
+        "method": "GET",
+        "operation_id": "read_organization_status",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/status",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "follows list": [
+      {
+        "method": "GET",
+        "operation_id": "list_my_subscriptions",
+        "parameters": [
+          {
+            "description": "The previous page's `next_cursor`.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "The previous page's `next_cursor`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Stored subscriptions examined per page, from 1 to 100. Defaults to 50.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Stored subscriptions examined per page, from 1 to 100. Defaults to 50.",
+              "format": "uint16",
+              "maximum": 100,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/me/orgs/{org_id}/subscriptions",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "follows set": [
+      {
+        "method": "PUT",
+        "operation_id": "put_my_subscription",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The followed subject: `repository:{id}` or `environment:{id}`.",
+            "in": "path",
+            "name": "subject",
+            "required": true,
+            "schema": {
+              "description": "The followed subject: `repository:{id}` or `environment:{id}`.",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The quoted `revision` of the subscription the list returned for this subject. Exactly one of `If-Match` and `If-None-Match` is required.",
+            "in": "header",
+            "name": "If-Match",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "`*`, for a subject the list does not return.",
+            "in": "header",
+            "name": "If-None-Match",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/me/orgs/{org_id}/subscriptions/{subject}",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PersonalSubscriptionUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:configure"
+      }
+    ],
+    "learnings approve": [
+      {
+        "method": "POST",
+        "operation_id": "request_learning_decision_handoff",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "learning_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/learnings/{learning_id}/decision-handoff",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LearningDecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "learnings decline": [
+      {
+        "method": "POST",
+        "operation_id": "request_learning_decision_handoff",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "learning_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/learnings/{learning_id}/decision-handoff",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LearningDecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "learnings list": [
+      {
+        "method": "GET",
+        "operation_id": "list_learnings",
+        "parameters": [
+          {
+            "description": "Continue with the previous page's next_cursor and the same repository and status filters.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "Continue with the previous page's next_cursor and the same repository and status filters.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Proposals per page, from 1 to 100. Defaults to 50.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Proposals per page, from 1 to 100. Defaults to 50.",
+              "format": "uint16",
+              "maximum": 100,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "List only this repository's proposals.",
+            "in": "query",
+            "name": "repository_id",
+            "schema": {
+              "description": "List only this repository's proposals.",
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "List only learnings with this status. Omit it to list every status.",
+            "in": "query",
+            "name": "status",
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/LearningStatusFilter"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "List only learnings with this status. Omit it to list every status."
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/learnings",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "notifications defaults get": [
+      {
+        "method": "GET",
+        "operation_id": "get_notification_defaults",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/notification-defaults",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "notifications defaults set": [
+      {
+        "method": "PATCH",
+        "operation_id": "patch_notification_defaults",
+        "parameters": [
+          {
+            "description": "The quoted `ETag` of the read this patch follows.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "A UUID the client chooses for this patch. Repeating the patch with the same key within 24 hours returns the first attempt's result and changes nothing.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/notification-defaults",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotificationDefaultPatch"
+              }
+            }
+          },
+          "description": "A change to one kind's inbox default.",
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:configure"
+      }
+    ],
+    "notifications get": [
+      {
+        "method": "GET",
+        "operation_id": "get_personal_organization_notifications",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/me/orgs/{org_id}/notifications",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "notifications set": [
+      {
+        "method": "PATCH",
+        "operation_id": "update_personal_organization_notifications",
+        "parameters": [
+          {
+            "description": "The exact quoted ETag from the settings read.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "title": "string",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "A request UUID. Reuse it only for the same edit and precondition.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/me/orgs/{org_id}/notifications",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PersonalNotificationPatch"
+              }
+            }
+          },
+          "description": "Edit one notification choice or the address used for this organization.",
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:configure"
+      }
+    ],
+    "recheck": [
+      {
+        "method": "POST",
+        "operation_id": "request_recheck",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/rechecks",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecheckRequest"
+              }
+            }
+          },
+          "description": "A request to check a finding, a fix or an evidence record again.",
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "reviews:request"
+      }
+    ],
+    "recheck --list": [
+      {
+        "method": "GET",
+        "operation_id": "list_rechecks",
+        "parameters": [
+          {
+            "description": "The finding, fix application or evidence re-check ID.",
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "The finding, fix application or evidence re-check ID.",
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "form"
+          },
+          {
+            "in": "query",
+            "name": "subject",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RecheckSubject"
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/rechecks",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "reviews:read"
+      }
+    ],
+    "repos list": [
+      {
+        "method": "GET",
+        "operation_id": "list_organization_configuration_repositories",
+        "parameters": [
+          {
+            "description": "Continuation returned by the preceding page with the same filters.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "Continuation returned by the preceding page with the same filters.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Maximum items to return, from 1 to 100. Defaults to 50.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Maximum items to return, from 1 to 100. Defaults to 50.",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Include repositories with this effective review-enabled value.",
+            "in": "query",
+            "name": "reviewed",
+            "schema": {
+              "description": "Include repositories with this effective review-enabled value.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Case-insensitive literal substring of the repository's full name.",
+            "in": "query",
+            "name": "search",
+            "schema": {
+              "description": "Case-insensitive literal substring of the repository's full name.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/repos",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "review": [
+      {
+        "method": "POST",
+        "operation_id": "request_pull_review",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "number",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/repos/{repo_id}/pulls/{number}/reviews",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunNowRequest"
+              }
+            }
+          },
+          "description": "An empty body keeps the run-now behavior existing clients request."
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "repository",
+        "token_scope": "reviews:request"
+      }
+    ],
+    "reviews": [
+      {
+        "method": "GET",
+        "operation_id": "find_repository_reviews",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "Only reviews of this full commit SHA. A branch name is refused.",
+            "in": "query",
+            "name": "head_sha",
+            "schema": {
+              "description": "Only reviews of this full commit SHA. A branch name is refused.",
+              "pattern": "^[0-9a-fA-F]{40}$",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only runs of this pull request.",
+            "in": "query",
+            "name": "pull_request_number",
+            "schema": {
+              "description": "Only runs of this pull request.",
+              "format": "int64",
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/repos/{repo_id}/reviews",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "repository",
+        "token_scope": "reviews:read"
+      }
+    ],
+    "reviews candidates": [
+      {
+        "method": "GET",
+        "operation_id": "list_review_candidates",
+        "parameters": [
+          {
+            "description": "Only open pull requests whose title, repository or author contains\n this text, or whose number it is. Omitted, the most recent ones.",
+            "in": "query",
+            "name": "search",
+            "schema": {
+              "description": "Only open pull requests whose title, repository or author contains\n this text, or whose number it is. Omitted, the most recent ones.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/first-review-candidates",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "reviews:read"
+      }
+    ],
+    "rules get": [
+      {
+        "method": "GET",
+        "operation_id": "read_enterprise_rule",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "enterprise",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/enterprises/{enterprise}/rules/{name}",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "enterprise",
+        "token_scope": "org:read"
+      },
+      {
+        "method": "GET",
+        "operation_id": "read_organization_rule",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/rules/{name}",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "rules list": [
+      {
+        "method": "GET",
+        "operation_id": "list_enterprise_rules",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "enterprise",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The previous page's `next_cursor`.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "The previous page's `next_cursor`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Rules per page, from 1 to 100. Defaults to 50.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Rules per page, from 1 to 100. Defaults to 50.",
+              "format": "uint16",
+              "maximum": 100,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          }
+        ],
+        "path": "/v2/enterprises/{enterprise}/rules",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "enterprise",
+        "token_scope": "org:read"
+      },
+      {
+        "method": "GET",
+        "operation_id": "list_inherited_enterprise_rules",
+        "parameters": [
+          {
+            "description": "The previous page's `next_cursor`.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "The previous page's `next_cursor`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Rules per page, from 1 to 100. Defaults to 50.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Rules per page, from 1 to 100. Defaults to 50.",
+              "format": "uint16",
+              "maximum": 100,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/enterprise-rules",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "inherited_enterprise",
+        "token_scope": "org:read"
+      },
+      {
+        "method": "GET",
+        "operation_id": "list_organization_rules",
+        "parameters": [
+          {
+            "description": "The previous page's `next_cursor`.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "The previous page's `next_cursor`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Rules per page, from 1 to 100. Defaults to 50.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Rules per page, from 1 to 100. Defaults to 50.",
+              "format": "uint16",
+              "maximum": 100,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/rules",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "secret set": [
+      {
+        "method": "PUT",
+        "operation_id": "set_organization_secret",
+        "parameters": [
+          {
+            "description": "The secret's name: an ASCII letter, then letters, digits, `_` or `-`,\n at most 64 characters.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "description": "The secret's name: an ASCII letter, then letters, digits, `_` or `-`,\n at most 64 characters.",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/secrets/{name}",
+        "request_body": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SecretValue"
+              }
+            }
+          },
+          "description": "The value to store under the secret's name.",
+          "required": true
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:configure"
+      }
+    ]
+  },
+  "components": {
+    "schemas": {
+      "AgentAccess": {
+        "description": "How an agent reaches a catalog operation.",
+        "oneOf": [
+          {
+            "const": "apply",
+            "description": "`apply_change` applies it.",
+            "type": "string"
+          },
+          {
+            "const": "approval",
+            "description": "`propose_change` holds it until an administrator approves it in a\n fresh browser session.",
+            "type": "string"
+          },
+          {
+            "const": "console_only",
+            "description": "A person makes it in the console; no tool applies or proposes it.",
+            "type": "string"
+          }
+        ]
+      },
+      "ConfigurationChangeCitedFile": {
+        "additionalProperties": false,
+        "description": "One repository file at an exact commit.",
+        "properties": {
+          "commit_sha": {
+            "description": "The full 40-character commit SHA.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The file's path, relative to the repository root.",
+            "type": "string"
+          },
+          "repository_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_id",
+          "commit_sha",
+          "path"
+        ],
+        "type": "object"
+      },
+      "ConfigurationPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "set": {
+            "additionalProperties": true,
+            "description": "Registry keys to set at this layer.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "unset": {
+            "description": "Overrides to remove so the layer inherits their values.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ConfigurationPlanMethod": {
+        "enum": [
+          "PUT",
+          "PATCH"
+        ],
+        "type": "string"
+      },
+      "ConfigurationPlanRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "input": {
+            "additionalProperties": true,
+            "description": "A replacement override map for PUT, or a patch with `set` and `unset` for PATCH.",
+            "type": "object"
+          },
+          "method": {
+            "$ref": "#/components/schemas/ConfigurationPlanMethod"
+          }
+        },
+        "required": [
+          "method",
+          "input"
+        ],
+        "type": "object"
+      },
+      "ConfigurationReplacement": {
+        "additionalProperties": true,
+        "description": "The complete override map at the target layer.",
+        "type": "object"
+      },
+      "DisconnectConnectionRequest": {
+        "description": "The provider must match the recorded target. AWS also needs the confirmations\n required by its existing removal preview.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "confirmation": {
+                "description": "Resource name shown in the AWS removal preview.",
+                "type": "string"
+              },
+              "provider": {
+                "const": "AWS",
+                "type": "string"
+              },
+              "provider_cleanup_acknowledged": {
+                "const": true,
+                "description": "Must be true to acknowledge that the customer removes the AWS role.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "provider",
+              "confirmation",
+              "provider_cleanup_acknowledged"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A Google Cloud evidence connection.",
+            "properties": {
+              "provider": {
+                "const": "GCP",
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "provider": {
+                "const": "AZURE",
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "The organization's shared Slack installation.",
+            "properties": {
+              "provider": {
+                "const": "SLACK",
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "provider": {
+                "const": "SENTRY",
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "EnterpriseConfigurationPlanRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "input": {
+            "additionalProperties": true,
+            "description": "PUT takes a settings map with an optional locks array. PATCH takes optional\n set, unset and locks members. A supplied locks array replaces the whole list.",
+            "type": "object"
+          },
+          "method": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PlanMethod"
+              }
+            ],
+            "description": "PUT replaces the settings and locks. PATCH changes only the supplied fields."
+          }
+        },
+        "required": [
+          "method",
+          "input"
+        ],
+        "type": "object"
+      },
+      "LearningDecisionAction": {
+        "enum": [
+          "APPROVE",
+          "DECLINE"
+        ],
+        "type": "string"
+      },
+      "LearningDecisionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "decision": {
+            "$ref": "#/components/schemas/LearningDecisionAction"
+          }
+        },
+        "required": [
+          "decision"
+        ],
+        "type": "object"
+      },
+      "LearningStatusFilter": {
+        "oneOf": [
+          {
+            "const": "proposed",
+            "description": "Learnings that wait for a decision.",
+            "type": "string"
+          }
+        ]
+      },
+      "NotificationChannel": {
+        "description": "Where a notice reaches a person.",
+        "oneOf": [
+          {
+            "const": "INBOX",
+            "description": "The console's notification list.",
+            "type": "string"
+          },
+          {
+            "const": "EMAIL",
+            "description": "Email to the person's verified address, where the deployment\n configures an email client.",
+            "type": "string"
+          }
+        ]
+      },
+      "NotificationChoiceChange": {
+        "additionalProperties": false,
+        "description": "A change to one kind's choice on one channel.",
+        "properties": {
+          "channel": {
+            "$ref": "#/components/schemas/NotificationChannel"
+          },
+          "enabled": {
+            "description": "The person's explicit choice, or null to drop it, so the kind and\n channel use its default again. Email defaults off.\n Required: a body that leaves it out is refused rather than read as a\n drop, which could undo an unsubscribe.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NotificationKind"
+          }
+        },
+        "required": [
+          "kind",
+          "channel",
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "NotificationDefaultPatch": {
+        "additionalProperties": false,
+        "description": "A change to one kind's inbox default.",
+        "properties": {
+          "enabled": {
+            "description": "The organization's default, or null to clear it so the catalog's\n default applies again. Required: a body that leaves it out is refused\n instead of being read as a clear.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NotificationKind"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "NotificationKind": {
+        "description": "The kind of a notice. `TERRAFORM_REQUEST`, `TERRAFORM_OUTCOME` and\n `TERRAFORM_RETRY` are kept only for recorded Terraform requests.",
+        "oneOf": [
+          {
+            "enum": [
+              "REVIEW_PUBLISHED",
+              "REVIEW_UPDATED",
+              "TERRAFORM_REQUEST",
+              "TERRAFORM_OUTCOME",
+              "TERRAFORM_RETRY",
+              "DEPLOYMENT_GATE",
+              "DEPLOYMENT_OUTCOME"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "DEPLOY_REGRESSION",
+            "description": "A deploy that regressed after it landed, or after it failed\n once its rollout began. Its source is Verify's check of that\n deploy.",
+            "type": "string"
+          },
+          {
+            "const": "INVESTIGATION_RESULT",
+            "description": "An alert investigation that found a likely cause or ranked leads.\n Its source is the investigation, which spans its\n environment's repositories, so the notice names no repository.",
+            "type": "string"
+          },
+          {
+            "const": "EVIDENCE_RECHECK",
+            "description": "A re-check of a watched assessment that found a requirement no longer\n holds on the revision that runs. Its source is the re-check,\n and its repository the watched assessment's.",
+            "type": "string"
+          },
+          {
+            "const": "SETUP_TASK_OPENED",
+            "description": "A blocker the organization's own people clear opened. Its\n source is the blocker's open interval, and the\n notice names no repository.",
+            "type": "string"
+          },
+          {
+            "const": "INTEGRATION_BROKEN",
+            "description": "An integration stopped working while nothing else of it was broken.\n Its source is the Slack refusal condition that opened, and\n the notice names no repository.",
+            "type": "string"
+          },
+          {
+            "const": "CREDITS_LOW",
+            "description": "A charge left the shared credit balance low, or spent it.\n Its source is the ledger entry of that charge. This and the three\n kinds below name no repository.",
+            "type": "string"
+          },
+          {
+            "const": "SPEND_LIMIT_REACHED",
+            "description": "A charge took a month's spend to a monthly limit. Its source is the\n limit's crossing at 100 percent.",
+            "type": "string"
+          },
+          {
+            "const": "TOPUP_FAILED",
+            "description": "An automatic top-up could not charge its card, which turned automatic\n top-up off. Its source is the organization, and its transition names\n the top-up's generation.",
+            "type": "string"
+          },
+          {
+            "const": "TRIAL_ENDING",
+            "description": "A free review month funded a review in its last seven days. Its\n source is the organization, which has one free review month.",
+            "type": "string"
+          },
+          {
+            "const": "ANSWER_READY",
+            "description": "Proofline replied to a question someone asked on a pull request, in\n Slack or in the console. Its source is the question, its\n requester the person who asked and its repository the question's.",
+            "type": "string"
+          },
+          {
+            "const": "LATENT_RISK_FOUND",
+            "description": "An environment's scheduled review recorded problems no earlier\n review of the environment reported. Its source is that review, which\n examines an environment and no change, so the notice names no repository.",
+            "type": "string"
+          },
+          {
+            "const": "FIX_OFFERED",
+            "description": "Proofline marked a fix pull request ready for review after Kian's\n re-check of its commit found no counterexample. Its source\n is that re-check, and its repository the fix's.",
+            "type": "string"
+          },
+          {
+            "const": "FIX_RECHECK_FAILED",
+            "description": "Kian's re-check of a fix pull request's commit found that the problem\n remains. Its source is that re-check.",
+            "type": "string"
+          },
+          {
+            "const": "WEEKLY_SUMMARY",
+            "description": "The organization's weekly digest, for each administrator who chose its\n delivery. Its source is the organization's digest of the week, and its\n requester the administrator, so the notice names no repository.",
+            "type": "string"
+          }
+        ]
+      },
+      "PersonalNotificationEmailPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "email": {
+            "description": "The mailbox verified for this organization, or null to remove the route.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "email"
+        ],
+        "type": "object"
+      },
+      "PersonalNotificationPatch": {
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "change": {
+                "$ref": "#/components/schemas/NotificationChoiceChange"
+              }
+            },
+            "required": [
+              "change"
+            ],
+            "type": "object"
+          },
+          {
+            "$ref": "#/components/schemas/PersonalNotificationEmailPatch"
+          }
+        ],
+        "description": "Edit one notification choice or the address used for this organization."
+      },
+      "PersonalSubscriptionLevel": {
+        "description": "The levels this API sets.",
+        "oneOf": [
+          {
+            "const": "PARTICIPATING",
+            "description": "Notices the person takes part in.",
+            "type": "string"
+          },
+          {
+            "const": "ALL_ACTIVITY",
+            "description": "Every notice the person is eligible for.",
+            "type": "string"
+          },
+          {
+            "const": "IGNORE",
+            "description": "No notice.",
+            "type": "string"
+          }
+        ]
+      },
+      "PersonalSubscriptionUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "level": {
+            "$ref": "#/components/schemas/PersonalSubscriptionLevel"
+          }
+        },
+        "required": [
+          "level"
+        ],
+        "type": "object"
+      },
+      "PlanMethod": {
+        "enum": [
+          "PUT",
+          "PATCH"
+        ],
+        "type": "string"
+      },
+      "ProposeChange": {
+        "additionalProperties": false,
+        "properties": {
+          "cited_files": {
+            "default": [],
+            "description": "The pinned repository files the agent read to infer a value, each at\n its full commit SHA. Leave it empty for values the person typed.",
+            "items": {
+              "$ref": "#/components/schemas/ConfigurationChangeCitedFile"
+            },
+            "type": "array"
+          },
+          "expected_revision": {
+            "description": "The `revision` `describe_operation` returned. When present, a value\n that has moved since refuses the proposal.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input": {
+            "default": null,
+            "description": "The request body, as the operation's `input_schema` describes it.\n Leave it out for an operation without a body."
+          },
+          "operation": {
+            "description": "A catalog operation name, as `list_operations` lists it.",
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "parameters": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "The parameters `list_operations` names for the operation: its path\n parameters other than `org_id`, by the names in its route, and any\n that select the value it changes. Each value is an ID or a slug.",
+            "type": "object"
+          },
+          "request_id": {
+            "description": "A new UUID for this proposal. Retrying with the same ID returns the\n same change.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation",
+          "request_id"
+        ],
+        "type": "object"
+      },
+      "RecheckRequest": {
+        "additionalProperties": false,
+        "description": "A request to check a finding, a fix or an evidence record again.",
+        "properties": {
+          "commit_sha": {
+            "default": null,
+            "description": "For a finding, the full commit the fix was pushed as, which must be\n the pull request's live head. For a fix, the head the caller expects;\n a different projected head is refused. Evidence takes none.",
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "The finding, fix application or evidence re-check ID.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "subject": {
+            "$ref": "#/components/schemas/RecheckSubject"
+          }
+        },
+        "required": [
+          "subject",
+          "id"
+        ],
+        "type": "object"
+      },
+      "RecheckSubject": {
+        "description": "What a re-check checks again.",
+        "oneOf": [
+          {
+            "const": "finding",
+            "description": "A finding of a pull request review, by finding ID.",
+            "type": "string"
+          },
+          {
+            "const": "fix",
+            "description": "A fix pull request Proofline opened, by fix application ID.",
+            "type": "string"
+          },
+          {
+            "const": "evidence",
+            "description": "A Kian evidence re-check of a watched assessment, by its ID.",
+            "type": "string"
+          }
+        ]
+      },
+      "RunNowMode": {
+        "description": "Whether an explicit request may reuse a settled review of the live head.",
+        "enum": [
+          "EXISTING_OR_NEW",
+          "FULL"
+        ],
+        "type": "string"
+      },
+      "RunNowRequest": {
+        "additionalProperties": false,
+        "description": "An empty body keeps the run-now behavior existing clients request.",
+        "properties": {
+          "mode": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/RunNowMode"
+              }
+            ],
+            "description": "`EXISTING_OR_NEW`, the default, returns any review that already owns the live head.\n `FULL` returns a pending or running review of that head or starts a new one."
+          }
+        },
+        "type": "object"
+      },
+      "SecretValue": {
+        "additionalProperties": false,
+        "description": "The value to store under the secret's name.",
+        "properties": {
+          "value": {
+            "description": "The secret value, from 1 to 32,768 bytes. Proofline stores it\n write-only and never returns it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "type": "object"
+      },
+      "SourceProvider": {
+        "enum": [
+          "github",
+          "gitlab",
+          "git"
+        ],
+        "type": "string"
+      },
+      "ValidateRepositoryConfiguration": {
+        "additionalProperties": false,
+        "properties": {
+          "yaml": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "yaml"
+        ],
+        "type": "object"
+      },
+      "VerificationProvider": {
+        "enum": [
+          "AWS",
+          "GCP",
+          "AZURE"
+        ],
+        "type": "string"
+      },
+      "VerifyConnectionRequest": {
+        "additionalProperties": false,
+        "description": "The organization comes from the authorized path. The provider and ID select\n its recorded connection, which owns all account and credential coordinates.",
+        "properties": {
+          "connection_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/VerificationProvider"
+          }
+        },
+        "required": [
+          "provider",
+          "connection_id"
+        ],
+        "type": "object"
+      }
+    }
+  }
+}

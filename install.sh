@@ -15,8 +15,7 @@
 set -eu
 
 PROOFLINE_CLI=https://proofline.sh/cli
-PROOFLINE_INSTALLER_VERSION=0.10.4
-PROOFLINE_SETUP_MIN_VERSION=0.1.8
+PROOFLINE_INSTALLER_VERSION=0.39.7
 
 say() {
   printf 'proofline install: %s\n' "$*" >&2
@@ -51,6 +50,14 @@ target() {
         arch=arm64
       fi
       ;;
+    # Git Bash, MSYS2 and Cygwin on Windows. The release's Windows archive is
+    # installed by hand, so name the guide instead of downloading.
+    MINGW* | MSYS* | CYGWIN*)
+      case "$arch" in
+        x86_64 | amd64) refuse "this is Windows ($os), which this installer does not install; nothing was downloaded; install proofline-x86_64-pc-windows-msvc.tar.gz and check it against SHA256SUMS as https://proofline.sh/docs/cli/#windows shows" ;;
+        *) refuse "no Proofline release is built for $arch on Windows; the Windows release is x86_64 only" ;;
+      esac
+      ;;
     *) refuse "no Proofline release is built for $os; set PROOFLINE_TOKEN and call the API, or build https://github.com/prooflinedev/cli from source" ;;
   esac
   case "$arch" in
@@ -71,17 +78,47 @@ sha256() {
   fi
 }
 
+# Quote one shell word for the person or agent that copies a printed command.
+shell_word() {
+  word=$1
+  printf "'"
+  while [ "${word#*\'}" != "$word" ]; do
+    printf "%s'\\\\''" "${word%%\'*}"
+    word=${word#*\'}
+  done
+  printf "%s'" "$word"
+}
+
 main() {
   setup=false
-  case "$#:$*" in
-    0:) ;;
-    1:--setup) setup=true ;;
-    1:--help)
-      say "usage: curl -fsSL https://proofline.sh/cli | sh -s -- [--setup]"
-      say "--setup registers MCP in Claude Code, Cursor and Codex, then opens GitHub setup and CLI sign-in; it needs git"
+  case "${1:-}" in
+    --setup)
+      setup=true
+      shift
+      # Keep the optional target in "$@" for init. The public --setup has
+      # no arguments left after the shift.
+      case $# in
+        0) ;;
+        2 | 4)
+          if [ "$1" != --org ] || [ -z "$2" ]; then
+            refuse "--setup expects --org ID"
+          fi
+          if [ "$#" -eq 4 ]; then
+            if [ "$3" != --organization ] || [ -z "$4" ]; then
+              refuse "--org ID expects --organization github/LOGIN"
+            fi
+          fi
+          ;;
+        *) refuse "--setup takes [--org ID [--organization github/LOGIN]]" ;;
+      esac
+      ;;
+    --help)
+      [ "$#" -eq 1 ] || refuse "--help takes no arguments"
+      say "usage: curl -fsSL https://proofline.sh/cli | sh -s -- [--setup [--org ID [--organization github/LOGIN]]]"
+      say "--setup registers MCP in whichever of Claude Code, Cursor and Codex this machine has, then runs proofline init to sign in and install the GitHub App; it needs git"
       return
       ;;
-    *) refuse "unknown arguments; use --setup for coding-agent installation or --help for usage" ;;
+    *) [ "$#" -eq 0 ] || refuse "unknown argument '$1'; use --setup or --help" ;;
   esac
 
   # Agent registration runs git to keep agent configuration out of Git working
@@ -128,8 +165,15 @@ main() {
     refuse "$archive does not contain proofline"
   chmod 755 "$work/proofline"
   if [ "$setup" = true ]; then
-    "$work/proofline" agent install claude-code --print >/dev/null ||
-      refuse "release $version does not support one-command setup; install release $PROOFLINE_SETUP_MIN_VERSION or later"
+    { "$work/proofline" agent install claude-code --print >/dev/null &&
+      "$work/proofline" init --help >/dev/null; } ||
+      refuse "release $version does not support one-command setup, which needs proofline init; install the latest release"
+    # Releases before --if-present write every agent's configuration and
+    # print each preview; they keep the verbose loop below.
+    concise=false
+    if "$work/proofline" agent install claude-code --help 2>/dev/null | grep -q -- --if-present; then
+      concise=true
+    fi
   fi
 
   mkdir -p "$directory" || refuse "could not create $directory"
@@ -140,44 +184,110 @@ main() {
 
   say "installed $("$directory/proofline" --version) at $directory/proofline"
   binary=proofline
-  case ":${PATH:-}:" in
-    *":$directory:"*) ;;
-    *)
-      binary=$directory/proofline
-      say "$directory is not on PATH; add it to run proofline by name"
-      # The file the login shell reads when a terminal opens. Terminal on macOS
-      # starts Bash as a login shell, which skips ~/.bashrc.
-      # The tilde is shown to the reader, not expanded.
-      # shellcheck disable=SC2088
-      case "${SHELL:-}:$(uname -s)" in
-        */zsh:*) profile='~/.zshrc' ;;
-        */bash:Darwin) profile='~/.bash_profile' ;;
-        */bash:*) profile='~/.bashrc' ;;
-        *) profile="your shell's startup file" ;;
-      esac
-      say "add this line to $profile, and run it here to use proofline in this terminal:"
-      say "  export PATH=\"$directory:\$PATH\""
-      ;;
-  esac
+  resolved=$(command -v proofline || :)
+  if [ "$resolved" != "$directory/proofline" ]; then
+    binary=$(shell_word "$directory/proofline")
+    case ":${PATH:-}:" in
+      *":$directory:"*)
+        path_issue="an earlier proofline shadows the installed CLI in this shell"
+        say "$resolved comes before the installed CLI on PATH; put the install directory first on PATH to use the downloaded proofline by name"
+        ;;
+      *)
+        path_issue="proofline is not on PATH in this shell"
+        say "$directory is not on PATH; add it to run proofline by name"
+        ;;
+    esac
+    # Terminal on macOS starts Bash as a login shell, which skips ~/.bashrc.
+    # The tilde is shown to the reader, not expanded.
+    # shellcheck disable=SC2088
+    case "${SHELL:-}:$(uname -s)" in
+      */zsh:*) profile='~/.zshrc' ;;
+      */bash:Darwin) profile='~/.bash_profile' ;;
+      */bash:*) profile='~/.bashrc' ;;
+      *) profile="your shell's startup file" ;;
+    esac
+    say "add this line to $profile, and run it here to use proofline in this terminal:"
+    say "  export PATH=$(shell_word "$directory"):\"\$PATH\""
+  fi
   if [ "$setup" = true ]; then
+    # Setup from the shell needs no MCP entry, so an agent whose configuration
+    # proofline will not write is skipped rather than stopping sign-in. An
+    # agent this machine does not have is left alone.
+    absent=
+    skipped=
+    configured=false
     for client in claude-code cursor codex; do
-      "$directory/proofline" agent install "$client" --yes ||
-        refuse "could not configure $client; earlier steps remain installed; fix the reported problem and rerun this command"
+      if [ "$concise" = true ]; then
+        # The quiet install prints one line when it writes or finds an entry
+        # and nothing when the agent is absent.
+        if result=$(PROOFLINE_NO_UPDATE_CHECK=1 "$directory/proofline" agent install "$client" --yes --if-present --quiet 2>&1); then
+          if [ -n "$result" ]; then
+            configured=true
+            say "$client: $result"
+          else
+            absent="$absent $client"
+          fi
+          continue
+        fi
+        [ -z "$result" ] || printf '%s\n' "$result" >&2
+      elif "$directory/proofline" agent install "$client" --yes; then
+        configured=true
+        continue
+      fi
+      skipped="$skipped $client"
+      say "skipped $client; to add its MCP entry yourself, run this and follow what it prints:"
+      say "  $binary agent install $client --print"
     done
-    say "opening Proofline setup; sign in with GitHub and install the GitHub App for your team"
-    # A shell with no browser, such as a coding agent's on a remote host, still
-    # reaches sign-in: the address is printed for the person to open.
-    "$directory/proofline" setup ||
-      say "no browser opened here; open https://proofline.sh/orgs in a browser to install the GitHub App"
-    # On a host with no OS keychain, login names the personal token page
-    # instead; rerunning the installer there would fail the same way.
-    "$directory/proofline" login --scope reviews:read --scope findings:read --scope guidance:read --scope reviews:request --scope setup:write --scope org:configure ||
-      refuse "CLI sign-in did not finish; the CLI and MCP entries remain installed; sign in as proofline's message above says, then run '$directory/proofline setup guide' to continue setup"
-    say "signed in; to continue setup in this session, run this and follow what it prints:"
-    say "  $directory/proofline setup guide"
-    say "a coding agent can follow it from its shell now; restart the agent or reload MCP only to use Proofline's MCP tools"
+    [ -z "$absent" ] || say "not found on this machine, so not configured:$absent"
+    # init signs in, prints the GitHub App install address and waits for the
+    # installation, then prints the setup brief. On a host with no OS keychain
+    # it names the browser setup page instead; rerunning the installer there
+    # would fail the same way.
+    say "running proofline init: approve the sign-in and install the GitHub App"
+    status=0
+    "$directory/proofline" init "$@" || status=$?
+    case "$status" in
+      0)
+        # Restart advice only helps an agent that now has an entry; with every
+        # agent absent or refused, the lines above already say what happened.
+        if [ "$configured" = true ]; then
+          say "init finished; restart your coding agent or reload MCP to use Proofline's tools"
+        else
+          say "init finished"
+        fi
+        if [ "$binary" != proofline ]; then
+          say "$path_issue; run the export PATH line above, or use the full path:"
+          # Name the organization init set up; --organization only selects
+          # the sign-in, so status takes --org alone.
+          if [ "${1:-}" = --org ]; then
+            say "  $binary --org $(shell_word "$2") setup status"
+          else
+            say "  $binary setup status"
+          fi
+        fi
+        ;;
+      2) say "the GitHub App installation was not recorded in time; finish it as init said, then run:" ;;
+      3) say "CLI sign-in did not finish; sign in as init said, then run:" ;;
+      4) say "Proofline could not be reached; run this to continue:" ;;
+      *) say "proofline init failed; fix the reported problem, then run:" ;;
+    esac
+    if [ "$status" -ne 0 ]; then
+      retry="$(shell_word "$directory/proofline") init"
+      for argument in "$@"; do
+        retry="$retry $(shell_word "$argument")"
+      done
+      say "  $retry"
+    fi
+    # The skipped agents are named last on every outcome, so nothing buries them.
+    [ -z "$skipped" ] ||
+      say "no MCP entry was written for:$skipped; see the reason above for each"
+    return "$status"
+  elif [ "$binary" = proofline ]; then
+    say "run '$binary init' to sign in and start setup; '$binary login' only signs in"
   else
-    say "run '$binary login' to sign in"
+    say "use this command to sign in and start setup."
+    say "  $binary init"
+    say "$binary login only signs in"
   fi
 }
 
