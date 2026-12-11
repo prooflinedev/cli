@@ -235,7 +235,7 @@ struct EvidenceProperties<'a> {
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum LocationStatus {
+pub(super) enum LocationStatus {
     Located,
     NoVerifiedReviewedLocation,
     NonCodeReference,
@@ -617,7 +617,7 @@ pub(super) fn location<'a>(reference: &'a EvidenceRef, head: &str) -> Option<(&'
     code_location(reference, head).ok()
 }
 
-fn code_location<'a>(
+pub(super) fn code_location<'a>(
     reference: &'a EvidenceRef,
     head: &str,
 ) -> Result<(&'a str, u32, u32), LocationStatus> {
