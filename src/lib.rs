@@ -27,6 +27,7 @@ mod postgres_catalog;
 mod preflight;
 mod progress;
 pub mod render;
+mod replay;
 mod repositories;
 mod result;
 mod sarif;
@@ -214,7 +215,7 @@ const COMMAND_GROUPS: [(&str, &[&str]); 5] = [
     (
         "Reviews",
         &[
-            "review", "findings", "reviews", "history", "rerun", "stop", "ci", "hooks",
+            "review", "replay", "findings", "reviews", "history", "rerun", "stop", "ci", "hooks",
         ],
     ),
     (
@@ -452,6 +453,11 @@ enum Command {
     /// administrator asks for access on the Private beta page of the
     /// organization's settings in the Proofline console.
     Scan(scan::ScanArgs),
+    /// Rebuild a landed change as a pull request to review again.
+    ///
+    /// Creates two local branches and prints the commands that push them, open
+    /// a draft pull request, review it and clean up. It runs none of them.
+    Replay(replay::ReplayArgs),
     /// List the recorded runs of a pull request.
     History(tools::HistoryArgs),
     /// Read the repository review guidance.
@@ -1332,6 +1338,9 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let request = scan::request(&args)?;
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             scan::run(&api, &args, &request).await
+        }
+        Command::Replay(args) => {
+            replay::run(&args, &setup::command_prefix(Some(&origin), cli.org)).await
         }
         Command::History(args) => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;

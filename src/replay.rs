@@ -1,0 +1,105 @@
+//! Rebuilds a landed change as a pull request that can be reviewed again. A
+//! push is visible to other people and the CLI has no GitHub access, so this
+//! creates two local branches and prints the commands for the caller.
+
+use std::io::Write as _;
+use std::path::Path;
+
+use anyhow::bail;
+use clap::Args;
+
+use crate::{RepositoryArgs, RepositorySelector, SourceProvider, Verdict, git, say, text};
+
+#[derive(Debug, Args)]
+#[group(required = true, multiple = false, args = ["commit", "range"])]
+pub(crate) struct ReplayArgs {
+    /// Rebuild the change this landed commit makes against its first parent.
+    #[arg(long, value_name = "REVISION")]
+    commit: Option<String>,
+    /// Rebuild the change from BASE to HEAD, BASE an ancestor of HEAD.
+    #[arg(long, value_name = "BASE..HEAD")]
+    range: Option<String>,
+    /// Include secret-shaped content from this exact path. Repeat for more.
+    #[arg(long, value_name = "PATH")]
+    allow_path: Vec<String>,
+    #[command(flatten)]
+    repository: RepositoryArgs,
+}
+
+pub(crate) async fn run(args: &ReplayArgs, proofline: &str) -> anyhow::Result<Verdict> {
+    let checkout = Path::new(".");
+    let remote = &args.repository.remote;
+    let (host, name) = match crate::repository_selector(&args.repository).await? {
+        RepositorySelector::Name(name) => (git::remote_repository(remote).await?.host, name),
+        RepositorySelector::Remote(_, repository) => (repository.host, repository.full_name),
+    };
+    let provider = SourceProvider::for_host(args.repository.source_provider, &host).as_str();
+    if provider != "github" {
+        bail!("`proofline replay` opens a GitHub pull request; {host} is a {provider} host");
+    }
+    let change = match (&args.commit, &args.range) {
+        (Some(revision), _) => git::pushed_commit(checkout, revision).await?,
+        (None, range) => git::pushed_range(checkout, range.as_deref().unwrap_or_default()).await?,
+    };
+    if !git::is_landed(checkout, remote, &change).await? {
+        return Err(crate::hint_only(
+            format!("no remote-tracking branch of {remote} has this change in its history"),
+            format!("if it has landed, run `git fetch {remote}` and try again"),
+        ));
+    }
+    let (rebuilt, left_out) = git::rebuild(checkout, &change).await?;
+    if !left_out.is_empty() {
+        let files = text::one_line(&left_out.replace('\n', ", "));
+        say(&format!("Left out of the rebuilt change: {files}."));
+    }
+    let (base_sha, head_sha) = (&rebuilt.base_commit_sha, &rebuilt.head_commit_sha);
+    let changes = git::range_changes(checkout, base_sha, head_sha).await?;
+    if changes.files() == 0 {
+        bail!("the change has no files to review outside .github/workflows and CODEOWNERS");
+    }
+    crate::preflight::check(&changes, &args.allow_path)?;
+
+    let head = format!("change-{head_sha:.12}");
+    let base = format!("{head}-base");
+    git::create_branch(checkout, &base, base_sha).await?;
+    git::create_branch(checkout, &head, head_sha).await?;
+    say(&format!(
+        "Created the local branches {base} and {head}. Nothing was pushed: run these commands yourself, with the pull request's number for NUMBER."
+    ));
+    let title = title(&git::describe(checkout, &change.head_commit_sha, "%s%n%b").await?);
+    let [title, remote, url] = [&title, remote, &format!("https://{host}/{name}")]
+        .map(|value| format!("'{}'", value.replace('\'', r"'\''")));
+    writeln!(
+        std::io::stdout().lock(),
+        "git push {remote} {base} {head}
+gh pr create --repo {url} --draft --base {base} --head {head} --title {title} --body ''
+{proofline}review --pr NUMBER --repo {url}
+gh pr close NUMBER --repo {url}
+git push {remote} --delete {base} {head}
+git branch -D {base} {head}"
+    )?;
+    Ok(Verdict::Done)
+}
+
+/// The subject of `message` without `#N`, `GH-N` or links.
+fn title(message: &str) -> String {
+    // GitHub puts the pull request's title below its own merge subject.
+    let mut words: Vec<&str> = message
+        .lines()
+        .find(|line| !line.is_empty() && !line.starts_with("Merge pull request #"))
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    words.retain(|word| {
+        let word = word.to_ascii_lowercase().replace('#', " gh-");
+        let mut parts = word.split(|next: char| !next.is_alphanumeric() && next != '-');
+        let number = |part: &str| matches!(part.as_bytes(), [b'g', b'h', b'-', b'0'..=b'9', ..]);
+        !word.contains("://") && !parts.any(number)
+    });
+    // What is left of "(fixes #12)".
+    words.pop_if(|word| word.starts_with('(') && !word.ends_with(')'));
+    if words.is_empty() {
+        words.push("Change");
+    }
+    text::one_line(&words.join(" "))
+}
