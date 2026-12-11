@@ -402,7 +402,15 @@ async fn subjects(hook: Hook, here: &Path, remote: &str) -> anyhow::Result<(Vec<
                 let base = if is_zero(&pushed.remote_sha) {
                     git::new_branch_base(here, remote, &pushed.local_sha).await
                 } else {
-                    Ok(pushed.remote_sha)
+                    // On a force-push after a rebase or amend, `remote_sha` is
+                    // not an ancestor of `local_sha` (or may be absent locally);
+                    // diffing from it would include unrelated target-branch
+                    // commits or fail, so fall back to the default-branch base.
+                    match git::is_ancestor(here, &pushed.remote_sha, &pushed.local_sha).await {
+                        Ok(true) => Ok(pushed.remote_sha),
+                        Ok(false) => git::new_branch_base(here, remote, &pushed.local_sha).await,
+                        Err(error) => Err(error),
+                    }
                 };
                 let changes = match base {
                     Ok(base) => git::range_changes(here, &base, &pushed.local_sha).await,

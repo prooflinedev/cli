@@ -385,6 +385,48 @@ pub async fn new_branch_base(dir: &Path, remote: &str, head: &str) -> Result<Str
     merge_base(dir, remote, &commit_sha(head)?, &[default.as_str()]).await
 }
 
+/// Whether `ancestor` is an ancestor of `descendant`. Returns `Ok(false)` when
+/// `ancestor` is not an ancestor or is absent from the local object store while
+/// `descendant` is present.
+pub async fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool, GitError> {
+    let ancestor = commit_sha(ancestor)?;
+    let descendant = commit_sha(descendant)?;
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["merge-base", "--is-ancestor", &ancestor, &descendant])
+        .output()
+        .await
+        .map_err(|error| GitError::Unavailable(error.to_string()))?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        // `git merge-base --is-ancestor` exits 128 when an object is missing
+        // locally. Only treat that as `Ok(false)` when `descendant` resolves
+        // and `ancestor` is the missing commit (e.g. an un-fetched remote tip).
+        Some(128) => {
+            let failed = || GitError::Failed {
+                command: format!("merge-base --is-ancestor {ancestor} {descendant}"),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            };
+            if resolve(dir, &descendant).await.is_ok()
+                && matches!(
+                    resolve(dir, &ancestor).await,
+                    Err(GitError::UnknownRevision(_))
+                )
+            {
+                Ok(false)
+            } else {
+                Err(failed())
+            }
+        }
+        _ => Err(GitError::Failed {
+            command: format!("merge-base --is-ancestor {ancestor} {descendant}"),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        }),
+    }
+}
+
 /// The patch from `base_commit_sha` to `head`, or to `index` when `head` is
 /// `None`.
 async fn diff(
@@ -868,5 +910,41 @@ mod tests {
             run(dir, &["diff", "--cached", "--name-status", "--no-renames"]),
             staged
         );
+    }
+
+    #[tokio::test]
+    async fn is_ancestor_distinguishes_linear_diverged_and_missing_commits() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        run(dir, &["init", "-q", "-b", "main"]);
+        run(dir, &["config", "user.email", "dev@example.com"]);
+        run(dir, &["config", "user.name", "dev"]);
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        run(dir, &["add", "a.txt"]);
+        run(dir, &["commit", "-qm", "base"]);
+        let base = run(dir, &["rev-parse", "HEAD"]).trim().to_owned();
+
+        run(dir, &["checkout", "-qb", "side"]);
+        std::fs::write(dir.join("a.txt"), "side\n").unwrap();
+        run(dir, &["commit", "-qam", "side"]);
+        let side = run(dir, &["rev-parse", "HEAD"]).trim().to_owned();
+
+        run(dir, &["checkout", "-q", "main"]);
+        std::fs::write(dir.join("a.txt"), "main\n").unwrap();
+        run(dir, &["commit", "-qam", "main"]);
+        let main_tip = run(dir, &["rev-parse", "HEAD"]).trim().to_owned();
+
+        assert!(is_ancestor(dir, &base, &main_tip).await.unwrap());
+        assert!(is_ancestor(dir, &main_tip, &main_tip).await.unwrap());
+        assert!(!is_ancestor(dir, &side, &main_tip).await.unwrap());
+        assert!(!is_ancestor(dir, &"f".repeat(40), &main_tip).await.unwrap());
+        assert!(matches!(
+            is_ancestor(dir, &base, &"f".repeat(40)).await,
+            Err(GitError::Failed { .. })
+        ));
+        assert!(matches!(
+            is_ancestor(dir, "main", &main_tip).await,
+            Err(GitError::NotSha(_))
+        ));
     }
 }
