@@ -173,8 +173,7 @@ pub async fn pushed_range(dir: &Path, range: &str) -> Result<PushedChange, GitEr
 /// What a rebuilt change leaves out: a push of it can run CI or request reviews.
 const LEFT_OUT: [&str; 2] = [":/.github/workflows", ":(top,glob)**/CODEOWNERS"];
 
-/// Whether a remote-tracking branch of `remote` contains `change`, as last
-/// fetched, with its base an ancestor of its head.
+/// Whether `change` is in the history of a remote-tracking branch of `remote`, as last fetched.
 pub async fn is_landed(dir: &Path, remote: &str, change: &PushedChange) -> Result<bool, GitError> {
     let (base, head) = (&change.base_commit_sha, &change.head_commit_sha);
     let branches = format!("refs/remotes/{remote}/");
@@ -183,29 +182,28 @@ pub async fn is_landed(dir: &Path, remote: &str, change: &PushedChange) -> Resul
     Ok(!line_in(dir, &containing).await?.is_empty() && line_in(dir, &outside).await?.is_empty())
 }
 
-/// What a `git log` format says about one commit.
 pub async fn describe(dir: &Path, commit: &str, format: &str) -> Result<String, GitError> {
     let format = format!("--format={format}");
     line_in(dir, &["log", "-1", "--no-show-signature", &format, commit]).await
 }
 
-/// Commits the tree before `change` on its original base, then the tree after
-/// it, both without [`LEFT_OUT`], whose changed files it lists one per line.
 /// The dates are the original's, so repeating it gives the same commits.
 pub async fn rebuild(
     dir: &Path,
     change: &PushedChange,
 ) -> Result<(PushedChange, String), GitError> {
     let (base, head) = (&change.base_commit_sha, &change.head_commit_sha);
-    let changed = ["diff-tree", "-r", "--name-only", base, head, "--"];
-    let left_out = line_in(dir, &[&changed[..], &LEFT_OUT].concat()).await?;
+    let changed = ["--no-literal-pathspecs", "diff-tree", "-r", "--name-only"];
+    let changed = [&changed[..], &[base, head, "--"], &LEFT_OUT].concat();
+    let left_out = line_in(dir, &changed).await?;
     let date = describe(dir, head, "@%ct +0000").await?;
     let scratch = tempfile::tempdir()
         .map_err(|error| GitError::Unavailable(format!("no temporary directory: {error}")))?;
     let index = scratch.path().join("index");
     // `git rm` silently keeps paths outside a sparse checkout.
-    let remove = ["-c", "core.sparseCheckout=false", "rm", "-rfq", "--cached"];
-    let remove = [&remove[..], &["--ignore-unmatch", "--"], &LEFT_OUT].concat();
+    let config = ["--no-literal-pathspecs", "-c", "core.sparseCheckout=false"];
+    let remove = ["rm", "-rfq", "--cached", "--ignore-unmatch", "--"];
+    let remove = [&config[..], &remove, &LEFT_OUT].concat();
     let (mut rebuilt, mut parent) = (change.clone(), base.clone());
     for (commit, message) in [
         (&mut rebuilt.base_commit_sha, "Base [skip ci]"),
@@ -232,8 +230,6 @@ pub async fn rebuild(
     Ok((rebuilt, left_out))
 }
 
-/// Creates the local branch `name` at `commit`, unless it is already there.
-/// Git refuses a name that another commit has.
 pub async fn create_branch(dir: &Path, name: &str, commit: &str) -> Result<(), GitError> {
     let existing = resolve(dir, &format!("refs/heads/{name}")).await.ok();
     if existing.as_deref() != Some(commit) {

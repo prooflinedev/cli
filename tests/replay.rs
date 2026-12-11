@@ -1,5 +1,5 @@
 //! `proofline replay` on temporary repositories: what it rebuilds, what it
-//! leaves alone and the commands it prints. The console is unreachable.
+//! leaves alone and the commands it prints.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -63,12 +63,11 @@ impl Repo {
             .current_dir(self.dir().join("src"))
             .args(["--base-url", "http://127.0.0.1:9", "replay"])
             .args(args)
-            .env_remove("PROOFLINE_SOURCE_PROVIDER")
+            .env("GIT_LITERAL_PATHSPECS", "1")
             .output()
             .unwrap()
     }
 
-    /// The printed commands, the rebuilt head branch and the status lines.
     fn rebuilt(&self, args: &[&str]) -> (String, String, String) {
         let output = self.replay(args);
         assert!(output.status.success(), "{args:?}: {output:?}");
@@ -169,6 +168,38 @@ fn printed_commands_hide_the_original_and_run_in_a_shell() {
 }
 
 #[test]
+fn a_fork_checkout_uses_only_the_upstream_repository() {
+    let repo = Repo::new();
+    let (fork, upstream) = (repo.0.path().join("bare"), repo.0.path().join("upstream"));
+    run(repo.0.path(), "git", &["init", "-q", "--bare", "upstream"]);
+    let push = upstream.to_str().unwrap();
+    repo.git(&["remote", "set-url", "origin", "git@github.com:fork/web.git"]);
+    repo.git(&["remote", "add", "upstream", "git@github.com:acme/web.git"]);
+    repo.git(&["remote", "set-url", "--push", "upstream", push]);
+    repo.land();
+    repo.commit("src/app.rs", "landed upstream\n", "Change");
+    repo.git(&["update-ref", "refs/remotes/upstream/main", "main"]);
+    repo.refused(&["--commit", "main"], "no remote-tracking branch of origin");
+
+    let (commands, head, _) = repo.rebuilt(&["--commit", "main", "--remote", "upstream"]);
+    assert_eq!(commands.matches("git push 'upstream' ").count(), 2);
+    let target = "--repo 'https://github.com/acme/web'";
+    assert_eq!(commands.matches(target).count(), 3, "{commands}");
+    assert!(!commands.contains("origin") && !commands.contains("fork"));
+    let commands: Vec<_> = commands.lines().collect();
+    run(&repo.dir(), "sh", &["-c", commands[0]]);
+    let pushed = run(&upstream, "git", &["branch", "--format=%(refname:short)"]);
+    assert_eq!(pushed, format!("{head}\n{head}-base"));
+    assert_eq!(run(&fork, "git", &["branch"]), "");
+    run(&repo.dir(), "sh", &["-c", &commands[4..].join(" && ")]);
+    assert_eq!(run(&upstream, "git", &["branch"]), "");
+
+    repo.land();
+    let mismatch = ["--commit", "main", "--repo", "acme/web"];
+    repo.refused(&mismatch, "unexpected argument '--repo'");
+}
+
+#[test]
 fn what_should_not_be_pushed_is_refused_without_branches() {
     let repo = Repo::new();
     let commit = ["--commit", "main"];
@@ -178,12 +209,25 @@ fn what_should_not_be_pushed_is_refused_without_branches() {
     repo.refused(&["--range", "main..main~1"], "no remote-tracking branch");
     let both = ["--commit", "main", "--range", "main~1..main"];
     repo.refused(&both, "cannot be used with");
-    let gitlab = ["--commit", "main", "--source-provider", "gitlab"];
-    repo.refused(&gitlab, "github.com is a gitlab host");
 
     let key = format!("key = \"AKIA{}\"\n", "A".repeat(16));
     repo.commit("src/key.rs", &key, "Add key");
     repo.land();
     repo.refused(&commit, "src/key.rs");
-    repo.rebuilt(&["--commit", "main", "--allow-path", "src/key.rs"]);
+    let allowed = [
+        "--commit=main",
+        "--allow-path=src/key.rs",
+        "--remote=origin",
+    ];
+    let (_, head, _) = repo.rebuilt(&allowed);
+    repo.git(&["branch", "-D", &format!("{head}-base")]);
+    repo.git(&["branch", "-f", &head, "main"]);
+    assert_eq!(repo.replay(&allowed).status.code(), Some(1));
+    assert_eq!(repo.git(&["branch", "--list", "change-*"]), head);
+    repo.git(&["branch", "-D", &head]);
+    let gitlab = "https://gitlab.com/acme/web.git";
+    repo.git(&["remote", "set-url", "origin", gitlab]);
+    repo.refused(&allowed, "gitlab.com is a gitlab host");
+    repo.git(&["remote", "set-url", "origin", "/srv/web.git"]);
+    repo.refused(&allowed, "the remote origin names no hosted repository");
 }

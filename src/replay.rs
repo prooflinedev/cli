@@ -1,6 +1,4 @@
-//! Rebuilds a landed change as a pull request that can be reviewed again. A
-//! push is visible to other people and the CLI has no GitHub access, so this
-//! creates two local branches and prints the commands for the caller.
+//! Rebuilds a landed change as two local branches and prints the commands that open it as a pull request.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -8,10 +6,10 @@ use std::path::Path;
 use anyhow::bail;
 use clap::Args;
 
-use crate::{RepositoryArgs, RepositorySelector, SourceProvider, Verdict, git, say, text};
+use crate::{SourceProvider, Verdict, git, say, text};
 
 #[derive(Debug, Args)]
-#[group(required = true, multiple = false, args = ["commit", "range"])]
+#[command(group = clap::ArgGroup::new("change").required(true).args(["commit", "range"]))]
 pub(crate) struct ReplayArgs {
     /// Rebuild the change this landed commit makes against its first parent.
     #[arg(long, value_name = "REVISION")]
@@ -22,18 +20,20 @@ pub(crate) struct ReplayArgs {
     /// Include secret-shaped content from this exact path. Repeat for more.
     #[arg(long, value_name = "PATH")]
     allow_path: Vec<String>,
-    #[command(flatten)]
-    repository: RepositoryArgs,
+    /// Git remote that names the repository.
+    #[arg(long, default_value = "origin")]
+    remote: String,
 }
 
 pub(crate) async fn run(args: &ReplayArgs, proofline: &str) -> anyhow::Result<Verdict> {
     let checkout = Path::new(".");
-    let remote = &args.repository.remote;
-    let (host, name) = match crate::repository_selector(&args.repository).await? {
-        RepositorySelector::Name(name) => (git::remote_repository(remote).await?.host, name),
-        RepositorySelector::Remote(_, repository) => (repository.host, repository.full_name),
-    };
-    let provider = SourceProvider::for_host(args.repository.source_provider, &host).as_str();
+    let remote = &args.remote;
+    let repository = git::remote_repository(remote).await;
+    if matches!(repository, Err(git::GitError::UnknownRemote)) {
+        bail!("the remote {remote} names no hosted repository; choose another with --remote");
+    }
+    let git::RemoteRepository { host, full_name } = repository?;
+    let provider = SourceProvider::for_host(None, &host).as_str();
     if provider != "github" {
         bail!("`proofline replay` opens a GitHub pull request; {host} is a {provider} host");
     }
@@ -61,13 +61,13 @@ pub(crate) async fn run(args: &ReplayArgs, proofline: &str) -> anyhow::Result<Ve
 
     let head = format!("change-{head_sha:.12}");
     let base = format!("{head}-base");
-    git::create_branch(checkout, &base, base_sha).await?;
     git::create_branch(checkout, &head, head_sha).await?;
+    git::create_branch(checkout, &base, base_sha).await?;
     say(&format!(
         "Created the local branches {base} and {head}. Nothing was pushed: run these commands yourself, with the pull request's number for NUMBER."
     ));
     let title = title(&git::describe(checkout, &change.head_commit_sha, "%s%n%b").await?);
-    let [title, remote, url] = [&title, remote, &format!("https://{host}/{name}")]
+    let [title, remote, url] = [&title, remote, &format!("https://{host}/{full_name}")]
         .map(|value| format!("'{}'", value.replace('\'', r"'\''")));
     writeln!(
         std::io::stdout().lock(),
@@ -96,7 +96,6 @@ fn title(message: &str) -> String {
         let number = |part: &str| matches!(part.as_bytes(), [b'g', b'h', b'-', b'0'..=b'9', ..]);
         !word.contains("://") && !parts.any(number)
     });
-    // What is left of "(fixes #12)".
     words.pop_if(|word| word.starts_with('(') && !word.ends_with(')'));
     if words.is_empty() {
         words.push("Change");
