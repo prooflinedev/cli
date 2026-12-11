@@ -5,6 +5,7 @@
 //! not reviewed, never as clean.
 
 use std::path::Path;
+use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
@@ -24,7 +25,10 @@ use crate::outcome::{self, Outcome};
 use crate::render::location;
 use crate::severity::Severity;
 use crate::text::one_line;
-use crate::{RepositoryArgs, Verdict, connect, connected_repository, preflight, read_review, say};
+use crate::{
+    RepositoryArgs, ReviewRead, Verdict, connect, connected_repository, poll_until, preflight,
+    read_review_once, say,
+};
 
 /// Identifies a script this CLI wrote. Uninstall removes a hook only when its
 /// whole text is the script this version writes, so an edited hook stays.
@@ -449,32 +453,37 @@ pub(crate) async fn run(
         remote: remote.to_owned(),
     };
     let (subjects, skipped) = subjects(hook, here, remote).await?;
-    let mut reports = Vec::new();
-    let mut api: Option<Result<Api, String>> = None;
-    for subject in subjects {
-        let report = match ready(subject.changes) {
-            Err(report) => report,
-            Ok(changes) => {
-                // Connect once, and only when something needs a review.
-                let connection = match api.take() {
-                    Some(connection) => connection,
-                    None => match Http::new(origin.clone()) {
-                        Ok(http) => connect(http, token.clone(), org)
-                            .await
-                            .map_err(|error| format!("{error:#}")),
-                        Err(error) => Err(error.to_string()),
-                    },
-                };
-                let report = match &connection {
-                    Ok(api) => request(api, &repository, hook, changes, deadline).await,
-                    Err(error) => Report::Unreviewed(error.clone()),
-                };
-                api = Some(connection);
-                report
-            }
-        };
-        reports.push((subject.label, report));
-    }
+    let ready: Vec<_> = subjects
+        .into_iter()
+        .map(|subject| (subject.label, ready(subject.changes)))
+        .collect();
+    // Connect once, and only when something needs a review.
+    let connection = if ready.iter().any(|(_, ready)| ready.is_ok()) {
+        Some(match Http::new(origin) {
+            Ok(http) => connect(http, token, org)
+                .await
+                .map_err(|error| format!("{error:#}")),
+            Err(error) => Err(error.to_string()),
+        })
+    } else {
+        None
+    };
+    let reports = match connection {
+        Some(Ok(api)) => review(&api, &repository, hook, ready, deadline).await,
+        // Without a connection, every subject that needed one is unreviewed.
+        failed => {
+            let error = failed.and_then(Result::err).unwrap_or_default();
+            ready
+                .into_iter()
+                .map(|(label, ready)| {
+                    let report = ready
+                        .err()
+                        .unwrap_or_else(|| Report::Unreviewed(error.clone()));
+                    (label, report)
+                })
+                .collect()
+        }
+    };
     Ok(conclude(hook, &settings, &reports, skipped))
 }
 
@@ -489,29 +498,89 @@ fn ready(changes: Result<LocalChanges, git::GitError>) -> Result<LocalChanges, R
     Ok(changes)
 }
 
-async fn request(
+/// Uploads the subjects one at a time, in order, and reads each review from
+/// the moment it is accepted, while later subjects still upload. A push takes
+/// about as long as its slowest review, not their sum.
+async fn review(
     api: &Api,
     repository: &RepositoryArgs,
     hook: Hook,
-    changes: LocalChanges,
+    ready: Vec<(String, Result<LocalChanges, Report>)>,
     deadline: tokio::time::Instant,
-) -> Report {
+) -> Vec<(String, Report)> {
+    // Its holder uploads; waiters get it in the order they asked.
+    let repository_id = tokio::sync::Mutex::new(None);
+    let repository_id = &repository_id;
+    join_all(ready.into_iter().map(|(label, ready)| async move {
+        let requested = match ready {
+            Ok(changes) => {
+                let mut repository_id = repository_id.lock().await;
+                request(api, repository, &mut repository_id, hook, changes).await
+            }
+            Err(report) => Err(report),
+        };
+        let report = match requested {
+            Ok(review_id) => wait(api, &label, review_id, deadline).await,
+            Err(report) => report,
+        };
+        (label, report)
+    }))
+    .await
+}
+
+/// Uploads one subject's patch. The repository is looked up until a lookup
+/// succeeds, then reused for the rest of the push.
+async fn request(
+    api: &Api,
+    repository: &RepositoryArgs,
+    repository_id: &mut Option<Uuid>,
+    hook: Hook,
+    changes: LocalChanges,
+) -> Result<Uuid, Report> {
     let requested = async {
-        let (_, repository_id) = connected_repository(api, repository).await?;
+        let id = match *repository_id {
+            Some(id) => id,
+            None => connected_repository(api, repository).await?.1,
+        };
+        *repository_id = Some(id);
         let request = PatchReviewRequest {
             base_commit_sha: changes.base_commit_sha,
             patch: changes.patch,
             trigger_source: Some(hook.trigger_source()),
             verify_finding_ids: Vec::new(),
         };
-        let requested = api.request_patch_review(repository_id, &request).await?;
-        let (_, detail, state) = read_review(api, requested.review_id, Some(deadline), false)
-            .await?
-            .context("Proofline did not answer a read of the review before the deadline")?;
-        anyhow::Ok((requested.review_id, detail, state))
+        anyhow::Ok(api.request_patch_review(id, &request).await?.review_id)
     };
-    match requested.await {
-        Ok((review_id, detail, state)) => Report::Read {
+    requested
+        .await
+        .map_err(|error| Report::Unreviewed(format!("{error:#}")))
+}
+
+/// Reads one requested review as `read_review` does, until it finishes or the
+/// deadline passes, but names the subject on every progress line.
+async fn wait(api: &Api, label: &str, review_id: Uuid, deadline: tokio::time::Instant) -> Report {
+    let read = async {
+        if tokio::time::Instant::now() >= deadline {
+            return read_review_once(api, review_id, false).await.map(Some);
+        }
+        poll_until(
+            deadline,
+            || read_review_once(api, review_id, false),
+            |read: &ReviewRead| read.2.is_some(),
+            |read: &ReviewRead, delay| {
+                say(&format!(
+                    "Review of {label} is {}; checking again in {delay} seconds.",
+                    one_line(&read.1.status)
+                ));
+            },
+        )
+        .await
+    };
+    let read = read.await.and_then(|read| {
+        read.context("Proofline did not answer a read of the review before the deadline")
+    });
+    match read {
+        Ok((_, detail, state)) => Report::Read {
             review_id,
             url: api.review_url(review_id),
             detail: Box::new(detail),
@@ -519,6 +588,34 @@ async fn request(
         },
         Err(error) => Report::Unreviewed(format!("{error:#}")),
     }
+}
+
+/// Drives the futures together on this task and returns their outputs in
+/// order. The runtime is single-threaded, and the crate has no `futures`.
+async fn join_all<F: Future>(futures: impl IntoIterator<Item = F>) -> Vec<F::Output> {
+    let mut futures: Vec<_> = futures.into_iter().map(|f| Some(Box::pin(f))).collect();
+    let mut outputs: Vec<Option<F::Output>> = futures.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (future, output) in std::iter::zip(&mut futures, &mut outputs) {
+            if let Some(running) = future {
+                match running.as_mut().poll(cx) {
+                    Poll::Ready(value) => {
+                        *output = Some(value);
+                        *future = None;
+                    }
+                    Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+    outputs.into_iter().flatten().collect()
 }
 
 /// The first sentence of model text, on one line.
