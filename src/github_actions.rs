@@ -121,21 +121,44 @@ struct Head {
 /// The commit a GitHub Actions job tests, or `None` outside one. On a
 /// `pull_request*` event `GITHUB_SHA` is GitHub's merge commit or the base
 /// branch's head, never a commit Proofline reviewed, so the pull request's head
-/// comes from the event payload the runner wrote. Any other event tests
-/// `GITHUB_SHA`.
+/// comes from the event payload the runner wrote. On a `workflow_run` event
+/// `GITHUB_SHA` is the default branch's head, so the commit is the completed
+/// run's head from the same payload. Any other event tests `GITHUB_SHA`.
 pub fn commit_under_test() -> anyhow::Result<Option<String>> {
     let event = std::env::var(EVENT_NAME).unwrap_or_default();
-    if !event.starts_with("pull_request") {
-        return Ok(std::env::var("GITHUB_SHA")
-            .ok()
-            .filter(|sha| !sha.trim().is_empty()));
+    let github_sha = std::env::var("GITHUB_SHA").ok();
+    commit_for_event(&event, github_sha.as_deref(), || {
+        let path = std::env::var_os(EVENT_PATH).context("GITHUB_EVENT_PATH is not set")?;
+        Ok(std::fs::read(path)?)
+    })
+}
+
+/// [`commit_under_test`] for an `event`, the job's `github_sha` and a reader
+/// of the event payload, which is read only on an event whose commit comes
+/// from it.
+fn commit_for_event(
+    event: &str,
+    github_sha: Option<&str>,
+    payload: impl FnOnce() -> anyhow::Result<Vec<u8>>,
+) -> anyhow::Result<Option<String>> {
+    if event.starts_with("pull_request") {
+        let unreadable = || {
+            format!("the {event} event payload names no pull-request head; name it with --commit")
+        };
+        let payload = payload().with_context(unreadable)?;
+        let parsed: PullRequestEvent = serde_json::from_slice(&payload).with_context(unreadable)?;
+        return Ok(Some(parsed.pull_request.head.sha));
     }
-    let unreadable =
-        || format!("the {event} event payload names no pull-request head; name it with --commit");
-    let path = std::env::var_os(EVENT_PATH).with_context(unreadable)?;
-    let payload = std::fs::read(path).with_context(unreadable)?;
-    let parsed: PullRequestEvent = serde_json::from_slice(&payload).with_context(unreadable)?;
-    Ok(Some(parsed.pull_request.head.sha))
+    if event == "workflow_run" {
+        let unreadable =
+            "the workflow_run event payload names no completed run's head; name it with --commit";
+        let payload = payload().context(unreadable)?;
+        let run = ProducingRun::parse(&payload).map_err(|_| anyhow!(unreadable))?;
+        return Ok(Some(run.head_sha));
+    }
+    Ok(github_sha
+        .filter(|sha| !sha.trim().is_empty())
+        .map(str::to_owned))
 }
 
 /// The ID of the job's own workflow run when GitHub Actions is running it.
@@ -445,7 +468,74 @@ impl ReviewRequest {
 
 #[cfg(test)]
 mod tests {
-    use super::ProducingRun;
+    use anyhow::bail;
+    use serde_json::json;
+
+    use super::{ProducingRun, commit_for_event};
+
+    const DEFAULT_BRANCH_HEAD: &str = "1111111111111111111111111111111111111111";
+    const RUN_HEAD: &str = "2222222222222222222222222222222222222222";
+
+    fn workflow_run(head_sha: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({ "workflow_run": {
+            "head_sha": head_sha, "id": 7, "run_attempt": 1, "conclusion": "success",
+        }}))
+        .unwrap()
+    }
+
+    /// On `workflow_run`, `GITHUB_SHA` is the default branch's head, which no
+    /// pull-request review has; the commit is the completed run's head.
+    #[test]
+    fn a_workflow_run_job_tests_the_completed_runs_head() {
+        let commit = commit_for_event("workflow_run", Some(DEFAULT_BRANCH_HEAD), || {
+            Ok(workflow_run(RUN_HEAD))
+        });
+        assert_eq!(commit.unwrap().as_deref(), Some(RUN_HEAD));
+    }
+
+    #[test]
+    fn a_workflow_run_payload_without_a_head_asks_for_the_commit() {
+        for payload in [b"{}".to_vec(), b"not json".to_vec(), workflow_run(" ")] {
+            let error = commit_for_event("workflow_run", Some(DEFAULT_BRANCH_HEAD), || Ok(payload))
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "the workflow_run event payload names no completed run's head; name it with --commit"
+            );
+        }
+        let error = commit_for_event("workflow_run", Some(DEFAULT_BRANCH_HEAD), || {
+            bail!("GITHUB_EVENT_PATH is not set")
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the workflow_run event payload names no completed run's head; name it with --commit"
+        );
+    }
+
+    #[test]
+    fn a_pull_request_job_tests_the_pull_requests_head() {
+        for event in ["pull_request", "pull_request_target", "pull_request_review"] {
+            let payload = json!({ "pull_request": { "head": { "sha": RUN_HEAD } } });
+            let commit = commit_for_event(event, Some(DEFAULT_BRANCH_HEAD), || {
+                Ok(serde_json::to_vec(&payload)?)
+            });
+            assert_eq!(commit.unwrap().as_deref(), Some(RUN_HEAD), "{event}");
+        }
+    }
+
+    /// Other events test `GITHUB_SHA` and never read the payload.
+    #[test]
+    fn other_events_test_github_sha() {
+        for event in ["push", "merge_group", "workflow_dispatch", ""] {
+            let commit = commit_for_event(event, Some(RUN_HEAD), || bail!("payload read"));
+            assert_eq!(commit.unwrap().as_deref(), Some(RUN_HEAD), "{event}");
+            let blank = commit_for_event(event, Some(" "), || bail!("payload read"));
+            assert_eq!(blank.unwrap(), None, "{event}");
+            let unset = commit_for_event(event, None, || bail!("payload read"));
+            assert_eq!(unset.unwrap(), None, "{event}");
+        }
+    }
 
     #[test]
     fn unreadable_workflow_run_payload_names_all_deploy_selectors() {
