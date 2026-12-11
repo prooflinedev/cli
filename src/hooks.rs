@@ -295,6 +295,7 @@ impl Mode {
 #[serde(rename_all = "snake_case")]
 enum HookState {
     Installed,
+    NotExecutable,
     Modified,
     Other,
     NotInstalled,
@@ -304,6 +305,7 @@ impl HookState {
     const fn label(self) -> &'static str {
         match self {
             Self::Installed => "installed",
+            Self::NotExecutable => "not executable",
             Self::Modified => "modified",
             Self::Other => "other",
             Self::NotInstalled => "not installed",
@@ -335,13 +337,38 @@ struct HooksStatusReport {
     hooks: Vec<HookStatus>,
 }
 
+#[cfg(unix)]
+async fn is_executable(path: &Path) -> anyhow::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .with_context(|| format!("could not inspect permissions for {}", path.display()))?;
+    Ok(metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+async fn is_executable(_path: &Path) -> anyhow::Result<bool> {
+    Ok(true)
+}
+
 async fn inspect_hook_file(path: &Path, hook: Hook) -> anyhow::Result<HookState> {
     match tokio::fs::read(path).await {
-        Ok(existing) if existing == hook.script().as_bytes() => Ok(HookState::Installed),
+        Ok(existing) if existing == hook.script().as_bytes() => {
+            if is_executable(path).await? {
+                Ok(HookState::Installed)
+            } else {
+                Ok(HookState::NotExecutable)
+            }
+        }
         Ok(existing) => {
             let text = String::from_utf8_lossy(&existing);
             if text.contains(MARKER) || text.contains(&hook.line()) {
-                Ok(HookState::Modified)
+                if is_executable(path).await? {
+                    Ok(HookState::Modified)
+                } else {
+                    Ok(HookState::NotExecutable)
+                }
             } else {
                 Ok(HookState::Other)
             }
@@ -1024,6 +1051,20 @@ mod tests {
         tokio::fs::write(&path, Hook::PreCommit.script())
             .await
             .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+                .await
+                .unwrap();
+            assert_eq!(
+                inspect_hook_file(&path, Hook::PreCommit).await.unwrap(),
+                HookState::NotExecutable
+            );
+            tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .await
+                .unwrap();
+        }
         assert_eq!(
             inspect_hook_file(&path, Hook::PreCommit).await.unwrap(),
             HookState::Installed
