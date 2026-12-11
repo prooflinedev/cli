@@ -197,6 +197,13 @@ fn a_fork_checkout_uses_only_the_upstream_repository() {
     repo.land();
     let mismatch = ["--commit", "main", "--repo", "acme/web"];
     repo.refused(&mismatch, "unexpected argument '--repo'");
+    let replay = ["--commit", "main", "--remote", "upstream"];
+    let set_push = |url| repo.git(&["remote", "set-url", "--push", "upstream", url]);
+    set_push("git@github.com:fork/web.git");
+    let reason = "fetches from github.com/acme/web but pushes to github.com/fork/web";
+    repo.refused(&replay, reason);
+    set_push("https://github.com/Acme/web.git");
+    repo.rebuilt(&replay);
 }
 
 #[test]

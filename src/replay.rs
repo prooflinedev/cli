@@ -37,6 +37,15 @@ pub(crate) async fn run(args: &ReplayArgs, proofline: &str) -> anyhow::Result<Ve
     if provider != "github" {
         bail!("`proofline replay` opens a GitHub pull request; {host} is a {provider} host");
     }
+    let fetches = format!("{host}/{full_name}");
+    for push in git::push_repositories(remote).await? {
+        let pushes = format!("{}/{}", push.host, push.full_name);
+        if !pushes.eq_ignore_ascii_case(&fetches) {
+            bail!(
+                "{remote} fetches from {fetches} but pushes to {pushes}; choose another --remote"
+            );
+        }
+    }
     let change = match (&args.commit, &args.range) {
         (Some(revision), _) => git::pushed_commit(checkout, revision).await?,
         (None, range) => git::pushed_range(checkout, range.as_deref().unwrap_or_default()).await?,

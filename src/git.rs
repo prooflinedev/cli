@@ -627,6 +627,11 @@ pub(crate) async fn remote_repository(remote: &str) -> Result<RemoteRepository, 
     RemoteRepository::parse(&url).ok_or(GitError::UnknownRemote)
 }
 
+pub(crate) async fn push_repositories(remote: &str) -> Result<Vec<RemoteRepository>, GitError> {
+    let urls = git(&["remote", "get-url", "--push", "--all", "--", remote]).await?;
+    Ok(urls.lines().filter_map(RemoteRepository::parse).collect())
+}
+
 /// The checkout's `HEAD` commit.
 pub async fn head() -> Result<String, GitError> {
     let sha = git(&["rev-parse", "--verify", "HEAD^{commit}"]).await?;
