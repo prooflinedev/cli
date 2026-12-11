@@ -92,5 +92,7 @@ mod tests {
         );
         assert_eq!(escape_property("a:b,c%\nd"), "a%3Ab%2Cc%25%0Ad");
         assert_eq!(escape_data("ok\u{1b}[2J"), "ok\u{FFFD}[2J");
+        assert_eq!(escape_data("rule\u{e0049}"), "rule<U+E0049>");
+        assert_eq!(escape_data("ok\u{e0100}\u{e0101}"), "ok<U+E0100><U+E0101>");
     }
 }
