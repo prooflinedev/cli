@@ -158,7 +158,7 @@ Repository commands use the checkout’s `origin` by default. Use `--remote NAME
 
 `proofline review --range BASE..HEAD --fail-on serious` exits 3 when a complete review has an unresolved finding at or above the threshold. PR reviews use the server’s effective open-item counts; other reviews count unresolved findings, including those a partial code assessment recorded. Incomplete and unavailable results retain their nonzero exits. `--fail-on` cannot be combined with `--no-wait`.
 
-In GitHub Actions, `proofline ci review --annotations` prints unresolved findings as workflow annotations at verified cited lines. Findings without a verified head location appear on the job. The review link contains the full result.
+In GitHub Actions, `proofline ci review --annotations` prints unresolved findings as workflow annotations at verified cited lines. Findings without a verified head location appear on the job. The review link contains the full result. GitHub shows at most 10 error, 10 warning and 10 notice annotations per step, and 50 per job. When a level has more findings, its most severe are kept, and a notice that comes first counts the ones left out; the printed result still lists every finding. Annotations from anything else in the step, and the job's limit, are not taken into account.
 
 Verify is in private beta. An organization administrator asks for access on the Private beta page of the organization's settings in the Proofline console. Until then, Proofline records no checks for the organization's deploys, and `proofline ci deploy` prints that advice when it finds no checked deploy.
 
