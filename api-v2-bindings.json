@@ -544,12 +544,12 @@
             "style": "form"
           },
           {
-            "description": "Full repository name, `OWNER/NAME`. This selects a repository within the caller's grant.",
+            "description": "Full repository path, including any subgroups (for example, `group/subgroup/project`).\n The repository must be within the caller's grant.",
             "in": "query",
             "name": "repository",
             "required": true,
             "schema": {
-              "description": "Full repository name, `OWNER/NAME`. This selects a repository within the caller's grant.",
+              "description": "Full repository path, including any subgroups (for example, `group/subgroup/project`).\n The repository must be within the caller's grant.",
               "type": "string"
             },
             "style": "form"
@@ -1035,24 +1035,24 @@
         "operation_id": "disconnect_connection",
         "parameters": [
           {
-            "description": "Recorded connection ID, or the shared installation ID for Slack.",
+            "description": "The ID of the recorded connection in this organization.",
             "in": "path",
             "name": "connection_id",
             "required": true,
             "schema": {
-              "description": "Recorded connection ID, or the shared installation ID for Slack.",
+              "description": "The ID of the recorded connection in this organization.",
               "format": "uuid",
               "type": "string"
             },
             "style": "simple"
           },
           {
-            "description": "Organization in which the caller may propose the disconnect.",
+            "description": "Organization that owns the connection.",
             "in": "path",
             "name": "org_id",
             "required": true,
             "schema": {
-              "description": "Organization in which the caller may propose the disconnect.",
+              "description": "Organization that owns the connection.",
               "format": "uuid",
               "type": "string"
             },
@@ -2415,6 +2415,14 @@
       "ConfigurationPatch": {
         "additionalProperties": false,
         "properties": {
+          "filter_bot_apps": {
+            "description": "Public slugs used to verify newly allowed GitHub App IDs.",
+            "items": {
+              "$ref": "#/components/schemas/FilterBotAppReference"
+            },
+            "maxItems": 128,
+            "type": "array"
+          },
           "set": {
             "additionalProperties": true,
             "description": "Registry keys to set at this layer.",
@@ -2446,6 +2454,14 @@
       "ConfigurationPlanRequest": {
         "additionalProperties": false,
         "properties": {
+          "filter_bot_apps": {
+            "description": "Public slugs used to verify newly allowed GitHub App IDs in a PATCH.",
+            "items": {
+              "$ref": "#/components/schemas/FilterBotAppReference"
+            },
+            "maxItems": 128,
+            "type": "array"
+          },
           "input": {
             "additionalProperties": true,
             "description": "A replacement override map for PUT, or a patch with `set` and `unset` for PATCH.",
@@ -2569,6 +2585,23 @@
         "required": [
           "method",
           "input"
+        ],
+        "type": "object"
+      },
+      "FilterBotAppReference": {
+        "additionalProperties": false,
+        "properties": {
+          "app_id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "slug": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "app_id",
+          "slug"
         ],
         "type": "object"
       },
@@ -2727,7 +2760,7 @@
           },
           {
             "const": "LATENT_RISK_FOUND",
-            "description": "An environment's scheduled review recorded problems no earlier\n review of the environment reported. Its source is that review, which\n examines an environment and no change, so the notice names no repository.",
+            "description": "An environment check recorded new problems that no earlier\n environment check of that environment reported. Its source is that\n check, which examines an environment and no change, so the notice\n names no repository.",
             "type": "string"
           },
           {
@@ -2914,7 +2947,7 @@
           },
           {
             "const": "evidence",
-            "description": "A Kian evidence re-check of a watched assessment, by its ID.",
+            "description": "A re-check of a watched environment check, by re-check ID.",
             "type": "string"
           }
         ]

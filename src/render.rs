@@ -87,7 +87,10 @@ fn finding(out: &mut Vec<String>, finding: &Finding, style: Style) {
 }
 
 fn assessment(out: &mut Vec<String>, assessment: &Assessment, style: Style) {
-    let name = one_line(&assessment.environment_display_name);
+    let name = format!(
+        "Environment check {}",
+        one_line(&assessment.environment_display_name)
+    );
     assessment_block(
         out,
         &name,
@@ -272,7 +275,7 @@ pub(crate) fn styled_audit(url: &Url, style: Style) -> String {
     )
 }
 
-/// The review, with separate CODE and environment assessment blocks.
+/// The review, with separate CODE and environment check blocks.
 pub fn review(review: &ReviewDetail, state: Option<Outcome>, url: &Url) -> String {
     styled_review(review, state, url, Style::default())
 }
@@ -302,7 +305,7 @@ pub(crate) fn styled_review(
     }
     out.extend(selected_files(review));
     if let Some(coverage) = review.environment_coverage {
-        out.push(format!("Environments: {}", coverage.label()));
+        out.push(format!("Environment checks: {}", coverage.label()));
     }
     if let Some(code) = outcome::code_assessment(review) {
         out.push(String::new());
@@ -316,10 +319,7 @@ pub(crate) fn styled_review(
     if review.assessments.is_empty() && review.assessment_count != 0 {
         out.push(
             style
-                .paint(
-                    Sgr::Yellow,
-                    "no environment assessment has been recorded yet",
-                )
+                .paint(Sgr::Yellow, "no environment check has been recorded yet")
                 .to_string(),
         );
     }
@@ -422,7 +422,7 @@ mod tests {
     #[test]
     fn a_completed_run_with_an_incomplete_assessment_says_so() {
         let url = |_| Url::parse("https://proofline.sh/r").unwrap();
-        // A partial environment assessment keeps its supported finding.
+        // A partial environment check keeps its supported finding.
         let mut partial = sample("COMPLETED", vec![finding("SERIOUS", "Orders drop writes")]);
         partial.assessments[0].checks.receipt_recorded = false;
         partial.assessments[0].incompleteness_kind = Some("WORLD_UNAVAILABLE".to_owned());
@@ -503,7 +503,11 @@ mod tests {
     fn an_incomplete_assessment_never_reads_as_clean() {
         let detail = sample("INCOMPLETE", Vec::new());
         let text = review(&detail, outcome::terminal(&detail), &url());
-        assert!(text.contains("production: INCOMPLETE (incomplete: WORLD_UNAVAILABLE)"));
+        assert!(
+            text.contains(
+                "Environment check production: INCOMPLETE (incomplete: WORLD_UNAVAILABLE)"
+            )
+        );
         assert!(!text.contains("no findings"));
     }
 
@@ -592,6 +596,33 @@ mod tests {
     }
 
     #[test]
+    fn a_mixed_review_labels_the_environment_check_and_keeps_the_code_gap_apart() {
+        let mut detail = sample("COMPLETED", vec![finding("SERIOUS", "Port open")]);
+        detail.environment_coverage = Some(crate::model::EnvironmentCoverage::Checked);
+        detail.code_assessment = Some(crate::model::CodeAssessmentRead::Recorded(CodeAssessment {
+            id: uuid::Uuid::nil(),
+            status: crate::model::CodeAssessmentStatus::Incomplete,
+            base_commit_sha: "a".repeat(40),
+            head_commit_sha: detail.head_commit_sha.clone().unwrap(),
+            findings: Vec::new(),
+            incompleteness_kind: Some("MODEL_BUDGET_EXHAUSTED".to_owned()),
+            reason_codes: None,
+        }));
+        let text = review(&detail, None, &url());
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[2], "Environment checks: checked", "{text}");
+        assert_eq!(
+            lines[4], "Code-only: INCOMPLETE (incomplete: MODEL_BUDGET_EXHAUSTED)",
+            "{text}"
+        );
+        assert_eq!(
+            lines[6], "Environment check production: COMPLETED, 1 findings",
+            "{text}"
+        );
+        assert!(lines[7].contains("Port open"), "{text}");
+    }
+
+    #[test]
     fn each_finding_prints_the_id_that_fix_commands_take() {
         let mut item = finding("SERIOUS", "lost order");
         item.id = uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
@@ -622,10 +653,15 @@ mod tests {
         }
         let detail: ReviewDetail = serde_json::from_value(document).unwrap();
         let text = review(&detail, None, &url());
-        let line = text.lines().find(|line| line.starts_with("Environments: "));
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("Environment checks: "));
         if let Some(line) = line {
             // The state comes before every assessment block.
-            assert!(text.find(line) < text.find("\nproduction: "), "{text}");
+            assert!(
+                text.find(line) < text.find("\nEnvironment check production: "),
+                "{text}"
+            );
         }
         let line = line.map(str::to_owned);
         (text, line)
@@ -634,9 +670,9 @@ mod tests {
     #[test]
     fn each_environment_state_prints_its_own_line() {
         for (value, line) in [
-            ("CHECKED", "Environments: checked"),
-            ("NOT_CHECKED", "Environments: not checked"),
-            ("UNKNOWN", "Environments: unknown"),
+            ("CHECKED", "Environment checks: checked"),
+            ("NOT_CHECKED", "Environment checks: not checked"),
+            ("UNKNOWN", "Environment checks: unknown"),
         ] {
             assert_eq!(coverage_line(Some(value.into())).1.as_deref(), Some(line));
         }
@@ -646,7 +682,7 @@ mod tests {
     fn an_unrecognized_environment_state_reads_as_unknown() {
         assert_eq!(
             coverage_line(Some("PARTIALLY_CHECKED".into())).1.as_deref(),
-            Some("Environments: unknown")
+            Some("Environment checks: unknown")
         );
     }
 
@@ -659,7 +695,7 @@ mod tests {
             "acme/web #42 run 2 at 0123456789ab: COMPLETED\n\
              https://proofline.sh/orgs/by-id/o/reviews/r\n\
              \n\
-             production: COMPLETED, no findings\n"
+             Environment check production: COMPLETED, no findings\n"
         );
         assert_eq!(coverage_line(Some(serde_json::Value::Null)).1, None);
     }
@@ -1127,19 +1163,43 @@ fn indent(lines: Vec<String>) -> impl Iterator<Item = String> {
     lines.into_iter().map(|line| format!("  {line}"))
 }
 
+/// The registry revision and author a `defaults` source records, as
+/// `revision R by A`, or `None` for an older reply that records neither.
+fn default_provenance(source: &serde_json::Value) -> Option<String> {
+    let text = |key: &str| {
+        source[key]
+            .as_str()
+            .map(one_line)
+            .filter(|text| !text.is_empty())
+    };
+    match (text("revision"), text("author")) {
+        (Some(revision), Some(author)) => Some(format!("revision {revision} by {author}")),
+        (Some(revision), None) => Some(format!("revision {revision}")),
+        (None, Some(author)) => Some(format!("by {author}")),
+        (None, None) => None,
+    }
+}
+
 /// A setting's source as `config get --explain` reports it: the defaults, a
 /// layer and its revision with who saved it and when, or a file, line and the
 /// commit it was read at. A document source names its author's recorded
 /// display name, else the author, and its save time when the read returns
-/// them; an older entry without them shows the layer and revision alone.
-fn setting_source(source: &serde_json::Value) -> String {
+/// them; an older entry without them shows the layer and revision alone. A
+/// defaults source reads `default`, numbered `default [N]` after its place in
+/// DEFAULTS when the read cites more than one defaults provenance.
+fn setting_source(source: &serde_json::Value, defaults: &[String]) -> String {
     let text = |key: &str| match &source[key] {
         serde_json::Value::String(text) => Some(one_line(text)),
         serde_json::Value::Null => None,
         other => Some(one_line(&other.to_string())),
     };
     match source["kind"].as_str() {
-        Some("defaults") => "default".to_owned(),
+        Some("defaults") => match default_provenance(source)
+            .and_then(|provenance| defaults.iter().position(|seen| *seen == provenance))
+        {
+            Some(index) if defaults.len() > 1 => format!("default [{}]", index + 1),
+            _ => "default".to_owned(),
+        },
         Some("document") => {
             let mut out = match (text("layer"), text("revision")) {
                 (Some(layer), Some(revision)) => format!("{layer} revision {revision}"),
@@ -1176,7 +1236,14 @@ fn setting_source(source: &serde_json::Value) -> String {
 /// value from a layer, but is changed in the file. A setting that follows
 /// another key names it, and an object whose members come from other layers
 /// adds one indented row per member pointer with that member's source. A
-/// value longer than a line is cut; `--json` prints it whole.
+/// value longer than a line is cut; `--json` prints it whole. A protected
+/// value the service withheld reads `Redacted`, as in the console. When the
+/// read reports that the effective proof provider has no organization key, a
+/// last line says `API key: Not configured`, and `API key: Unknown` when the
+/// status cannot be read; a configured or deployment-managed key adds nothing.
+/// Rows that cite the Proofline defaults read `default`, and a `Defaults:`
+/// line after the table names the registry revision and author they record,
+/// once however many rows cite it. Several provenances are numbered.
 pub(crate) fn config_explain(document: &serde_json::Value) -> anyhow::Result<Vec<String>> {
     let settings = document["explain"]
         .as_object()
@@ -1184,10 +1251,27 @@ pub(crate) fn config_explain(document: &serde_json::Value) -> anyhow::Result<Vec
     if settings.is_empty() {
         return Ok(vec!["No settings.".to_owned()]);
     }
+    let mut defaults: Vec<String> = Vec::new();
+    for setting in settings.values() {
+        let members = setting["member_sources"].as_object().into_iter().flatten();
+        let cited = ["source", "lock_owner", "file_owner"]
+            .map(|key| &setting[key])
+            .into_iter()
+            .chain(members.map(|(_, member)| member));
+        for source in cited.filter(|source| source["kind"] == "defaults") {
+            if let Some(provenance) = default_provenance(source)
+                && !defaults.contains(&provenance)
+            {
+                defaults.push(provenance);
+            }
+        }
+    }
+    let setting_source = |source: &serde_json::Value| setting_source(source, &defaults);
     let rows: Vec<Vec<String>> = settings
         .iter()
         .flat_map(|(key, setting)| {
             let value = match &setting["value"] {
+                _ if setting["redacted"].as_bool() == Some(true) => "Redacted".to_owned(),
                 serde_json::Value::String(text) => text.clone(),
                 other => other.to_string(),
             };
@@ -1217,7 +1301,26 @@ pub(crate) fn config_explain(document: &serde_json::Value) -> anyhow::Result<Vec
             ))
         })
         .collect();
-    Ok(columns(&["SETTING", "VALUE", "SOURCE"], &rows))
+    let mut lines = columns(&["SETTING", "VALUE", "SOURCE"], &rows);
+    if !defaults.is_empty() {
+        lines.push(String::new());
+    }
+    for (index, provenance) in defaults.iter().enumerate() {
+        lines.push(if defaults.len() > 1 {
+            format!("Defaults [{}]: {provenance}", index + 1)
+        } else {
+            format!("Defaults: {provenance}")
+        });
+    }
+    let key = &document["model_key_status"];
+    if key.is_object() && key["source"] != "deployment" {
+        match key["configured"].as_bool() {
+            Some(true) => {}
+            Some(false) => lines.extend(["".to_owned(), "API key: Not configured".to_owned()]),
+            None => lines.extend(["".to_owned(), "API key: Unknown".to_owned()]),
+        }
+    }
+    Ok(lines)
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1567,8 +1670,13 @@ struct Proposal {
 }
 
 /// `proofline config propose`: the change, whether it applies directly or
-/// waits for an administrator, and the command that goes on.
-pub(crate) fn config_proposal(document: &serde_json::Value) -> anyhow::Result<Vec<String>> {
+/// waits for an administrator, and the command that goes on. That command
+/// starts with `prefix`, from [`crate::setup::command_prefix`], so it reaches
+/// the service and organization the proposal went to.
+pub(crate) fn config_proposal(
+    document: &serde_json::Value,
+    prefix: &str,
+) -> anyhow::Result<Vec<String>> {
     let proposal: Proposal = parse(document, "configuration proposal")?;
     let id = one_line(&proposal.change.id);
     let mut out = vec![format!(
@@ -1579,7 +1687,7 @@ pub(crate) fn config_proposal(document: &serde_json::Value) -> anyhow::Result<Ve
         || {
             vec![
                 "It applies directly; nothing changed yet.".to_owned(),
-                format!("Next: proofline config apply {id}"),
+                format!("Next: {prefix}config apply {id}"),
             ]
         },
         |url| {
@@ -1587,7 +1695,7 @@ pub(crate) fn config_proposal(document: &serde_json::Value) -> anyhow::Result<Ve
                 "An administrator must approve it in the browser:".to_owned(),
                 format!("  {}", one_line(&url)),
                 format!(
-                    "Next: give them the link; `proofline config apply {id}` reports the decision."
+                    "Next: give them the link; `{prefix}config apply {id}` reports the decision."
                 ),
             ]
         },
@@ -1968,8 +2076,15 @@ fn plan_change(change: &serde_json::Value) -> String {
     if let Some(inherits) = change["inherits"].as_str() {
         line = format!("{line} (inherits from {})", one_line(inherits));
     }
-    if change["approver"].as_str() == Some("organization_administrator") {
-        line.push_str(" (an organization administrator approves)");
+    match change["approver"].as_str() {
+        Some("organization_administrator") => {
+            line.push_str(" (an organization administrator approves)");
+        }
+        Some("repository_settings_administrator") => line.push_str(
+            " (a freshly signed-in organization administrator with Repository settings permission approves)",
+        ),
+        Some(approver) => line = format!("{line} (approver: {})", one_line(approver)),
+        None => {}
     }
     line
 }
@@ -2703,6 +2818,199 @@ pub(crate) fn code_answer(result: &serde_json::Value, style: Style) -> anyhow::R
     Ok(out)
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct PrivateQuestionReceipt {
+    id: String,
+    environment_id: String,
+    status: String,
+    result: Option<PrivateQuestionResult>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PrivateQuestionResult {
+    leads: Vec<QuestionLead>,
+    review_evidence: Vec<QuestionReview>,
+    signals: Vec<QuestionSignalRead>,
+    gaps: Vec<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct QuestionLead {
+    rank: u32,
+    commit_sha: String,
+    likely_cause: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct QuestionReview {
+    repository_id: String,
+    commit_sha: String,
+    review_id: String,
+    assessment_id: String,
+    bundle_id: String,
+    bundle_sha256: String,
+    recorded_at: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct QuestionSignalRead {
+    from: String,
+    through: String,
+    collection: Option<String>,
+    complete: bool,
+    signal: QuestionSignal,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct QuestionSignal {
+    signal_id: String,
+    display_name: Option<String>,
+    window: String,
+    value: Option<serde_json::Number>,
+    unit: Option<String>,
+    rate: Option<String>,
+    origin: Option<String>,
+    comparison: Option<String>,
+    share: Option<QuestionSignalShare>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct QuestionSignalShare {
+    traffic_signal_id: Option<String>,
+    requests: Option<serde_json::Number>,
+    share: Option<serde_json::Number>,
+}
+
+impl QuestionSignalRead {
+    fn render(&self, out: &mut Vec<String>) {
+        let signal = &self.signal;
+        let id = one_line(&signal.signal_id);
+        let name = match &signal.display_name {
+            Some(name) => format!("{} ({id})", one_line(name)),
+            None => id,
+        };
+        let coverage = if self.complete { "complete" } else { "partial" };
+        out.push(format!(
+            "  {name} ({}, {coverage}): {} through {}",
+            one_line(&signal.window),
+            one_line(&self.from),
+            one_line(&self.through)
+        ));
+        if let Some(collection) = &self.collection {
+            out.push(format!("    Collection {}", one_line(collection)));
+        }
+        if let Some(value) = &signal.value {
+            let mut fields = vec![format!("Value {value}")];
+            for field in [&signal.unit, &signal.rate, &signal.origin]
+                .into_iter()
+                .flatten()
+            {
+                fields.push(one_line(field));
+            }
+            out.push(format!("    {}", fields.join(" · ")));
+        } else {
+            out.push("    No value recorded.".to_owned());
+        }
+        if let Some(comparison) = &signal.comparison {
+            out.push(format!("    Comparison {}", one_line(comparison)));
+        }
+        if let Some(share) = &signal.share {
+            if let Some(traffic) = &share.traffic_signal_id {
+                out.push(format!("    Traffic signal {}", one_line(traffic)));
+            }
+            if let Some(requests) = &share.requests {
+                out.push(format!("    Requests per second {requests}"));
+            }
+            if let Some(value) = &share.share {
+                out.push(format!("    Share of requests {value}"));
+            }
+        }
+    }
+}
+
+/// The private receipt's recorded answer and sources, without a shared link.
+pub(crate) fn environment_answer(
+    document: &serde_json::Value,
+    style: Style,
+) -> anyhow::Result<Vec<String>> {
+    let receipt: PrivateQuestionReceipt = parse(document, "private environment answer")?;
+    let status = one_line(&receipt.status);
+    let mut out = vec![
+        style
+            .paint(Sgr::Bold, &format!("Environment answer ({status})"))
+            .to_string(),
+    ];
+    if let Some(result) = receipt.result {
+        if result.leads.is_empty() {
+            out.push("  No candidate change cited.".to_owned());
+        }
+        for lead in result.leads {
+            let likely = if lead.likely_cause {
+                " (likely cause)"
+            } else {
+                ""
+            };
+            out.push(format!(
+                "  {}. Commit {}{likely}",
+                lead.rank,
+                one_line(&lead.commit_sha)
+            ));
+        }
+        if !result.review_evidence.is_empty() {
+            out.push(String::new());
+            out.push(style.paint(Sgr::Bold, "Review evidence").to_string());
+            for review in result.review_evidence {
+                out.push(format!(
+                    "  Review {} · assessment {}",
+                    one_line(&review.review_id),
+                    one_line(&review.assessment_id)
+                ));
+                out.push(format!(
+                    "    Repository {} · commit {}",
+                    one_line(&review.repository_id),
+                    one_line(&review.commit_sha)
+                ));
+                out.push(format!(
+                    "    Bundle {} · SHA-256 {} · recorded {}",
+                    one_line(&review.bundle_id),
+                    one_line(&review.bundle_sha256),
+                    one_line(&review.recorded_at)
+                ));
+            }
+        }
+        if !result.signals.is_empty() {
+            out.push(String::new());
+            out.push(style.paint(Sgr::Bold, "Telemetry").to_string());
+            for read in result.signals {
+                read.render(&mut out);
+            }
+        }
+        if !result.gaps.is_empty() {
+            out.push(String::new());
+            out.push(style.paint(Sgr::Bold, "Evidence gaps").to_string());
+            out.extend(result.gaps.iter().map(|gap| format!("  {}", one_line(gap))));
+        }
+    } else if status == "RUNNING" {
+        out.push("  Ask the same question about this repository in this organization again on the same UTC day to read its progress or answer.".to_owned());
+    } else {
+        out.push("  No answer recorded.".to_owned());
+    }
+    out.push(String::new());
+    out.push(
+        style
+            .paint(
+                Sgr::Dim,
+                &format!(
+                    "Private investigation {} · environment {}",
+                    one_line(&receipt.id),
+                    one_line(&receipt.environment_id)
+                ),
+            )
+            .to_string(),
+    );
+    Ok(out)
+}
+
 /// Whose rules a `proofline rules` read returns.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RuleOwner {
@@ -2887,12 +3195,14 @@ impl Recheck {
     }
 }
 
-/// `proofline recheck`: the re-check's state, commit, result, start time and,
-/// when a review decides it, the review's console link, in at most five lines.
+/// `proofline recheck`: the re-check's state, commit, result, start time and
+/// the console link of the record that decided it, in at most five lines. A
+/// pending fix re-check's investigation has no result yet, so it gets no link.
 pub(crate) fn recheck(
     document: &serde_json::Value,
     subject: &str,
     review_url: impl Fn(uuid::Uuid) -> Url,
+    investigation_url: impl Fn(uuid::Uuid) -> Url,
     style: Style,
 ) -> anyhow::Result<Vec<String>> {
     let recheck: Recheck = parse(document, "re-check")?;
@@ -2909,12 +3219,14 @@ pub(crate) fn recheck(
         out.push(format!("Result: {}", one_line(reason)));
     }
     out.push(format!("Requested: {}", one_line(&recheck.started_at)));
-    if let Some(record) = recheck
-        .record
-        .as_ref()
-        .filter(|record| record.kind == "review")
-    {
-        out.push(format!("Review: {}", review_url(record.id)));
+    match &recheck.record {
+        Some(record) if record.kind == "review" => {
+            out.push(format!("Review: {}", review_url(record.id)));
+        }
+        Some(record) if record.kind == "fix_recheck" && recheck.outcome != "pending" => {
+            out.push(format!("Investigation: {}", investigation_url(record.id)));
+        }
+        _ => {}
     }
     Ok(out)
 }
@@ -3140,6 +3452,95 @@ mod table_tests {
     }
 
     #[test]
+    fn a_private_environment_answer_shows_how_to_read_a_running_question() {
+        let receipt = json!({
+            "id": "question-id", "environment_id": "environment-id",
+            "status": "RUNNING", "result": null
+        });
+        assert_eq!(
+            environment_answer(&receipt, Style::default()).unwrap(),
+            [
+                "Environment answer (RUNNING)",
+                "  Ask the same question about this repository in this organization again on the same UTC day to read its progress or answer.",
+                "",
+                "Private investigation question-id · environment environment-id",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_private_environment_answer_keeps_partial_evidence_and_uncertainty() {
+        let bundle_sha256 = "a".repeat(64);
+        let receipt = json!({
+            "id": "question-id", "environment_id": "environment-id",
+            "status": "LIKELY_CAUSE",
+            "result": {
+                "leads": [
+                    {"rank": 1, "commit_sha": SHA, "likely_cause": true},
+                    {"rank": 2, "commit_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "likely_cause": false}
+                ],
+                "review_evidence": [{
+                    "repository_id": "repository-id", "commit_sha": SHA,
+                    "review_id": "review-id", "assessment_id": "assessment-id", "bundle_id": "bundle-id",
+                    "bundle_sha256": bundle_sha256, "recorded_at": "2026-12-11T12:15:00Z"
+                }],
+                "signals": [
+                    {
+                        "from": "2026-12-11T11:00:00Z", "through": "2026-12-11T12:00:00Z",
+                        "collection": "before-collection", "complete": true,
+                        "signal": {
+                            "signal_id": "signal-id", "display_name": "Checkout\nerrors\u{1b}[2J", "window": "BEFORE",
+                            "value": 0.0, "origin": "MISSING_DATA_ZERO", "rate": "UNIT_PER_SECOND", "unit": "errors",
+                            "comparison": null, "share": null
+                        }
+                    },
+                    {
+                        "from": "2026-12-11T12:00:00Z", "through": "2026-12-11T13:00:00Z",
+                        "collection": "symptom-collection", "complete": false,
+                        "signal": {
+                            "signal_id": "signal-id", "display_name": null, "window": "SYMPTOM",
+                            "value": null, "comparison": "NOT_COMPARED",
+                            "share": {"traffic_signal_id": "traffic-id", "requests": 12.5, "share": null}
+                        }
+                    }
+                ],
+                "gaps": ["METRIC_WINDOW_NOT_COVERED"]
+            }
+        });
+        assert_eq!(
+            environment_answer(&receipt, Style::default()).unwrap(),
+            [
+                "Environment answer (LIKELY_CAUSE)",
+                &format!("  1. Commit {SHA} (likely cause)"),
+                "  2. Commit bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "",
+                "Review evidence",
+                "  Review review-id · assessment assessment-id",
+                &format!("    Repository repository-id · commit {SHA}"),
+                &format!(
+                    "    Bundle bundle-id · SHA-256 {bundle_sha256} · recorded 2026-12-11T12:15:00Z"
+                ),
+                "",
+                "Telemetry",
+                "  Checkout errors\u{fffd}[2J (signal-id) (BEFORE, complete): 2026-12-11T11:00:00Z through 2026-12-11T12:00:00Z",
+                "    Collection before-collection",
+                "    Value 0.0 · errors · UNIT_PER_SECOND · MISSING_DATA_ZERO",
+                "  signal-id (SYMPTOM, partial): 2026-12-11T12:00:00Z through 2026-12-11T13:00:00Z",
+                "    Collection symptom-collection",
+                "    No value recorded.",
+                "    Comparison NOT_COMPARED",
+                "    Traffic signal traffic-id",
+                "    Requests per second 12.5",
+                "",
+                "Evidence gaps",
+                "  METRIC_WINDOW_NOT_COVERED",
+                "",
+                "Private investigation question-id · environment environment-id",
+            ]
+        );
+    }
+
+    #[test]
     fn an_architecture_document_prints_each_section_and_its_record() {
         let result = tool_result(json!({
             "environment_id": "env-1", "document_id": "doc-1", "world_snapshot_id": "snap-1",
@@ -3186,8 +3587,8 @@ mod table_tests {
             "revision": "rev-4",
             "diff": [
                 {"key": "strictness", "change": "change", "redacted": false,
-                 "override": {"before": "MEDIUM", "after": "HIGH"},
-                 "effective": {"before": "MEDIUM", "after": "HIGH"}},
+                 "override": {"before": "DEFAULT", "after": "HIGH"},
+                 "effective": {"before": "DEFAULT", "after": "HIGH"}},
                 {"key": "review_drafts", "change": "remove", "redacted": false,
                  "override": {"before": true}, "effective": {"before": true, "after": false},
                  "inherits": "defaults"},
@@ -3196,7 +3597,14 @@ mod table_tests {
                 {"key": "scheduled_reviews", "change": "add", "redacted": false,
                  "override": {"after": {"cron": "0 6 * * 1"}},
                  "effective": {"after": {"cron": "0 6 * * 1"}},
-                 "approver": "organization_administrator"}
+                 "approver": "organization_administrator"},
+                {"key": "agent_review_policy", "change": "change", "redacted": false,
+                 "override": {"before": "OFF", "after": "ON"},
+                 "effective": {"before": "OFF", "after": "ON"},
+                 "approver": "repository_settings_administrator"},
+                {"key": "future", "change": "change", "redacted": false,
+                 "override": {"before": 1, "after": 2}, "effective": {"before": 1, "after": 2},
+                 "approver": "security_\u{1b}[2Jowner"}
             ],
             "validation": [],
             "approval_categories": ["data_retention"]
@@ -3206,11 +3614,13 @@ mod table_tests {
             [
                 "Plan is valid against revision rev-4.",
                 "Changes:",
-                "  strictness: MEDIUM -> HIGH",
+                "  strictness: DEFAULT -> HIGH",
                 "  review_drafts: true -> unset (inherits from defaults)",
                 "  api_key: changed (value withheld)",
                 "  model: locked",
                 "  scheduled_reviews: unset -> {\"cron\":\"0 6 * * 1\"} (an organization administrator approves)",
+                "  agent_review_policy: OFF -> ON (a freshly signed-in organization administrator with Repository settings permission approves)",
+                "  future: 1 -> 2 (approver: security_\u{fffd}[2Jowner)",
                 "Needs approval: data_retention; applying it asks an administrator to approve in the console.",
             ]
         );
@@ -3665,6 +4075,72 @@ mod table_tests {
                 "review.depth     deep           .proofline.yaml:3 at 4b825dc642cb (locked by enterprise revision 4)",
                 "review.language  en             default",
                 "review.paths     [\"src\",\"lib\"]  organization revision 9",
+                "",
+                "Defaults: revision schema-v1 by Proofline",
+            ]
+        );
+    }
+
+    #[test]
+    fn explained_settings_name_the_defaults_revision_once() {
+        let registry = "registry-v1-0f3a";
+        let defaults = json!({"kind": "defaults", "revision": registry, "author": "Proofline"});
+        let document = json!({"explain": {
+            "models.proof": {
+                "source": {"kind": "document", "layer": "organization", "revision": 9},
+                "member_sources": {
+                    "/model": {"kind": "document", "layer": "organization", "revision": 9},
+                    "/reasoning_effort": defaults
+                },
+                "value": {"model": "m", "reasoning_effort": "high"}
+            },
+            "review.language": {"source": defaults, "value": "en"},
+            "strictness": {"source": defaults, "value": "HIGH"}
+        }});
+        assert_eq!(
+            config_explain(&document).unwrap(),
+            [
+                "SETTING              VALUE                                    SOURCE",
+                "models.proof         {\"model\":\"m\",\"reasoning_effort\":\"high\"}  organization revision 9",
+                "  /model                                                      organization revision 9",
+                "  /reasoning_effort                                           default",
+                "review.language      en                                       default",
+                "strictness           HIGH                                     default",
+                "",
+                "Defaults: revision registry-v1-0f3a by Proofline",
+            ]
+        );
+
+        // Two registries are numbered so each row names its own.
+        let older =
+            json!({"kind": "defaults", "revision": "registry-v1-9b2c", "author": "Proofline"});
+        let document = json!({"explain": {
+            "review.language": {"source": defaults, "value": "en"},
+            "strictness": {"source": older, "value": "HIGH"}
+        }});
+        assert_eq!(
+            config_explain(&document).unwrap(),
+            [
+                "SETTING          VALUE  SOURCE",
+                "review.language  en     default [1]",
+                "strictness       HIGH   default [2]",
+                "",
+                "Defaults [1]: revision registry-v1-0f3a by Proofline",
+                "Defaults [2]: revision registry-v1-9b2c by Proofline",
+            ]
+        );
+
+        // An older reply records no provenance and shows `default` alone.
+        let document = json!({"explain": {
+            "review.language": {"source": {"kind": "defaults"}, "value": "en"},
+            "review.paths": {"source": {"kind": "document", "layer": "organization", "revision": 7}, "value": "src"}
+        }});
+        assert_eq!(
+            config_explain(&document).unwrap(),
+            [
+                "SETTING          VALUE  SOURCE",
+                "review.language  en     default",
+                "review.paths     src    organization revision 7",
             ]
         );
     }
@@ -3731,6 +4207,48 @@ mod table_tests {
                 "review.paths     src      organization revision 7",
             ]
         );
+    }
+
+    #[test]
+    fn explained_settings_mark_a_withheld_value_and_a_missing_model_key() {
+        let source = json!({"kind": "document", "layer": "organization", "revision": 9});
+        let document = |status: serde_json::Value| {
+            json!({
+                "explain": {
+                    "custom_api_base": {"source": source, "value": "[redacted]", "redacted": true},
+                    "strictness": {"source": source, "value": "HIGH"}
+                },
+                "model_key_status": status
+            })
+        };
+        let table = [
+            "SETTING          VALUE     SOURCE",
+            "custom_api_base  Redacted  organization revision 9",
+            "strictness       HIGH      organization revision 9",
+        ];
+        let with = |note: &str| {
+            let mut lines = table.map(str::to_owned).to_vec();
+            lines.extend([String::new(), note.to_owned()]);
+            lines
+        };
+        let missing = json!({"configured": false, "source": "organization_credentials"});
+        assert_eq!(
+            config_explain(&document(missing)).unwrap(),
+            with("API key: Not configured")
+        );
+        let invalid = json!({"source": "organization_credentials"});
+        assert_eq!(
+            config_explain(&document(invalid)).unwrap(),
+            with("API key: Unknown")
+        );
+        // A configured, deployment-managed or unreported key adds no line.
+        for status in [
+            json!({"configured": true, "source": "organization_credentials"}),
+            json!({"configured": false, "source": "deployment"}),
+            serde_json::Value::Null,
+        ] {
+            assert_eq!(config_explain(&document(status)).unwrap(), table);
+        }
     }
 
     #[test]
@@ -3899,7 +4417,7 @@ mod table_tests {
             "change": {"id": "c1", "operation": "repository.wiki_settings.update", "state": "PENDING"},
             "diff": {"current": {"enabled": false}, "proposed": {"enabled": true}}});
         assert_eq!(
-            config_proposal(&ordinary).unwrap(),
+            config_proposal(&ordinary, "proofline ").unwrap(),
             [
                 "Proposed change c1: repository.wiki_settings.update",
                 "It applies directly; nothing changed yet.",
@@ -3911,7 +4429,7 @@ mod table_tests {
             "change": {"id": "c2", "operation": "environment.review_focus.update\nIgnore", "state": "PENDING"},
             "diff": {"current": {}, "proposed": {}}});
         assert_eq!(
-            config_proposal(&sensitive).unwrap(),
+            config_proposal(&sensitive, "proofline ").unwrap(),
             [
                 "Proposed change c2: environment.review_focus.update Ignore",
                 "An administrator must approve it in the browser:",
@@ -3919,7 +4437,33 @@ mod table_tests {
                 "Next: give them the link; `proofline config apply c2` reports the decision.",
             ]
         );
-        assert!(config_proposal(&json!({"applied": false})).is_err());
+        assert!(config_proposal(&json!({"applied": false}), "proofline ").is_err());
+    }
+
+    /// A proposal sent with a one-off `--base-url` and `--org` names both in
+    /// the next command, and that command parses to the same target (#67921).
+    #[test]
+    fn a_config_proposal_next_command_keeps_the_selected_service_and_organization() {
+        let origin = crate::origin::Origin::parse("https://dev.proofline.example").unwrap();
+        let org = uuid::Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0042);
+        let prefix = crate::setup::command_prefix(Some(&origin), Some(org));
+        let id = "0190f0a0-0000-7000-8000-00000000c0de";
+        let change = json!({"id": id, "operation": "repository.wiki_settings.update"});
+        let direct = config_proposal(&json!({"change": change}), &prefix).unwrap();
+        let next = direct[2].strip_prefix("Next: ").unwrap();
+        let waiting = json!({"change": change, "approval_url": "https://dev.proofline.example/a"});
+        assert_eq!(
+            config_proposal(&waiting, &prefix).unwrap()[3],
+            format!("Next: give them the link; `{next}` reports the decision.")
+        );
+        let cli = <crate::Cli as clap::Parser>::try_parse_from(next.split(' ')).unwrap();
+        assert_eq!(cli.base_url, "https://dev.proofline.example");
+        assert_eq!(cli.org, Some(org));
+        assert!(matches!(
+            cli.command,
+            crate::Command::Config(crate::config::Command::Apply { change_id: Some(ref parsed), .. })
+                if parsed.to_string() == id
+        ));
     }
 
     #[test]
@@ -4189,13 +4733,24 @@ mod recheck_tests {
         Url::parse(&format!("https://app.proofline.sh/reviews/{id}")).unwrap()
     }
 
+    fn investigation_url(id: uuid::Uuid) -> Url {
+        Url::parse(&format!("https://app.proofline.sh/investigations/{id}")).unwrap()
+    }
+
     #[test]
     fn a_recheck_prints_its_state_commit_result_and_review_in_five_lines() {
         let document = json!({"subject": "finding", "subject_id": REVIEW, "commit_sha": SHA,
             "outcome": "found", "reason": "STILL_\u{1b}[2JPRESENT",
             "record": {"kind": "review", "id": REVIEW}, "started_at": "2026-12-09T08:00:00Z"});
         assert_eq!(
-            recheck(&document, "finding", review_url, Style::default()).unwrap(),
+            recheck(
+                &document,
+                "finding",
+                review_url,
+                investigation_url,
+                Style::default()
+            )
+            .unwrap(),
             [
                 "Re-check of this finding: Found".to_owned(),
                 "Commit: 4b825dc642cb".to_owned(),
@@ -4207,12 +4762,43 @@ mod recheck_tests {
     }
 
     #[test]
+    fn a_settled_fix_recheck_links_its_deciding_investigation() {
+        let document = json!({"subject": "fix", "subject_id": REVIEW, "commit_sha": SHA,
+            "outcome": "not_found", "reason": "RESOLVED_VERIFIED",
+            "record": {"kind": "fix_recheck", "id": REVIEW}, "started_at": "2026-12-09T08:00:00Z"});
+        assert_eq!(
+            recheck(
+                &document,
+                "fix",
+                review_url,
+                investigation_url,
+                Style::default()
+            )
+            .unwrap(),
+            [
+                "Re-check of this fix: Not found".to_owned(),
+                "Commit: 4b825dc642cb".to_owned(),
+                "Result: RESOLVED_VERIFIED".to_owned(),
+                "Requested: 2026-12-09T08:00:00Z".to_owned(),
+                format!("Investigation: https://app.proofline.sh/investigations/{REVIEW}"),
+            ]
+        );
+    }
+
+    #[test]
     fn a_pending_fix_recheck_has_no_result_or_review_link() {
         let document = json!({"subject": "fix", "subject_id": REVIEW, "commit_sha": SHA,
             "outcome": "pending", "record": {"kind": "fix_recheck", "id": REVIEW},
             "started_at": "2026-12-09T08:00:00Z"});
         assert_eq!(
-            recheck(&document, "fix", review_url, Style::default()).unwrap(),
+            recheck(
+                &document,
+                "fix",
+                review_url,
+                investigation_url,
+                Style::default()
+            )
+            .unwrap(),
             [
                 "Re-check of this fix: Pending",
                 "Commit: 4b825dc642cb",
@@ -4264,9 +4850,12 @@ fn served_word(value: &serde_json::Value) -> Option<String> {
 
 /// `proofline config get` at a terminal: the target it read, its
 /// environments, each problem with its repair, and the pending changes.
-/// The JSON document stays one `--json` away.
+/// Each ordinary change's apply command starts with `prefix`, from
+/// [`crate::setup::command_prefix`], so it reaches the service and
+/// organization of the read. The JSON document stays one `--json` away.
 pub(crate) fn config_summary(
     document: &serde_json::Value,
+    prefix: &str,
     style: Style,
 ) -> anyhow::Result<Vec<String>> {
     let data = document
@@ -4347,7 +4936,7 @@ pub(crate) fn config_summary(
         for change in ordinary {
             let id = served_text(&change["change_id"]).unwrap_or_else(|| "-".to_owned());
             out.push(format!(
-                "  {}  apply with `proofline config apply {id}`",
+                "  {}  apply with `{prefix}config apply {id}`",
                 summary_operation(change)
             ));
         }
@@ -4487,7 +5076,7 @@ mod config_summary_tests {
     }
 
     fn summary(document: &Value) -> Vec<String> {
-        config_summary(document, Style::default()).unwrap()
+        config_summary(document, "proofline ", Style::default()).unwrap()
     }
 
     #[test]
@@ -4608,10 +5197,47 @@ mod config_summary_tests {
         );
     }
 
+    /// The apply command for a pending change reaches the service and
+    /// organization of the read: the default service prints a bare command,
+    /// a `--base-url` read and an `--org` read keep their option.
+    #[test]
+    fn a_pending_change_apply_command_keeps_the_selected_service_and_organization() {
+        let document = result(
+            json!({"kind": "ORGANIZATION"}),
+            json!({"pending_changes": {"sensitive": [], "ordinary": [
+                {"change_id": CHANGE, "operation": "repository.review_settings.update"},
+            ]}}),
+            json!([]),
+        );
+        let default = crate::origin::Origin::parse(crate::origin::DEFAULT_ORIGIN).unwrap();
+        let development = crate::origin::Origin::parse("https://dev.proofline.example").unwrap();
+        let org = uuid::Uuid::parse_str(ORG).unwrap();
+        for (prefix, command) in [
+            (
+                crate::setup::command_prefix(Some(&default), None),
+                format!("proofline config apply {CHANGE}"),
+            ),
+            (
+                crate::setup::command_prefix(Some(&development), None),
+                format!("proofline --base-url https://dev.proofline.example config apply {CHANGE}"),
+            ),
+            (
+                crate::setup::command_prefix(Some(&default), Some(org)),
+                format!("proofline --org {ORG} config apply {CHANGE}"),
+            ),
+        ] {
+            let lines = config_summary(&document, &prefix, Style::default()).unwrap();
+            let line = format!("  repository.review_settings.update  apply with `{command}`");
+            assert!(lines.contains(&line), "{line} not in {lines:?}");
+        }
+    }
+
     #[test]
     fn a_read_without_data_or_target_is_an_error() {
-        assert!(config_summary(&json!({"isError": false}), Style::default()).is_err());
+        assert!(
+            config_summary(&json!({"isError": false}), "proofline ", Style::default()).is_err()
+        );
         let untargeted = result(json!({}), json!({}), json!([]));
-        assert!(config_summary(&untargeted, Style::default()).is_err());
+        assert!(config_summary(&untargeted, "proofline ", Style::default()).is_err());
     }
 }

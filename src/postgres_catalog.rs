@@ -110,7 +110,9 @@ struct Accepted {
 }
 
 /// The psql input: the projection in one read-only, repeatable-read
-/// transaction, with system objects resolved from `pg_catalog` first.
+/// transaction, with system objects resolved from `pg_catalog` first. The
+/// session sends UTF-8 whatever client encoding libpq's environment or service
+/// chose, so identifiers in another encoding reach the snapshot intact.
 fn script(check_database: bool) -> String {
     // psql quotes its variable as a SQL literal. Cast the database name to
     // text to compare the entire input, including names longer than NAMEDATALEN.
@@ -125,7 +127,8 @@ fn script(check_database: bool) -> String {
         ""
     };
     format!(
-        "SET search_path = pg_catalog;\n\
+        "SET client_encoding = 'UTF8';\n\
+         SET search_path = pg_catalog;\n\
          SET statement_timeout = '120s';\n\
          BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;\n\
          {guard}{CAPTURE_SQL}\
@@ -414,7 +417,7 @@ mod tests {
     fn script_runs_the_projection_in_one_read_only_transaction() {
         let script = script(false);
         assert!(script.starts_with(
-            "SET search_path = pg_catalog;\nSET statement_timeout = '120s';\n\
+            "SET client_encoding = 'UTF8';\nSET search_path = pg_catalog;\nSET statement_timeout = '120s';\n\
              BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;\n"
         ));
         assert!(script.ends_with(";\nCOMMIT;\n"));

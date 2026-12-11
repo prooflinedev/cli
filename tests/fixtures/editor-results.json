@@ -1,0 +1,979 @@
+{
+  "cases": [
+    {
+      "name": "complete-located",
+      "review": {
+        "id": "0190f3a0-0000-7000-8000-000000000005",
+        "kind": "PULL_REQUEST",
+        "status": "COMPLETED",
+        "assessment_count": 1,
+        "assessments": [
+          {
+            "id": "0190f3a0-0000-7000-8000-000000000002",
+            "environment_display_name": "production",
+            "status": "COMPLETED",
+            "findings": [
+              {
+                "id": "0190f3a0-0000-7000-8000-000000000001",
+                "finding_fingerprint": null,
+                "severity": "SERIOUS",
+                "risk_domain": "auth",
+                "claim": "The token is never verified.",
+                "impact": "Anyone can call the route.",
+                "lifecycle_state": "OPEN",
+                "remediation": "Check the token.",
+                "evidence_refs": [
+                  {
+                    "kind": "repository_file",
+                    "label": "src/app.ts",
+                    "provenance_status": "VERIFIED_REPOSITORY_READ",
+                    "repository_path": "src/app.ts",
+                    "start_line": 3,
+                    "end_line": 5,
+                    "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                    "companion_repository": null,
+                    "file_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+                  },
+                  {
+                    "kind": "repository_file",
+                    "label": "src/app.ts",
+                    "provenance_status": "VERIFIED_REPOSITORY_READ",
+                    "repository_path": "src/app.ts",
+                    "start_line": 3,
+                    "end_line": 5,
+                    "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                    "companion_repository": null,
+                    "file_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+                  },
+                  {
+                    "kind": "repository_file",
+                    "label": "src/app.ts",
+                    "provenance_status": "VERIFIED_REPOSITORY_READ",
+                    "repository_path": "src/app.ts",
+                    "start_line": 9,
+                    "end_line": null,
+                    "commit_sha": "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678",
+                    "companion_repository": null
+                  },
+                  {
+                    "kind": "repository_file",
+                    "label": "src/app.ts",
+                    "provenance_status": "VERIFIED_REPOSITORY_READ",
+                    "repository_path": "src/app.ts",
+                    "start_line": 20,
+                    "end_line": 5,
+                    "commit_sha": "ffffffffffffffffffffffffffffffffffffffff",
+                    "companion_repository": null
+                  },
+                  {
+                    "kind": "repository_file",
+                    "label": "src/app.ts",
+                    "provenance_status": "VERIFIED_REPOSITORY_READ",
+                    "repository_path": "src/app.ts",
+                    "start_line": 30,
+                    "end_line": 5,
+                    "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                    "companion_repository": "acme/infra"
+                  },
+                  {
+                    "kind": "repository_file",
+                    "label": "src/app.ts",
+                    "provenance_status": "MODEL_ASSERTED",
+                    "repository_path": "src/app.ts",
+                    "start_line": 40,
+                    "end_line": 5,
+                    "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                    "companion_repository": null
+                  },
+                  {
+                    "kind": "repository_file",
+                    "label": "src/app.ts",
+                    "provenance_status": "VERIFIED_REPOSITORY_READ",
+                    "repository_path": "../secrets",
+                    "start_line": 50,
+                    "end_line": 5,
+                    "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                    "companion_repository": null
+                  },
+                  {
+                    "kind": "repository_file",
+                    "label": "src/app.ts",
+                    "provenance_status": "VERIFIED_REPOSITORY_READ",
+                    "repository_path": "src/app.ts",
+                    "start_line": 0,
+                    "end_line": 5,
+                    "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                    "companion_repository": null
+                  },
+                  {
+                    "kind": "repository_file",
+                    "label": "src/app.ts",
+                    "provenance_status": "VERIFIED_REPOSITORY_READ",
+                    "repository_path": "src/app.ts",
+                    "start_line": 8,
+                    "end_line": 7,
+                    "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                    "companion_repository": null
+                  },
+                  {
+                    "kind": "repository_file",
+                    "label": "src/app.ts",
+                    "provenance_status": "VERIFIED_REPOSITORY_READ",
+                    "repository_path": "src/app.ts",
+                    "start_line": 3,
+                    "end_line": 5,
+                    "commit_sha": "not-a-commit",
+                    "companion_repository": null
+                  },
+                  {
+                    "kind": "telemetry_query",
+                    "label": "5xx rate 10:00-10:15 UTC",
+                    "provenance_status": "VERIFIED_PROVIDER_READ",
+                    "repository_path": null,
+                    "start_line": null,
+                    "end_line": null,
+                    "commit_sha": null,
+                    "companion_repository": null
+                  }
+                ],
+                "rule_refs": []
+              }
+            ],
+            "checks": {
+              "receipt_recorded": true,
+              "status": "READY",
+              "families": [
+                {
+                  "name": "network",
+                  "outcome": "READY",
+                  "lifecycle": "GATING",
+                  "detail": null,
+                  "unresolved_reason": null
+                }
+              ]
+            },
+            "incompleteness_kind": null,
+            "reason_codes": null,
+            "release_evidence_gap": null
+          }
+        ],
+        "code_assessment": {
+          "id": "0190f3a0-0000-7000-8000-000000000004",
+          "status": "COMPLETED",
+          "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "head_commit_sha": "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678",
+          "findings": [
+            {
+              "id": "0190f3a0-0000-7000-8000-000000000003",
+              "finding_fingerprint": null,
+              "severity": "NOTE",
+              "risk_domain": "reliability",
+              "claim": "Retries never back off.",
+              "impact": "A slow upstream is retried in a tight loop.",
+              "lifecycle_state": "OPEN",
+              "remediation": null,
+              "evidence_refs": [
+                {
+                  "kind": "repository_file",
+                  "label": "src/app.ts",
+                  "provenance_status": "VERIFIED_REPOSITORY_READ",
+                  "repository_path": "src/retry.ts",
+                  "start_line": 12,
+                  "end_line": 12,
+                  "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                  "companion_repository": null
+                }
+              ],
+              "rule_refs": []
+            }
+          ],
+          "incompleteness_kind": null,
+          "reason_codes": null
+        },
+        "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "head_commit_sha": "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678",
+        "open_items": null,
+        "pull_request_number": 12,
+        "repository_full_name": "acme/api",
+        "run_number": 1,
+        "subjects": [
+          {
+            "kind": "COMMIT",
+            "role": "HEAD",
+            "repository_full_name": "acme/api",
+            "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+            "file_scope": null
+          },
+          {
+            "kind": "PATCH",
+            "role": "PRIMARY",
+            "patch_digest": "sha256:4c1d"
+          }
+        ],
+        "environment_coverage": "CHECKED",
+        "current_head_commit_sha": "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
+      },
+      "result": {
+        "schema": "proofline.editor-result.v1",
+        "outcome": "COMPLETED",
+        "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
+        "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "current_head": "ffffffffffffffffffffffffffffffffffffffff",
+        "subjects": [
+          {
+            "kind": "COMMIT",
+            "role": "HEAD",
+            "repository_full_name": "acme/api",
+            "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+            "file_scope": null
+          },
+          {
+            "kind": "PATCH",
+            "role": "PRIMARY",
+            "patch_digest": "sha256:4c1d"
+          }
+        ],
+        "environment_coverage": "checked",
+        "incomplete": [],
+        "items": [
+          {
+            "environment": "production",
+            "level": "error",
+            "severity": "SERIOUS",
+            "risk_domain": "auth",
+            "claim": "The token is never verified.",
+            "impact": "Anyone can call the route.",
+            "remediation": "Check the token.",
+            "message": "The token is never verified.\n\nImpact: Anyone can call the route.\nFix: Check the token.\nEnvironment: production",
+            "evidence": [
+              {
+                "kind": "repository_file",
+                "label": "src/app.ts",
+                "provenance_status": "VERIFIED_REPOSITORY_READ",
+                "repository_path": "src/app.ts",
+                "start_line": 3,
+                "end_line": 5,
+                "file_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                "companion_repository": null
+              },
+              {
+                "kind": "repository_file",
+                "label": "src/app.ts",
+                "provenance_status": "VERIFIED_REPOSITORY_READ",
+                "repository_path": "src/app.ts",
+                "start_line": 3,
+                "end_line": 5,
+                "file_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                "companion_repository": null
+              },
+              {
+                "kind": "repository_file",
+                "label": "src/app.ts",
+                "provenance_status": "VERIFIED_REPOSITORY_READ",
+                "repository_path": "src/app.ts",
+                "start_line": 9,
+                "end_line": null,
+                "commit_sha": "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678",
+                "companion_repository": null
+              },
+              {
+                "kind": "repository_file",
+                "label": "src/app.ts",
+                "provenance_status": "VERIFIED_REPOSITORY_READ",
+                "repository_path": "src/app.ts",
+                "start_line": 20,
+                "end_line": 5,
+                "commit_sha": "ffffffffffffffffffffffffffffffffffffffff",
+                "companion_repository": null
+              },
+              {
+                "kind": "repository_file",
+                "label": "src/app.ts",
+                "provenance_status": "VERIFIED_REPOSITORY_READ",
+                "repository_path": "src/app.ts",
+                "start_line": 30,
+                "end_line": 5,
+                "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                "companion_repository": "acme/infra"
+              },
+              {
+                "kind": "repository_file",
+                "label": "src/app.ts",
+                "provenance_status": "MODEL_ASSERTED",
+                "repository_path": "src/app.ts",
+                "start_line": 40,
+                "end_line": 5,
+                "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                "companion_repository": null
+              },
+              {
+                "kind": "repository_file",
+                "label": "src/app.ts",
+                "provenance_status": "VERIFIED_REPOSITORY_READ",
+                "repository_path": "../secrets",
+                "start_line": 50,
+                "end_line": 5,
+                "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                "companion_repository": null
+              },
+              {
+                "kind": "repository_file",
+                "label": "src/app.ts",
+                "provenance_status": "VERIFIED_REPOSITORY_READ",
+                "repository_path": "src/app.ts",
+                "start_line": 0,
+                "end_line": 5,
+                "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                "companion_repository": null
+              },
+              {
+                "kind": "repository_file",
+                "label": "src/app.ts",
+                "provenance_status": "VERIFIED_REPOSITORY_READ",
+                "repository_path": "src/app.ts",
+                "start_line": 8,
+                "end_line": 7,
+                "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                "companion_repository": null
+              },
+              {
+                "kind": "repository_file",
+                "label": "src/app.ts",
+                "provenance_status": "VERIFIED_REPOSITORY_READ",
+                "repository_path": "src/app.ts",
+                "start_line": 3,
+                "end_line": 5,
+                "commit_sha": "not-a-commit",
+                "companion_repository": null
+              },
+              {
+                "kind": "telemetry_query",
+                "label": "5xx rate 10:00-10:15 UTC",
+                "provenance_status": "VERIFIED_PROVIDER_READ",
+                "repository_path": null,
+                "start_line": null,
+                "end_line": null,
+                "commit_sha": null,
+                "companion_repository": null
+              }
+            ],
+            "places": [
+              {
+                "path": "src/app.ts",
+                "start_line": 3,
+                "end_line": 5,
+                "file_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+              },
+              {
+                "path": "src/app.ts",
+                "start_line": 9,
+                "end_line": 9
+              }
+            ]
+          },
+          {
+            "environment": null,
+            "level": "warning",
+            "severity": "NOTE",
+            "risk_domain": "reliability",
+            "claim": "Retries never back off.",
+            "impact": "A slow upstream is retried in a tight loop.",
+            "remediation": null,
+            "message": "Retries never back off.\n\nImpact: A slow upstream is retried in a tight loop.\nCode assessment",
+            "evidence": [
+              {
+                "kind": "repository_file",
+                "label": "src/app.ts",
+                "provenance_status": "VERIFIED_REPOSITORY_READ",
+                "repository_path": "src/retry.ts",
+                "start_line": 12,
+                "end_line": 12,
+                "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                "companion_repository": null
+              }
+            ],
+            "places": [
+              {
+                "path": "src/retry.ts",
+                "start_line": 12,
+                "end_line": 12
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "environment-receipt-absent",
+      "review": {
+        "id": "0190f3a0-0000-7000-8000-000000000009",
+        "kind": "PULL_REQUEST",
+        "status": "COMPLETED",
+        "assessment_count": 2,
+        "assessments": [
+          {
+            "id": "0190f3a0-0000-7000-8000-000000000007",
+            "environment_display_name": "production",
+            "status": "COMPLETED",
+            "findings": [
+              {
+                "id": "0190f3a0-0000-7000-8000-000000000006",
+                "finding_fingerprint": null,
+                "severity": "FUTURE_SEVERITY",
+                "risk_domain": "auth",
+                "claim": "The token is never verified.",
+                "impact": "Anyone can call the route.",
+                "lifecycle_state": "OPEN",
+                "remediation": "",
+                "evidence_refs": [],
+                "rule_refs": []
+              }
+            ],
+            "checks": {
+              "receipt_recorded": false,
+              "status": "READY",
+              "families": [
+                {
+                  "name": "network",
+                  "outcome": "READY",
+                  "lifecycle": "GATING",
+                  "detail": null,
+                  "unresolved_reason": null
+                }
+              ]
+            },
+            "incompleteness_kind": null,
+            "reason_codes": [
+              "EVIDENCE_EXPIRED"
+            ],
+            "release_evidence_gap": null
+          },
+          {
+            "id": "0190f3a0-0000-7000-8000-000000000008",
+            "environment_display_name": "staging",
+            "status": "COMPLETED",
+            "findings": [],
+            "checks": {
+              "receipt_recorded": true,
+              "status": "READY",
+              "families": [
+                {
+                  "name": "network",
+                  "outcome": "READY",
+                  "lifecycle": "GATING",
+                  "detail": null,
+                  "unresolved_reason": null
+                }
+              ]
+            },
+            "incompleteness_kind": null,
+            "reason_codes": null,
+            "release_evidence_gap": null
+          }
+        ],
+        "code_assessment": null,
+        "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "head_commit_sha": "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678",
+        "open_items": null,
+        "pull_request_number": 12,
+        "repository_full_name": "acme/api",
+        "run_number": 1,
+        "subjects": [],
+        "environment_coverage": "FUTURE_COVERAGE"
+      },
+      "result": {
+        "schema": "proofline.editor-result.v1",
+        "outcome": "INCOMPLETE",
+        "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
+        "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "current_head": null,
+        "subjects": [],
+        "environment_coverage": "unknown",
+        "incomplete": [
+          "Environment check incomplete for production: EVIDENCE_EXPIRED, CHECK_RECEIPT_ABSENT"
+        ],
+        "items": [
+          {
+            "environment": "production",
+            "level": "error",
+            "severity": "FUTURE_SEVERITY",
+            "risk_domain": "auth",
+            "claim": "The token is never verified.",
+            "impact": "Anyone can call the route.",
+            "remediation": "",
+            "message": "The token is never verified.\n\nImpact: Anyone can call the route.\nEnvironment: production",
+            "evidence": [],
+            "places": []
+          }
+        ]
+      }
+    },
+    {
+      "name": "environment-checks-unresolved",
+      "review": {
+        "id": "0190f3a0-0000-7000-8000-000000000012",
+        "kind": "PULL_REQUEST",
+        "status": "COMPLETED",
+        "assessment_count": 1,
+        "assessments": [
+          {
+            "id": "0190f3a0-0000-7000-8000-000000000010",
+            "environment_display_name": "production",
+            "status": "INCOMPLETE",
+            "findings": [],
+            "checks": {
+              "receipt_recorded": true,
+              "status": "READY",
+              "families": [
+                {
+                  "name": "network",
+                  "outcome": "UNRESOLVED",
+                  "lifecycle": "GATING",
+                  "detail": null,
+                  "unresolved_reason": "TIMEOUT"
+                }
+              ]
+            },
+            "incompleteness_kind": "PARTIAL_EVIDENCE",
+            "reason_codes": null,
+            "release_evidence_gap": "RELEASE_EVIDENCE_MISSING"
+          }
+        ],
+        "code_assessment": {
+          "id": "0190f3a0-0000-7000-8000-000000000011",
+          "status": "COMPLETED",
+          "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "head_commit_sha": "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678",
+          "findings": [],
+          "incompleteness_kind": null,
+          "reason_codes": null
+        },
+        "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "head_commit_sha": "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678",
+        "open_items": null,
+        "pull_request_number": 12,
+        "repository_full_name": "acme/api",
+        "run_number": 1,
+        "subjects": [],
+        "environment_coverage": "NOT_CHECKED"
+      },
+      "result": {
+        "schema": "proofline.editor-result.v1",
+        "outcome": "INCOMPLETE",
+        "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
+        "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "current_head": null,
+        "subjects": [],
+        "environment_coverage": "not checked",
+        "incomplete": [
+          "Environment check incomplete for production: PARTIAL_EVIDENCE, RELEASE_EVIDENCE_MISSING, CHECKS_UNRESOLVED"
+        ],
+        "items": []
+      }
+    },
+    {
+      "name": "review-running",
+      "review": {
+        "id": "0190f3a0-0000-7000-8000-000000000013",
+        "kind": "PULL_REQUEST",
+        "status": "RUNNING",
+        "assessment_count": 0,
+        "assessments": [],
+        "code_assessment": null,
+        "base_commit_sha": null,
+        "head_commit_sha": null,
+        "open_items": null,
+        "pull_request_number": 12,
+        "repository_full_name": "acme/api",
+        "run_number": 1,
+        "subjects": []
+      },
+      "result": {
+        "schema": "proofline.editor-result.v1",
+        "outcome": null,
+        "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
+        "head": null,
+        "current_head": null,
+        "subjects": [],
+        "environment_coverage": null,
+        "incomplete": [
+          "Review still running: no result yet.",
+          "Code assessment incomplete: CODE_ASSESSMENT_UNAVAILABLE"
+        ],
+        "items": []
+      }
+    },
+    {
+      "name": "review-failed",
+      "review": {
+        "id": "0190f3a0-0000-7000-8000-000000000014",
+        "kind": "PULL_REQUEST",
+        "status": "FAILED",
+        "assessment_count": 0,
+        "assessments": [],
+        "code_assessment": null,
+        "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "head_commit_sha": "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678",
+        "open_items": null,
+        "pull_request_number": 12,
+        "repository_full_name": "acme/api",
+        "run_number": 1,
+        "subjects": []
+      },
+      "result": {
+        "schema": "proofline.editor-result.v1",
+        "outcome": "FAILED",
+        "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
+        "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "current_head": null,
+        "subjects": [],
+        "environment_coverage": null,
+        "incomplete": [
+          "Review failed: no complete result.",
+          "Code assessment incomplete: CODE_ASSESSMENT_UNAVAILABLE"
+        ],
+        "items": []
+      }
+    },
+    {
+      "name": "code-only-incomplete",
+      "review": {
+        "id": "0190f3a0-0000-7000-8000-000000000017",
+        "kind": "PULL_REQUEST",
+        "status": "COMPLETED",
+        "assessment_count": 0,
+        "assessments": [],
+        "code_assessment": {
+          "id": "0190f3a0-0000-7000-8000-000000000016",
+          "status": "INCOMPLETE",
+          "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "head_commit_sha": "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678",
+          "findings": [
+            {
+              "id": "0190f3a0-0000-7000-8000-000000000015",
+              "finding_fingerprint": null,
+              "severity": "WARNING",
+              "risk_domain": "auth",
+              "claim": "The token is never verified.",
+              "impact": "Anyone can call the route.",
+              "lifecycle_state": "OPEN",
+              "remediation": "Check the token.",
+              "evidence_refs": [
+                {
+                  "kind": "repository_file",
+                  "label": "src/app.ts",
+                  "provenance_status": null,
+                  "repository_path": "src/app.ts",
+                  "start_line": 3,
+                  "end_line": 5,
+                  "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                  "companion_repository": null
+                }
+              ],
+              "rule_refs": []
+            }
+          ],
+          "incompleteness_kind": null,
+          "reason_codes": [
+            "OUT_OF_CREDITS"
+          ]
+        },
+        "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "head_commit_sha": "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678",
+        "open_items": null,
+        "pull_request_number": 12,
+        "repository_full_name": "acme/api",
+        "run_number": 1,
+        "subjects": []
+      },
+      "result": {
+        "schema": "proofline.editor-result.v1",
+        "outcome": "INCOMPLETE",
+        "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
+        "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "current_head": null,
+        "subjects": [],
+        "environment_coverage": null,
+        "incomplete": [
+          "Review incomplete: no complete result.",
+          "Code assessment incomplete: OUT_OF_CREDITS"
+        ],
+        "items": [
+          {
+            "environment": null,
+            "level": "warning",
+            "severity": "WARNING",
+            "risk_domain": "auth",
+            "claim": "The token is never verified.",
+            "impact": "Anyone can call the route.",
+            "remediation": "Check the token.",
+            "message": "The token is never verified.\n\nImpact: Anyone can call the route.\nFix: Check the token.\nCode assessment",
+            "evidence": [
+              {
+                "kind": "repository_file",
+                "label": "src/app.ts",
+                "provenance_status": null,
+                "repository_path": "src/app.ts",
+                "start_line": 3,
+                "end_line": 5,
+                "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                "companion_repository": null
+              }
+            ],
+            "places": []
+          }
+        ]
+      }
+    },
+    {
+      "name": "code-withheld-beside-complete-environment",
+      "review": {
+        "id": "0190f3a0-0000-7000-8000-000000000021",
+        "kind": "PULL_REQUEST",
+        "status": "COMPLETED",
+        "assessment_count": 1,
+        "assessments": [
+          {
+            "id": "0190f3a0-0000-7000-8000-000000000018",
+            "environment_display_name": "production",
+            "status": "COMPLETED",
+            "findings": [],
+            "checks": {
+              "receipt_recorded": true,
+              "status": "READY",
+              "families": [
+                {
+                  "name": "network",
+                  "outcome": "READY",
+                  "lifecycle": "GATING",
+                  "detail": null,
+                  "unresolved_reason": null
+                }
+              ]
+            },
+            "incompleteness_kind": null,
+            "reason_codes": null,
+            "release_evidence_gap": null
+          }
+        ],
+        "code_assessment": {
+          "id": "0190f3a0-0000-7000-8000-000000000020",
+          "status": "COMPLETED",
+          "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "head_commit_sha": "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678",
+          "findings": [
+            {
+              "id": "0190f3a0-0000-7000-8000-000000000019",
+              "finding_fingerprint": null,
+              "severity": "SERIOUS",
+              "risk_domain": "[withheld: environment value]",
+              "claim": "[withheld: environment value]",
+              "impact": "[withheld: environment value]",
+              "lifecycle_state": "OPEN",
+              "remediation": "Check the token.",
+              "evidence_refs": [],
+              "rule_refs": []
+            }
+          ],
+          "incompleteness_kind": null,
+          "reason_codes": null
+        },
+        "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "head_commit_sha": "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678",
+        "open_items": null,
+        "pull_request_number": 12,
+        "repository_full_name": "acme/api",
+        "run_number": 1,
+        "subjects": []
+      },
+      "result": {
+        "schema": "proofline.editor-result.v1",
+        "outcome": "COMPLETED",
+        "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
+        "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "current_head": null,
+        "subjects": [],
+        "environment_coverage": null,
+        "incomplete": [
+          "Code assessment incomplete: CODE_ASSESSMENT_UNAVAILABLE"
+        ],
+        "items": []
+      }
+    },
+    {
+      "name": "code-of-another-head",
+      "review": {
+        "id": "0190f3a0-0000-7000-8000-000000000024",
+        "kind": "PULL_REQUEST",
+        "status": "COMPLETED",
+        "assessment_count": 0,
+        "assessments": [],
+        "code_assessment": {
+          "id": "0190f3a0-0000-7000-8000-000000000023",
+          "status": "COMPLETED",
+          "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+          "head_commit_sha": "ffffffffffffffffffffffffffffffffffffffff",
+          "findings": [
+            {
+              "id": "0190f3a0-0000-7000-8000-000000000022",
+              "finding_fingerprint": null,
+              "severity": "SERIOUS",
+              "risk_domain": "auth",
+              "claim": "The token is never verified.",
+              "impact": "Anyone can call the route.",
+              "lifecycle_state": "OPEN",
+              "remediation": "Check the token.",
+              "evidence_refs": [],
+              "rule_refs": []
+            }
+          ],
+          "incompleteness_kind": null,
+          "reason_codes": null
+        },
+        "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "head_commit_sha": "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678",
+        "open_items": null,
+        "pull_request_number": 12,
+        "repository_full_name": "acme/api",
+        "run_number": 1,
+        "subjects": []
+      },
+      "result": {
+        "schema": "proofline.editor-result.v1",
+        "outcome": "INCOMPLETE",
+        "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
+        "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "current_head": null,
+        "subjects": [],
+        "environment_coverage": null,
+        "incomplete": [
+          "Review incomplete: no complete result.",
+          "Code assessment incomplete: CODE_ASSESSMENT_UNAVAILABLE"
+        ],
+        "items": []
+      }
+    },
+    {
+      "name": "repository-audit",
+      "review": {
+        "id": "0190f3a0-0000-7000-8000-000000000025",
+        "kind": "REPOSITORY_AUDIT",
+        "status": "COMPLETED",
+        "assessment_count": 0,
+        "assessments": [],
+        "code_assessment": null,
+        "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "head_commit_sha": "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678",
+        "open_items": null,
+        "pull_request_number": null,
+        "repository_full_name": "acme/api",
+        "run_number": 1,
+        "subjects": [],
+        "audit_mode": "FULL"
+      },
+      "result": {
+        "schema": "proofline.editor-result.v1",
+        "outcome": "REPOSITORY_AUDIT",
+        "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
+        "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "current_head": null,
+        "subjects": [],
+        "environment_coverage": null,
+        "incomplete": [
+          "Review repository_audit: no complete result.",
+          "Code assessment incomplete: CODE_ASSESSMENT_UNAVAILABLE"
+        ],
+        "items": []
+      }
+    }
+  ],
+  "refused": [
+    {
+      "name": "not-json",
+      "stdout": "Requested a review.",
+      "message": "The Proofline CLI printed no review result."
+    },
+    {
+      "name": "array",
+      "stdout": "[]",
+      "message": "The Proofline CLI printed no review result."
+    },
+    {
+      "name": "raw-review-result",
+      "stdout": "{\"schema\": \"proofline.review-result.v1\", \"outcome\": \"COMPLETED\", \"review_url\": \"https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00\", \"review\": {}}",
+      "message": "The Proofline CLI printed no review result."
+    },
+    {
+      "name": "newer-editor-result",
+      "stdout": "{\"schema\": \"proofline.editor-result.v2\", \"outcome\": \"COMPLETED\", \"review_url\": \"https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00\", \"head\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"current_head\": \"ffffffffffffffffffffffffffffffffffffffff\", \"subjects\": [{\"kind\": \"COMMIT\", \"role\": \"HEAD\", \"repository_full_name\": \"acme/api\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"file_scope\": null}, {\"kind\": \"PATCH\", \"role\": \"PRIMARY\", \"patch_digest\": \"sha256:4c1d\"}], \"environment_coverage\": \"checked\", \"incomplete\": [], \"items\": [{\"environment\": \"production\", \"level\": \"error\", \"severity\": \"SERIOUS\", \"risk_domain\": \"auth\", \"claim\": \"The token is never verified.\", \"impact\": \"Anyone can call the route.\", \"remediation\": \"Check the token.\", \"message\": \"The token is never verified.\\n\\nImpact: Anyone can call the route.\\nFix: Check the token.\\nEnvironment: production\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": null, \"commit_sha\": \"A1B2C3D4E5F60718293A4B5C6D7E8F9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 20, \"end_line\": 5, \"commit_sha\": \"ffffffffffffffffffffffffffffffffffffffff\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 30, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": \"acme/infra\"}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"MODEL_ASSERTED\", \"repository_path\": \"src/app.ts\", \"start_line\": 40, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"../secrets\", \"start_line\": 50, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 0, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 8, \"end_line\": 7, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"commit_sha\": \"not-a-commit\", \"companion_repository\": null}, {\"kind\": \"telemetry_query\", \"label\": \"5xx rate 10:00-10:15 UTC\", \"provenance_status\": \"VERIFIED_PROVIDER_READ\", \"repository_path\": null, \"start_line\": null, \"end_line\": null, \"commit_sha\": null, \"companion_repository\": null}], \"places\": [{\"path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}, {\"path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": 9}]}, {\"environment\": null, \"level\": \"warning\", \"severity\": \"NOTE\", \"risk_domain\": \"reliability\", \"claim\": \"Retries never back off.\", \"impact\": \"A slow upstream is retried in a tight loop.\", \"remediation\": null, \"message\": \"Retries never back off.\\n\\nImpact: A slow upstream is retried in a tight loop.\\nCode assessment\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}], \"places\": [{\"path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12}]}]}",
+      "message": "update the Proofline CLI"
+    },
+    {
+      "name": "items-absent",
+      "stdout": "{\"schema\": \"proofline.editor-result.v1\", \"outcome\": \"COMPLETED\", \"review_url\": \"https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00\", \"head\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"current_head\": \"ffffffffffffffffffffffffffffffffffffffff\", \"subjects\": [{\"kind\": \"COMMIT\", \"role\": \"HEAD\", \"repository_full_name\": \"acme/api\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"file_scope\": null}, {\"kind\": \"PATCH\", \"role\": \"PRIMARY\", \"patch_digest\": \"sha256:4c1d\"}], \"environment_coverage\": \"checked\", \"incomplete\": []}",
+      "message": "The Proofline CLI printed no review result."
+    },
+    {
+      "name": "incomplete-not-text",
+      "stdout": "{\"schema\": \"proofline.editor-result.v1\", \"outcome\": \"COMPLETED\", \"review_url\": \"https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00\", \"head\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"current_head\": \"ffffffffffffffffffffffffffffffffffffffff\", \"subjects\": [{\"kind\": \"COMMIT\", \"role\": \"HEAD\", \"repository_full_name\": \"acme/api\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"file_scope\": null}, {\"kind\": \"PATCH\", \"role\": \"PRIMARY\", \"patch_digest\": \"sha256:4c1d\"}], \"environment_coverage\": \"checked\", \"incomplete\": [7], \"items\": [{\"environment\": \"production\", \"level\": \"error\", \"severity\": \"SERIOUS\", \"risk_domain\": \"auth\", \"claim\": \"The token is never verified.\", \"impact\": \"Anyone can call the route.\", \"remediation\": \"Check the token.\", \"message\": \"The token is never verified.\\n\\nImpact: Anyone can call the route.\\nFix: Check the token.\\nEnvironment: production\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": null, \"commit_sha\": \"A1B2C3D4E5F60718293A4B5C6D7E8F9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 20, \"end_line\": 5, \"commit_sha\": \"ffffffffffffffffffffffffffffffffffffffff\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 30, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": \"acme/infra\"}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"MODEL_ASSERTED\", \"repository_path\": \"src/app.ts\", \"start_line\": 40, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"../secrets\", \"start_line\": 50, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 0, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 8, \"end_line\": 7, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"commit_sha\": \"not-a-commit\", \"companion_repository\": null}, {\"kind\": \"telemetry_query\", \"label\": \"5xx rate 10:00-10:15 UTC\", \"provenance_status\": \"VERIFIED_PROVIDER_READ\", \"repository_path\": null, \"start_line\": null, \"end_line\": null, \"commit_sha\": null, \"companion_repository\": null}], \"places\": [{\"path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}, {\"path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": 9}]}, {\"environment\": null, \"level\": \"warning\", \"severity\": \"NOTE\", \"risk_domain\": \"reliability\", \"claim\": \"Retries never back off.\", \"impact\": \"A slow upstream is retried in a tight loop.\", \"remediation\": null, \"message\": \"Retries never back off.\\n\\nImpact: A slow upstream is retried in a tight loop.\\nCode assessment\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}], \"places\": [{\"path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12}]}]}",
+      "message": "The Proofline CLI printed no review result."
+    },
+    {
+      "name": "subjects-not-a-list",
+      "stdout": "{\"schema\": \"proofline.editor-result.v1\", \"outcome\": \"COMPLETED\", \"review_url\": \"https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00\", \"head\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"current_head\": \"ffffffffffffffffffffffffffffffffffffffff\", \"subjects\": {}, \"environment_coverage\": \"checked\", \"incomplete\": [], \"items\": [{\"environment\": \"production\", \"level\": \"error\", \"severity\": \"SERIOUS\", \"risk_domain\": \"auth\", \"claim\": \"The token is never verified.\", \"impact\": \"Anyone can call the route.\", \"remediation\": \"Check the token.\", \"message\": \"The token is never verified.\\n\\nImpact: Anyone can call the route.\\nFix: Check the token.\\nEnvironment: production\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": null, \"commit_sha\": \"A1B2C3D4E5F60718293A4B5C6D7E8F9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 20, \"end_line\": 5, \"commit_sha\": \"ffffffffffffffffffffffffffffffffffffffff\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 30, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": \"acme/infra\"}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"MODEL_ASSERTED\", \"repository_path\": \"src/app.ts\", \"start_line\": 40, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"../secrets\", \"start_line\": 50, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 0, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 8, \"end_line\": 7, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"commit_sha\": \"not-a-commit\", \"companion_repository\": null}, {\"kind\": \"telemetry_query\", \"label\": \"5xx rate 10:00-10:15 UTC\", \"provenance_status\": \"VERIFIED_PROVIDER_READ\", \"repository_path\": null, \"start_line\": null, \"end_line\": null, \"commit_sha\": null, \"companion_repository\": null}], \"places\": [{\"path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}, {\"path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": 9}]}, {\"environment\": null, \"level\": \"warning\", \"severity\": \"NOTE\", \"risk_domain\": \"reliability\", \"claim\": \"Retries never back off.\", \"impact\": \"A slow upstream is retried in a tight loop.\", \"remediation\": null, \"message\": \"Retries never back off.\\n\\nImpact: A slow upstream is retried in a tight loop.\\nCode assessment\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}], \"places\": [{\"path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12}]}]}",
+      "message": "The Proofline CLI printed no review result."
+    },
+    {
+      "name": "head-not-text",
+      "stdout": "{\"schema\": \"proofline.editor-result.v1\", \"outcome\": \"COMPLETED\", \"review_url\": \"https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00\", \"head\": 7, \"current_head\": \"ffffffffffffffffffffffffffffffffffffffff\", \"subjects\": [{\"kind\": \"COMMIT\", \"role\": \"HEAD\", \"repository_full_name\": \"acme/api\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"file_scope\": null}, {\"kind\": \"PATCH\", \"role\": \"PRIMARY\", \"patch_digest\": \"sha256:4c1d\"}], \"environment_coverage\": \"checked\", \"incomplete\": [], \"items\": [{\"environment\": \"production\", \"level\": \"error\", \"severity\": \"SERIOUS\", \"risk_domain\": \"auth\", \"claim\": \"The token is never verified.\", \"impact\": \"Anyone can call the route.\", \"remediation\": \"Check the token.\", \"message\": \"The token is never verified.\\n\\nImpact: Anyone can call the route.\\nFix: Check the token.\\nEnvironment: production\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": null, \"commit_sha\": \"A1B2C3D4E5F60718293A4B5C6D7E8F9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 20, \"end_line\": 5, \"commit_sha\": \"ffffffffffffffffffffffffffffffffffffffff\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 30, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": \"acme/infra\"}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"MODEL_ASSERTED\", \"repository_path\": \"src/app.ts\", \"start_line\": 40, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"../secrets\", \"start_line\": 50, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 0, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 8, \"end_line\": 7, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"commit_sha\": \"not-a-commit\", \"companion_repository\": null}, {\"kind\": \"telemetry_query\", \"label\": \"5xx rate 10:00-10:15 UTC\", \"provenance_status\": \"VERIFIED_PROVIDER_READ\", \"repository_path\": null, \"start_line\": null, \"end_line\": null, \"commit_sha\": null, \"companion_repository\": null}], \"places\": [{\"path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}, {\"path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": 9}]}, {\"environment\": null, \"level\": \"warning\", \"severity\": \"NOTE\", \"risk_domain\": \"reliability\", \"claim\": \"Retries never back off.\", \"impact\": \"A slow upstream is retried in a tight loop.\", \"remediation\": null, \"message\": \"Retries never back off.\\n\\nImpact: A slow upstream is retried in a tight loop.\\nCode assessment\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}], \"places\": [{\"path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12}]}]}",
+      "message": "The Proofline CLI printed no review result."
+    },
+    {
+      "name": "claim-absent",
+      "stdout": "{\"schema\": \"proofline.editor-result.v1\", \"outcome\": \"COMPLETED\", \"review_url\": \"https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00\", \"head\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"current_head\": \"ffffffffffffffffffffffffffffffffffffffff\", \"subjects\": [{\"kind\": \"COMMIT\", \"role\": \"HEAD\", \"repository_full_name\": \"acme/api\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"file_scope\": null}, {\"kind\": \"PATCH\", \"role\": \"PRIMARY\", \"patch_digest\": \"sha256:4c1d\"}], \"environment_coverage\": \"checked\", \"incomplete\": [], \"items\": [{\"environment\": \"production\", \"level\": \"error\", \"severity\": \"SERIOUS\", \"risk_domain\": \"auth\", \"impact\": \"Anyone can call the route.\", \"remediation\": \"Check the token.\", \"message\": \"The token is never verified.\\n\\nImpact: Anyone can call the route.\\nFix: Check the token.\\nEnvironment: production\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": null, \"commit_sha\": \"A1B2C3D4E5F60718293A4B5C6D7E8F9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 20, \"end_line\": 5, \"commit_sha\": \"ffffffffffffffffffffffffffffffffffffffff\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 30, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": \"acme/infra\"}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"MODEL_ASSERTED\", \"repository_path\": \"src/app.ts\", \"start_line\": 40, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"../secrets\", \"start_line\": 50, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 0, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 8, \"end_line\": 7, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"commit_sha\": \"not-a-commit\", \"companion_repository\": null}, {\"kind\": \"telemetry_query\", \"label\": \"5xx rate 10:00-10:15 UTC\", \"provenance_status\": \"VERIFIED_PROVIDER_READ\", \"repository_path\": null, \"start_line\": null, \"end_line\": null, \"commit_sha\": null, \"companion_repository\": null}], \"places\": [{\"path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}, {\"path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": 9}]}, {\"environment\": null, \"level\": \"warning\", \"severity\": \"NOTE\", \"risk_domain\": \"reliability\", \"claim\": \"Retries never back off.\", \"impact\": \"A slow upstream is retried in a tight loop.\", \"remediation\": null, \"message\": \"Retries never back off.\\n\\nImpact: A slow upstream is retried in a tight loop.\\nCode assessment\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}], \"places\": [{\"path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12}]}]}",
+      "message": "The Proofline CLI printed no review result."
+    },
+    {
+      "name": "remediation-not-text",
+      "stdout": "{\"schema\": \"proofline.editor-result.v1\", \"outcome\": \"COMPLETED\", \"review_url\": \"https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00\", \"head\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"current_head\": \"ffffffffffffffffffffffffffffffffffffffff\", \"subjects\": [{\"kind\": \"COMMIT\", \"role\": \"HEAD\", \"repository_full_name\": \"acme/api\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"file_scope\": null}, {\"kind\": \"PATCH\", \"role\": \"PRIMARY\", \"patch_digest\": \"sha256:4c1d\"}], \"environment_coverage\": \"checked\", \"incomplete\": [], \"items\": [{\"environment\": \"production\", \"level\": \"error\", \"severity\": \"SERIOUS\", \"risk_domain\": \"auth\", \"claim\": \"The token is never verified.\", \"impact\": \"Anyone can call the route.\", \"remediation\": false, \"message\": \"The token is never verified.\\n\\nImpact: Anyone can call the route.\\nFix: Check the token.\\nEnvironment: production\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": null, \"commit_sha\": \"A1B2C3D4E5F60718293A4B5C6D7E8F9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 20, \"end_line\": 5, \"commit_sha\": \"ffffffffffffffffffffffffffffffffffffffff\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 30, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": \"acme/infra\"}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"MODEL_ASSERTED\", \"repository_path\": \"src/app.ts\", \"start_line\": 40, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"../secrets\", \"start_line\": 50, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 0, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 8, \"end_line\": 7, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"commit_sha\": \"not-a-commit\", \"companion_repository\": null}, {\"kind\": \"telemetry_query\", \"label\": \"5xx rate 10:00-10:15 UTC\", \"provenance_status\": \"VERIFIED_PROVIDER_READ\", \"repository_path\": null, \"start_line\": null, \"end_line\": null, \"commit_sha\": null, \"companion_repository\": null}], \"places\": [{\"path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}, {\"path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": 9}]}, {\"environment\": null, \"level\": \"warning\", \"severity\": \"NOTE\", \"risk_domain\": \"reliability\", \"claim\": \"Retries never back off.\", \"impact\": \"A slow upstream is retried in a tight loop.\", \"remediation\": null, \"message\": \"Retries never back off.\\n\\nImpact: A slow upstream is retried in a tight loop.\\nCode assessment\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}], \"places\": [{\"path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12}]}]}",
+      "message": "The Proofline CLI printed no review result."
+    },
+    {
+      "name": "evidence-without-kind",
+      "stdout": "{\"schema\": \"proofline.editor-result.v1\", \"outcome\": \"COMPLETED\", \"review_url\": \"https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00\", \"head\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"current_head\": \"ffffffffffffffffffffffffffffffffffffffff\", \"subjects\": [{\"kind\": \"COMMIT\", \"role\": \"HEAD\", \"repository_full_name\": \"acme/api\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"file_scope\": null}, {\"kind\": \"PATCH\", \"role\": \"PRIMARY\", \"patch_digest\": \"sha256:4c1d\"}], \"environment_coverage\": \"checked\", \"incomplete\": [], \"items\": [{\"environment\": \"production\", \"level\": \"error\", \"severity\": \"SERIOUS\", \"risk_domain\": \"auth\", \"claim\": \"The token is never verified.\", \"impact\": \"Anyone can call the route.\", \"remediation\": \"Check the token.\", \"message\": \"The token is never verified.\\n\\nImpact: Anyone can call the route.\\nFix: Check the token.\\nEnvironment: production\", \"evidence\": [{\"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": null, \"commit_sha\": \"A1B2C3D4E5F60718293A4B5C6D7E8F9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 20, \"end_line\": 5, \"commit_sha\": \"ffffffffffffffffffffffffffffffffffffffff\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 30, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": \"acme/infra\"}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"MODEL_ASSERTED\", \"repository_path\": \"src/app.ts\", \"start_line\": 40, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"../secrets\", \"start_line\": 50, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 0, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 8, \"end_line\": 7, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"commit_sha\": \"not-a-commit\", \"companion_repository\": null}, {\"kind\": \"telemetry_query\", \"label\": \"5xx rate 10:00-10:15 UTC\", \"provenance_status\": \"VERIFIED_PROVIDER_READ\", \"repository_path\": null, \"start_line\": null, \"end_line\": null, \"commit_sha\": null, \"companion_repository\": null}], \"places\": [{\"path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}, {\"path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": 9}]}, {\"environment\": null, \"level\": \"warning\", \"severity\": \"NOTE\", \"risk_domain\": \"reliability\", \"claim\": \"Retries never back off.\", \"impact\": \"A slow upstream is retried in a tight loop.\", \"remediation\": null, \"message\": \"Retries never back off.\\n\\nImpact: A slow upstream is retried in a tight loop.\\nCode assessment\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}], \"places\": [{\"path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12}]}]}",
+      "message": "The Proofline CLI printed no review result."
+    },
+    {
+      "name": "place-line-zero",
+      "stdout": "{\"schema\": \"proofline.editor-result.v1\", \"outcome\": \"COMPLETED\", \"review_url\": \"https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00\", \"head\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"current_head\": \"ffffffffffffffffffffffffffffffffffffffff\", \"subjects\": [{\"kind\": \"COMMIT\", \"role\": \"HEAD\", \"repository_full_name\": \"acme/api\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"file_scope\": null}, {\"kind\": \"PATCH\", \"role\": \"PRIMARY\", \"patch_digest\": \"sha256:4c1d\"}], \"environment_coverage\": \"checked\", \"incomplete\": [], \"items\": [{\"environment\": \"production\", \"level\": \"error\", \"severity\": \"SERIOUS\", \"risk_domain\": \"auth\", \"claim\": \"The token is never verified.\", \"impact\": \"Anyone can call the route.\", \"remediation\": \"Check the token.\", \"message\": \"The token is never verified.\\n\\nImpact: Anyone can call the route.\\nFix: Check the token.\\nEnvironment: production\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": null, \"commit_sha\": \"A1B2C3D4E5F60718293A4B5C6D7E8F9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 20, \"end_line\": 5, \"commit_sha\": \"ffffffffffffffffffffffffffffffffffffffff\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 30, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": \"acme/infra\"}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"MODEL_ASSERTED\", \"repository_path\": \"src/app.ts\", \"start_line\": 40, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"../secrets\", \"start_line\": 50, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 0, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 8, \"end_line\": 7, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"commit_sha\": \"not-a-commit\", \"companion_repository\": null}, {\"kind\": \"telemetry_query\", \"label\": \"5xx rate 10:00-10:15 UTC\", \"provenance_status\": \"VERIFIED_PROVIDER_READ\", \"repository_path\": null, \"start_line\": null, \"end_line\": null, \"commit_sha\": null, \"companion_repository\": null}], \"places\": [{\"path\": \"src/app.ts\", \"start_line\": 0, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}, {\"path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": 9}]}, {\"environment\": null, \"level\": \"warning\", \"severity\": \"NOTE\", \"risk_domain\": \"reliability\", \"claim\": \"Retries never back off.\", \"impact\": \"A slow upstream is retried in a tight loop.\", \"remediation\": null, \"message\": \"Retries never back off.\\n\\nImpact: A slow upstream is retried in a tight loop.\\nCode assessment\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}], \"places\": [{\"path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12}]}]}",
+      "message": "The Proofline CLI printed no review result."
+    },
+    {
+      "name": "place-ends-before-it-starts",
+      "stdout": "{\"schema\": \"proofline.editor-result.v1\", \"outcome\": \"COMPLETED\", \"review_url\": \"https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00\", \"head\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"current_head\": \"ffffffffffffffffffffffffffffffffffffffff\", \"subjects\": [{\"kind\": \"COMMIT\", \"role\": \"HEAD\", \"repository_full_name\": \"acme/api\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"file_scope\": null}, {\"kind\": \"PATCH\", \"role\": \"PRIMARY\", \"patch_digest\": \"sha256:4c1d\"}], \"environment_coverage\": \"checked\", \"incomplete\": [], \"items\": [{\"environment\": \"production\", \"level\": \"error\", \"severity\": \"SERIOUS\", \"risk_domain\": \"auth\", \"claim\": \"The token is never verified.\", \"impact\": \"Anyone can call the route.\", \"remediation\": \"Check the token.\", \"message\": \"The token is never verified.\\n\\nImpact: Anyone can call the route.\\nFix: Check the token.\\nEnvironment: production\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": null, \"commit_sha\": \"A1B2C3D4E5F60718293A4B5C6D7E8F9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 20, \"end_line\": 5, \"commit_sha\": \"ffffffffffffffffffffffffffffffffffffffff\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 30, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": \"acme/infra\"}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"MODEL_ASSERTED\", \"repository_path\": \"src/app.ts\", \"start_line\": 40, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"../secrets\", \"start_line\": 50, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 0, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 8, \"end_line\": 7, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"commit_sha\": \"not-a-commit\", \"companion_repository\": null}, {\"kind\": \"telemetry_query\", \"label\": \"5xx rate 10:00-10:15 UTC\", \"provenance_status\": \"VERIFIED_PROVIDER_READ\", \"repository_path\": null, \"start_line\": null, \"end_line\": null, \"commit_sha\": null, \"companion_repository\": null}], \"places\": [{\"path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 2, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}, {\"path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": 9}]}, {\"environment\": null, \"level\": \"warning\", \"severity\": \"NOTE\", \"risk_domain\": \"reliability\", \"claim\": \"Retries never back off.\", \"impact\": \"A slow upstream is retried in a tight loop.\", \"remediation\": null, \"message\": \"Retries never back off.\\n\\nImpact: A slow upstream is retried in a tight loop.\\nCode assessment\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}], \"places\": [{\"path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12}]}]}",
+      "message": "The Proofline CLI printed no review result."
+    },
+    {
+      "name": "place-line-fractional",
+      "stdout": "{\"schema\": \"proofline.editor-result.v1\", \"outcome\": \"COMPLETED\", \"review_url\": \"https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00\", \"head\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"current_head\": \"ffffffffffffffffffffffffffffffffffffffff\", \"subjects\": [{\"kind\": \"COMMIT\", \"role\": \"HEAD\", \"repository_full_name\": \"acme/api\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"file_scope\": null}, {\"kind\": \"PATCH\", \"role\": \"PRIMARY\", \"patch_digest\": \"sha256:4c1d\"}], \"environment_coverage\": \"checked\", \"incomplete\": [], \"items\": [{\"environment\": \"production\", \"level\": \"error\", \"severity\": \"SERIOUS\", \"risk_domain\": \"auth\", \"claim\": \"The token is never verified.\", \"impact\": \"Anyone can call the route.\", \"remediation\": \"Check the token.\", \"message\": \"The token is never verified.\\n\\nImpact: Anyone can call the route.\\nFix: Check the token.\\nEnvironment: production\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": null, \"commit_sha\": \"A1B2C3D4E5F60718293A4B5C6D7E8F9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 20, \"end_line\": 5, \"commit_sha\": \"ffffffffffffffffffffffffffffffffffffffff\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 30, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": \"acme/infra\"}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"MODEL_ASSERTED\", \"repository_path\": \"src/app.ts\", \"start_line\": 40, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"../secrets\", \"start_line\": 50, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 0, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 8, \"end_line\": 7, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"commit_sha\": \"not-a-commit\", \"companion_repository\": null}, {\"kind\": \"telemetry_query\", \"label\": \"5xx rate 10:00-10:15 UTC\", \"provenance_status\": \"VERIFIED_PROVIDER_READ\", \"repository_path\": null, \"start_line\": null, \"end_line\": null, \"commit_sha\": null, \"companion_repository\": null}], \"places\": [{\"path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5.5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}, {\"path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": 9}]}, {\"environment\": null, \"level\": \"warning\", \"severity\": \"NOTE\", \"risk_domain\": \"reliability\", \"claim\": \"Retries never back off.\", \"impact\": \"A slow upstream is retried in a tight loop.\", \"remediation\": null, \"message\": \"Retries never back off.\\n\\nImpact: A slow upstream is retried in a tight loop.\\nCode assessment\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}], \"places\": [{\"path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12}]}]}",
+      "message": "The Proofline CLI printed no review result."
+    },
+    {
+      "name": "place-path-empty",
+      "stdout": "{\"schema\": \"proofline.editor-result.v1\", \"outcome\": \"COMPLETED\", \"review_url\": \"https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00\", \"head\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"current_head\": \"ffffffffffffffffffffffffffffffffffffffff\", \"subjects\": [{\"kind\": \"COMMIT\", \"role\": \"HEAD\", \"repository_full_name\": \"acme/api\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"file_scope\": null}, {\"kind\": \"PATCH\", \"role\": \"PRIMARY\", \"patch_digest\": \"sha256:4c1d\"}], \"environment_coverage\": \"checked\", \"incomplete\": [], \"items\": [{\"environment\": \"production\", \"level\": \"error\", \"severity\": \"SERIOUS\", \"risk_domain\": \"auth\", \"claim\": \"The token is never verified.\", \"impact\": \"Anyone can call the route.\", \"remediation\": \"Check the token.\", \"message\": \"The token is never verified.\\n\\nImpact: Anyone can call the route.\\nFix: Check the token.\\nEnvironment: production\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": null, \"commit_sha\": \"A1B2C3D4E5F60718293A4B5C6D7E8F9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 20, \"end_line\": 5, \"commit_sha\": \"ffffffffffffffffffffffffffffffffffffffff\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 30, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": \"acme/infra\"}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"MODEL_ASSERTED\", \"repository_path\": \"src/app.ts\", \"start_line\": 40, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"../secrets\", \"start_line\": 50, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 0, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 8, \"end_line\": 7, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"commit_sha\": \"not-a-commit\", \"companion_repository\": null}, {\"kind\": \"telemetry_query\", \"label\": \"5xx rate 10:00-10:15 UTC\", \"provenance_status\": \"VERIFIED_PROVIDER_READ\", \"repository_path\": null, \"start_line\": null, \"end_line\": null, \"commit_sha\": null, \"companion_repository\": null}], \"places\": [{\"path\": \"\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"}, {\"path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": 9}]}, {\"environment\": null, \"level\": \"warning\", \"severity\": \"NOTE\", \"risk_domain\": \"reliability\", \"claim\": \"Retries never back off.\", \"impact\": \"A slow upstream is retried in a tight loop.\", \"remediation\": null, \"message\": \"Retries never back off.\\n\\nImpact: A slow upstream is retried in a tight loop.\\nCode assessment\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}], \"places\": [{\"path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12}]}]}",
+      "message": "The Proofline CLI printed no review result."
+    },
+    {
+      "name": "place-digest-not-text",
+      "stdout": "{\"schema\": \"proofline.editor-result.v1\", \"outcome\": \"COMPLETED\", \"review_url\": \"https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00\", \"head\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"current_head\": \"ffffffffffffffffffffffffffffffffffffffff\", \"subjects\": [{\"kind\": \"COMMIT\", \"role\": \"HEAD\", \"repository_full_name\": \"acme/api\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"file_scope\": null}, {\"kind\": \"PATCH\", \"role\": \"PRIMARY\", \"patch_digest\": \"sha256:4c1d\"}], \"environment_coverage\": \"checked\", \"incomplete\": [], \"items\": [{\"environment\": \"production\", \"level\": \"error\", \"severity\": \"SERIOUS\", \"risk_domain\": \"auth\", \"claim\": \"The token is never verified.\", \"impact\": \"Anyone can call the route.\", \"remediation\": \"Check the token.\", \"message\": \"The token is never verified.\\n\\nImpact: Anyone can call the route.\\nFix: Check the token.\\nEnvironment: production\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": \"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\", \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": null, \"commit_sha\": \"A1B2C3D4E5F60718293A4B5C6D7E8F9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 20, \"end_line\": 5, \"commit_sha\": \"ffffffffffffffffffffffffffffffffffffffff\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 30, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": \"acme/infra\"}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"MODEL_ASSERTED\", \"repository_path\": \"src/app.ts\", \"start_line\": 40, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"../secrets\", \"start_line\": 50, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 0, \"end_line\": 5, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 8, \"end_line\": 7, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}, {\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"commit_sha\": \"not-a-commit\", \"companion_repository\": null}, {\"kind\": \"telemetry_query\", \"label\": \"5xx rate 10:00-10:15 UTC\", \"provenance_status\": \"VERIFIED_PROVIDER_READ\", \"repository_path\": null, \"start_line\": null, \"end_line\": null, \"commit_sha\": null, \"companion_repository\": null}], \"places\": [{\"path\": \"src/app.ts\", \"start_line\": 3, \"end_line\": 5, \"file_sha256\": 7}, {\"path\": \"src/app.ts\", \"start_line\": 9, \"end_line\": 9}]}, {\"environment\": null, \"level\": \"warning\", \"severity\": \"NOTE\", \"risk_domain\": \"reliability\", \"claim\": \"Retries never back off.\", \"impact\": \"A slow upstream is retried in a tight loop.\", \"remediation\": null, \"message\": \"Retries never back off.\\n\\nImpact: A slow upstream is retried in a tight loop.\\nCode assessment\", \"evidence\": [{\"kind\": \"repository_file\", \"label\": \"src/app.ts\", \"provenance_status\": \"VERIFIED_REPOSITORY_READ\", \"repository_path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12, \"commit_sha\": \"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\", \"companion_repository\": null}], \"places\": [{\"path\": \"src/retry.ts\", \"start_line\": 12, \"end_line\": 12}]}]}",
+      "message": "The Proofline CLI printed no review result."
+    }
+  ],
+  "older_cli": {
+    "code": 2,
+    "stdout": "",
+    "stderr": "error: unexpected argument '--editor' found\n\n  tip: to pass '--editor' as a value, use '-- --editor'\n\nUsage: proofline findings [OPTIONS]\n\nFor more information, try '--help'.\n"
+  }
+}

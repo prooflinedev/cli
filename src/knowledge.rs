@@ -86,8 +86,7 @@ pub(crate) struct AskArgs {
     question: String,
     #[command(flatten)]
     repository: Repository,
-    /// Print the JSON tool result of a code question instead of its answer
-    /// and sources. Output that is not a terminal is always JSON.
+    /// Print the JSON result. Output that is not a terminal is always JSON.
     #[arg(long)]
     json: bool,
 }
@@ -143,7 +142,10 @@ pub(crate) async fn ask(
             Ok(outcome) if outcome["outcome"] == "CODE_QUESTION" => {}
             Ok(outcome) => {
                 if let Some(investigation) = outcome["investigation_id"].as_str() {
-                    return tools::json(&api.environment_question(investigation).await?);
+                    let receipt = api.environment_question(investigation).await?;
+                    return tools::read(&receipt, args.json, |receipt| {
+                        render::environment_answer(receipt, style)
+                    });
                 }
                 tools::json(&outcome)?;
                 return Ok(Verdict::Blocked);

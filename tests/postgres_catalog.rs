@@ -114,6 +114,7 @@ async fn cli(origin: Option<&str>, pg: &[(&str, &str)], args: &[&str]) -> Output
         "PGDATABASE",
         "PGSSLMODE",
         "PGSERVICE",
+        "PGCLIENTENCODING",
     ] {
         command.env_remove(name);
     }
@@ -438,7 +439,8 @@ impl Fixture {
             .unwrap()
     }
 
-    /// libpq's environment for the reader role.
+    /// libpq's environment for the reader role, with a client encoding other
+    /// than UTF-8 as a CI job's locale can choose.
     fn reader_env(&self) -> Vec<(&str, &str)> {
         let mut env: Vec<(&str, &str)> = self
             .admin
@@ -450,6 +452,7 @@ impl Fixture {
             ("PGUSER", self.reader.as_str()),
             ("PGPASSWORD", self.password.as_str()),
             ("PGDATABASE", self.database.as_str()),
+            ("PGCLIENTENCODING", "LATIN1"),
         ]);
         env
     }
@@ -555,6 +558,21 @@ async fn capture_reads_only_the_catalog_of_a_database_whose_rows_it_cannot_read(
         "{}",
         text(&denied.stderr)
     );
+
+    // The reader's own sessions send the accented name in LATIN1, which is not
+    // UTF-8; the CLI below runs in that same environment.
+    let listed = std::process::Command::new(&fixture.psql)
+        .args(["-X", "-q", "-A", "-t", "-w", "-v", "ON_ERROR_STOP=1"])
+        .args([
+            "-c",
+            "SELECT current_setting('client_encoding'), relname FROM pg_class \
+             WHERE relname LIKE 'command_'",
+        ])
+        .envs(reader.iter().copied())
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{}", text(&listed.stderr));
+    assert_eq!(listed.stdout, b"LATIN1|command\xe9\n");
 
     let directory = tempfile::tempdir().unwrap();
     let artifact = directory.path().join("snapshot.json");
@@ -676,4 +694,5 @@ async fn capture_reads_only_the_catalog_of_a_database_whose_rows_it_cannot_read(
             })
     );
     assert_eq!(table("timeline")["partitioned"], true);
+    table("commandé");
 }

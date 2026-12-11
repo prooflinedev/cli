@@ -236,7 +236,13 @@ pub(crate) async fn recheck(
     let lines = if args.list {
         crate::render::rechecks(&document, subject, args.id, style)?
     } else {
-        crate::render::recheck(&document, subject, |id| api.review_url(id), style)?
+        crate::render::recheck(
+            &document,
+            subject,
+            |id| api.review_url(id),
+            |id| api.investigation_url(id),
+            style,
+        )?
     };
     let mut out = std::io::stdout().lock();
     for line in lines {
@@ -245,14 +251,13 @@ pub(crate) async fn recheck(
     Ok(Verdict::Done)
 }
 
-/// The server answers 404 both for a subject it cannot find and for an
-/// organization outside the re-check rollout, and cannot tell the caller
-/// which: name both causes instead of a bare `not found`.
+/// The server answers 404 for a subject the caller cannot read, whether it is
+/// missing or belongs elsewhere: name the subject instead of a bare `not found`.
 fn recheck_error(error: ApiError, subject: &str, id: Uuid) -> anyhow::Error {
     match error {
-        ApiError::Problem { status: 404, .. } => anyhow::anyhow!(
-            "Proofline found no {subject} {id} to re-check, or this organization does not have re-checks yet"
-        ),
+        ApiError::Problem { status: 404, .. } => {
+            anyhow::anyhow!("Proofline found no {subject} {id} to re-check")
+        }
         error => error.into(),
     }
 }

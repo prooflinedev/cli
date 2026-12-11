@@ -47,6 +47,7 @@ pub(crate) struct DisconnectArgs {
     #[arg(long)]
     provider_cleanup_acknowledged: bool,
     /// Reuse a previous request's UUID with the same connection and inputs.
+    /// A changed connection, provider or input takes a fresh key.
     #[arg(long)]
     idempotency_key: Option<Uuid>,
     /// Print the service's JSON receipt instead of the one-line summary.
@@ -135,7 +136,8 @@ pub(crate) async fn disconnect(
                 connection_id,
                 provider,
             } = serde_json::from_value(document.clone())
-                .context("the service did not return a disconnect receipt")?;
+                .context("the service did not return a disconnect receipt")
+                .map_err(|error| unanswered(error, "disconnect", key))?;
             if connection_id != args.connection_id || provider != args.provider {
                 bail!("the disconnect receipt names a different connection or provider");
             }
@@ -156,6 +158,9 @@ pub(crate) async fn disconnect(
                 ..
             }) = error.configuration()
             else {
+                if ambiguous(&error) {
+                    return Err(unanswered(error, "disconnect", key));
+                }
                 return Err(config::refused(error, "disconnect"));
             };
             let mut out = std::io::stdout().lock();
@@ -307,6 +312,10 @@ pub(crate) enum ConnectCommand {
         /// The connection's cloud provider.
         #[arg(long, value_enum)]
         provider: Provider,
+        /// Reuse a previous request's UUID with the same connection and provider.
+        /// A changed connection or provider takes a fresh key.
+        #[arg(long)]
+        idempotency_key: Option<Uuid>,
         /// Print the service's JSON document instead of the summary.
         #[arg(long)]
         json: bool,
@@ -354,8 +363,9 @@ struct Report {
     detail: Option<String>,
 }
 
-/// Send one `connect verify` request with a new `Idempotency-Key`, and print
-/// the approval link or the result the service returns.
+/// Send one `connect verify` request with the caller's or a new
+/// `Idempotency-Key`, and print the approval link or the result the service
+/// returns.
 pub(crate) async fn verify(
     origin: Origin,
     token: Option<SecretString>,
@@ -365,8 +375,10 @@ pub(crate) async fn verify(
     let ConnectCommand::Verify {
         connection_id,
         provider,
+        idempotency_key,
         json,
     } = command;
+    let key = idempotency_key.unwrap_or_else(Uuid::now_v7);
     let (_, answer) = config::organization_request(
         origin,
         token,
@@ -376,12 +388,14 @@ pub(crate) async fn verify(
         &[],
         &[],
         Some(json!({"provider": provider.wire(), "connection_id": connection_id})),
-        Some(Uuid::now_v7()),
+        Some(key),
     )
     .await?;
     let lines = match answer {
         Ok(document) if json => return tools::json(&document),
-        Ok(document) => result(document)?,
+        Ok(document) => {
+            result(document).map_err(|error| unanswered(error, "connect verify", key))?
+        }
         Err(error) => {
             let Some(ConfigurationProblem::ApprovalRequired {
                 approval_id,
@@ -389,6 +403,9 @@ pub(crate) async fn verify(
                 approval_categories,
             }) = error.configuration().cloned()
             else {
+                if ambiguous(&error) {
+                    return Err(unanswered(error, "connect verify", key));
+                }
                 return Err(refusal(error));
             };
             if json {
@@ -412,6 +429,29 @@ pub(crate) async fn verify(
         writeln!(out, "{line}")?;
     }
     Ok(Verdict::Done)
+}
+
+/// Whether the service may have admitted the proposal although the command
+/// read no answer: the connection failed or timed out, the service failed
+/// with a 5xx status, or its answer could not be read.
+const fn ambiguous(error: &ApiError) -> bool {
+    match error {
+        ApiError::Transport { .. } | ApiError::Protocol { .. } => true,
+        ApiError::Problem { status, .. } => *status >= 500,
+        ApiError::Renewal { .. } => false,
+    }
+}
+
+/// The error for a proposal whose outcome the command could not read, naming
+/// the key that retries the same proposal instead of a second one.
+fn unanswered(error: impl Into<anyhow::Error>, command: &str, key: Uuid) -> anyhow::Error {
+    crate::hinted(
+        error,
+        format!("Proofline may have received `{command}` without its answer reaching this command"),
+        format!(
+            "rerun the same command with --idempotency-key {key} to read that request's outcome; a changed request takes a fresh key"
+        ),
+    )
 }
 
 fn refusal(error: ApiError) -> anyhow::Error {

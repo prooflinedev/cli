@@ -229,10 +229,9 @@ pub(crate) fn status_lines(
     Ok(Some(lines))
 }
 
-/// What `proofline setup status` prints: the recorded first-review activity
-/// ahead of [`status_lines`]. An empty gap list beside that activity reads as
-/// the activity alone, never "Setup has no gaps." `None` when an older server
-/// sends no gap list.
+/// What `proofline setup status` prints: the recorded first-review status
+/// ahead of [`status_lines`]. When the first-review status appears, omit the
+/// empty gap message. `None` when an older server sends no gap list.
 fn status_command_lines(
     status: &Value,
     prefix: &str,
@@ -258,13 +257,13 @@ fn status_command_lines(
     Ok(Some(review))
 }
 
-/// The first pull request review the status records, with the setup prompt's
-/// precedence: a recorded completion shows nothing, a running review or
-/// retry comes next, then the latest review that failed or ended incomplete,
-/// with the command that opens it. Empty when none applies.
+/// The first pull request review the status records, in the setup prompt's
+/// order: recorded completion, a running review or retry, then the latest
+/// review that failed or ended incomplete with the command that opens it.
+/// Empty when none applies.
 fn first_review_lines(status: &Value, prefix: &str, layout: Layout) -> Vec<String> {
     if status["first_pull_request_review_complete"] == true {
-        return Vec::new();
+        return vec!["First pull request review complete.".to_owned()];
     }
     let running = status
         .get("blockers")

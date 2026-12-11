@@ -13,7 +13,7 @@ use tokio::io::AsyncReadExt as _;
 use uuid::Uuid;
 
 use crate::{
-    RepositoryArgs, RepositorySelector, Verdict,
+    RepositoryArgs, RepositorySelector, SourceProvider, Verdict,
     api::{Api, ApiError, FileValidation, Http},
     origin::Origin,
     style::{Sgr, Style},
@@ -238,7 +238,28 @@ fn line(diagnostic: &Diagnostic, notice: bool, style: Style) -> String {
     text
 }
 
-fn print(report: &Report, json: bool, style: Style) -> anyhow::Result<Verdict> {
+/// What the checkout's provider calls a proposed change: the selected
+/// provider's noun, else the one for the host of a host-qualified `--repo` or
+/// of the remote in local git. Without either, the noun is the neutral "change".
+async fn change_noun(args: &RepositoryArgs) -> &'static str {
+    let host = if args.source_provider.is_some() {
+        Some(String::new())
+    } else if let Some(value) = args.repo.as_deref().filter(|value| value.contains(':')) {
+        crate::git::RemoteRepository::parse(value).map(|remote| remote.host)
+    } else {
+        crate::git::remote_repository(&args.remote)
+            .await
+            .ok()
+            .map(|remote| remote.host)
+    };
+    host.map_or("change", |host| {
+        SourceProvider::for_host(args.source_provider, &host).change_request()
+    })
+}
+
+/// Print `report`, which names no file only when the checkout has none; that
+/// message names the change in `change`, the checkout's provider noun.
+fn print(report: &Report, json: bool, style: Style, change: &str) -> anyhow::Result<Verdict> {
     let invalid = report.status == "INVALID" || !report.errors.is_empty();
     let mut stdout = std::io::stdout().lock();
     if json {
@@ -264,7 +285,7 @@ fn print(report: &Report, json: bool, style: Style) -> anyhow::Result<Verdict> {
     } else {
         writeln!(
             stdout,
-            "No .proofline.yaml or .proofline.yml in this checkout, so the CLI checked nothing and sent nothing. A pull request's review reads the file at its merge base, which can still have one."
+            "No .proofline.yaml or .proofline.yml in this checkout, so the CLI checked nothing and sent nothing. A {change}'s review reads the file at its merge base, which can still have one."
         )?;
     }
     Ok(if invalid {
@@ -293,7 +314,8 @@ pub(crate) async fn run(
                 errors: Vec::new(),
                 notices: Vec::new(),
             };
-            return print(&absent, args.json, style);
+            let change = change_noun(&args.repository).await;
+            return print(&absent, args.json, style, change);
         }
         Found::Invalid(name, message) => {
             let invalid = Report {
@@ -307,7 +329,7 @@ pub(crate) async fn run(
                 }],
                 notices: Vec::new(),
             };
-            return print(&invalid, args.json, style);
+            return print(&invalid, args.json, style, "change");
         }
         Found::One(file, yaml) => (file, yaml),
     };
@@ -317,8 +339,8 @@ pub(crate) async fn run(
     let validation = api
         .validate_repository_file(url, &yaml)
         .await
-        .map_err(|error| validation_refusal(error, &name, using_env_token))?;
-    print(&report(file, validation)?, args.json, style)
+        .map_err(|error| validation_refusal(error, &name, api.origin(), using_env_token))?;
+    print(&report(file, validation)?, args.json, style, "change")
 }
 
 async fn validation_url(api: &Api, args: &RepositoryArgs) -> anyhow::Result<(String, url::Url)> {
@@ -359,7 +381,12 @@ async fn validation_url(api: &Api, args: &RepositoryArgs) -> anyhow::Result<(Str
     Ok((name, url))
 }
 
-fn validation_refusal(error: ApiError, name: &str, using_env_token: bool) -> anyhow::Error {
+fn validation_refusal(
+    error: ApiError,
+    name: &str,
+    origin: &Origin,
+    using_env_token: bool,
+) -> anyhow::Error {
     let ApiError::Problem {
         status: status @ (401 | 403),
         detail,
@@ -372,22 +399,26 @@ fn validation_refusal(error: ApiError, name: &str, using_env_token: bool) -> any
     let hint = match (*status, code.as_deref()) {
         (_, Some("private_beta_required")) => return error.into(),
         (401, _) if using_env_token => {
-            Some("replace `PROOFLINE_TOKEN` with a valid token for this organization")
+            Some("replace `PROOFLINE_TOKEN` with a valid token for this organization".to_owned())
         }
-        (401, _) => Some("renew your Proofline sign-in for this organization"),
+        (401, _) => Some("renew your Proofline sign-in for this organization".to_owned()),
         // Validation's only required scope is org:read. Older responses can
         // name that scope in the detail alone.
         (403, code)
             if code == Some("scope_required")
                 || (code.is_none() && detail == "this API token needs the org:read scope") =>
         {
-            Some("to add the scope, run `proofline login --add-scope org:read`")
+            Some(crate::config::scope_recovery(
+                origin,
+                using_env_token,
+                "org:read",
+            ))
         }
         (403, Some("repository_write_access_required")) => {
-            Some("ask a repository administrator for write access")
+            Some("ask a repository administrator for write access".to_owned())
         }
         (403, Some("sso_required")) => {
-            Some("complete single sign-on in the Proofline console, then retry")
+            Some("complete single sign-on in the Proofline console, then retry".to_owned())
         }
         _ => None,
     };

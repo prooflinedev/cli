@@ -95,6 +95,9 @@ pub(crate) enum Command {
     /// Preview a settings change for the selected organization, repository or
     /// enterprise. Writes nothing. At a terminal, prints a summary. With
     /// `--json` or when stdout is not a terminal, prints the JSON plan.
+    ///
+    /// Exits 0 for a valid plan, including plans that require approval.
+    /// Exits 1 for a plan with refused keys or an HTTP problem.
     Plan {
         /// Plan for this enterprise with the enterprise configure grant in
         /// `PROOFLINE_TOKEN`. Takes no organization.
@@ -367,7 +370,7 @@ pub(crate) async fn run(
             // names locks; JSON output keeps the plain read.
             let table = !tools::prints_json(json, std::io::stdout().is_terminal());
             let query = (explain || table).then_some(("explain", "true"));
-            let document = enterprise_document(
+            let answer = enterprise_answer(
                 origin,
                 token,
                 org,
@@ -377,6 +380,10 @@ pub(crate) async fn run(
                 None,
             )
             .await?;
+            let document = match answer {
+                Ok(document) => document,
+                Err(refusal) => return refusal.print(json),
+            };
             if explain {
                 return tools::read(&document, json, render::config_explain);
             }
@@ -391,7 +398,11 @@ pub(crate) async fn run(
             json,
             ..
         }) => {
-            let document = organization_config(origin, token, org, repo.as_deref(), None).await?;
+            let answer = organization_config(origin, token, org, repo.as_deref(), None).await?;
+            let document = match answer {
+                Ok(document) => document,
+                Err(refusal) => return refusal.print(json),
+            };
             return tools::read(&document, json, render::config_explain);
         }
         Command::Tool(Tool::Operations {
@@ -474,7 +485,8 @@ pub(crate) async fn run(
             }
             // Every invocation is a new proposal.
             change.insert("request_id".to_owned(), json!(Uuid::now_v7()));
-            let document = organization_document(
+            let prefix = crate::setup::command_prefix(Some(&origin), org);
+            let answer = organization_answer(
                 origin,
                 token,
                 org,
@@ -483,9 +495,16 @@ pub(crate) async fn run(
                 &[],
                 &[],
                 Some(Value::Object(change)),
+                None,
             )
             .await?;
-            return tools::read(&document, json, render::config_proposal);
+            let document = match answer {
+                Ok(document) => document,
+                Err(refusal) => return refusal.print(json),
+            };
+            return tools::read(&document, json, |document| {
+                render::config_proposal(document, &prefix)
+            });
         }
         Command::Apply {
             change_id: Some(change_id),
@@ -599,10 +618,19 @@ pub(crate) async fn run(
             json,
         } => {
             let enterprise_put = enterprise.is_some() && method == PlanMethod::Put;
-            let input = configuration_input(&file, enterprise_put).await?;
-            let body = json!({"method": method.wire(), "input": input});
-            let plan = if let Some(enterprise) = enterprise {
-                enterprise_document(
+            let mut input = configuration_input(&file, enterprise_put).await?;
+            let filter_bot_apps = match &mut input {
+                Value::Object(input) if enterprise.is_none() && method == PlanMethod::Patch => {
+                    input.remove("filter_bot_apps")
+                }
+                _ => None,
+            };
+            let mut body = json!({"method": method.wire(), "input": input});
+            if let Some(apps) = filter_bot_apps {
+                body["filter_bot_apps"] = apps;
+            }
+            let answer = if let Some(enterprise) = enterprise {
+                enterprise_answer(
                     origin,
                     token,
                     org,
@@ -616,15 +644,29 @@ pub(crate) async fn run(
                 let repo = repo.map(|id| id.to_string());
                 organization_config(origin, token, org, repo.as_deref(), Some(body)).await?
             };
+            let plan = match answer {
+                Ok(plan) => plan,
+                Err(refusal) => return refusal.print(json),
+            };
             print_view(&plan, json, || render::config_plan(&plan, style))?;
-            return Ok(Verdict::Done);
+            let has_refusals = plan["validation"]
+                .as_array()
+                .is_some_and(|validation| !validation.is_empty());
+            return Ok(if has_refusals {
+                Verdict::Blocked
+            } else {
+                Verdict::Done
+            });
         }
     };
     let (name, arguments) = command.request().await?;
+    let prefix = crate::setup::command_prefix(Some(&origin), org);
     let (result, verdict, _) = call(origin, token, org, name, arguments).await?;
     // A refusal keeps its JSON document on stdout.
     if summarize && result.get("isError").and_then(Value::as_bool) != Some(true) {
-        print_view(&result, false, || render::config_summary(&result, style))?;
+        print_view(&result, false, || {
+            render::config_summary(&result, &prefix, style)
+        })?;
     } else {
         tools::json(&result)?;
     }
@@ -706,7 +748,7 @@ async fn write_configuration(
         request,
     )
     .await?;
-    match answer {
+    match answer.map_err(ApiError::from) {
         Ok(receipt) => {
             let revision = receipt["revision"]
                 .as_str()
@@ -815,6 +857,7 @@ async fn approval(
     if binding.method != "GET" {
         bail!("`config approval` must be a GET, not {}", binding.method);
     }
+    let environment_token = token.is_some();
     let credential = credentials::load_api(&origin, token, org)
         .await
         .map_err(|error| crate::sign_in_for(error, "the approval read", APPROVAL_LOGIN))?
@@ -841,7 +884,7 @@ async fn approval(
     read_approval(wait, view, async || {
         send(&http, &credential.token, &segments, &[], JsonRequest::Get)
             .await
-            .map_err(approval_refusal)
+            .map_err(|error| approval_refusal(error, http.origin(), environment_token))
     })
     .await
 }
@@ -943,27 +986,34 @@ async fn read_approval(
     })
 }
 
-/// The approval read's refusal, with the sign-in to run when it lacks the scope.
-fn approval_refusal(error: ApiError) -> anyhow::Error {
-    if error.is_private_beta_required() {
-        return error.into();
-    }
-    let needs_scope = matches!(
+fn approval_refusal(error: ApiError, origin: &Origin, environment_token: bool) -> anyhow::Error {
+    const WHAT: &str = "the approval read";
+    configuration_refusal(
         error,
-        ApiError::Problem {
-            status: 401 | 403,
-            ..
-        }
-    );
-    if needs_scope {
-        crate::hinted(
-            error,
-            "the approval read needs the org:read scope",
-            format!("run `{APPROVAL_LOGIN}`"),
-        )
-    } else {
-        refused(error, "the approval read")
-    }
+        WHAT,
+        &["org:read"],
+        origin,
+        environment_token,
+        |error| {
+            if !error.is_private_beta_required()
+                && matches!(
+                    error,
+                    ApiError::Problem {
+                        status: 401 | 403,
+                        ..
+                    }
+                )
+            {
+                crate::hinted(
+                    error,
+                    "the approval read needs the org:read scope",
+                    format!("run `{APPROVAL_LOGIN}`"),
+                )
+            } else {
+                refused(error, WHAT)
+            }
+        },
+    )
 }
 
 /// One variant of a generated binding: the public operation a command calls.
@@ -1207,10 +1257,13 @@ pub(crate) enum LearningsCommand {
     /// repository ID. A terminal prints each learning's status (from its
     /// latest decision, with the reason a returned approval came back),
     /// repository (`organization` for an organization learning), ID and
-    /// sentence. `--json`, or output that is not a terminal, adds each
-    /// learning's `last_confirmed_at` and evidence references, and the page's
-    /// `reviews_read_review_md`. Select the organization with --org or the
-    /// stored sign-in.
+    /// sentence. Below an approved learning's row it prints `REVIEW.md pull
+    /// request <url>`, or says the pull request is pending or failed. Below a
+    /// returned approval with a fixable cause it prints `Fix before approving
+    /// again: …`. `--json`, or output that is not a terminal, adds each
+    /// learning's `last_confirmed_at`, evidence references, `review_md_move`
+    /// and `returned`, and the page's `reviews_read_review_md`. Select the
+    /// organization with --org or the stored sign-in.
     List {
         /// List only this repository's learnings. Keep it when continuing with
         /// a cursor.
@@ -1378,18 +1431,35 @@ async fn enterprise_document(
     query: &[(&str, &str)],
     body: Option<Value>,
 ) -> anyhow::Result<Value> {
+    Ok(enterprise_answer(origin, token, org, command, parameters, query, body).await??)
+}
+
+/// Execute one generated enterprise binding as [`enterprise_document`] does,
+/// and return a refusal with the service's problem document.
+async fn enterprise_answer(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    parameters: &[(&str, &str)],
+    query: &[(&str, &str)],
+    body: Option<Value>,
+) -> anyhow::Result<Result<Value, Refusal>> {
     let expected = if body.is_some() { "POST" } else { "GET" };
     let (token, segments) = enterprise_request(token, org, command, parameters, expected)?;
     let http = Http::new(origin)?;
-    send(
+    let answer = answer(
         &http,
         &token,
         &segments,
         query,
         JsonRequest::read_or_post(body, None),
     )
-    .await
-    .map_err(|error| refused(error, &format!("`{command} --enterprise`")))
+    .await;
+    Ok(answer.map_err(|problem| Refusal {
+        error: refused(*problem.error, &format!("`{command} --enterprise`")),
+        document: problem.document,
+    }))
 }
 
 /// Resolve one enterprise route and its explicit grant before any request.
@@ -1426,7 +1496,7 @@ async fn organization_config(
     org: Option<Uuid>,
     repository: Option<&str>,
     plan: Option<Value>,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<Result<Value, Refusal>> {
     let (command, mut query) = if plan.is_some() {
         ("config plan", Vec::new())
     } else {
@@ -1435,15 +1505,15 @@ async fn organization_config(
     let repo_id = repository
         .and_then(|repository| Uuid::parse_str(repository).ok())
         .map(|id| id.to_string());
-    let (target, parameter) = match (repo_id.as_deref(), repository) {
-        (Some(id), _) => ("repository", Some(("repo_id", id))),
+    let (target, parameter, named_repository) = match (repo_id.as_deref(), repository) {
+        (Some(id), _) => ("repository", Some(("repo_id", id)), None),
         (None, Some(repository)) => {
             query.push(("repository", repository));
-            ("repository_name", None)
+            ("repository_name", None, Some(repository))
         }
-        (None, None) => ("organization", None),
+        (None, None) => ("organization", None, None),
     };
-    organization_document(
+    organization_answer(
         origin,
         token,
         org,
@@ -1452,6 +1522,7 @@ async fn organization_config(
         parameter.as_slice(),
         &query,
         plan,
+        named_repository,
     )
     .await
 }
@@ -1469,17 +1540,148 @@ pub(crate) async fn organization_document(
     query: &[(&str, &str)],
     body: Option<Value>,
 ) -> anyhow::Result<Value> {
+    Ok(organization_answer(
+        origin, token, org, command, target, parameters, query, body, None,
+    )
+    .await??)
+}
+
+/// Send one generated organization binding as [`organization_document`]
+/// does, and return a refusal with the service's problem document.
+async fn organization_answer(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    target: &str,
+    parameters: &[(&str, &str)],
+    query: &[(&str, &str)],
+    body: Option<Value>,
+    named_repository: Option<&str>,
+) -> anyhow::Result<Result<Value, Refusal>> {
+    let config_scopes: &[&str] = match command {
+        "config describe" => &["org:read", "org:configure"],
+        "config plan" | "config propose" => &["org:configure"],
+        "config get" | "config operations" => &["org:read"],
+        _ => &[],
+    };
     let (scope, login) = match (command, &body) {
         ("config describe", _) => ("org:configure", DESCRIBE_LOGIN),
         (_, Some(_)) => ("org:configure", PLAN_LOGIN),
         (_, None) => ("org:read", APPROVAL_LOGIN),
     };
-    let what = format!("`{command}` on the {target}");
-    let (_, answer) = organization_request(
-        origin, token, org, command, target, parameters, query, body, None,
+    // Keep the generated binding key for routing, and the typed name for display.
+    let what = named_repository.map_or_else(
+        || format!("`{command}` on the {target}"),
+        |name| {
+            format!(
+                "`{command}` on the repository {}",
+                crate::text::one_line(name)
+            )
+        },
+    );
+    let recovery = (!config_scopes.is_empty()).then(|| (origin.clone(), token.is_some()));
+    let (_, answer) = organization_operation(
+        origin,
+        token,
+        org,
+        command,
+        target,
+        parameters,
+        query,
+        JsonRequest::read_or_post(body, None),
     )
     .await?;
-    answer.map_err(|error| organization_refusal(error, &what, target, scope, login))
+    Ok(answer.map_err(|problem| {
+        let error = match recovery {
+            Some((origin, environment_token)) => configuration_refusal(
+                *problem.error,
+                &what,
+                config_scopes,
+                &origin,
+                environment_token,
+                |error| {
+                    let read_login =
+                        (command == "config get").then(|| scope_login(&origin, config_scopes));
+                    organization_refusal(
+                        error,
+                        &what,
+                        target,
+                        scope,
+                        read_login.as_deref().unwrap_or(login),
+                    )
+                },
+            ),
+            None => organization_refusal(*problem.error, &what, target, scope, login),
+        };
+        Refusal {
+            error,
+            document: problem.document,
+        }
+    }))
+}
+
+/// The recovery for a read refused for a confirmed missing `scope`.
+pub(crate) fn scope_recovery(origin: &Origin, environment_token: bool, scope: &str) -> String {
+    configuration_scope_recovery(origin, environment_token, &[scope])
+}
+
+fn scope_requirement(scopes: &[&str]) -> String {
+    match scopes {
+        [scope] => format!("{scope} scope"),
+        _ => format!("{} scopes", scopes.join(" and ")),
+    }
+}
+
+fn scope_login(origin: &Origin, scopes: &[&str]) -> String {
+    format!(
+        "{}login --add-scope {}",
+        crate::setup::command_prefix(Some(origin), None),
+        scopes.join(" --add-scope ")
+    )
+}
+
+/// Login uses the selected service and requires unsetting an environment token first.
+fn configuration_scope_recovery(
+    origin: &Origin,
+    environment_token: bool,
+    scopes: &[&str],
+) -> String {
+    let login = scope_login(origin, scopes);
+    if environment_token {
+        format!(
+            "replace `PROOFLINE_TOKEN` with a token that has the {}, or unset it and run `{login}`",
+            scope_requirement(scopes)
+        )
+    } else {
+        format!("run `{login}`")
+    }
+}
+
+fn configuration_refusal(
+    error: ApiError,
+    what: &str,
+    scopes: &[&str],
+    origin: &Origin,
+    environment_token: bool,
+    fallback: impl FnOnce(ApiError) -> anyhow::Error,
+) -> anyhow::Error {
+    let every_repository = match classify_auth_refusal(&error, scopes) {
+        Some(AuthRefusal::MissingScopeForEveryRepository) => true,
+        Some(AuthRefusal::MissingScope) => false,
+        _ => return fallback(error),
+    };
+    let requirement = scope_requirement(scopes);
+    let recovery = configuration_scope_recovery(origin, environment_token, scopes);
+    let (diagnostic, hint) = if every_repository {
+        (
+            format!("{what} needs a sign-in with the {requirement} for every repository"),
+            format!("{recovery} and allow every repository when you approve it"),
+        )
+    } else {
+        (format!("{what} needs the {requirement}"), recovery)
+    };
+    crate::hinted(refused(error, what), diagnostic, hint)
 }
 
 /// The cause of an HTTP 401 or 403 refusal on an organization endpoint,
@@ -1500,7 +1702,7 @@ enum AuthRefusal {
     AmbiguousForbidden,
 }
 
-fn classify_auth_refusal(error: &ApiError, scope: &str) -> Option<AuthRefusal> {
+fn classify_auth_refusal(error: &ApiError, scopes: &[&str]) -> Option<AuthRefusal> {
     if error.is_private_beta_required() {
         return None;
     }
@@ -1511,7 +1713,7 @@ fn classify_auth_refusal(error: &ApiError, scope: &str) -> Option<AuthRefusal> {
         401 => Some(AuthRefusal::Unauthenticated),
         403 => {
             let restricted = is_repository_restriction(detail);
-            if is_missing_scope(detail, scope) {
+            if scopes.iter().any(|scope| is_missing_scope(detail, scope)) {
                 Some(if restricted {
                     AuthRefusal::MissingScopeForEveryRepository
                 } else {
@@ -1585,7 +1787,7 @@ pub(crate) fn organization_refusal(
     scope: &str,
     login: &str,
 ) -> anyhow::Error {
-    let classification = classify_auth_refusal(&error, scope);
+    let classification = classify_auth_refusal(&error, &[scope]);
     let error = refused(error, what);
     let organization_wide = !matches!(target, "repository" | "repository_name");
     match classification {
@@ -1638,7 +1840,7 @@ pub(crate) async fn organization_request(
     body: Option<Value>,
     idempotency_key: Option<Uuid>,
 ) -> anyhow::Result<(Uuid, Result<Value, ApiError>)> {
-    organization_operation(
+    let (organization, answer) = organization_operation(
         origin,
         token,
         org,
@@ -1648,7 +1850,8 @@ pub(crate) async fn organization_request(
         query,
         JsonRequest::read_or_post(body, idempotency_key),
     )
-    .await
+    .await?;
+    Ok((organization, answer.map_err(ApiError::from)))
 }
 
 pub(crate) async fn disconnect_request(
@@ -1673,7 +1876,7 @@ pub(crate) async fn disconnect_request(
         },
     )
     .await?;
-    Ok(answer)
+    Ok(answer.map_err(ApiError::from))
 }
 
 /// Send a generated organization binding's conditional write, a PATCH or a
@@ -1697,7 +1900,7 @@ pub(crate) async fn conditional_request(
         JsonRequest::Conditional(write),
     )
     .await?;
-    Ok(answer)
+    Ok(answer.map_err(ApiError::from))
 }
 
 /// A PATCH or PUT with the JSON body and the conditional and idempotency
@@ -1749,7 +1952,7 @@ async fn organization_operation(
     parameters: &[(&str, &str)],
     query: &[(&str, &str)],
     request: JsonRequest<'_>,
-) -> anyhow::Result<(Uuid, Result<Value, ApiError>)> {
+) -> anyhow::Result<(Uuid, Result<Value, Problem>)> {
     let method = request.method();
     let binding = binding(command, target)?;
     if binding.method != method {
@@ -1774,7 +1977,7 @@ async fn send_organization_operation(
     parameters: &[(&str, &str)],
     query: &[(&str, &str)],
     request: JsonRequest<'_>,
-) -> anyhow::Result<(Uuid, Result<Value, ApiError>)> {
+) -> anyhow::Result<(Uuid, Result<Value, Problem>)> {
     // An environment token without an organization would require a discovery request.
     if token.is_some() && org.is_none() {
         bail!(
@@ -1797,7 +2000,7 @@ async fn send_organization_operation(
     parameters.push(("org_id", &organization));
     let segments = route(&binding.path, &parameters)?;
     let http = Http::new(origin)?;
-    let answer = send(&http, &credential.token, &segments, query, request).await;
+    let answer = answer(&http, &credential.token, &segments, query, request).await;
     Ok((credential.organization_id, answer))
 }
 
@@ -1809,6 +2012,69 @@ async fn send(
     query: &[(&str, &str)],
     request: JsonRequest<'_>,
 ) -> Result<Value, ApiError> {
+    answer(http, token, segments, query, request)
+        .await
+        .map_err(ApiError::from)
+}
+
+/// A refusal from the service with the JSON problem document its answer
+/// carried, so a JSON-mode command can print the document as the service
+/// wrote it.
+struct Problem {
+    error: Box<ApiError>,
+    document: Option<Value>,
+}
+
+impl From<ApiError> for Problem {
+    fn from(error: ApiError) -> Self {
+        Self {
+            error: Box::new(error),
+            document: None,
+        }
+    }
+}
+
+impl From<Problem> for ApiError {
+    fn from(problem: Problem) -> Self {
+        *problem.error
+    }
+}
+
+/// A command's refusal and the service's problem document behind it.
+struct Refusal {
+    error: anyhow::Error,
+    document: Option<Value>,
+}
+
+impl Refusal {
+    /// Print the problem document on stdout in JSON mode and return the
+    /// command's error, which still reports on stderr and sets the exit
+    /// status. A terminal gets the error alone.
+    fn print(self, json: bool) -> anyhow::Result<Verdict> {
+        if let Some(document) = &self.document
+            && tools::prints_json(json, std::io::stdout().is_terminal())
+        {
+            tools::json(document)?;
+        }
+        Err(self.error)
+    }
+}
+
+impl From<Refusal> for anyhow::Error {
+    fn from(refusal: Refusal) -> Self {
+        refusal.error
+    }
+}
+
+/// Send one request and return the JSON document of its answer, or the
+/// refusal with its problem document.
+async fn answer(
+    http: &Http,
+    token: &SecretString,
+    segments: &[String],
+    query: &[(&str, &str)],
+    request: JsonRequest<'_>,
+) -> Result<Value, Problem> {
     let mut url = http.origin().join(segments.iter().map(String::as_str));
     if !query.is_empty() {
         url.query_pairs_mut().extend_pairs(query.iter().copied());
@@ -1844,9 +2110,12 @@ async fn send(
         )
         .await?;
     if !reply.status.is_success() {
-        return Err(http.problem(&reply));
+        return Err(Problem {
+            error: Box::new(http.problem(&reply)),
+            document: serde_json::from_slice(&reply.body).ok(),
+        });
     }
-    serde_json::from_slice(&reply.body).map_err(|error| http.protocol(error.to_string()))
+    serde_json::from_slice(&reply.body).map_err(|error| http.protocol(error.to_string()).into())
 }
 
 /// The command's error for a refusal, naming the server's problem type.
@@ -1986,13 +2255,21 @@ pub(crate) async fn call(
         }
         _ => {}
     }
-    let held = name == "apply_change"
-        && value
-            .pointer("/structuredContent/data/applied")
-            .and_then(Value::as_bool)
-            == Some(false);
-    let verdict = if refused || held {
+    let data = value
+        .pointer("/structuredContent/data")
+        .filter(|_| name == "apply_change");
+    let unapplied = data
+        .and_then(|data| data.get("applied"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    // Only a change awaiting approval carries its approval link; a rejected or
+    // expired one ends unapplied without it. Exit 2 matches `config apply
+    // --file` and `config approval --wait` for the same pending state.
+    let awaiting = unapplied && data.and_then(|data| data.get("approval_url")).is_some();
+    let verdict = if refused || (unapplied && !awaiting) {
         Verdict::Blocked
+    } else if awaiting {
+        Verdict::NotComplete
     } else {
         Verdict::Done
     };
@@ -2256,7 +2533,7 @@ mod tests {
         ] {
             let error = problem(403, detail);
             assert_eq!(
-                super::classify_auth_refusal(&error, "org:read"),
+                super::classify_auth_refusal(&error, &["org:read"]),
                 Some(super::AuthRefusal::MissingScope),
                 "{detail}"
             );
@@ -2285,7 +2562,7 @@ mod tests {
         ] {
             let error = problem(403, detail);
             assert_eq!(
-                super::classify_auth_refusal(&error, "org:read"),
+                super::classify_auth_refusal(&error, &["org:read"]),
                 Some(super::AuthRefusal::RepositoryRestriction),
                 "{detail}"
             );
@@ -2310,7 +2587,7 @@ mod tests {
 
         let ambiguous = problem(403, "Access refused.");
         assert_eq!(
-            super::classify_auth_refusal(&ambiguous, "org:read"),
+            super::classify_auth_refusal(&ambiguous, &["org:read"]),
             Some(super::AuthRefusal::AmbiguousForbidden)
         );
         let org_rendered = format!(
@@ -2358,7 +2635,7 @@ mod tests {
 
         let unauthorized = problem(401, "authentication required");
         assert_eq!(
-            super::classify_auth_refusal(&unauthorized, "org:configure"),
+            super::classify_auth_refusal(&unauthorized, &["org:configure"]),
             Some(super::AuthRefusal::Unauthenticated)
         );
         let unauth_rendered = format!(
@@ -2381,7 +2658,7 @@ mod tests {
         );
 
         assert_eq!(
-            super::classify_auth_refusal(&problem(404, "not found"), "org:read"),
+            super::classify_auth_refusal(&problem(404, "not found"), &["org:read"]),
             None
         );
     }
@@ -2403,7 +2680,7 @@ mod tests {
             "Slack is in private beta.",
             Some("urn:proofline:api:v2:forbidden"),
         );
-        assert_eq!(super::classify_auth_refusal(&org_beta, "org:read"), None);
+        assert_eq!(super::classify_auth_refusal(&org_beta, &["org:read"]), None);
         let org_rendered = format!(
             "{:#}",
             super::organization_refusal(
@@ -2428,7 +2705,11 @@ mod tests {
             "Enterprise configuration is in private beta.",
             Some("urn:proofline:api:v2:forbidden"),
         );
-        let approval_rendered = format!("{:#}", super::approval_refusal(approval_beta));
+        let origin = super::Origin::parse("https://api.example").unwrap();
+        let approval_rendered = format!(
+            "{:#}",
+            super::approval_refusal(approval_beta, &origin, true)
+        );
         assert_eq!(
             approval_rendered,
             format!("Enterprise configuration is in private beta. {PRIVATE_BETA_GUIDANCE}")

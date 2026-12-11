@@ -1341,6 +1341,19 @@ impl Api {
             .origin
             .join(["orgs", "by-id", &organization, "reviews", &review])
     }
+
+    /// The console page of an investigation, such as the one deciding a fix re-check.
+    pub fn investigation_url(&self, investigation_id: Uuid) -> Url {
+        let organization = self.organization_id.to_string();
+        let investigation = investigation_id.to_string();
+        self.http.origin.join([
+            "orgs",
+            "by-id",
+            &organization,
+            "investigations",
+            &investigation,
+        ])
+    }
 }
 
 #[cfg(test)]

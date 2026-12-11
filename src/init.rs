@@ -1,7 +1,10 @@
 //! `proofline init`: the one command the console's setup prompt runs. It
 //! signs in, waits for the organization's GitHub App installation, and prints
 //! the setup brief for a coding agent or a short summary for a person at a
-//! terminal. It reads installation only through `get_setup_status`.
+//! terminal. It reads installation only through `get_setup_status`. An
+//! organization whose code lives on another provider gets no GitHub blocker,
+//! so init reports an installation only from the status's positive receipt,
+//! the installation settings address.
 
 use std::io::{IsTerminal as _, Write as _};
 use std::time::Duration;
@@ -60,11 +63,16 @@ enum Stop {
 /// What one setup status read says about the GitHub App.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Installation {
+    /// A connected or suspended installation, shown by the settings address
+    /// setup status names only for one.
     Recorded,
+    /// No GitHub blocker and no installation receipt. The server raises no
+    /// GitHub blocker for an organization on another provider, and an older
+    /// server may send no receipt, so the read proves neither an installation
+    /// nor a need for one. Waiting would not change it.
+    Unconfirmed,
     /// No installation yet, with the address that installs the App.
-    Missing {
-        install_url: Option<String>,
-    },
+    Missing { install_url: Option<String> },
     /// A requested installation waits for a GitHub organization owner, with
     /// the server's sentence and the address of its recorded action, which
     /// shows the request to the owner.
@@ -111,15 +119,20 @@ pub(crate) async fn run(
         Err(stop) => Err(stop),
     };
     Ok(match outcome {
-        Ok((Installation::Recorded, status, organization)) => {
+        Ok((
+            state @ (Installation::Recorded | Installation::Unconfirmed),
+            status,
+            organization,
+        )) => {
+            let installed = state == Installation::Recorded;
             let mut stdout = std::io::stdout().lock();
             // A coding agent or script captures standard output and reads the
             // brief; a person at a terminal gets the summary.
             if args.brief || !stdout.is_terminal() {
-                say("The GitHub App is installed. The setup brief follows.");
+                say(&format!("{} The setup brief follows.", app_line(installed)));
                 write!(stdout, "{}", setup::GUIDE)?;
             } else {
-                for line in summary(&status, http.origin(), organization) {
+                for line in summary(&status, installed, http.origin(), organization) {
                     writeln!(stdout, "{line}")?;
                 }
             }
@@ -270,7 +283,8 @@ fn unavailable(error: &ApiError) -> bool {
 
 /// Reads setup status until it records an installation or `wait` passes.
 /// The wait starts after sign-in, so a slow approval does not shorten it.
-/// Returns `Installation::Recorded`, or the state the last read saw when the
+/// Returns `Installation::Recorded` or `Installation::Unconfirmed` at once,
+/// or the state the last read saw when the
 /// wait passed first, with that read's status.
 async fn wait_for_installation(
     http: &Http,
@@ -287,7 +301,7 @@ async fn wait_for_installation(
             None => setup_status(http, credential).await,
         }?;
         let current = installation(&status);
-        if current == Installation::Recorded {
+        if matches!(current, Installation::Recorded | Installation::Unconfirmed) {
             return Ok((current, status));
         }
         // A changed state is announced again even when its address is the
@@ -302,7 +316,7 @@ async fn wait_for_installation(
                     detail,
                     request_url,
                 } => announce_pending(detail.as_deref(), request_url.as_deref()),
-                Installation::Recorded => {}
+                Installation::Recorded | Installation::Unconfirmed => {}
             }
             announced = Some(current.clone());
         }
@@ -324,17 +338,17 @@ async fn wait_for_installation(
     }
 }
 
-/// The terminal summary of an installed organization: the sign-in, the App,
-/// the setup gaps of the status read that confirmed the installation, and
+/// The terminal summary of an organization init stopped waiting for: the
+/// sign-in, what the status says of the App, the status read's setup gaps, and
 /// the next commands. Setup status carries no organization name, so the
 /// summary names the organization by its ID. Each command that reads the
 /// organization names it and a non-default origin, so a copy run from the same
 /// shell keeps a target given only on init's command line.
-fn summary(status: &Value, origin: &Origin, organization: Uuid) -> Vec<String> {
+fn summary(status: &Value, installed: bool, origin: &Origin, organization: Uuid) -> Vec<String> {
     let prefix = setup::command_prefix(Some(origin), Some(organization));
     let mut lines = vec![
         format!("Signed in to Proofline organization {organization}."),
-        "The GitHub App is installed.".to_owned(),
+        app_line(installed).to_owned(),
     ];
     match setup::status_lines(status, &prefix, setup::Layout::Lines) {
         Ok(Some(gaps)) if gaps.len() == 1 && gaps[0] == "Setup has no gaps." => {
@@ -383,6 +397,15 @@ fn summary(status: &Value, origin: &Origin, organization: Uuid) -> Vec<String> {
             .map(|(command, purpose)| format!("  {command:width$}   {purpose}")),
     );
     lines
+}
+
+/// What the status read says of the GitHub App once init stops waiting.
+fn app_line(installed: bool) -> &'static str {
+    if installed {
+        "The GitHub App is installed."
+    } else {
+        "Setup status neither records a GitHub App installation nor asks for one, as for an organization whose code is on another provider. `proofline setup status` lists what setup needs."
+    }
 }
 
 /// Names the owner's approval as the next step. It opens no browser: the
@@ -460,7 +483,8 @@ async fn setup_status(http: &Http, credential: &Credential) -> Result<Value, Sto
 }
 
 /// Whether setup status records a GitHub App installation, read from its
-/// blockers. A pending approval wins over a missing App when both appear.
+/// blockers and installation settings address. A pending approval wins over a
+/// missing App when both appear.
 fn installation(status: &Value) -> Installation {
     let blockers = status
         .get("blockers")
@@ -483,7 +507,11 @@ fn installation(status: &Value) -> Installation {
         };
     }
     let Some(blocker) = find(NOT_INSTALLED) else {
-        return Installation::Recorded;
+        return if https(status.get("github_installation_settings_url")).is_some() {
+            Installation::Recorded
+        } else {
+            Installation::Unconfirmed
+        };
     };
     Installation::Missing {
         install_url: https(
@@ -519,8 +547,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        DEFAULT_POLL, Installation, MAX_POLL, Stop, installation, poll_interval, reusable,
-        setup_scopes, sign_in_stop, summary,
+        DEFAULT_POLL, Installation, MAX_POLL, Stop, app_line, installation, poll_interval,
+        reusable, setup_scopes, sign_in_stop, summary,
     };
     use crate::StorageRefused;
     use crate::api::ApiError;
@@ -593,15 +621,67 @@ mod tests {
         );
     }
 
+    const SETTINGS: &str = "https://github.com/organizations/acme/settings/installations/7";
+
     #[test]
     fn other_blockers_do_not_hold_an_installed_organization() {
         for status in [
-            json!({"blockers": []}),
-            json!({}),
-            json!({"blockers": [{"code": "GITHUB_INSTALLATION_SUSPENDED"}, {"code": "MODEL_MISSING"}]}),
+            json!({"blockers": [], "github_installation_settings_url": SETTINGS}),
+            json!({"blockers": [{"code": "GITHUB_INSTALLATION_SUSPENDED"}, {"code": "MODEL_MISSING"}],
+                "github_installation_settings_url": SETTINGS}),
+            // GitHub Enterprise Server names its own host.
+            json!({"blockers": [],
+                "github_installation_settings_url": "https://git.acme.example/organizations/acme/settings/installations/7"}),
         ] {
             assert_eq!(installation(&status), Installation::Recorded, "{status}");
         }
+        let enterprise = json!({"blockers": [{"code": "GITHUB_NOT_INSTALLED",
+            "action": {"external_url": "https://git.acme.example/github-apps/proofline/installations/new"}}]});
+        assert_eq!(
+            installation(&enterprise),
+            Installation::Missing {
+                install_url: Some(
+                    "https://git.acme.example/github-apps/proofline/installations/new".to_owned()
+                )
+            }
+        );
+    }
+
+    /// The server raises no GitHub blocker for a GitLab organization, and an
+    /// older server sends no settings address: neither proves an installation.
+    #[test]
+    fn no_blocker_without_a_receipt_claims_no_installation() {
+        for status in [
+            // GitLab: a model gap, and a repository access address that is
+            // not an installation receipt.
+            json!({"blockers": [{"code": "MODEL_MISSING"}],
+                "github_repository_access_url": "https://gitlab.com/acme"}),
+            json!({"blockers": []}),
+            json!({}),
+            json!({"blockers": [], "github_installation_settings_url": "http://github.com/x"}),
+        ] {
+            assert_eq!(installation(&status), Installation::Unconfirmed, "{status}");
+        }
+    }
+
+    #[test]
+    fn the_unconfirmed_summary_neither_claims_nor_asks_for_an_installation() {
+        let organization = Uuid::from_u128(42);
+        let lines = summary(
+            &json!({"gaps": [], "blockers": []}),
+            false,
+            &default(),
+            organization,
+        );
+        assert_eq!(lines[1], app_line(false));
+        for line in &lines {
+            assert!(!line.contains("is installed"), "{lines:#?}");
+            assert!(!line.contains("Install"), "{lines:#?}");
+            assert!(!line.contains("github.com"), "{lines:#?}");
+        }
+        assert!(app_line(false).contains("`proofline setup status`"));
+        assert_eq!(lines[2], "Setup has no gaps.");
+        assert_eq!(lines[4], "Next steps:");
     }
 
     #[test]
@@ -629,6 +709,7 @@ mod tests {
         let organization = Uuid::from_u128(42);
         let ready = summary(
             &json!({"gaps": [], "blockers": []}),
+            true,
             &default(),
             organization,
         );
@@ -652,6 +733,7 @@ mod tests {
 
         let open = summary(
             &json!({"gaps": [gap("acme/api")]}),
+            true,
             &default(),
             organization,
         );
@@ -670,7 +752,12 @@ mod tests {
     fn the_terminal_summary_keeps_a_custom_origin_in_its_commands() {
         let organization = Uuid::from_u128(42);
         let origin = Origin::parse("https://proofline.example:8443").unwrap();
-        let lines = summary(&json!({"gaps": [gap("acme/api")]}), &origin, organization);
+        let lines = summary(
+            &json!({"gaps": [gap("acme/api")]}),
+            true,
+            &origin,
+            organization,
+        );
         let prefix =
             format!("proofline --base-url https://proofline.example:8443 --org {organization} ");
         assert_eq!(
@@ -702,7 +789,7 @@ mod tests {
         assert_eq!(column(&lines[6]), lines[8].find("  print the"));
 
         let loopback = Origin::parse("http://[::1]:8080").unwrap();
-        let lines = summary(&json!({"gaps": []}), &loopback, organization);
+        let lines = summary(&json!({"gaps": []}), true, &loopback, organization);
         assert!(
             lines[5].trim_start().starts_with(&format!(
                 "proofline --base-url 'http://[::1]:8080' --org {organization} review "
@@ -718,7 +805,7 @@ mod tests {
     #[test]
     fn the_terminal_summary_stays_short_with_many_gaps() {
         let gaps: Vec<_> = (0..20).map(|n| gap(&format!("acme/repo{n}"))).collect();
-        let lines = summary(&json!({"gaps": gaps}), &default(), Uuid::nil());
+        let lines = summary(&json!({"gaps": gaps}), true, &default(), Uuid::nil());
         assert!(lines.len() <= 15, "{lines:#?}");
         assert!(lines.contains(&"  and 14 more.".to_owned()), "{lines:#?}");
         assert!(lines.iter().all(|line| !line.contains("acme/repo6 ")));
@@ -728,15 +815,21 @@ mod tests {
     fn the_terminal_summary_reports_an_import_and_an_older_or_unreadable_status() {
         let importing = summary(
             &json!({"gaps": [], "blockers": [{"code": "GITHUB_IMPORT_RUNNING"}]}),
+            true,
             &default(),
             Uuid::nil(),
         );
         assert_eq!(importing[2], "Setup gaps:");
         assert_eq!(importing[3], "  GitHub repository import is running");
         // An older server sends no gap list: no gap line, the next steps remain.
-        let older = summary(&json!({"blockers": []}), &default(), Uuid::nil());
+        let older = summary(&json!({"blockers": []}), true, &default(), Uuid::nil());
         assert_eq!(older[2], "");
-        let unreadable = summary(&json!({"gaps": [{"scope": "?"}]}), &default(), Uuid::nil());
+        let unreadable = summary(
+            &json!({"gaps": [{"scope": "?"}]}),
+            true,
+            &default(),
+            Uuid::nil(),
+        );
         assert!(unreadable[2].starts_with("Setup gaps could not be read"));
     }
 

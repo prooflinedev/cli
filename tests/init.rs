@@ -67,8 +67,26 @@ fn approval_pending() -> Answer {
     }]))
 }
 
+const SETTINGS: &str = "https://github.com/organizations/acme/settings/installations/7";
+
+/// A connected installation: setup status names its settings address.
 fn installed() -> Answer {
-    status(&json!([{"code": "MODEL_MISSING"}]))
+    with_data(json!({"blockers": [{"code": "MODEL_MISSING"}],
+        "github_installation_settings_url": SETTINGS, "refresh_after_ms": 10}))
+}
+
+/// No GitHub blocker and no installation receipt, as the server answers for a
+/// GitLab organization, and an older server for any organization.
+fn unconfirmed() -> Answer {
+    with_data(json!({"blockers": [{"code": "MODEL_MISSING"}], "refresh_after_ms": 10}))
+}
+
+fn with_data(data: Value) -> Answer {
+    Answer::Result(json!({
+        "isError": false,
+        "content": [],
+        "structuredContent": {"ok": true, "data": data},
+    }))
 }
 
 struct StatusRead {
@@ -195,6 +213,17 @@ async fn an_installed_organization_gets_the_brief_and_exit_zero() {
     assert!(brief.contains("`revision_mismatch`"));
     assert!(brief.contains("file, revision and UUID to recover a recorded outcome"));
     assert!(brief.contains("proofline config propose change.json"));
+    // The first-review history read follows `next_cursor` and stops at a match
+    // or after five pages; a truncated page without a cursor leaves it unknown.
+    assert!(brief.contains("`proofline history --repo OWNER/REPO --pr 123 --json`"));
+    assert!(
+        brief
+            .contains("`proofline history --repo OWNER/REPO --pr 123 --cursor NEXT_CURSOR --json`")
+    );
+    assert!(brief.contains("Read at most\nfive pages, the first included."));
+    assert!(brief.contains("`truncated: true` with a null `next_cursor`"));
+    assert!(brief.contains("The fifth page still has a `next_cursor`."));
+    assert!(brief.contains("`proofline findings --review ID --json`"));
     assert!(!stderr(&output).contains(INSTALL));
     let calls = calls.lock().unwrap();
     let [read] = calls.as_slice() else {
@@ -246,7 +275,8 @@ async fn a_terminal_gets_a_short_summary_unless_brief_is_set() {
         "structuredContent": {"ok": true, "data": {"blockers": [], "gaps": [{
             "scope": {"kind": "organization"},
             "sentence": "No repository is enabled for review.",
-            "command": "proofline setup status --json"}]}},
+            "command": "proofline setup status --json"}],
+            "github_installation_settings_url": SETTINGS}},
     }))])
     .await;
     let (code, shown) = init_in_terminal(&origin, "").await;
@@ -276,6 +306,43 @@ async fn a_terminal_gets_a_short_summary_unless_brief_is_set() {
     let (code, shown) = init_in_terminal(&origin, "--brief").await;
     assert_eq!(code, Some(0), "{shown}");
     assert!(shown.contains(&GUIDE.replace("\r\n", "\n")), "{shown}");
+}
+
+const UNCONFIRMED: &str = "Setup status neither records a GitHub App installation nor asks for one, as for an organization whose code is on another provider. `proofline setup status` lists what setup needs.";
+
+#[tokio::test]
+async fn an_organization_without_a_github_receipt_gets_the_brief_without_an_install_claim() {
+    let (origin, calls) = serve(vec![unconfirmed()]).await;
+    let output = init(&origin, &[]).await;
+    let stderr = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), GUIDE);
+    assert!(
+        stderr.contains(&format!("{UNCONFIRMED} The setup brief follows.")),
+        "{stderr}"
+    );
+    for claim in ["is installed", "Install", "Waiting", "github.com"] {
+        assert!(!stderr.contains(claim), "{stderr}");
+    }
+    // Waiting cannot change an answer that names no GitHub step.
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_terminal_summary_without_a_github_receipt_claims_no_installation() {
+    let (origin, _) = serve(vec![unconfirmed()]).await;
+    let (code, shown) = init_in_terminal(&origin, "").await;
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(
+        shown.contains(&format!(
+            "Signed in to Proofline organization {ORG}.\n{UNCONFIRMED}\n"
+        )),
+        "{shown}"
+    );
+    for claim in ["is installed", "Install", "Waiting"] {
+        assert!(!shown.contains(claim), "{shown}");
+    }
 }
 
 #[tokio::test]

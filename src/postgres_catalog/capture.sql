@@ -1,7 +1,7 @@
 -- Run as a fixed statement in customer CI with search_path = pg_catalog.
 -- System relations and storage-size functions supply the entire projection.
 WITH RECURSIVE relations AS (
-    SELECT c.oid, n.nspname AS schema_name, c.relname AS table_name, c.relkind
+    SELECT c.oid, n.nspname AS schema_name, c.relname AS table_name, c.relkind, c.relispartition
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     WHERE c.relkind IN ('r', 'p', 'm')
@@ -33,12 +33,19 @@ storage_members AS (
 member_estimates AS (
     SELECT m.table_oid,
            CASE WHEN c.relkind IN ('r', 'm') AND c.reltuples >= 0
-                THEN greatest(c.reltuples::bigint, s.n_live_tup) END AS rows,
+                THEN greatest(c.reltuples::bigint, s.n_live_tup)
+                -- A heap page has a 24-byte header. Each tuple needs at least
+                -- 24 aligned bytes and a 4-byte line pointer (MaxHeapTuplesPerPage).
+                WHEN c.reltuples < 0 AND c.relkind IN ('r', 'm')
+                     AND c.relam = (SELECT oid FROM pg_catalog.pg_am WHERE amname = 'heap')
+                THEN (pg_catalog.pg_relation_size(c.oid::regclass, 'main') / layout.block_size)
+                     * ((layout.block_size - 24) / 28) END AS rows,
            CASE WHEN c.relkind IN ('r', 'm')
                 THEN pg_catalog.pg_total_relation_size(c.oid::regclass) END AS bytes
     FROM storage_members m
     JOIN pg_catalog.pg_class c ON c.oid = m.member_oid
     LEFT JOIN pg_catalog.pg_stat_user_tables s ON s.relid = c.oid
+    CROSS JOIN (SELECT pg_catalog.current_setting('block_size')::integer AS block_size) layout
 ),
 estimates AS (
     SELECT table_oid,
@@ -52,12 +59,34 @@ table_metadata AS (
            r.relkind = 'm' AS materialized_view,
            (EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid = r.oid)
             OR EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhparent = r.oid)) AS has_inheritance,
-           e.estimated_rows, e.estimated_bytes,
+           -- An interrupted concurrent detach leaves a catalog link that only FINALIZE
+           -- can complete. Earlier servers do not have the inhdetachpending column.
+           CASE WHEN (to_jsonb(i) ->> 'inhdetachpending')::boolean THEN NULL
+                ELSE jsonb_build_object(
+                    'parent', CASE WHEN parent.oid IS NOT NULL THEN
+                        jsonb_build_object('schema_name', parent_ns.nspname, 'table_name', parent.relname)
+                    END,
+                    'default_partition', CASE WHEN def.oid IS NOT NULL THEN
+                        jsonb_build_object('schema_name', def_ns.nspname, 'table_name', def.relname)
+                    END
+                ) END AS partition_topology,
+           -- A missing group means the partition tree has no storage leaves.
+           -- A present group can still have an unknown estimate.
+           CASE WHEN r.relkind = 'p' AND e.table_oid IS NULL THEN 0
+                ELSE e.estimated_rows END AS estimated_rows,
+           CASE WHEN r.relkind = 'p' AND e.table_oid IS NULL THEN 0
+                ELSE e.estimated_bytes END AS estimated_bytes,
            coalesce((
                SELECT jsonb_agg(jsonb_build_object(
                    'name', a.attname,
                    'data_type', pg_catalog.format_type(a.atttypid, a.atttypmod),
-                   'nullable', NOT a.attnotnull
+                   -- PostgreSQL 18 sets attnotnull for a NOT VALID not-null
+                   -- constraint too, which rows may still violate.
+                   'nullable', NOT a.attnotnull OR EXISTS (
+                       SELECT 1 FROM pg_catalog.pg_constraint n
+                       WHERE n.conrelid = a.attrelid AND n.contype = 'n'
+                         AND n.conkey = ARRAY[a.attnum] AND NOT n.convalidated
+                   )
                ) ORDER BY a.attnum)
                FROM pg_catalog.pg_attribute a
                WHERE a.attrelid = r.oid AND a.attnum > 0 AND NOT a.attisdropped
@@ -145,6 +174,12 @@ table_metadata AS (
            ), '[]'::jsonb) AS constraints
     FROM relations r
     LEFT JOIN estimates e ON e.table_oid = r.oid
+    LEFT JOIN pg_catalog.pg_inherits i ON r.relispartition AND i.inhrelid = r.oid
+    LEFT JOIN pg_catalog.pg_class parent ON parent.oid = i.inhparent
+    LEFT JOIN pg_catalog.pg_namespace parent_ns ON parent_ns.oid = parent.relnamespace
+    LEFT JOIN pg_catalog.pg_partitioned_table pt ON pt.partrelid = r.oid
+    LEFT JOIN pg_catalog.pg_class def ON def.oid = pt.partdefid
+    LEFT JOIN pg_catalog.pg_namespace def_ns ON def_ns.oid = def.relnamespace
 )
 SELECT jsonb_build_object(
     'complete', true,

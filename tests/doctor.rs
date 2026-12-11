@@ -367,7 +367,53 @@ async fn doctor_without_a_file_names_the_checkout_and_sends_nothing() {
     assert_eq!(printed["file"], Value::Null);
 }
 
-const ABSENT: &str = "No .proofline.yaml or .proofline.yml in this checkout, so the CLI checked nothing and sent nothing. A pull request's review reads the file at its merge base, which can still have one.";
+const ABSENT: &str = "No .proofline.yaml or .proofline.yml in this checkout, so the CLI checked nothing and sent nothing. A change's review reads the file at its merge base, which can still have one.";
+
+fn absent(change: &str) -> String {
+    ABSENT.replacen("A change's", &format!("A {change}'s"), 1)
+}
+
+#[tokio::test]
+async fn doctor_without_a_file_names_the_change_in_the_remotes_provider_noun() {
+    let (origin, fake) = serve(invalid()).await;
+    for (remote, change) in [
+        ("https://github.com/acme/web.git", "pull request"),
+        ("git@gitlab.com:acme/web.git", "merge request"),
+        ("https://github.example.com/acme/web.git", "pull request"),
+    ] {
+        let checkout = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "--quiet"][..],
+            &["remote", "add", "origin", remote],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(checkout.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        let output = doctor_for(&origin, checkout.path(), &[], &[]).await;
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert_eq!(
+            text(&output.stdout),
+            format!("{}\n", absent(change)),
+            "{remote}"
+        );
+    }
+    // A host-qualified --repo names the provider without reading git.
+    let checkout = tempfile::tempdir().unwrap();
+    let selector = ["--repo", "gitlab.com:acme/web"];
+    let output = doctor_for(&origin, checkout.path(), &selector, &[]).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        format!("{}\n", absent("merge request"))
+    );
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 0);
+}
 
 async fn assert_local_refusal(checkout: &Path, filename: &str, reason: &str) {
     let (origin, fake) = serve(invalid()).await;
@@ -477,8 +523,9 @@ async fn doctor_names_the_permission_a_refused_credential_lacks() {
         stderr.contains("this API token needs the org:read scope"),
         "{stderr}"
     );
+    // `PROOFLINE_TOKEN` blocks login, so it is replaced or unset first.
     assert!(
-        stderr.ends_with("\nhint: to add the scope, run `proofline login --add-scope org:read`\n"),
+        stderr.ends_with(&format!("\nhint: replace `PROOFLINE_TOKEN` with a token that has the org:read scope, or unset it and run `proofline --base-url {origin} login --add-scope org:read`\n")),
         "{stderr}"
     );
     assert!(stderr.contains("scope\u{fffd}[2J"), "{stderr}");
@@ -503,7 +550,9 @@ async fn doctor_reports_validation_refusals_with_only_the_supported_hint() {
             None,
             None,
             "this API token needs the org:read scope",
-            Some("to add the scope, run `proofline login --add-scope org:read`"),
+            Some(
+                "replace `PROOFLINE_TOKEN` with a token that has the org:read scope, or unset it and run `proofline --base-url ORIGIN login --add-scope org:read`",
+            ),
         ),
         (
             StatusCode::UNAUTHORIZED,
@@ -595,7 +644,7 @@ async fn doctor_reports_validation_refusals_with_only_the_supported_hint() {
         assert!(stderr.contains(detail), "{stderr}");
         assert_eq!(
             stderr.lines().find_map(|line| line.strip_prefix("hint: ")),
-            hint,
+            hint.map(|hint| hint.replace("ORIGIN", &origin)).as_deref(),
             "{stderr}"
         );
         if status == StatusCode::NOT_FOUND {
@@ -824,4 +873,60 @@ async fn doctor_status_refuses_an_environment_token_without_an_organization() {
     assert!(stderr.contains("--org ORGANIZATION_ID"), "{stderr}");
     assert!(stderr.contains("PROOFLINE_ORGANIZATION_ID"), "{stderr}");
     assert_eq!(*reads.lock().unwrap(), 0);
+}
+
+/// A stored sign-in that lacks `org:read` gets the login on the selected
+/// service, never a token (#70460).
+#[tokio::test]
+async fn doctor_gives_a_stored_sign_in_the_scope_login_on_its_service() {
+    let (origin, fake) = serve(Arc::new(|| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "title": "forbidden",
+                "status": 403,
+                "code": "scope_required",
+                "detail": "this API token needs the org:read scope",
+            })),
+        )
+            .into_response()
+    }))
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("proofline");
+    std::fs::create_dir_all(&config).unwrap();
+    let file = config.join("credentials.json");
+    let record = json!({"token": TOKEN, "organization_id": ORG, "scope": "reviews:read"});
+    std::fs::write(&file, json!({ &origin: record }).to_string()).unwrap();
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(checkout.path().join(".git")).unwrap();
+    std::fs::write(checkout.path().join(".proofline.yaml"), YAML).unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+        .args(["--base-url", &origin, "doctor", "--repo", "acme/web"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/proofline-test-unavailable-bus",
+        )
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .current_dir(checkout.path())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 1);
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.ends_with(&format!(
+            "\nhint: run `proofline --base-url {origin} login --add-scope org:read`\n"
+        )),
+        "{stderr}"
+    );
+    for stream in [&output.stdout, &output.stderr] {
+        assert!(!text(stream).contains(TOKEN), "{output:?}");
+    }
 }

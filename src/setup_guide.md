@@ -171,28 +171,43 @@ citation.
 Confirm the repository and a pull request the person wants reviewed, and read
 the pull request's current head commit SHA from GitHub. Proofline may already
 be reviewing that head after a push. Before requesting, read the recorded runs
-with `proofline history --repo OWNER/REPO --pr 123`. A run counts only when its
-`kind` is `PULL_REQUEST`, its `pull_request_number` is the intended pull request
-and its `head_commit_sha` equals the full head SHA. A run on an older head does
-not count.
+with `proofline history --repo OWNER/REPO --pr 123 --json`. A run counts only
+when its `kind` is `PULL_REQUEST`, its `pull_request_number` is the intended
+pull request and its `head_commit_sha` equals the full head SHA. A run on an
+older head does not count.
 
-If a counting run is `PENDING`, `RUNNING`, `COMPLETED` or `INCOMPLETE`, do not
-request another review. Follow that run by its `id` with
-`proofline findings --review ID --json`, even if more history is available.
+If a counting run on a page is `PENDING`, `RUNNING`, `COMPLETED` or
+`INCOMPLETE`, do not request another review and do not read further pages.
+Follow that run at once by its immutable `id` with
+`proofline findings --review ID --json`.
 
-If no run counts and the response has `truncated: true` or a non-null
-`next_cursor`, tell the person that the current head's review status is unknown
-because a matching run could be on a later page. The status is also unknown if
-the read is refused or unavailable, the repository name is ambiguous, or the CLI
-reports that this sign-in can read no reviews for the repository. A complete,
-successful response with an empty `items` list means there are no readable runs
-for the pull request.
+If no run on the page counts and the response has a non-null `next_cursor`,
+read the next page with the same command, repository, pull request, sign-in
+and organization, adding that value:
+`proofline history --repo OWNER/REPO --pr 123 --cursor NEXT_CURSOR --json`.
+Check each page the same way and stop at the first counting run. Read at most
+five pages, the first included.
+
+The read is complete only when every page succeeded and the last page read has
+a null `next_cursor`. A complete read with no counting run means the pull
+request has no readable run for the current head; a first page with an empty
+`items` list and a null `next_cursor` means it has no readable runs at all.
+When no run has counted, tell the person that the current head's review status
+is unknown, because a counting run could be beyond what you read, if any of
+these happens:
+
+- A page fails, is refused or unavailable, or the CLI exits nonzero.
+- A page has `truncated: true` with a null `next_cursor`, so the CLI cannot
+  continue.
+- The fifth page still has a `next_cursor`.
+- The repository name is ambiguous, or the CLI reports that this sign-in can
+  read no reviews for the repository.
 
 When no run counts, tell the person what the read established before explaining
 that requesting a review uses normal review usage.
 Request it once with the person's agreement and use the returned review ID to
 read its status and findings. Distinguish an in-progress review, completed code
-findings and any environment assessment. Say what the records do not establish.
+findings and any environment check. Say what the records do not establish.
 
 ## Commands available today
 

@@ -715,6 +715,26 @@ async fn a_review_reads_with_unknown_fields_and_keeps_its_gap() {
             .unwrap()
             .validate(&result)
             .unwrap();
+        // The editor result reads the same review under the same outcome and
+        // exit status, without the raw document.
+        let output = cli(
+            &console,
+            &[
+                "findings",
+                "--review",
+                "0190f3a0-0000-7000-8000-0000000000aa",
+                "--editor",
+            ],
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let editor: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(editor["schema"], "proofline.editor-result.v1");
+        assert_eq!(editor["outcome"], "INCOMPLETE");
+        assert_eq!(editor["review_url"], result["review_url"]);
+        assert_eq!(editor["head"], "89abcdef0123456789abcdef0123456789abcdef");
+        assert!(editor.get("review").is_none());
+        assert!(!editor["incomplete"].as_array().unwrap().is_empty());
 
         let wrong = Api::new(
             Http::new(serve(Fake::default()).await).unwrap(),
@@ -3767,6 +3787,7 @@ async fn setup_status_reports_the_recorded_first_review_ahead_of_its_gaps() {
     let failed_line = format!(
         "First review {REVIEW}  Proofline could not finish reviewing the first pull request. {next}  {open}\n"
     );
+    let completed_line = "First pull request review complete.\n";
     let cases = [
         // A retry runs after an incomplete attempt: the running review wins.
         (
@@ -3796,10 +3817,28 @@ async fn setup_status_reports_the_recorded_first_review_ahead_of_its_gaps() {
                 "first_pull_request_review_complete":false}),
             format!("{failed_line}{gap_line}"),
         ),
-        // A recorded completion wins over a running blocker in the same read.
         (
-            json!({"gaps":[], "blockers":[running], "stopped_first_review":null,
+            json!({"gaps":[], "blockers":[], "stopped_first_review":null,
                 "first_pull_request_review_complete":true}),
+            completed_line.to_owned(),
+        ),
+        // A recorded completion takes precedence over stale first-review activity.
+        (
+            json!({"gaps":[], "blockers":[running], "stopped_first_review":stopped("FAILED"),
+                "first_pull_request_review_complete":true}),
+            completed_line.to_owned(),
+        ),
+        (
+            json!({"gaps":[gap], "blockers":[{"code":"GITHUB_IMPORT_RUNNING",
+                "detail":"The import from GitHub is still running."}],
+                "first_pull_request_review_complete":true}),
+            format!(
+                "{completed_line}GitHub repository import is running: The import from GitHub is still running.\n\
+                 Read setup status again once the import finishes.\n{gap_line}"
+            ),
+        ),
+        (
+            json!({"gaps":[], "blockers":[], "first_pull_request_review_complete":false}),
             "Setup has no gaps.\n".to_owned(),
         ),
         (
@@ -4302,7 +4341,8 @@ async fn config_apply_prints_the_route_result_or_sensitive_approval_and_exits_wh
             let mut args = vec!["config", "apply", SELECTED_REVIEW];
             args.extend(flags);
             let output = cli(&server.origin, &args).await;
-            assert_eq!(output.status.code(), Some(i32::from(sensitive)));
+            // A held change exits 2, like `config apply --file` awaiting approval.
+            assert_eq!(output.status.code(), Some(if sensitive { 2 } else { 0 }));
             assert_eq!(
                 serde_json::from_slice::<Value>(&output.stdout).unwrap(),
                 result
@@ -5335,8 +5375,15 @@ const PERSONAL_ASK_TOKEN: &str = "plp_ask_fixture";
 #[tokio::test]
 async fn ask_starts_and_reads_a_private_question_with_the_personal_grant_alone() {
     const INVESTIGATION: &str = "0190f3a0-0000-7000-8000-000000000044";
+    let receipt = json!({
+        "id": INVESTIGATION, "environment_id": "0190f3a0-0000-7000-8000-000000000045",
+        "status": "RUNNING", "result": null
+    });
     let asked: Arc<Mutex<Vec<Value>>> = Arc::default();
     let recorded = Arc::clone(&asked);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let served = receipt.clone();
     let routes = Router::new()
         .route(
             &format!("/api/v1/organizations/{ORG}/investigations/questions"),
@@ -5357,12 +5404,17 @@ async fn ask_starts_and_reads_a_private_question_with_the_personal_grant_alone()
         )
         .route(
             &format!("/api/v1/organizations/{ORG}/investigations/questions/{INVESTIGATION}"),
-            get(|headers: HeaderMap| async move {
-                assert_eq!(
-                    headers[header::AUTHORIZATION],
-                    format!("Bearer {PERSONAL_ASK_TOKEN}")
-                );
-                Json(json!({"id": INVESTIGATION, "status": "RUNNING"}))
+            get(move |headers: HeaderMap| {
+                let counted = Arc::clone(&counted);
+                let served = served.clone();
+                async move {
+                    assert_eq!(
+                        headers[header::AUTHORIZATION],
+                        format!("Bearer {PERSONAL_ASK_TOKEN}")
+                    );
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    Json(served)
+                }
             }),
         );
     let server = ConfigServer::with_token(Value::Null, routes, PERSONAL_ASK_TOKEN).await;
@@ -5373,10 +5425,12 @@ async fn ask_starts_and_reads_a_private_question_with_the_personal_grant_alone()
         "acme/api",
         "production: why did checkout fail?",
     ];
-    for _ in 0..2 {
+    let mut json_args = args.to_vec();
+    json_args.push("--json");
+    for args in [args.as_slice(), &json_args] {
         let output = cli_with_token(
             &server.origin,
-            &args,
+            args,
             directory.path(),
             ORG,
             false,
@@ -5389,9 +5443,10 @@ async fn ask_starts_and_reads_a_private_question_with_the_personal_grant_alone()
             String::from_utf8_lossy(&output.stderr)
         );
         let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(printed["status"], "RUNNING");
+        assert_eq!(printed, receipt);
     }
     assert_eq!(server.frames.load(Ordering::SeqCst), 0);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
     let asked = asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 2);
     assert_eq!(asked[0]["repository"], "acme/api");

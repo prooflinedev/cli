@@ -14,6 +14,7 @@ pub mod credentials;
 mod deploy;
 pub mod device;
 mod doctor;
+mod editor;
 pub mod git;
 mod github_actions;
 mod hooks;
@@ -441,9 +442,7 @@ enum Command {
     Rerun(tools::RerunArgs),
     /// Check a finding or a fix pull request again, or list its re-checks.
     ///
-    /// Works only when the organization has re-checks enabled; until then the
-    /// server answers as if the finding or fix were not found. Evidence is
-    /// re-checked from the console, not with this command.
+    /// Evidence is re-checked from the console, not with this command.
     Recheck(tools::RecheckArgs),
     /// Request a whole-repository review at one ref or commit, within a credit
     /// budget.
@@ -925,6 +924,10 @@ struct FindingsArgs {
     /// Export this retained pull-request review as SARIF 2.1.0.
     #[arg(long, requires = "review", conflicts_with_all = ["json", "pr", "head"])]
     sarif: bool,
+    /// Print the editor result (`proofline.editor-result.v1`): the review's
+    /// gaps, findings and reviewed lines as the editor extensions show them.
+    #[arg(long, conflicts_with_all = ["json", "sarif"])]
+    editor: bool,
     #[command(flatten)]
     repository: RepositoryArgs,
     #[command(flatten)]
@@ -936,6 +939,7 @@ enum OutputFormat {
     Text,
     Json,
     Sarif,
+    Editor,
 }
 
 impl OutputFormat {
@@ -2915,6 +2919,8 @@ async fn findings(api: &Api, args: &FindingsArgs) -> anyhow::Result<Verdict> {
     };
     let format = if args.sarif {
         OutputFormat::Sarif
+    } else if args.editor {
+        OutputFormat::Editor
     } else {
         OutputFormat::from_json(args.output.json)
     };
@@ -3096,7 +3102,7 @@ fn say_not_complete(ended: Outcome, style: Style) {
     let (prefix, detail) = if ended == Outcome::Incomplete {
         (
             "The result is incomplete:",
-            "a code or environment assessment is unavailable or incomplete.",
+            "a code or environment check is unavailable or incomplete.",
         )
     } else {
         (
@@ -3503,6 +3509,11 @@ fn print_audit(
             });
             writeln!(stdout, "{}", serde_json::to_string_pretty(&document)?)?;
         }
+        OutputFormat::Editor => {
+            let document =
+                editor::result(detail, &raw, Some(result::REPOSITORY_AUDIT), url.as_str());
+            writeln!(stdout, "{}", serde_json::to_string_pretty(&document)?)?;
+        }
         // `read_review` refuses SARIF for any review but a pull request's.
         OutputFormat::Sarif | OutputFormat::Text => {
             write!(stdout, "{}", render::styled_audit(&url, style))?;
@@ -3531,6 +3542,11 @@ fn print_review(
                 "review_url": api.review_url(detail.id).as_str(),
                 "review": raw,
             });
+            writeln!(stdout, "{}", serde_json::to_string_pretty(&document)?)?;
+        }
+        OutputFormat::Editor => {
+            let url = api.review_url(detail.id);
+            let document = editor::result(detail, &raw, state.map(Outcome::as_str), url.as_str());
             writeln!(stdout, "{}", serde_json::to_string_pretty(&document)?)?;
         }
         OutputFormat::Sarif => {

@@ -667,7 +667,10 @@ async fn only_a_complete_review_prints_no_findings() {
         let text = stderr(&output);
         let case = format!("{status} with {assessment_count} assessments: {text}");
         assert_eq!(output.status.code(), Some(0), "{case}");
-        assert!(text.contains("production: COMPLETED"), "{case}");
+        assert!(
+            text.contains("  Environment check production: COMPLETED"),
+            "{case}"
+        );
         assert_eq!(text.contains("no findings"), complete, "{case}");
         assert_eq!(
             text.contains("The commit proceeds without a complete review."),
