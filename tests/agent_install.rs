@@ -64,6 +64,7 @@ fn unattended_registration_preserves_settings_and_uses_the_installed_binary() {
     for (client, relative) in [
         ("claude-code", ".claude.json"),
         ("cursor", ".cursor/mcp.json"),
+        ("windsurf", ".codeium/windsurf/mcp_config.json"),
         ("codex", ".codex/config.toml"),
     ] {
         let path = home.join(relative);
@@ -98,7 +99,9 @@ fn unattended_registration_preserves_settings_and_uses_the_installed_binary() {
             assert_eq!(config, serde_json::from_str::<Value>(&original).unwrap());
             server
         };
-        assert_eq!(server["command"], executable.to_str().unwrap());
+        let launcher = Path::new(server["command"].as_str().unwrap());
+        assert!(launcher.is_absolute());
+        assert_eq!(launcher.canonicalize().unwrap(), executable);
         assert_eq!(
             server["args"],
             json!(["--base-url", "https://proofline.sh", "mcp"])
@@ -121,7 +124,7 @@ fn install_messages_name_the_configuration_by_its_plain_path() {
         "home with \\ space"
     });
     fs::create_dir_all(&home).unwrap();
-    let target = home.join(".claude.json");
+    let target = home.canonicalize().unwrap().join(".claude.json");
     let binary = Path::new(env!("CARGO_BIN_EXE_proofline"));
     let install = || {
         let output = command(binary, &home)
@@ -236,7 +239,7 @@ fn setup_flags_skip_absent_agents_and_report_one_line() {
         String::from_utf8(output.stderr).unwrap()
     };
 
-    for client in ["claude-code", "cursor", "codex"] {
+    for client in ["claude-code", "cursor", "codex", "windsurf"] {
         assert_eq!(run(&[client, "--yes", "--if-present", "--quiet"]), "");
     }
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
@@ -249,9 +252,13 @@ fn setup_flags_skip_absent_agents_and_report_one_line() {
     // by its directory before it has an MCP file.
     fs::create_dir_all(home.path().join(".claude")).unwrap();
     fs::create_dir_all(home.path().join(".cursor")).unwrap();
+    fs::create_dir_all(home.path().join(".codeium")).unwrap();
+    assert_eq!(run(&["windsurf", "--yes", "--if-present", "--quiet"]), "");
+    fs::create_dir_all(home.path().join(".codeium/windsurf")).unwrap();
     for (client, relative) in [
         ("claude-code", ".claude.json"),
         ("cursor", ".cursor/mcp.json"),
+        ("windsurf", ".codeium/windsurf/mcp_config.json"),
     ] {
         let target = home.path().canonicalize().unwrap().join(relative);
         let added = run(&[client, "--yes", "--if-present", "--quiet"]);
