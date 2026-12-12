@@ -12,7 +12,7 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
 use tempfile::NamedTempFile;
 
-use super::{Client, InstallError, config};
+use super::{Client, InstallError, Scope, claude_user_path, config};
 use crate::origin::Origin;
 
 const MAX_BYTES: u64 = 1024 * 1024;
@@ -20,7 +20,8 @@ const LOCK_NAME: &str = ".proofline-agent-install.lock";
 
 #[derive(Debug)]
 pub(super) struct Layout {
-    home: PathBuf,
+    root: PathBuf,
+    scope: Scope,
     parent: PathBuf,
     target: PathBuf,
     client: Client,
@@ -129,17 +130,55 @@ pub(super) enum Saved {
 }
 
 impl Layout {
-    pub(super) fn new(home: &Path, client: Client) -> Result<Self, InstallError> {
-        let home = home
-            .canonicalize()
-            .map_err(|error| InstallError::io("resolve the user home", home, error))?;
-        let target = home.join(client.relative_path());
+    pub(super) fn new(
+        home: &Path,
+        client: Client,
+        scope: Scope,
+        profile: Option<&Path>,
+    ) -> Result<Self, InstallError> {
+        let user_home = || {
+            home.canonicalize()
+                .map_err(|error| InstallError::io("resolve the user home", home, error))
+        };
+        let (root, target) = match (scope, profile) {
+            (Scope::Project, _) => {
+                let cwd = std::env::current_dir().map_err(|error| {
+                    InstallError::io("resolve the project directory", Path::new("."), error)
+                })?;
+                let target = cwd.join(".mcp.json");
+                (cwd, target)
+            }
+            (Scope::User, Some(profile)) => {
+                let target = claude_user_path(home, Some(profile)).map_err(|error| {
+                    InstallError::io("resolve CLAUDE_CONFIG_DIR", profile, error)
+                })?;
+                if let Ok(relative) = target.strip_prefix(home) {
+                    let root = user_home()?;
+                    let target = root.join(relative);
+                    (root, target)
+                } else {
+                    // Outside the user home, verify the profile's directories from the root.
+                    let root = target
+                        .ancestors()
+                        .last()
+                        .ok_or(InstallError::Home)?
+                        .to_owned();
+                    (root, target)
+                }
+            }
+            (Scope::User, None) => {
+                let root = user_home()?;
+                let target = root.join(client.relative_path());
+                (root, target)
+            }
+        };
         let parent = target.parent().ok_or(InstallError::Home)?.to_owned();
         Ok(Self {
-            home,
+            root,
             parent,
             target,
             client,
+            scope,
         })
     }
 
@@ -149,9 +188,11 @@ impl Layout {
 
     pub(super) fn read(&self) -> Result<Snapshot, InstallError> {
         let directories = self.directories()?;
-        self.outside_repository(&directories)?;
+        if self.scope == Scope::User {
+            self.outside_repository(&directories)?;
+        }
         self.lock_metadata()?;
-        let file = self.read_file()?;
+        let file = read_file(&self.target)?;
         Ok(Snapshot { directories, file })
     }
 
@@ -234,12 +275,12 @@ impl Layout {
     }
 
     fn directories(&self) -> Result<Vec<(PathBuf, Option<Identity>)>, InstallError> {
-        let mut paths = vec![self.home.clone()];
+        let mut paths = vec![self.root.clone()];
         let relative = self
             .parent
-            .strip_prefix(&self.home)
+            .strip_prefix(&self.root)
             .map_err(|_| InstallError::Home)?;
-        let mut selected = self.home.clone();
+        let mut selected = self.root.clone();
         for part in relative.components() {
             selected.push(part);
             paths.push(selected.clone());
@@ -318,44 +359,6 @@ impl Layout {
             return Ok(());
         }
         Err(InstallError::GitProbe(self.target.clone()))
-    }
-
-    fn read_file(&self) -> Result<Option<RecordedFile>, InstallError> {
-        let Some(meta) = metadata(&self.target)? else {
-            return Ok(None);
-        };
-        regular(&self.target, &meta)?;
-        if meta.len() > MAX_BYTES {
-            return Err(InstallError::TooLarge);
-        }
-        let stamp = Stamp::read(&self.target, &meta)?;
-        let file = File::open(&self.target)
-            .map_err(|error| InstallError::io("read", &self.target, error))?;
-        let opened = file.metadata().map_err(|error| {
-            InstallError::io("inspect the opened configuration", &self.target, error)
-        })?;
-        if Stamp::read(&self.target, &opened)? != stamp {
-            return Err(InstallError::Changed(self.target.clone()));
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| InstallError::io("read", &self.target, error))?;
-        if u64::try_from(bytes.len()).map_err(|_| InstallError::TooLarge)? > MAX_BYTES {
-            return Err(InstallError::TooLarge);
-        }
-        let Some(final_meta) = metadata(&self.target)? else {
-            return Err(InstallError::Changed(self.target.clone()));
-        };
-        regular(&self.target, &final_meta)?;
-        if Stamp::read(&self.target, &final_meta)? != stamp {
-            return Err(InstallError::Changed(self.target.clone()));
-        }
-        Ok(Some(RecordedFile {
-            bytes,
-            stamp,
-            permissions: meta.permissions(),
-        }))
     }
 
     fn lock_metadata(&self) -> Result<Option<Metadata>, InstallError> {
@@ -465,6 +468,61 @@ impl Layout {
             }
         }
     }
+}
+
+pub(super) fn claude_registration(target: &Path) -> Result<Option<bool>, InstallError> {
+    read_file(target)?
+        .map(|file| config::claude_registered(&file.bytes))
+        .transpose()
+}
+
+fn read_file(target: &Path) -> Result<Option<RecordedFile>, InstallError> {
+    let Some(meta) = metadata(target)? else {
+        return Ok(None);
+    };
+    regular(target, &meta)?;
+    if meta.len() > MAX_BYTES {
+        return Err(InstallError::TooLarge);
+    }
+    let stamp = Stamp::read(target, &meta)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    );
+    let file = options
+        .open(target)
+        .map_err(|error| InstallError::io("read", target, error))?;
+    let opened = file
+        .metadata()
+        .map_err(|error| InstallError::io("inspect the opened configuration", target, error))?;
+    if Stamp::read(target, &opened)? != stamp {
+        return Err(InstallError::Changed(target.to_owned()));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| InstallError::io("read", target, error))?;
+    if u64::try_from(bytes.len()).map_err(|_| InstallError::TooLarge)? > MAX_BYTES {
+        return Err(InstallError::TooLarge);
+    }
+    let Some(final_meta) = metadata(target)? else {
+        return Err(InstallError::Changed(target.to_owned()));
+    };
+    regular(target, &final_meta)?;
+    if Stamp::read(target, &final_meta)? != stamp {
+        return Err(InstallError::Changed(target.to_owned()));
+    }
+    Ok(Some(RecordedFile {
+        bytes,
+        stamp,
+        permissions: meta.permissions(),
+    }))
 }
 
 fn metadata(path: &Path) -> Result<Option<Metadata>, InstallError> {

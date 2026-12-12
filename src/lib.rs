@@ -998,7 +998,8 @@ impl Cli {
     pub fn check_for_updates(&self) {
         if !matches!(
             self.command,
-            Command::Secret(_)
+            Command::Doctor(doctor::DoctorArgs { env: true, .. })
+                | Command::Secret(_)
                 | Command::Disconnect(_)
                 | Command::Config(
                     config::Command::Apply { file: Some(_), .. } | config::Command::Set { .. }
@@ -1069,8 +1070,22 @@ impl Cli {
 
 /// Runs one command. `token` is `PROOFLINE_TOKEN`, read by the caller.
 pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdict> {
-    if let Some(path) = &cli.ca_cert {
-        tls::trust(path)?;
+    if let Command::Doctor(args) = &cli.command
+        && args.env
+    {
+        return doctor::environment(
+            args.json,
+            cli.ca_cert.as_deref(),
+            doctor::Purpose::Claude,
+            std::io::stdout().lock(),
+        );
+    }
+    if let Err(error) = tls::trust(cli.ca_cert.as_deref()) {
+        if matches!(cli.command, Command::Init(_)) {
+            // Trust is loaded before init can run its interactive sign-in preflight.
+            init::preflight_hint()?;
+        }
+        return Err(error.into());
     }
     if let Command::Review(args) = &cli.command
         && args.schema
@@ -1400,8 +1415,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         Command::Mcp => {
             let http = Http::new(origin)?;
             let sign_in = credentials::mcp_token(http.origin(), token, cli.org).await?;
-            let select = async || credentials::mcp_token(http.origin(), None, cli.org).await;
-            mcp::run(&http, sign_in, select).await?;
+            mcp::run(&http, sign_in).await?;
             Ok(Verdict::Done)
         }
         Command::Ci(CiCommand::Review(args)) => {

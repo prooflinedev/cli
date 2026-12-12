@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::api::Http;
 pub use crate::clerk_pkce::SignIn;
-use crate::clerk_pkce::{BrowserUnavailable, PublicClient};
+use crate::clerk_pkce::{BrowserUnavailable, PublicClient, browser_available};
 use crate::credentials::{Credential, Renewal, Resource};
 use crate::device::{self, DeviceError, clerk};
 use crate::origin::Origin;
@@ -306,7 +306,7 @@ pub async fn sign_in(
     let issuer = Http::new(config.issuer.clone())?;
     let document = clerk::document(&issuer).await?;
     let resource = api_resource(proofline);
-    if browser {
+    if browser && browser_available() {
         let client = browser_client(config, &issuer, &document, resource.clone())?;
         say("Finish signing in to Proofline in the browser window that opens. Waiting...");
         let signing_in = Wait::start("Waiting for the browser sign-in")
@@ -346,6 +346,8 @@ pub(crate) async fn sign_in_mcp(
     config: &Settings,
     say: impl Fn(&str),
 ) -> anyhow::Result<SignIn> {
+    const NEEDS_BROWSER: &str = "MCP sign-in needs a browser on this machine; run `proofline login --mcp --org ORGANIZATION_ID` on a host with a browser";
+    anyhow::ensure!(browser_available(), NEEDS_BROWSER);
     let issuer = Http::new(config.issuer.clone())?;
     let document = clerk::document(&issuer).await?;
     let resource = resource_url(proofline, Resource::Mcp);
@@ -355,9 +357,7 @@ pub(crate) async fn sign_in_mcp(
         .during(client.authorize_sign_in(&[], BROWSER_TIMEOUT))
         .await;
     match signing_in {
-        Err(error) if error.is::<BrowserUnavailable>() => anyhow::bail!(
-            "MCP sign-in needs a browser on this machine; run `proofline login --mcp --org ORGANIZATION_ID` on a host with a browser"
-        ),
+        Err(error) if error.is::<BrowserUnavailable>() => anyhow::bail!(NEEDS_BROWSER),
         result => result,
     }
 }

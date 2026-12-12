@@ -3,6 +3,9 @@
 //! with `--status` lists the organization's setup gaps from the API v2 status
 //! read.
 
+mod environment;
+pub(crate) use environment::{Purpose, inspect as environment};
+
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -35,6 +38,9 @@ pub(crate) struct DoctorArgs {
     /// Print the diagnostics as one JSON object.
     #[arg(long)]
     pub json: bool,
+    /// Inspect local CLI, Claude Code, proxy and CA configuration.
+    #[arg(long, conflicts_with_all = ["status", "repo"])]
+    pub env: bool,
     /// List the organization's setup gaps instead of checking the checkout.
     #[arg(long, conflicts_with = "repo")]
     pub status: bool,

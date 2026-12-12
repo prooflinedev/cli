@@ -1,13 +1,17 @@
 # Proofline setup brief
 
-Brief version 5
+Brief version 7
 
 `proofline init` prints the setup ladder for one organization. Climb it one
 rung at a time and stop when the person has what they asked for.
 
-- **Rung 0, sign-in.** `init` signed in. Run every later command with the
-  program and options the ladder prints, which keep the same binary,
-  service and organization.
+- **Rung 0, sign-in.** Before requesting sign-in, `init` runs the same checks
+  as `doctor --env`. A trust or proxy problem stops it: apply the reported fix,
+  run the doctor command that `init` printed, then repeat the original init
+  command. A PATH or Claude Code MCP registration problem only affects Claude
+  Code's Proofline MCP server, so `init` reports its fix and continues. Once
+  signed in, run later commands with the program and options the ladder prints
+  to keep the same binary, service and organization.
 - **Rung 1, first review.** Setup is done when the ladder says
   `Rung 1  First review: done.` Otherwise follow the Rung 1 lines: they show a
   running or stopped review, or the setup gaps and the commands that find an

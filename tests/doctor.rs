@@ -1032,3 +1032,85 @@ async fn doctor_gives_a_stored_sign_in_the_scope_login_on_its_service() {
         assert!(!text(stream).contains(TOKEN), "{output:?}");
     }
 }
+
+#[test]
+fn environment_preflight_runs_offline_with_broken_trust_and_redacts_proxy_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("work-profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join(".claude.json"),
+        br#"{"mcpServers":{"proofline":{"command":"proofline"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(directory.path().join(".mcp.json"), b"{}").unwrap();
+    let missing = directory.path().join("missing.pem");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+        .current_dir(directory.path())
+        .env("CLAUDE_CONFIG_DIR", &profile)
+        .env("HTTPS_PROXY", "http://user:proxy-canary@example.invalid")
+        .env("NO_PROXY", "intranet-canary.invalid")
+        .env("REQUESTS_CA_BUNDLE", &missing)
+        .env("PATH", directory.path())
+        .args(["doctor", "--env", "--json"])
+        .output()
+        .unwrap();
+    let report = String::from_utf8(output.stdout).unwrap();
+    let body: Value = serde_json::from_str(&report).unwrap();
+    let detail = |name| {
+        body["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap()["detail"]
+            .as_str()
+            .unwrap()
+    };
+    assert!(detail("PATH").contains(env!("CARGO_BIN_EXE_proofline")));
+    assert!(detail("Claude Code project config").contains("has no Proofline entry"));
+    assert!(detail("Claude Code user config").contains("contains a Proofline entry"));
+    assert!(!output.status.success());
+    for name in [
+        "PATH",
+        "CLAUDE_CONFIG_DIR",
+        ".mcp.json",
+        "managed-mcp.json",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+    ] {
+        assert!(report.contains(name), "missing {name}: {report}");
+    }
+    assert!(report.contains("work-profile") && report.contains("missing.pem"));
+    assert!(!report.contains("proxy-canary") && !report.contains("intranet-canary"));
+}
+
+/// Init lets CLI setup continue past this; the standalone check still refuses
+/// configuration that would keep Claude Code's stdio checks from passing.
+#[test]
+fn environment_preflight_refuses_unreadable_claude_configuration_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join(".mcp.json"), b"not json").unwrap();
+    let binary = std::fs::canonicalize(env!("CARGO_BIN_EXE_proofline")).unwrap();
+    let output = std::process::Command::new(&binary)
+        .current_dir(directory.path())
+        .env("HOME", directory.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("SSL_CERT_FILE")
+        .env_remove("REQUESTS_CA_BUNDLE")
+        .env_remove("NODE_EXTRA_CA_CERTS")
+        .env("PATH", binary.parent().unwrap())
+        .args(["doctor", "--env"])
+        .output()
+        .unwrap();
+    let report = text(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{report}");
+    assert!(report.contains("Claude Code project config: "), "{report}");
+    assert!(report.contains("mcpServers object"), "{report}");
+    assert!(!report.contains("CLI setup continues"), "{report}");
+}

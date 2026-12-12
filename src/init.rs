@@ -11,7 +11,7 @@
 
 use std::ffi::OsStr;
 use std::io::{IsTerminal as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::Args;
@@ -41,6 +41,8 @@ const SUMMARY_GAPS: usize = 6;
 
 #[derive(Debug, Args)]
 pub(crate) struct InitArgs {
+    #[arg(from_global)]
+    ca_cert: Option<PathBuf>,
     /// Minutes to wait for the GitHub App installation. 0 checks once.
     #[arg(long, default_value_t = 15, value_name = "MINUTES")]
     timeout: u64,
@@ -59,6 +61,8 @@ pub(crate) struct InitArgs {
 /// Why `init` stopped short. Each maps to its own exit code.
 #[derive(Debug)]
 enum Stop {
+    /// The environment doctor reported a problem before authorization.
+    Preflight,
     /// The person or Proofline refused the sign-in, or refused the token.
     Refused(String),
     /// Proofline could not be reached, failed or sent an unreadable answer.
@@ -128,8 +132,20 @@ pub(crate) async fn run(
                 std::env::current_exe().ok().as_deref(),
                 std::env::var_os("PATH").as_deref(),
             );
+            let ca_cert = explicit_ca_cert(
+                args.ca_cert.as_deref(),
+                std::env::var_os("PROOFLINE_CA_CERT").as_deref(),
+            );
             let mut stdout = std::io::stdout().lock();
-            for line in ladder(&status, installed, &program, http.origin(), &credential) {
+            let lines = ladder(
+                &status,
+                installed,
+                &program,
+                http.origin(),
+                ca_cert.as_deref(),
+                &credential,
+            );
+            for line in lines {
                 writeln!(stdout, "{line}")?;
             }
             // A coding agent or script captures standard output and reads the
@@ -165,6 +181,10 @@ pub(crate) async fn run(
             ));
             Verdict::NotComplete
         }
+        Err(Stop::Preflight) => {
+            preflight_hint()?;
+            Verdict::Blocked
+        }
         Err(Stop::Refused(reason)) => {
             say(&format!("proofline: {reason}"));
             say("`proofline setup guide` prints the setup brief without a sign-in.");
@@ -175,6 +195,14 @@ pub(crate) async fn run(
             Verdict::Unavailable
         }
     })
+}
+
+pub(crate) fn preflight_hint() -> anyhow::Result<()> {
+    let binary = program(Some(&std::env::current_exe()?), None);
+    say(&format!(
+        "Run `{binary} doctor --env` with the same global options, apply the reported fixes, then rerun the original init command."
+    ));
+    Ok(())
 }
 
 /// The credential to set up with, and whether it is a reused stored sign-in.
@@ -239,6 +267,15 @@ async fn device_sign_in(
     scopes: Vec<String>,
     args: &InitArgs,
 ) -> anyhow::Result<Result<Credential, Stop>> {
+    if crate::doctor::environment(
+        false,
+        args.ca_cert.as_deref(),
+        crate::doctor::Purpose::SignIn,
+        std::io::stderr().lock(),
+    )? == Verdict::Blocked
+    {
+        return Ok(Err(Stop::Preflight));
+    }
     let login_args = LoginArgs {
         mcp: false,
         scopes,
@@ -364,17 +401,25 @@ fn program(exe: Option<&Path>, path: Option<&OsStr>) -> String {
     if same {
         return "proofline".to_owned();
     }
-    let exe = exe.to_string_lossy();
+    let exe = setup::path_word(exe);
     if cfg!(windows) {
-        format!("& \"{exe}\"")
-    } else if exe
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_'))
-    {
-        exe.into_owned()
+        format!("& {exe}")
     } else {
-        format!("'{}'", exe.replace('\'', r"'\''"))
+        exe
     }
+}
+
+/// The root bundle each printed command names with `--ca-cert`: the one given
+/// on init's command line, as an absolute path so a command run from a
+/// repository checkout still finds it. None when no bundle was given or
+/// `PROOFLINE_CA_CERT` selects the same file, which a command run from the
+/// same shell reads again.
+fn explicit_ca_cert(given: Option<&Path>, environment: Option<&OsStr>) -> Option<PathBuf> {
+    let given = given?;
+    if environment.is_some_and(|selected| Path::new(selected) == given) {
+        return None;
+    }
+    Some(std::path::absolute(given).unwrap_or_else(|_| given.to_owned()))
 }
 
 /// The setup ladder of an organization init stopped waiting for. Rung 0 is
@@ -385,17 +430,19 @@ fn program(exe: Option<&Path>, path: Option<&OsStr>) -> String {
 /// commands that read their state, after the step that adds the org:read
 /// they all need when the credential lacks it. Setup status carries no organization name,
 /// so the ladder names the organization by its ID. Each command that reads the
-/// organization names it and a non-default origin, so a copy run from the same
-/// shell keeps a target given only on init's command line.
+/// organization names it, a non-default origin and an explicit `ca_cert`, so a
+/// copy run from the same shell keeps a target and trust given only on init's
+/// command line.
 fn ladder(
     status: &Value,
     installed: bool,
     program: &str,
     origin: &Origin,
+    ca_cert: Option<&Path>,
     credential: &Credential,
 ) -> Vec<String> {
     let organization = credential.organization_id;
-    let prefix = setup::program_prefix(program, Some(origin), Some(organization));
+    let prefix = setup::program_prefix(program, Some(origin), Some(organization), ca_cert);
     let mut lines = vec![
         organization_receipt(organization),
         app_line(installed).to_owned(),
@@ -493,7 +540,7 @@ fn ladder(
         ),
         (
             format!("Rung 3  {prefix}connections list"),
-            "see whether Slack is connected: https://proofline.sh/help/connect-slack/",
+            "see whether Slack is connected. Connecting requires admission to the Slack private beta. https://proofline.sh/help/connect-slack/",
         ),
         (
             format!("Rung 4  {prefix}connections list"),
@@ -699,14 +746,15 @@ fn poll_interval(status: &Value) -> Duration {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+    use std::path::Path;
 
     use secrecy::SecretString;
     use serde_json::json;
     use uuid::Uuid;
 
     use super::{
-        DEFAULT_POLL, Installation, MAX_POLL, Stop, app_line, installation, ladder, poll_interval,
-        program, reusable, setup_scopes, sign_in_stop,
+        DEFAULT_POLL, Installation, MAX_POLL, Stop, app_line, explicit_ca_cert, installation,
+        ladder, poll_interval, program, reusable, setup_scopes, sign_in_stop,
     };
     use crate::StorageRefused;
     use crate::api::ApiError;
@@ -851,7 +899,7 @@ mod tests {
             organization_id: organization,
             ..stored(&crate::config::SETUP_SCOPES.join(" "), None)
         };
-        ladder(status, true, "proofline", &default(), &credential)
+        ladder(status, true, "proofline", &default(), None, &credential)
     }
 
     /// The line that starts with `start`, trimmed, or a panic naming the ladder.
@@ -870,6 +918,7 @@ mod tests {
             false,
             "proofline",
             &default(),
+            None,
             &stored("setup:write", None),
         );
         assert_eq!(lines[1], app_line(false));
@@ -928,7 +977,7 @@ mod tests {
         let status = json!({"first_pull_request_review_complete": true, "blockers": []});
         let setup = crate::config::SETUP_SCOPES.join(" ");
         let optional = |credential: &Credential| {
-            let lines = ladder(&status, true, "proofline", &default(), credential);
+            let lines = ladder(&status, true, "proofline", &default(), None, credential);
             let start = lines
                 .iter()
                 .position(|line| line == "Optional, when the person asks for one:")
@@ -1074,6 +1123,7 @@ mod tests {
             true,
             "/opt/bin/proofline",
             &origin,
+            None,
             &credential,
         );
         assert!(
@@ -1099,11 +1149,101 @@ mod tests {
             true,
             "proofline",
             &loopback,
+            None,
             &credential,
         );
         line(
             &lines,
             &format!("proofline --base-url 'http://[::1]:8080' --org {organization} review "),
+        );
+    }
+
+    /// Every service command on the ladder, from the first-review steps and
+    /// gap commands to the scope upgrade and each optional rung, keeps the
+    /// bundle given on init's command line, quoted as one shell word.
+    #[cfg(unix)]
+    #[test]
+    fn every_ladder_command_keeps_an_explicit_ca_bundle() {
+        let organization = Uuid::from_u128(42);
+        let origin = Origin::parse("https://proofline.example:8443").unwrap();
+        let credential = Credential {
+            organization_id: organization,
+            ..stored("setup:write", None)
+        };
+        let bundle = Path::new("/etc/corp certs/it's root.pem");
+        let status = json!({"gaps": [gap("acme/api")], "blockers": []});
+        let lines = ladder(
+            &status,
+            true,
+            "/opt/bin/proofline",
+            &origin,
+            Some(bundle),
+            &credential,
+        );
+        let prefix = format!(
+            "/opt/bin/proofline --base-url https://proofline.example:8443 --org {organization} --ca-cert '/etc/corp certs/it'\\''s root.pem' "
+        );
+        let commands: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("/opt/bin/proofline "))
+            .collect();
+        for start in [
+            "config get --repo acme/api",
+            "reviews candidates",
+            "review --repo OWNER/REPO --pr N",
+            "setup status",
+            "login --add-scope org:read",
+            "config get --explain --repo OWNER/REPO",
+            "doctor --repo OWNER/REPO",
+            "connections list",
+        ] {
+            assert!(
+                commands
+                    .iter()
+                    .any(|line| line.contains(&format!("{prefix}{start}"))),
+                "{start}: {lines:#?}"
+            );
+        }
+        assert!(
+            commands
+                .iter()
+                .all(|line| line.matches("/opt/bin/proofline ").count()
+                    == line.matches(&prefix).count()),
+            "{lines:#?}"
+        );
+
+        let without = ladder(
+            &status,
+            true,
+            "/opt/bin/proofline",
+            &origin,
+            None,
+            &credential,
+        );
+        assert!(without.iter().all(|line| !line.contains("--ca-cert")));
+        assert_eq!(
+            without,
+            lines
+                .iter()
+                .map(|line| line.replace(" --ca-cert '/etc/corp certs/it'\\''s root.pem'", ""))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn only_a_bundle_the_environment_does_not_select_is_printed_absolute() {
+        assert_eq!(explicit_ca_cert(None, Some(OsStr::new("corp.pem"))), None);
+        assert_eq!(
+            explicit_ca_cert(Some(Path::new("corp.pem")), Some(OsStr::new("corp.pem"))),
+            None
+        );
+        let relative = explicit_ca_cert(Some(Path::new("corp.pem")), None).unwrap();
+        assert!(relative.is_absolute(), "{}", relative.display());
+        assert!(relative.ends_with("corp.pem"));
+        let absolute = std::env::temp_dir().join("corp.pem");
+        assert_eq!(
+            explicit_ca_cert(Some(&absolute), Some(OsStr::new("other.pem"))),
+            Some(absolute)
         );
     }
 

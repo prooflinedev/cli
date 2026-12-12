@@ -151,6 +151,7 @@ async fn init(origin: &str, args: &[&str]) -> Output {
     command
         .args(["--org", ORG])
         .args(args)
+        .env("PATH", "")
         .env("PROOFLINE_TOKEN", TOKEN);
     run_init(command).await
 }
@@ -159,6 +160,10 @@ fn init_command(origin: &str, home: &Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
     command.args(["--base-url", origin, "init", "--no-browser"]);
     isolate(&mut command, home);
+    command.env(
+        "PATH",
+        Path::new(env!("CARGO_BIN_EXE_proofline")).parent().unwrap(),
+    );
     command
 }
 
@@ -167,9 +172,11 @@ fn isolate(command: &mut tokio::process::Command, home: &Path) {
     command
         .env_remove("PROOFLINE_TOKEN")
         .env_remove("PROOFLINE_ORGANIZATION_ID")
+        .env_remove("PROOFLINE_CA_CERT")
         .env_remove("PROOFLINE_CLERK_DISCOVERY")
         .env_remove("PROOFLINE_CLERK_ISSUER")
         .env_remove("PROOFLINE_CLERK_CLIENT_ID")
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home)
         // An environment token must work without a reachable keychain bus.
@@ -248,6 +255,16 @@ async fn an_installed_organization_gets_the_brief_and_exit_zero() {
     ] {
         assert!(ladder.contains(&command), "{command}\n{ladder}");
     }
+    let slack_rung = ladder
+        .lines()
+        .find(|line| line.starts_with("  Rung 3  "))
+        .expect("the ladder includes the Slack rung");
+    assert!(
+        slack_rung.ends_with(
+            "Connecting requires admission to the Slack private beta. https://proofline.sh/help/connect-slack/"
+        ),
+        "{slack_rung}"
+    );
     assert!(ladder.contains("use the repository and pull request number from the list"));
     // The pointer names each hosted tool beside its command and restates no
     // setting, schema or exit-code rule of its own.
@@ -656,6 +673,187 @@ async fn an_unavailable_sign_in_configuration_exits_four() {
     }
 }
 
+#[tokio::test]
+async fn a_broken_ca_bundle_points_to_the_offline_preflight() {
+    let challenges = Arc::new(Mutex::new(Vec::new()));
+    let (origin, calls) = serve_with(device_routes(ORG, &challenges), vec![installed()]).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut command = init_command(&origin, home.path());
+    command.args(["--org", ORG, "--ca-cert", "missing.pem"]);
+    let output = run_init(command).await;
+    let diagnostics = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{diagnostics}");
+    assert!(diagnostics.contains("missing.pem"), "{diagnostics}");
+    assert!(diagnostics.contains("doctor --env"), "{diagnostics}");
+    assert!(output.stdout.is_empty());
+    assert!(challenges.lock().unwrap().is_empty());
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+/// A bundle given with `--ca-cert` reaches every copied service command as
+/// one quoted shell word naming the file, never its contents. The same file
+/// selected by `PROOFLINE_CA_CERT` stays in the environment that later
+/// commands from the same shell inherit, so the ladder prints as without one.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_explicit_ca_bundle_reaches_every_copied_command() {
+    let home = tempfile::tempdir().unwrap();
+    let directory = home.path().join("corp certs");
+    std::fs::create_dir_all(&directory).unwrap();
+    let bundle = directory.join("it's root.pem");
+    let pem = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/ca-cert.pem"
+    ))
+    .unwrap();
+    std::fs::write(&bundle, &pem).unwrap();
+    let bundle = std::fs::canonicalize(bundle).unwrap();
+    let quoted = format!("'{}'", bundle.display().to_string().replace('\'', r"'\''"));
+
+    let (origin, _) = serve(vec![installed()]).await;
+    let mut command = init_command(&origin, home.path());
+    command
+        .args(["--org", ORG, "--ca-cert"])
+        .arg(&bundle)
+        .env("PATH", "")
+        .env("PROOFLINE_TOKEN", TOKEN);
+    let output = run_init(command).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let explicit = ladder(&output);
+    let prefix = format!(
+        "{} --base-url {origin} --org {ORG} --ca-cert {quoted} ",
+        program()
+    );
+    for command in [
+        "reviews candidates ",
+        "review --repo OWNER/REPO --pr N ",
+        "setup status ",
+        "login --add-scope org:read ",
+        "config get --explain --repo OWNER/REPO ",
+        "doctor --repo OWNER/REPO ",
+        "connections list ",
+    ] {
+        assert!(
+            explicit.contains(&format!("{prefix}{command}")),
+            "{command}: {explicit}"
+        );
+    }
+    assert_eq!(
+        explicit.matches(&program()).count(),
+        explicit.matches(&prefix).count() + 1,
+        "{explicit}"
+    );
+    let body = pem.lines().nth(1).unwrap();
+    assert!(!explicit.contains("BEGIN CERTIFICATE") && !explicit.contains(body));
+    assert!(!explicit.contains(TOKEN));
+
+    let (inherited_origin, _) = serve(vec![installed()]).await;
+    let mut command = init_command(&inherited_origin, home.path());
+    command
+        .args(["--org", ORG])
+        .env("PROOFLINE_CA_CERT", &bundle)
+        .env("PATH", "")
+        .env("PROOFLINE_TOKEN", TOKEN);
+    let output = run_init(command).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let inherited = ladder(&output);
+    assert!(!inherited.contains("--ca-cert"), "{inherited}");
+    assert_eq!(
+        inherited.replace(&inherited_origin, "ORIGIN"),
+        explicit
+            .replace(&format!(" --ca-cert {quoted}"), "")
+            .replace(&origin, "ORIGIN")
+    );
+}
+
+/// Runs a fresh init by its absolute path with `path` as PATH and the
+/// working directory's `.mcp.json` set to `project_config` when given, and
+/// returns its output after one device sign-in for setup.
+#[cfg(target_os = "linux")]
+async fn absolute_path_init(path: Option<&str>, project_config: Option<&[u8]>) -> Output {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let challenges = Arc::new(Mutex::new(Vec::new()));
+    let (origin, calls) = serve_with(device_routes(ORG, &challenges), vec![installed()]).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut command = init_command(&origin, home.path());
+    command.args(["--org", ORG]).env("PATH", "");
+    if let Some(script) = path {
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let other = bin.join("proofline");
+        std::fs::write(&other, script).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o700)).unwrap();
+        command.env("PATH", bin);
+    }
+    if let Some(config) = project_config {
+        std::fs::write(home.path().join(".mcp.json"), config).unwrap();
+    }
+    let output = run_init(command).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(challenges.lock().unwrap().len(), 1, "one setup sign-in");
+    assert_eq!(calls.lock().unwrap().len(), 1, "one setup status read");
+    // Init registers no MCP server on its way through.
+    assert_eq!(
+        std::fs::read(home.path().join(".mcp.json")).ok().as_deref(),
+        project_config
+    );
+    assert!(!home.path().join(".claude.json").exists());
+    output
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_absolute_path_init_signs_in_when_path_finds_another_cli_or_none() {
+    for (path, found) in [
+        (None, "proofline was not found"),
+        (
+            Some("#!/bin/sh\nexit 0\n"),
+            "resolves before the running executable",
+        ),
+    ] {
+        let output = absolute_path_init(path, None).await;
+        let diagnostics = stderr(&output);
+        // The shared PATH diagnostic precedes the sign-in, which proceeds.
+        let diagnostic = diagnostics.find(found).expect(&diagnostics);
+        assert!(diagnostic < diagnostics.find(APPROVAL).expect(&diagnostics));
+        assert!(diagnostics.contains("first on PATH"), "{diagnostics}");
+        assert!(diagnostics.contains("CLI setup continues"), "{diagnostics}");
+        let ladder = ladder(&output);
+        assert!(
+            ladder.contains(&format!(
+                "Rung 0  Sign-in: done. `proofline` on PATH is not this CLI; run later commands as {}.",
+                program()
+            )),
+            "{ladder}"
+        );
+        assert!(
+            ladder.contains(&format!("{} --base-url ", program())),
+            "{ladder}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn unreadable_claude_configuration_reports_its_fix_and_lets_init_sign_in() {
+    let output = absolute_path_init(None, Some(b"not json")).await;
+    let diagnostics = stderr(&output);
+    assert!(
+        diagnostics.contains("Claude Code project config: "),
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics.contains("contains a JSON object with an mcpServers object"),
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics.find("CLI setup continues").expect(&diagnostics)
+            < diagnostics.find(APPROVAL).expect(&diagnostics)
+    );
+    ladder(&output);
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_fresh_setup_sign_in_gets_the_org_read_step_before_every_optional_rung() {
@@ -677,7 +875,13 @@ async fn a_fresh_setup_sign_in_gets_the_org_read_step_before_every_optional_rung
     );
 
     let ladder = ladder(&output);
-    let prefix = format!("{} --base-url {origin} --org {ORG} ", program());
+    assert!(GUIDE.contains("`doctor --env`"));
+    let diagnostics = stderr(&output);
+    let preflight = diagnostics
+        .find("Claude Code project config:")
+        .expect(&diagnostics);
+    assert!(preflight < diagnostics.find(APPROVAL).expect(&diagnostics));
+    let prefix = format!("proofline --base-url {origin} --org {ORG} ");
     let (first_review, optional) = ladder
         .split_once("\nOptional, when the person asks for one:\n")
         .unwrap_or_else(|| panic!("the optional rungs are missing: {ladder}"));

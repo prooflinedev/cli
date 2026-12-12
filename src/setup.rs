@@ -1,6 +1,7 @@
 //! Setup from a shell: the hosted setup reads, and the setup instructions.
 
 use std::io::{IsTerminal as _, Write as _};
+use std::path::Path;
 
 use anyhow::Context as _;
 use clap::Subcommand;
@@ -371,15 +372,19 @@ fn awaiting_approval(gaps: &Value, approval: &Value) -> Value {
 /// when `organization` is given. Pass `None` for what the environment or a
 /// stored sign-in already selects. The prefix carries no credential.
 pub(crate) fn command_prefix(origin: Option<&Origin>, organization: Option<Uuid>) -> String {
-    program_prefix("proofline", origin, organization)
+    program_prefix("proofline", origin, organization, None)
 }
 
 /// [`command_prefix`] started by `program`, a shell word that runs this CLI,
-/// such as its quoted full path when `proofline` on `PATH` is another binary.
+/// such as its quoted full path when `proofline` on `PATH` is another binary,
+/// and ending with `--ca-cert` when `ca_cert` names a root bundle the
+/// environment does not already select. The option names the file and
+/// carries none of its contents.
 pub(crate) fn program_prefix(
     program: &str,
     origin: Option<&Origin>,
     organization: Option<Uuid>,
+    ca_cert: Option<&Path>,
 ) -> String {
     let mut parts = vec![program.to_owned()];
     if let Some(origin) = origin.map(Origin::as_key)
@@ -400,8 +405,28 @@ pub(crate) fn program_prefix(
     if let Some(organization) = organization {
         parts.extend(["--org".to_owned(), organization.to_string()]);
     }
+    if let Some(ca_cert) = ca_cert {
+        parts.extend(["--ca-cert".to_owned(), path_word(ca_cert)]);
+    }
     parts.push(String::new());
     parts.join(" ")
+}
+
+/// `path` as one shell word: double-quoted for PowerShell on Windows, and
+/// elsewhere bare when every byte is literal to a POSIX shell and otherwise
+/// single-quoted, with each single quote closed, escaped and reopened.
+pub(crate) fn path_word(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        format!("\"{path}\"")
+    } else if path
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_'))
+    {
+        path.into_owned()
+    } else {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    }
 }
 
 /// Each gap's scope, sentence and closing command, or the empty-set line for

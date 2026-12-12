@@ -21,7 +21,7 @@ const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
 const OTHER_ORG: &str = "0190f3a0-0000-7000-8000-000000000002";
 const TOKEN: &str = "pld_CLI_MCP_SYNTHETIC_TOKEN_CANARY";
 const PROTOCOL: &str = "2025-11-25";
-const FRAME_LIMIT: usize = 8192;
+const FRAME_LIMIT: usize = 256 * 1024;
 const BODY_LIMIT: usize = 8 * 1024 * 1024;
 const WAIT: Duration = Duration::from_secs(10);
 const REFUSAL_CANARY: &str = "RAW_REFUSAL_BODY_CANARY";
@@ -607,7 +607,12 @@ fn assert_error(response: &Value, id: &Value, code: i32, category: &str) {
     assert_eq!(response["error"].as_object().unwrap().len(), 3);
     assert!(response["error"]["message"].is_string());
     let data = response["error"]["data"].as_object().unwrap();
-    assert_eq!(data.len(), if category == "http" { 2 } else { 1 });
+    let expected_fields = match (category, data.get("http_status").and_then(Value::as_u64)) {
+        ("http", Some(401)) => 3,
+        ("http", _) => 2,
+        _ => 1,
+    };
+    assert_eq!(data.len(), expected_fields);
     assert_private(&serde_json::to_vec(response).unwrap());
 }
 
@@ -844,10 +849,10 @@ async fn a_request_timeout_keeps_the_stdio_session_open() {
 #[tokio::test]
 async fn a_refused_stored_sign_in_names_its_renewal_at_initialize_and_on_a_later_call() {
     let device = format!(
-        "Proofline refused the sign-in for {{origin}} with HTTP 401 because it expired or was revoked; run `proofline login --org {ORG} --scope reviews:read --scope reviews:request`, then restart the agent's MCP server"
+        "Proofline refused the sign-in for {{origin}} with HTTP 401 because it expired or was revoked; run `proofline --base-url {{origin}} login --org {ORG} --scope reviews:read --scope reviews:request`, then restart the agent's MCP server"
     );
     let clerk = format!(
-        "Proofline refused the sign-in for {{origin}} with HTTP 401 because it expired or was revoked; run `proofline login --mcp --org {ORG}`, then restart the agent's MCP server"
+        "Proofline refused the sign-in for {{origin}} with HTTP 401 because it expired or was revoked; run `proofline --base-url {{origin}} login --mcp --org {ORG}`, then restart the agent's MCP server"
     );
     for (clerk_slot, expected) in [(false, device), (true, clerk)] {
         for later in [false, true] {
@@ -872,6 +877,23 @@ async fn a_refused_stored_sign_in_names_its_renewal_at_initialize_and_on_a_later
             let response = bridge.response().await;
             assert_error(&response, &message["id"], -32000, "http");
             assert_eq!(response["error"]["data"]["http_status"], 401);
+            let command = if clerk_slot {
+                format!(
+                    "proofline --base-url {} login --mcp --org {ORG}",
+                    fixture.origin
+                )
+            } else {
+                format!(
+                    "proofline --base-url {} login --org {ORG} --scope reviews:read --scope reviews:request",
+                    fixture.origin
+                )
+            };
+            assert_eq!(
+                response["error"]["data"]["action"],
+                json!({
+                    "type":"reauthenticate", "command":command, "restart_mcp":true
+                })
+            );
             let text = expected.replace("{origin}", &fixture.origin);
             assert_eq!(response["error"]["message"], text);
             let finished = bridge.finish(false).await;
@@ -887,6 +909,36 @@ async fn a_refused_stored_sign_in_names_its_renewal_at_initialize_and_on_a_later
             );
         }
     }
+}
+
+#[tokio::test]
+async fn a_refused_request_cannot_adopt_another_organizations_stored_sign_in() {
+    let mut fixture = Fixture::start().await;
+    let home = tempfile::tempdir().unwrap();
+    let mut bridge = Bridge::stored(&fixture.origin, home.path(), None, true);
+    bridge.send(&initialize(json!(1))).await;
+    let captured = fixture.request().await;
+    let file = home.path().join("proofline/credentials.json");
+    let key = format!("{}#clerk-mcp", fixture.origin);
+    let sibling = json!({ key: {
+        "token":"sibling-token", "organization_id":"0190f3a0-0000-7000-8000-000000000099"
+    }});
+    std::fs::write(&file, sibling.to_string()).unwrap();
+    captured.respond(Reply::bytes(401, Vec::new()));
+    let response = bridge.response().await;
+    assert_eq!(
+        response["error"]["data"]["action"]["command"],
+        format!(
+            "proofline --base-url {} login --mcp --org {ORG}",
+            fixture.origin
+        )
+    );
+    assert_failure(&bridge.finish(false).await);
+    assert_eq!(fixture.finish().await.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap(),
+        sibling
+    );
 }
 
 #[tokio::test]
@@ -923,6 +975,12 @@ async fn evolving_status_never_survives_a_live_transport_refusal_or_leaks_to_ano
         assert_error(&response, &message["id"], -32000, "http");
         assert_eq!(response["error"]["data"]["http_status"], status);
         let message = if status == 401 {
+            assert_eq!(
+                response["error"]["data"]["action"],
+                json!({
+                    "type":"replace_environment_token", "variable":"PROOFLINE_TOKEN", "restart_mcp":true
+                })
+            );
             ENVIRONMENT_RENEWAL.to_owned()
         } else {
             format!("the MCP server refused the request with HTTP {status}")

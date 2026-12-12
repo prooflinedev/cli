@@ -113,8 +113,11 @@ fn codex_server(args: Array) -> Result<Table, InstallError> {
     Ok(server)
 }
 
-fn json(client: Client, original: Option<&[u8]>, origin: &Origin) -> Result<Update, InstallError> {
-    let mut document = match original {
+fn json_servers(
+    client: Client,
+    original: Option<&[u8]>,
+) -> Result<(RawObject, Option<usize>, RawObject), InstallError> {
+    let document = match original {
         None => RawObject(Vec::new()),
         Some(raw) => {
             // Validate duplicate members recursively before merging. Keep other
@@ -128,7 +131,7 @@ fn json(client: Client, original: Option<&[u8]>, origin: &Origin) -> Result<Upda
         }
     };
     let position = document.0.iter().position(|(key, _)| key == "mcpServers");
-    let mut servers = match position {
+    let servers = match position {
         Some(index) => {
             serde_json::from_str::<RawObject>(document.0[index].1.get()).map_err(|_| {
                 InstallError::ConfigShape {
@@ -139,7 +142,17 @@ fn json(client: Client, original: Option<&[u8]>, origin: &Origin) -> Result<Upda
         }
         None => RawObject(Vec::new()),
     };
-    if servers.0.iter().any(|(key, _)| key == "proofline") {
+    Ok((document, position, servers))
+}
+
+pub(super) fn claude_registered(bytes: &[u8]) -> Result<bool, InstallError> {
+    let (_, _, servers) = json_servers(Client::ClaudeCode, Some(bytes))?;
+    Ok(servers.has_proofline())
+}
+
+fn json(client: Client, original: Option<&[u8]>, origin: &Origin) -> Result<Update, InstallError> {
+    let (mut document, position, mut servers) = json_servers(client, original)?;
+    if servers.has_proofline() {
         return Ok(Update::Existing);
     }
     let mut server = Map::new();
@@ -167,6 +180,12 @@ fn json(client: Client, original: Option<&[u8]>, origin: &Origin) -> Result<Upda
 }
 
 struct RawObject(Vec<(String, Box<RawValue>)>);
+
+impl RawObject {
+    fn has_proofline(&self) -> bool {
+        self.0.iter().any(|(key, _)| key == "proofline")
+    }
+}
 
 impl fmt::Debug for RawObject {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -1,4 +1,4 @@
-//! User-level configuration for the existing credential-free MCP launcher.
+//! User and project configuration for the existing credential-free MCP launcher.
 
 mod config;
 mod store;
@@ -23,7 +23,7 @@ pub(crate) struct AgentArgs {
 
 #[derive(Debug, Subcommand)]
 enum AgentCommand {
-    /// Add Proofline to a coding agent's user configuration after confirmation.
+    /// Add Proofline to a coding agent's configuration after confirmation.
     Install(InstallArgs),
 }
 
@@ -33,21 +33,30 @@ enum AgentCommand {
     reason = "each bool is an independent command-line flag"
 )]
 struct InstallArgs {
-    /// Coding agent whose user configuration receives the MCP server.
+    /// Coding agent whose configuration receives the MCP server.
     #[arg(value_enum)]
     client: Client,
+    /// Install for the user, or in this project for Claude Code.
+    #[arg(long, value_enum, default_value_t = Scope::User)]
+    scope: Scope,
     /// Print the credential-free server entry without writing any file.
     #[arg(long)]
     print: bool,
     /// Save the previewed entry without an interactive confirmation.
     #[arg(long, conflicts_with = "print")]
     yes: bool,
-    /// Write nothing, and succeed, when the agent's configuration is not in the user home.
+    /// Write nothing, and succeed, when the agent's profile does not exist.
     #[arg(long, conflicts_with = "print")]
     if_present: bool,
     /// Skip the preview and report the result in one line; requires --yes.
     #[arg(long, requires = "yes")]
     quiet: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Scope {
+    User,
+    Project,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -85,11 +94,15 @@ impl Client {
     /// An entry that exists but cannot be inspected counts as present, so the
     /// installer's own checks report it.
     fn present(self, home: &Path) -> bool {
-        self.markers().iter().any(|marker| {
-            std::fs::symlink_metadata(home.join(marker))
-                .map_or_else(|error| error.kind() != io::ErrorKind::NotFound, |_| true)
-        })
+        self.markers()
+            .iter()
+            .any(|marker| present(&home.join(marker)))
     }
+}
+
+fn present(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map_or_else(|error| error.kind() != io::ErrorKind::NotFound, |_| true)
 }
 
 impl fmt::Display for Client {
@@ -110,10 +123,10 @@ enum InstallError {
     Executable(io::Error),
     #[error("the running Proofline executable path is not UTF-8")]
     ExecutableEncoding,
-    #[error(
-        "CLAUDE_CONFIG_DIR selects custom configuration; use --print and configure Claude Code manually"
-    )]
-    CustomClaudeHome,
+    #[error("--scope project is supported for Claude Code only")]
+    ProjectClient,
+    #[error("Claude Code uses the managed MCP configuration at {}. Ask your administrator to add the printed server entry there.", .0.display())]
+    Managed(PathBuf),
     #[error("could not find an absolute user home directory")]
     Home,
     #[error(
@@ -189,17 +202,48 @@ enum Outcome {
     Absent,
 }
 
+/// Claude Code reads this system policy independently of the selected user profile.
+pub(crate) fn managed_mcp_path() -> &'static Path {
+    Path::new(if cfg!(target_os = "macos") {
+        "/Library/Application Support/ClaudeCode/managed-mcp.json"
+    } else if cfg!(windows) {
+        r"C:\Program Files\ClaudeCode\managed-mcp.json"
+    } else {
+        "/etc/claude-code/managed-mcp.json"
+    })
+}
+
+pub(crate) fn claude_config_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+pub(crate) fn claude_user_path(home: &Path, profile: Option<&Path>) -> io::Result<PathBuf> {
+    std::path::absolute(
+        profile
+            .unwrap_or(home)
+            .join(Client::ClaudeCode.relative_path()),
+    )
+}
+
+pub(crate) fn claude_registration(path: &Path) -> anyhow::Result<Option<bool>> {
+    Ok(store::claude_registration(path)?)
+}
+
+struct InstallEnvironment<'a> {
+    home: &'a Path,
+    codex_home: Option<&'a OsStr>,
+    claude_profile: Option<&'a Path>,
+    managed: &'a Path,
+}
+
 pub(crate) async fn run(args: AgentArgs, origin: Origin) -> anyhow::Result<()> {
     tokio::task::spawn_blocking(move || {
         let AgentCommand::Install(args) = args.command;
         let home = std::env::home_dir().ok_or(InstallError::Home)?;
         let codex_home = std::env::var_os("CODEX_HOME");
-        if args.client == Client::ClaudeCode
-            && !args.print
-            && std::env::var_os("CLAUDE_CONFIG_DIR").is_some()
-        {
-            return Err(InstallError::CustomClaudeHome);
-        }
+        let claude_profile = claude_config_dir();
         let stdin = io::stdin();
         let stdout = io::stdout();
         let stderr = io::stderr();
@@ -212,8 +256,12 @@ pub(crate) async fn run(args: AgentArgs, origin: Origin) -> anyhow::Result<()> {
                 .unwrap_or(false)
         };
         install(
-            &home,
-            codex_home.as_deref(),
+            &InstallEnvironment {
+                home: &home,
+                codex_home: codex_home.as_deref(),
+                claude_profile: claude_profile.as_deref(),
+                managed: managed_mcp_path(),
+            },
             &args,
             &origin,
             &signed_in,
@@ -228,8 +276,7 @@ pub(crate) async fn run(args: AgentArgs, origin: Origin) -> anyhow::Result<()> {
 }
 
 fn install(
-    home: &Path,
-    codex_home: Option<&OsStr>,
+    environment: &InstallEnvironment<'_>,
     args: &InstallArgs,
     origin: &Origin,
     signed_in: &dyn Fn() -> bool,
@@ -237,6 +284,10 @@ fn install(
     output: &mut impl Write,
     diagnostics: &mut impl Write,
 ) -> Result<Outcome, InstallError> {
+    if args.scope == Scope::Project && args.client != Client::ClaudeCode {
+        return Err(InstallError::ProjectClient);
+    }
+    let home = environment.home;
     let snippet = config::snippet(args.client, origin)?;
     if args.print {
         output
@@ -248,27 +299,53 @@ fn install(
         return Err(InstallError::Home);
     }
     if args.client == Client::Codex
-        && codex_home.is_some_and(|selected| Path::new(selected) != home.join(".codex"))
+        && environment
+            .codex_home
+            .is_some_and(|selected| Path::new(selected) != home.join(".codex"))
     {
         return Err(InstallError::CustomCodexHome);
     }
-    if args.if_present && !args.client.present(home) {
+    let profile = environment
+        .claude_profile
+        .filter(|_| args.client == Client::ClaudeCode);
+    if args.client == Client::ClaudeCode
+        && environment.managed.try_exists().map_err(|error| {
+            InstallError::io(
+                "inspect the managed MCP configuration",
+                environment.managed,
+                error,
+            )
+        })?
+    {
+        if matches!(
+            store::claude_registration(environment.managed),
+            Ok(Some(true))
+        ) {
+            existing(environment.managed, diagnostics)?;
+            return Ok(Outcome::Existing);
+        }
+        output
+            .write_all(snippet.as_bytes())
+            .map_err(|error| InstallError::console("print the managed server entry", error))?;
+        return Err(InstallError::Managed(environment.managed.to_owned()));
+    }
+    if args.if_present && !profile.map_or_else(|| args.client.present(home), present) {
         if !args.quiet {
             writeln!(
                 diagnostics,
                 "No {} configuration in {}; nothing was written.",
                 args.client,
-                home.display()
+                profile.unwrap_or(home).display()
             )
             .map_err(|error| InstallError::console("report the absent agent", error))?;
         }
         return Ok(Outcome::Absent);
     }
-    let layout = store::Layout::new(home, args.client)?;
+    let layout = store::Layout::new(home, args.client, args.scope, profile)?;
     let before = layout.read()?;
     let config::Update::Change(bytes) = config::prepare(args.client, before.bytes(), origin)?
     else {
-        existing(&layout, diagnostics)?;
+        existing(layout.target(), diagnostics)?;
         return Ok(Outcome::Existing);
     };
     layout.writable(&before)?;
@@ -302,7 +379,7 @@ fn install(
     }
     match layout.save(&before, &bytes, origin)? {
         store::Saved::Existing => {
-            existing(&layout, diagnostics)?;
+            existing(layout.target(), diagnostics)?;
             Ok(Outcome::Existing)
         }
         store::Saved::Installed if args.quiet => {
@@ -336,11 +413,11 @@ fn install(
     }
 }
 
-fn existing(layout: &store::Layout, diagnostics: &mut impl Write) -> Result<(), InstallError> {
+fn existing(target: &Path, diagnostics: &mut impl Write) -> Result<(), InstallError> {
     writeln!(
         diagnostics,
         "A proofline entry already exists in {}; it stays unchanged.",
-        layout.target().display()
+        target.display()
     )
     .map_err(|error| InstallError::console("report the existing entry", error))
 }

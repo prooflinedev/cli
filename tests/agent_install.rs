@@ -167,14 +167,6 @@ fn unattended_confirmation_keeps_refusals_and_manual_preview() {
     assert_eq!(fs::read_to_string(&path).unwrap(), private);
     fs::remove_file(&path).unwrap();
     let custom = home.path().join("custom");
-    let refused = command(binary, home.path())
-        .env("CLAUDE_CONFIG_DIR", &custom)
-        .args(["agent", "install", "claude-code", "--yes"])
-        .output()
-        .unwrap();
-    assert!(!refused.status.success());
-    assert!(!path.exists());
-    assert!(!custom.exists());
     let preview = command(binary, home.path())
         .env("CLAUDE_CONFIG_DIR", &custom)
         .args(["agent", "install", "claude-code", "--print"])
@@ -184,6 +176,43 @@ fn unattended_confirmation_keeps_refusals_and_manual_preview() {
     assert!(serde_json::from_slice::<Value>(&preview.stdout).is_ok());
     assert!(!path.exists());
     assert!(!custom.exists());
+    let installed = command(binary, home.path())
+        .env("CLAUDE_CONFIG_DIR", &custom)
+        .args([
+            "agent",
+            "install",
+            "claude-code",
+            "--scope",
+            "user",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    assert!(!path.exists());
+    assert_eq!(
+        fs::read(custom.join(".claude.json")).unwrap(),
+        preview.stdout
+    );
+
+    let project = home.path().join("workspace");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    let installed = command(binary, home.path())
+        .env("CLAUDE_CONFIG_DIR", &custom)
+        .current_dir(&project)
+        .args(["agent", "install", "claude", "--scope", "project", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    assert_eq!(fs::read(project.join(".mcp.json")).unwrap(), preview.stdout);
 }
 
 #[cfg(unix)]

@@ -2418,6 +2418,13 @@
           "revision": {
             "description": "The new opaque revision. An exact authorized retry returns this same value.",
             "type": "string"
+          },
+          "warnings": {
+            "description": "Nonblocking diagnostics from the repository file at the applied revision.",
+            "items": {
+              "$ref": "#/components/schemas/ConfigurationError"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -2553,6 +2560,29 @@
         "required": [
           "current",
           "proposed"
+        ],
+        "type": "object"
+      },
+      "ConfigurationError": {
+        "properties": {
+          "line": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "message"
         ],
         "type": "object"
       },
@@ -2809,6 +2839,13 @@
               "type": "object"
             },
             "type": "array"
+          },
+          "warnings": {
+            "description": "Nonblocking diagnostics from the repository file at the plan's revision.",
+            "items": {
+              "$ref": "#/components/schemas/ConfigurationError"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -2855,6 +2892,50 @@
       "ConfigurationReplacement": {
         "additionalProperties": true,
         "description": "The complete override map at the target layer.",
+        "type": "object"
+      },
+      "ConfigurationSchema": {
+        "description": "The registry every layer and client shares. It is the same for every organization.",
+        "properties": {
+          "$defs": {
+            "additionalProperties": true,
+            "description": "The definitions a setting's `schema` refers to.",
+            "type": "object"
+          },
+          "documents": {
+            "additionalProperties": true,
+            "description": "The JSON Schema of the `enterprise`, `organization` and `repository` documents.",
+            "type": "object"
+          },
+          "precedence": {
+            "description": "The layers that can supply a value, outermost first. A later layer replaces\n an earlier one unless an enterprise or organization lock holds the key.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 5,
+            "minItems": 5,
+            "type": "array"
+          },
+          "registry_revision": {
+            "description": "Changes when a declaration, schema or built-in default changes.",
+            "type": "string"
+          },
+          "settings": {
+            "description": "Each setting in registry order: `key`, `family`, `description`, the stored\n layers in `scopes`, the layers an apply writes in `writable_scopes`,\n `repository_inherits_null`, `default`, the value's JSON Schema in `schema`,\n `protected`, `approval_category` and `file_ownable`. A file-ownable setting\n also has `file_schema` for its value in `.proofline.yaml`; no other key may\n appear in the file.",
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "registry_revision",
+          "precedence",
+          "settings",
+          "$defs",
+          "documents"
+        ],
         "type": "object"
       },
       "ConfigurationStatus": {
@@ -5135,6 +5216,38 @@
           "review_id",
           "run_number",
           "severity"
+        ],
+        "type": "object"
+      },
+      "EffectiveConfiguration": {
+        "description": "One target's effective settings with the layer that supplied each.",
+        "properties": {
+          "registry_revision": {
+            "description": "The registry revision of the schema these settings follow.",
+            "type": "string"
+          },
+          "repository_id": {
+            "description": "The repository this view resolves, absent for the organization's view.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "description": "The opaque revision of this read, as the configuration read returns it.\n Send it quoted as `If-Match` on a write to the same target.",
+            "type": "string"
+          },
+          "settings": {
+            "additionalProperties": true,
+            "description": "By setting key: `value` and its `source`. A source has `layer`: `defaults`,\n `enterprise`, `organization`, `repository` or `file`. A stored layer adds\n `resource_id`, `revision` and `author`; a file adds `path`, `commit_sha`\n and the one-based `line`. `locked_by` is the layer whose lock holds the key\n and `file_owner` the pinned file line that declares it; a write to either\n is refused. `member_sources`, `inherited_from` and `redacted` are as the\n explained configuration read defines them.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "revision",
+          "registry_revision",
+          "settings"
         ],
         "type": "object"
       },
@@ -18226,6 +18339,69 @@
         "x-proofline-token-scope": "org:configure"
       }
     },
+    "/v2/orgs/{org_id}/config/effective": {
+      "get": {
+        "description": "Resolves built-in defaults, the enterprise and organization documents, the repository's stored settings and its `.proofline.yaml` at the pinned default-branch commit, in that order. Each setting names its source layer, a file's path, commit and line, and the layer that locks it. Omit repository_id for the organization's view, which needs access to every repository. A repository view returns 503 until its file has a verified capture.",
+        "operationId": "get_effective_configuration",
+        "parameters": [
+          {
+            "description": "Resolve or plan this repository's layer instead of the organization's.",
+            "in": "query",
+            "name": "repository_id",
+            "schema": {
+              "description": "Resolve or plan this repository's layer instead of the organization's.",
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EffectiveConfiguration"
+                }
+              }
+            },
+            "description": "One target's effective settings with the layer that supplied each."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read effective settings and the layer that supplied each",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
     "/v2/orgs/{org_id}/config/operations": {
       "get": {
         "description": "Lists the configuration catalog's operations, each with its area, subject, sensitivity, summary, route, parameters and how an agent reaches it: `apply` for an ordinary setting an agent applies, `approval` for a sensitive one an administrator approves, or `console_only` for one a person makes in the console. Filter by `area`, `subject` and `agent_access`; an unknown area or subject is `invalid_request`. Private-beta operations appear only for an organization in the beta. Reads no configuration value and starts no work. An organization outside the token is `not_found`.",
@@ -18488,6 +18664,99 @@
         "x-proofline-token-scope": "org:read"
       }
     },
+    "/v2/orgs/{org_id}/config/plan": {
+      "post": {
+        "description": "Previews a replacement or patch of the organization layer, or of one repository's layer with repository_id. Returns the base revision, changes by key, validation results and required approval categories, and saves nothing. A key the pinned file declares is refused as `key_owned_by_file` with its path, commit and line, and a key a higher layer locks as `key_locked`. The result equals the organization and repository plan routes'.",
+        "operationId": "plan_configuration",
+        "parameters": [
+          {
+            "description": "Resolve or plan this repository's layer instead of the organization's.",
+            "in": "query",
+            "name": "repository_id",
+            "schema": {
+              "description": "Resolve or plan this repository's layer instead of the organization's.",
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigurationPlanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationPlan"
+                }
+              }
+            },
+            "description": ""
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidPlanRequestProblem"
+                }
+              }
+            },
+            "description": "Malformed plan syntax or input shape, without rejected request data."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:not_found. No configuration at this target is visible to this caller."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Preview a change to organization or repository settings",
+        "x-proofline-token-scope": "org:configure"
+      }
+    },
     "/v2/orgs/{org_id}/config/proposals": {
       "post": {
         "description": "Records a proposal for one catalog operation and returns the checked diff. It applies nothing: an ordinary proposal returns the `change_id` that applies it, and a sensitive one returns the link where an administrator approves it in a fresh browser session. Send a new `request_id` UUID with each proposal; repeating a request with the same `request_id` returns the same proposal. An `expected_revision` that the value has moved past refuses the proposal. It needs an approved CLI or MCP sign-in with `org:configure` and no repository restriction.",
@@ -18545,6 +18814,55 @@
         ],
         "summary": "Propose a configuration change",
         "x-proofline-token-scope": "org:configure"
+      }
+    },
+    "/v2/orgs/{org_id}/config/schema": {
+      "get": {
+        "description": "Returns every setting with its layers, default, JSON Schema, approval category and whether `.proofline.yaml` may set it, plus the schema of each layer's document. The registry is the same for every organization. Its revision changes with any declaration or default.",
+        "operationId": "get_configuration_schema",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationSchema"
+                }
+              }
+            },
+            "description": "The registry every layer and client shares. It is the same for every organization."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read the settings registry",
+        "x-proofline-token-scope": "org:read"
       }
     },
     "/v2/orgs/{org_id}/config:plan": {

@@ -14,7 +14,7 @@ use clap::Parser as _;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::{Client, InstallArgs, InstallError, Outcome, install};
+use super::{Client, InstallArgs, InstallEnvironment, InstallError, Outcome, Scope, install};
 use crate::origin::Origin;
 use crate::{Cli, Command as CliCommand};
 
@@ -45,10 +45,15 @@ fn invoke(
     let mut output = Vec::new();
     let mut diagnostics = Vec::new();
     let result = install(
-        home,
-        codex_home.map(Path::as_os_str),
+        &InstallEnvironment {
+            home,
+            codex_home: codex_home.map(Path::as_os_str),
+            claude_profile: None,
+            managed: &home.join("managed-mcp.json"),
+        },
         &InstallArgs {
             client,
+            scope: Scope::User,
             print,
             yes: false,
             if_present: false,
@@ -828,4 +833,24 @@ fn an_overlong_answer_and_unknown_client_or_output_flag_cannot_write() {
     ] {
         assert!(Origin::parse(invalid).is_err());
     }
+}
+
+#[test]
+fn managed_policy_returns_a_copyable_entry_without_writing_the_user_config() {
+    let dir = TempDir::new().unwrap();
+    let managed = dir.path().join("managed-mcp.json");
+    fs::write(&managed, b"{}").unwrap();
+    let mut permissions = fs::metadata(&managed).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&managed, permissions).unwrap();
+    let result = confirmed(dir.path(), Client::ClaudeCode);
+    assert!(matches!(result.result, Err(InstallError::Managed(_))));
+    let snippet: Value = serde_json::from_str(&result.output).unwrap();
+    assert_new_server(
+        Client::ClaudeCode,
+        &snippet["mcpServers"]["proofline"],
+        "https://proofline.sh",
+    );
+    assert_eq!(fs::read(&managed).unwrap(), b"{}");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }

@@ -21,6 +21,44 @@ use url::Url;
 const CALLBACK_PATH: &str = "/callback";
 const MAX_TOKEN_RESPONSE: usize = 64 * 1024;
 
+#[cfg(target_os = "linux")]
+fn has_container_marker() -> bool {
+    let root = std::path::Path::new("/");
+    // The CLI integration tests exercise both environments inside CI's container.
+    #[cfg(debug_assertions)]
+    let test_root = std::env::var_os("PROOFLINE_TEST_CONTAINER_ROOT");
+    #[cfg(debug_assertions)]
+    let root = test_root.as_deref().map_or(root, std::path::Path::new);
+    root.join(".dockerenv").exists() || root.join("run/.containerenv").exists()
+}
+
+/// A launcher can exit successfully in SSH or on a headless desktop while
+/// its browser has no route back to this process's loopback listener.
+pub(crate) fn browser_available() -> bool {
+    let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    if [
+        "SSH_CONNECTION",
+        "SSH_CLIENT",
+        "SSH_TTY",
+        "container",
+        "KUBERNETES_SERVICE_HOST",
+    ]
+    .into_iter()
+    .any(set)
+    {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if has_container_marker()
+        || !["DISPLAY", "WAYLAND_DISPLAY", "WSL_INTEROP"]
+            .into_iter()
+            .any(set)
+    {
+        return false;
+    }
+    webbrowser::Browser::is_available()
+}
+
 /// Trusted public application settings for one Clerk instance. Register
 /// `http://127.0.0.1/callback` with Clerk; the OS chooses the port per sign-in.
 #[derive(Debug)]

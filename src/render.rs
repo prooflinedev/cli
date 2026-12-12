@@ -2140,6 +2140,19 @@ pub(crate) fn plan_lists(
     Ok((list("diff")?, list("validation")?))
 }
 
+pub(crate) fn file_warnings(document: &serde_json::Value) -> Vec<String> {
+    document["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|warning| {
+            let path = one_line(warning["path"].as_str()?);
+            let message = one_line(warning["message"].as_str()?);
+            Some(format!("Warning on {path}: {message}"))
+        })
+        .collect()
+}
+
 /// `proofline config plan`: whether the plan is valid, each change with its
 /// old and new value, each refusal, and the approval categories it needs.
 pub(crate) fn config_plan(
@@ -2192,6 +2205,7 @@ pub(crate) fn config_plan(
             categories.join(", ")
         ));
     }
+    out.extend(file_warnings(document));
     Ok(out)
 }
 
@@ -3797,6 +3811,7 @@ mod table_tests {
                  "approver": "security_\u{1b}[2Jowner"}
             ],
             "validation": [],
+            "warnings": [{"path":"checks[0].rule","line":2,"message":"LINKED_ISSUE is retired. Use GitHub Actions."}],
             "approval_categories": ["data_retention"]
         });
         assert_eq!(
@@ -3812,6 +3827,7 @@ mod table_tests {
                 "  agent_review_policy: OFF -> ON (a freshly signed-in organization administrator with Repository settings permission approves)",
                 "  future: 1 -> 2 (approver: security_\u{fffd}[2Jowner)",
                 "Needs approval: data_retention; applying it asks an administrator to approve in the console.",
+                "Warning on checks[0].rule: LINKED_ISSUE is retired. Use GitHub Actions."
             ]
         );
         let styled = config_plan(&plan, crate::style::Color::Always.stdout()).unwrap();

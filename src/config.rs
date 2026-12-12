@@ -774,10 +774,12 @@ async fn write_configuration(
                 .filter(|revision| !revision.is_empty())
                 .context("the configuration write receipt is missing its saved revision")?;
             print_view(&receipt, json, || {
-                Ok(vec![format!(
+                let mut lines = vec![format!(
                     "Saved configuration revision {}",
                     crate::text::terminal_safe(revision)
-                )])
+                )];
+                lines.extend(render::file_warnings(&receipt));
+                Ok(lines)
             })?;
             Ok(Verdict::Done)
         }
