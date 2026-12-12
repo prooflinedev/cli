@@ -138,9 +138,14 @@ pub fn commit_under_test() -> anyhow::Result<Option<String>> {
     Ok(Some(parsed.pull_request.head.sha))
 }
 
+/// Whether GitHub Actions is running this process as a job's step.
+pub(crate) fn running() -> bool {
+    std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+}
+
 /// The ID of the job's own workflow run when GitHub Actions is running it.
 pub(crate) fn current_run_id() -> Option<i64> {
-    if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
+    if running() {
         std::env::var("GITHUB_RUN_ID").ok()?.parse().ok()
     } else {
         None

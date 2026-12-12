@@ -188,6 +188,32 @@ Outside a `workflow_run` event, name the deploy with `--github-environment`, `--
 
 `proofline ci deploy --github-environment production --until 1h` waits until Proofline has recorded the selected deploys' checks through the hour check, then exits 0 when each recorded `HEALTHY` with no gap, 3 when a deploy failed or regressed, and 2 when the result is not established, including when a deploy reads a state this CLI version does not know. After a read that answered, the wait keeps reading through a read that fails in transport, times out or gets a 5xx answer, and exits 4 after five such failures in a row, naming the last error; the first read and a refusal end it at once. The default deadline for `--until landing`, `--until 20m` and `--until 1h` starts at 30 minutes and extends to the latest due time among selected deploys whose check can still be recorded. `--until 1d` requires `--timeout`. `--environment-id` (the Proofline environment's UUID, the `environment_id` that `--json` prints for each deploy), `--github-environment` (the GitHub Environment name), `--task`, `--deployment` (the ID of the GitHub deployment a pipeline created), `--run` and `--attempt` select the deploy, and on a `workflow_run` event the commit, `--run` and `--attempt` default to the completed run's. When `--run` defaults to a completed run that did not succeed, the command waits at most 5 minutes for a deploy from that run, then exits 2 with a last line that names the run's conclusion and says it recorded no deploy; a deploy the run did record gets the usual wait for its check. `--json` prints the response. Each deploy prints one line per check. A deploy that rolled the environment back to an earlier commit first prints a `rollback` line with the page of the deploy it restores, when Proofline recorded one, and the pages of the deploys it rolled back. A deploy whose newest check found its service serving an earlier deploy again first prints a `rolled back` line, and stops printing it once a later check finds none; with `--json` the response carries it as `rolled_back`. A regressed deploy that a later rollback deploy of the same task rolled back within 30 days first prints a `rolled back by the deploy of <page or landing>` line naming that rollback deploy's page, or its landing time when no page opens in that environment; with `--json` the response carries it as `rolled_back_by`. Any of these lines can appear together for one deploy. A rollback's exit code comes from its checks like any other deploy's; none of these lines changes it or means the rollback fixed anything. A deploy whose deploy checks ended without recording the `--until` check ends the wait at once with exit 2, and the last line names the check and the deploy's page; a check that is overdue while the checks still run keeps the wait going until the timeout.
 
+### Atlantis
+
+In an [Atlantis](https://www.runatlantis.io/docs/custom-workflows) `run` step, `proofline ci review` reads the pull request's head from `HEAD_COMMIT`, after `--commit` and `COMMIT_SHA`. Under Atlantis's `merge` checkout strategy the checkout's `HEAD` is a merge commit that Atlantis makes locally and never pushes, so no review has it as its head: do not pass `--commit "$(git rev-parse HEAD)"`. Add the review to the `plan` stage of a server-side workflow, so a failed review stops the plan:
+
+```yaml
+repos:
+  - id: github.com/acme/infrastructure
+    workflow: reviewed
+workflows:
+  reviewed:
+    plan:
+      steps:
+        - run: proofline ci review --fail-on serious --timeout 10
+        - init
+        - plan
+```
+
+- The review gates the plan only while repositories cannot leave the workflow that holds the step. They cannot with no `workflow` in `allowed_overrides` and `allow_custom_workflows` off. With `workflow` in `allowed_overrides`, a pull request can choose another server-side workflow, including the built-in `default`, unless `allowed_workflows` lists only workflows that hold the step. Where repositories can also define workflows (`allow_custom_workflows`), a pull request author can define one without the step, or one that passes `--commit` naming another reviewed commit.
+- This works in the steps of a workflow, not in pre-workflow hooks. The CLI reads `HEAD_COMMIT` only when `ATLANTIS_TERRAFORM_VERSION` is also set and the job is not a GitHub Actions job. Atlantis does not set that variable for hooks, but hooks inherit the server's environment, so a server that exports it itself breaks the distinction.
+- Authenticate with `PROOFLINE_TOKEN` in the Atlantis server's environment. Use a service account key rather than a person's token. Atlantis `run` steps execute alongside code from the pull request, so treat the key as readable by every author whose pull requests the server plans, and rotate it.
+- Pass `--repo "$BASE_REPO_OWNER/$BASE_REPO_NAME"` when the server allows fork pull requests: under the `branch` checkout strategy the clone's `origin` is the fork.
+- With many projects in one pull request, lower `--timeout` or run the review in one project: projects plan one after another by default, so the waits add up, and with parallel plans each wait holds a pool slot. A project whose workflow lacks the step is not gated.
+- Bitbucket Cloud truncates `HEAD_COMMIT` to 12 characters. The CLI refuses it and does not expand it; pass the full SHA with `--commit`.
+
+`proofline ci deploy` does not read `HEAD_COMMIT`: under `merge`, an apply deploys the local merge commit, not the pull request's head.
+
 ## Whole-repository reviews
 
 Whole-repository reviews are in private beta. An organization administrator asks for access on the Private beta page of the organization's settings in the Proofline console. Until then, the server refuses each whole-repository review request and the command prints that advice.
