@@ -172,9 +172,22 @@ pub(crate) async fn manage(args: HooksArgs) -> anyhow::Result<()> {
             }
         }
         HooksAction::Uninstall(selection) => {
-            let dir = git::hooks_dir(here).await?;
+            // Install writes only to the repository's own directory, so only
+            // that one is cleaned; a hooks path belongs to its owner.
+            let dir = git::own_hooks_dir(here).await?;
+            let managed = match git::config(here, "core.hooksPath").await? {
+                Some(path) if !same_dir(&dir, &git::hooks_dir(here).await?).await => Some(path),
+                _ => None,
+            };
             for hook in selection.hooks() {
                 uninstall(&dir, hook).await?;
+                if let Some(path) = &managed {
+                    say(&format!(
+                        "core.hooksPath is {}, so its {} hook was left unchanged. Delete by hand any Proofline line in it.",
+                        one_line(path),
+                        hook.name()
+                    ));
+                }
             }
         }
     }
@@ -228,6 +241,18 @@ async fn write_executable(path: &Path, script: &str) -> anyhow::Result<()> {
     tokio::io::AsyncWriteExt::write_all(&mut file, script.as_bytes())
         .await
         .with_context(|| format!("could not write {}", path.display()))
+}
+
+/// Whether two paths name one directory, compared as written when either
+/// cannot be resolved.
+async fn same_dir(one: &Path, other: &Path) -> bool {
+    match (
+        tokio::fs::canonicalize(one).await,
+        tokio::fs::canonicalize(other).await,
+    ) {
+        (Ok(one), Ok(other)) => one == other,
+        _ => one == other,
+    }
 }
 
 async fn uninstall(dir: &Path, hook: Hook) -> anyhow::Result<()> {
