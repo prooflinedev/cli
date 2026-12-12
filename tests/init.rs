@@ -270,6 +270,10 @@ async fn an_installed_organization_gets_the_brief_and_exit_zero() {
     // setting, schema or exit-code rule of its own.
     for tool in [
         "`get_setup_status` | `proofline setup status --json`",
+        "`get_config` | `proofline config get --explain`",
+        "`plan_config` | `proofline config plan --file change.yaml`",
+        "`apply_config`",
+        "`proofline config apply --file change.yaml --revision REVISION --idempotency-key UUID`",
         "`list_operations` | `proofline config operations`",
         "`describe_operation` | `proofline config describe OPERATION --param NAME=VALUE`",
     ] {

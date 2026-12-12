@@ -3761,6 +3761,106 @@ async fn setup_gaps_keep_the_explicit_organization_in_copied_commands() {
     );
 }
 
+/// A root bundle given only with `--ca-cert` reaches each copied setup repair
+/// as its absolute path, so the copy keeps the read's trust when it runs from
+/// another directory, such as a repository checkout. The same file selected by
+/// `PROOFLINE_CA_CERT` stays in the environment instead.
+#[cfg(unix)]
+#[tokio::test]
+async fn setup_repairs_carry_an_explicit_ca_bundle_to_another_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(home.path()).unwrap();
+    let read = home.join("read");
+    let checkout = home.join("repository checkout");
+    std::fs::create_dir_all(read.join("corp certs")).unwrap();
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        read.join("corp certs/it's root.pem"),
+    )
+    .unwrap();
+    let relative = "corp certs/it's root.pem";
+    let absolute = read.join(relative).display().to_string();
+    let quoted = format!("'{}'", absolute.replace('\'', r"'\''"));
+
+    let result = configuration_result(json!({
+        "gaps": [{"scope":{"kind":"organization"}, "sentence":"Restore GitHub App access.",
+                  "command":"proofline setup status --json"}],
+        "blockers": []
+    }));
+    let server = ConfigServer::with_routes(result.clone(), status_routes()).await;
+    let expected = format!(
+        "proofline --base-url {} --org {ORG} --ca-cert {quoted} setup status --json",
+        server.origin
+    );
+    let run = |args: &[&str], directory: &std::path::Path, ca_cert: Option<&str>| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command
+            .args(["--base-url", &server.origin, "--org", ORG])
+            .args(args)
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env_remove("PROOFLINE_CA_CERT")
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .current_dir(directory)
+            .kill_on_drop(true);
+        if let Some(ca_cert) = ca_cert {
+            command.env("PROOFLINE_CA_CERT", ca_cert);
+        }
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    for view in [&["setup", "status"][..], &["status"]] {
+        let output = run(&[&["--ca-cert", relative][..], view].concat(), &read, None).await;
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let line = stdout.lines().last().unwrap();
+        let (_, command) = line.rsplit_once("  ").unwrap();
+        assert_eq!(command, expected, "{view:?}");
+
+        // The copy runs from the checkout, where the relative path names nothing.
+        let copied = command.replacen(
+            "proofline",
+            &format!("'{}'", env!("CARGO_BIN_EXE_proofline")),
+            1,
+        );
+        let mut shell = tokio::process::Command::new("sh");
+        shell
+            .args(["-c", &copied])
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env_remove("PROOFLINE_CA_CERT")
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .current_dir(&checkout)
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(15), shell.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            result
+        );
+
+        // Without a bundle, or with the inherited one, the command names none.
+        let inherited = run(view, &read, Some(relative)).await;
+        assert!(inherited.status.success(), "{inherited:?}");
+        let without = run(view, &read, None).await;
+        assert!(without.status.success(), "{without:?}");
+        let bare = expected.replace(&format!(" --ca-cert {quoted}"), "");
+        for output in [inherited, without] {
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(!stdout.contains("--ca-cert"), "{stdout}");
+            assert!(stdout.ends_with(&format!("  {bare}\n")), "{stdout}");
+        }
+    }
+}
+
 // #65075: an empty gap list beside a recorded first review reads as that
 // review, with the setup prompt's precedence: completion, then a running review
 // or retry, then the latest stopped attempt and the command that opens it.

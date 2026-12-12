@@ -5102,8 +5102,8 @@ fn served_word(value: &serde_json::Value) -> Option<String> {
 
 /// `proofline config get` at a terminal: the target it read, its
 /// environments, each problem with its repair, and the pending changes.
-/// Each ordinary change's apply command starts with `prefix`, from
-/// [`crate::setup::command_prefix`], so it reaches the service and
+/// Repair and apply commands start with `prefix`, from
+/// [`crate::setup::command_prefix`], so they reach the service and
 /// organization of the read. The JSON document stays one `--json` away.
 pub(crate) fn config_summary(
     document: &serde_json::Value,
@@ -5168,7 +5168,11 @@ pub(crate) fn config_summary(
         out.push("No setup problems.".to_owned());
     } else {
         out.push(style.paint(Sgr::Bold, "Problems").to_string());
-        out.extend(problems.iter().map(summary_problem));
+        out.extend(
+            problems
+                .iter()
+                .map(|problem| summary_problem(problem, prefix)),
+        );
     }
     out.push(String::new());
     let pending = &configuration["pending_changes"];
@@ -5232,7 +5236,7 @@ fn summary_environment(environment: &serde_json::Value, style: Style) -> String 
 /// One problem on one line: where it is, what is wrong and how it clears.
 /// Some kinds carry a server sentence in `reason` or `detail`; the rest are
 /// named by their kind and their most specific setup step.
-fn summary_problem(problem: &serde_json::Value) -> String {
+fn summary_problem(problem: &serde_json::Value, prefix: &str) -> String {
     let mut parts = Vec::new();
     let scope = served_text(&problem["environment"]["display_name"])
         .or_else(|| served_text(&problem["environment"]["external_key"]))
@@ -5254,7 +5258,7 @@ fn summary_problem(problem: &serde_json::Value) -> String {
             sentence
         });
     parts.push(sentence);
-    parts.extend(summary_repair(problem));
+    parts.extend(summary_repair(problem, prefix));
     format!("  {}", parts.join("  "))
 }
 
@@ -5267,7 +5271,7 @@ fn capitalized(text: &str) -> String {
 
 /// How a problem clears: the configuration command for its catalog
 /// operation, the link the server recorded, or who must act.
-fn summary_repair(problem: &serde_json::Value) -> Option<String> {
+fn summary_repair(problem: &serde_json::Value, prefix: &str) -> Option<String> {
     let repair = &problem["repair"];
     if let Some(operation) = served_text(&repair["operation"]) {
         let parameters: String = repair["parameters"]
@@ -5283,7 +5287,7 @@ fn summary_repair(problem: &serde_json::Value) -> Option<String> {
             })
             .collect();
         return Some(format!(
-            "run `proofline config describe {operation}{parameters}`"
+            "run `{prefix}config describe {operation}{parameters}`"
         ));
     }
     let link = served_text(&problem["console_url"])
@@ -5449,38 +5453,51 @@ mod config_summary_tests {
         );
     }
 
-    /// The apply command for a pending change reaches the service and
-    /// organization of the read: the default service prints a bare command,
-    /// a `--base-url` read and an `--org` read keep their option.
     #[test]
-    fn a_pending_change_apply_command_keeps_the_selected_service_and_organization() {
+    fn repair_and_apply_commands_keep_the_selected_service_and_organization() {
         let document = result(
             json!({"kind": "ORGANIZATION"}),
             json!({"pending_changes": {"sensitive": [], "ordinary": [
                 {"change_id": CHANGE, "operation": "repository.review_settings.update"},
             ]}}),
-            json!([]),
+            json!([{
+                "kind": "ENVIRONMENT_SETUP",
+                "reason": "The environment is not ready.",
+                "repair": {"operation": "environment.update", "parameters": {"env_id": ENVIRONMENT}},
+            }]),
         );
         let default = crate::origin::Origin::parse(crate::origin::DEFAULT_ORIGIN).unwrap();
         let development = crate::origin::Origin::parse("https://dev.proofline.example").unwrap();
         let org = uuid::Uuid::parse_str(ORG).unwrap();
-        for (prefix, command) in [
+        for (prefix, expected_prefix) in [
             (
                 crate::setup::command_prefix(Some(&default), None),
-                format!("proofline config apply {CHANGE}"),
+                "proofline".to_owned(),
             ),
             (
                 crate::setup::command_prefix(Some(&development), None),
-                format!("proofline --base-url https://dev.proofline.example config apply {CHANGE}"),
+                "proofline --base-url https://dev.proofline.example".to_owned(),
             ),
             (
                 crate::setup::command_prefix(Some(&default), Some(org)),
-                format!("proofline --org {ORG} config apply {CHANGE}"),
+                format!("proofline --org {ORG}"),
+            ),
+            (
+                crate::setup::command_prefix(Some(&development), Some(org)),
+                format!("proofline --base-url https://dev.proofline.example --org {ORG}"),
             ),
         ] {
             let lines = config_summary(&document, &prefix, Style::default()).unwrap();
-            let line = format!("  repository.review_settings.update  apply with `{command}`");
-            assert!(lines.contains(&line), "{line} not in {lines:?}");
+            for line in [
+                format!(
+                    "  The environment is not ready.  run `{expected_prefix} config describe environment.update --param env_id={ENVIRONMENT}`"
+                ),
+                format!(
+                    "  repository.review_settings.update  apply with `{expected_prefix} config apply {CHANGE}`"
+                ),
+            ] {
+                assert!(lines.contains(&line), "{line} not in {lines:?}");
+            }
         }
     }
 

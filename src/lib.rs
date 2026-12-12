@@ -1108,6 +1108,11 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         _ => {}
     }
     let origin = Origin::parse(&cli.base_url)?;
+    // A printed setup repair names a bundle given only on this command line.
+    let follow_ca = setup::explicit_ca_cert(
+        cli.ca_cert.as_deref(),
+        std::env::var_os("PROOFLINE_CA_CERT").as_deref(),
+    );
     let color = cli.color;
     match cli.command {
         Command::Completions { shell } => {
@@ -1134,6 +1139,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                     verdict,
                     &origin,
                     (!stored).then_some(organization),
+                    follow_ca.as_deref(),
                     color.stdout(),
                 )
             } else {
@@ -1335,7 +1341,16 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         Command::Logout => logout(&origin, token.is_some())
             .await
             .map(|()| Verdict::Done),
-        Command::Status { json } => status(Http::new(origin)?, token, cli.org, json).await,
+        Command::Status { json } => {
+            status(
+                Http::new(origin)?,
+                token,
+                cli.org,
+                follow_ca.as_deref(),
+                json,
+            )
+            .await
+        }
         Command::Review(args) => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             review(&api, &args).await
@@ -1382,7 +1397,15 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             })
         }
         Command::Doctor(args) => {
-            doctor::run(Http::new(origin)?, token, cli.org, &args, color.stdout()).await
+            doctor::run(
+                Http::new(origin)?,
+                token,
+                cli.org,
+                &args,
+                follow_ca.as_deref(),
+                color.stdout(),
+            )
+            .await
         }
         Command::Guidance { repository, json } => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
@@ -2081,6 +2104,7 @@ async fn status(
     http: Http,
     token: Option<SecretString>,
     org: Option<Uuid>,
+    ca_cert: Option<&std::path::Path>,
     json: bool,
 ) -> anyhow::Result<Verdict> {
     use std::io::IsTerminal as _;
@@ -2116,7 +2140,7 @@ async fn status(
         }
         Err(error) => return Err(error),
     };
-    let (report, result) = status_report(&http, loaded, view).await;
+    let (report, result) = status_report(&http, loaded, view, ca_cert).await;
     let mut stdout = std::io::stdout().lock();
     match view {
         StatusView::Json => {
@@ -2144,6 +2168,7 @@ async fn status_report(
     http: &Http,
     loaded: credentials::ApiCredential,
     view: StatusView,
+    ca_cert: Option<&std::path::Path>,
 ) -> (StatusReport, Result<(), ApiError>) {
     let credentials::ApiCredential {
         credential,
@@ -2197,7 +2222,7 @@ async fn status_report(
     };
     let mut setup_lines = Vec::new();
     let setup = if result.is_ok() && !from_clerk && delegates {
-        Some(setup_diagnostics(&api, http, &credential, view, &mut setup_lines).await)
+        Some(setup_diagnostics(&api, http, &credential, view, ca_cert, &mut setup_lines).await)
     } else {
         None
     };
@@ -2375,6 +2400,7 @@ async fn setup_diagnostics(
     http: &Http,
     credential: &Credential,
     view: StatusView,
+    ca_cert: Option<&std::path::Path>,
     lines: &mut Vec<String>,
 ) -> StatusSetup {
     let pipe = view == StatusView::Pipe;
@@ -2422,7 +2448,7 @@ async fn setup_diagnostics(
                 };
                 let gaps = setup::status_command_lines(
                     setup::status_data(&result),
-                    &setup::command_prefix(Some(http.origin()), target),
+                    &setup::program_prefix("proofline", Some(http.origin()), target, ca_cert),
                     layout,
                 )?
                 .context("the server returned no setup gap list")?;

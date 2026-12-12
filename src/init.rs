@@ -132,7 +132,7 @@ pub(crate) async fn run(
                 std::env::current_exe().ok().as_deref(),
                 std::env::var_os("PATH").as_deref(),
             );
-            let ca_cert = explicit_ca_cert(
+            let ca_cert = setup::explicit_ca_cert(
                 args.ca_cert.as_deref(),
                 std::env::var_os("PROOFLINE_CA_CERT").as_deref(),
             );
@@ -407,19 +407,6 @@ fn program(exe: Option<&Path>, path: Option<&OsStr>) -> String {
     } else {
         exe
     }
-}
-
-/// The root bundle each printed command names with `--ca-cert`: the one given
-/// on init's command line, as an absolute path so a command run from a
-/// repository checkout still finds it. None when no bundle was given or
-/// `PROOFLINE_CA_CERT` selects the same file, which a command run from the
-/// same shell reads again.
-fn explicit_ca_cert(given: Option<&Path>, environment: Option<&OsStr>) -> Option<PathBuf> {
-    let given = given?;
-    if environment.is_some_and(|selected| Path::new(selected) == given) {
-        return None;
-    }
-    Some(std::path::absolute(given).unwrap_or_else(|_| given.to_owned()))
 }
 
 /// The setup ladder of an organization init stopped waiting for. Rung 0 is
@@ -781,14 +768,15 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        DEFAULT_POLL, Installation, MAX_POLL, Stop, app_line, explicit_ca_cert, installation,
-        ladder, poll_interval, program, reusable, setup_scopes, sign_in_stop,
+        DEFAULT_POLL, Installation, MAX_POLL, Stop, app_line, installation, ladder, poll_interval,
+        program, reusable, setup_scopes, sign_in_stop,
     };
     use crate::StorageRefused;
     use crate::api::ApiError;
     use crate::credentials::{Credential, Source};
     use crate::device::DeviceError;
     use crate::origin::{DEFAULT_ORIGIN, Origin};
+    use crate::setup::explicit_ca_cert;
 
     const INSTALL: &str = "https://github.com/apps/proofline/installations/new";
 

@@ -837,6 +837,115 @@ async fn doctor_status_prints_the_v2_setup_gaps_without_a_checkout() {
     assert_eq!(*reads.lock().unwrap(), 0);
 }
 
+/// A root bundle given only with `--ca-cert` reaches each command the status
+/// view prints as its absolute path, so a copy run from a repository checkout
+/// keeps the read's trust. An inherited `PROOFLINE_CA_CERT` stays in the
+/// environment, and a read without a bundle names none.
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_status_carries_an_explicit_ca_bundle_into_copied_commands() {
+    let home = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(home.path()).unwrap();
+    let read = home.join("read");
+    let checkout = home.join("repository checkout");
+    std::fs::create_dir_all(read.join("corp certs")).unwrap();
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        read.join("corp certs/it's root.pem"),
+    )
+    .unwrap();
+    let relative = "corp certs/it's root.pem";
+    let absolute = read.join(relative).display().to_string();
+    let quoted = format!("'{}'", absolute.replace('\'', r"'\''"));
+    let run = |origin: &str, directory: &Path, ca_cert: Option<&str>, inherited: bool| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command
+            .args(["--base-url", origin, "--org", ORG])
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env_remove("PROOFLINE_CA_CERT")
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .current_dir(directory)
+            .kill_on_drop(true);
+        match (ca_cert, inherited) {
+            (Some(ca_cert), true) => {
+                command.env("PROOFLINE_CA_CERT", ca_cert);
+            }
+            (Some(ca_cert), false) => {
+                command.args(["--ca-cert", ca_cert]);
+            }
+            (None, _) => {}
+        }
+        command.args(["doctor", "--status"]);
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+
+    let gaps = json!({"gaps": [
+        {"code": "GITHUB_APP_SUSPENDED", "scope": {"kind": "organization"},
+         "sentence": "Restore the GitHub App.", "command": "proofline doctor --status"},
+    ]});
+    let (origin, reads) = serve_status(answer(gaps)).await;
+    let gap_command =
+        format!("proofline --base-url {origin} --org {ORG} --ca-cert {quoted} doctor --status");
+    let output = run(&origin, &read, Some(relative), false).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let printed = text(&output.stdout);
+    assert_eq!(
+        printed,
+        format!("Organization  Restore the GitHub App.  {gap_command}\n")
+    );
+
+    // The copy runs from the checkout, where the relative path names nothing.
+    let copied = gap_command.replacen(
+        "proofline",
+        &format!("'{}'", env!("CARGO_BIN_EXE_proofline")),
+        1,
+    );
+    let mut shell = tokio::process::Command::new("sh");
+    shell
+        .args(["-c", &copied])
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env_remove("PROOFLINE_ORGANIZATION_ID")
+        .env_remove("PROOFLINE_CA_CERT")
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .current_dir(&checkout)
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(15), shell.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), printed);
+
+    let bare = printed.replace(&format!(" --ca-cert {quoted}"), "");
+    for inherited in [
+        run(&origin, &read, Some(relative), true).await,
+        run(&origin, &read, None, false).await,
+    ] {
+        assert!(inherited.status.success(), "{}", text(&inherited.stderr));
+        assert_eq!(text(&inherited.stdout), bare);
+    }
+    assert_eq!(*reads.lock().unwrap(), 4);
+
+    // The empty-set sentence names the setup read with the same trust.
+    let (origin, _) = serve_status(answer(json!({"gaps": []}))).await;
+    let output = run(&origin, &read, Some(relative), false).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains(&format!(
+            "Run `proofline --base-url {origin} --ca-cert {quoted} setup status --org {ORG}` for details."
+        )),
+        "{}",
+        text(&output.stdout)
+    );
+}
+
 #[tokio::test]
 async fn doctor_status_names_the_scope_a_refused_credential_lacks() {
     let (origin, reads) = serve_status(Arc::new(|| {

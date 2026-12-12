@@ -306,10 +306,11 @@ pub(crate) async fn run(
     token: Option<SecretString>,
     org: Option<Uuid>,
     args: &DoctorArgs,
+    ca_cert: Option<&Path>,
     style: Style,
 ) -> anyhow::Result<Verdict> {
     if args.status {
-        return status(http.origin().clone(), token, org, args.json).await;
+        return status(http.origin().clone(), token, org, ca_cert, args.json).await;
     }
     let root = checkout_root(&std::env::current_dir()?)?;
     let (file, yaml) = match find(&root).await? {
@@ -444,6 +445,7 @@ async fn status(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
+    ca_cert: Option<&Path>,
     json: bool,
 ) -> anyhow::Result<Verdict> {
     let (org, answer) = crate::config::organization_request(
@@ -458,7 +460,7 @@ async fn status(
         None,
     )
     .await?;
-    let service = crate::setup::command_prefix(Some(&origin), None);
+    let service = crate::setup::program_prefix("proofline", Some(&origin), None, ca_cert);
     let status = match answer {
         Ok(status) => status,
         Err(ApiError::Problem {
@@ -486,7 +488,7 @@ async fn status(
     } else {
         let layout = crate::setup::Layout::for_stdout();
         // A follow-up can use a different stored sign-in than the API read.
-        let prefix = crate::setup::command_prefix(Some(&origin), Some(org));
+        let prefix = crate::setup::program_prefix("proofline", Some(&origin), Some(org), ca_cert);
         for line in crate::setup::gap_list_lines(gaps, &prefix, layout)? {
             writeln!(stdout, "{line}")?;
         }

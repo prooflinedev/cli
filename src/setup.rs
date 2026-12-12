@@ -1,7 +1,8 @@
 //! Setup from a shell: the hosted setup reads, and the setup instructions.
 
+use std::ffi::OsStr;
 use std::io::{IsTerminal as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use clap::Subcommand;
@@ -65,13 +66,15 @@ impl Command {
 
     /// Prints a read's answer. `target` is the organization a printed
     /// command must name with `--org`: `None` when a stored sign-in already
-    /// selects it. `style` paints the candidate list.
+    /// selects it. `ca_cert` is the bundle it must name with `--ca-cert`, from
+    /// [`explicit_ca_cert`]. `style` paints the candidate list.
     pub(crate) fn print_result(
         &self,
         result: &Value,
         verdict: Verdict,
         origin: &Origin,
         target: Option<Uuid>,
+        ca_cert: Option<&Path>,
         style: Style,
     ) -> anyhow::Result<Verdict> {
         if let Self::Candidates { query, json } = self
@@ -87,7 +90,7 @@ impl Command {
             && verdict == Verdict::Done
             && let Some(lines) = status_command_lines(
                 status_data(result),
-                &command_prefix(Some(origin), target),
+                &program_prefix("proofline", Some(origin), target, ca_cert),
                 Layout::for_stdout(),
             )?
         {
@@ -373,6 +376,22 @@ fn awaiting_approval(gaps: &Value, approval: &Value) -> Value {
 /// stored sign-in already selects. The prefix carries no credential.
 pub(crate) fn command_prefix(origin: Option<&Origin>, organization: Option<Uuid>) -> String {
     program_prefix("proofline", origin, organization, None)
+}
+
+/// The root bundle a printed command names with `--ca-cert`: the one given on
+/// the command line, as an absolute path so a command run from a repository
+/// checkout still finds it. None when no bundle was given or
+/// `PROOFLINE_CA_CERT` selects the same file, which a command run from the
+/// same shell reads again.
+pub(crate) fn explicit_ca_cert(
+    given: Option<&Path>,
+    environment: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let given = given?;
+    if environment.is_some_and(|selected| Path::new(selected) == given) {
+        return None;
+    }
+    Some(std::path::absolute(given).unwrap_or_else(|_| given.to_owned()))
 }
 
 /// [`command_prefix`] started by `program`, a shell word that runs this CLI,
