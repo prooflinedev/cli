@@ -242,7 +242,7 @@ async fn an_installed_organization_gets_the_brief_and_exit_zero() {
             "org:read in the browser\n  Rung 2  Repository YAML\n          {prefix}config get "
         ),
         format!("          {prefix}config get --explain --repo OWNER/REPO "),
-        format!("          {prefix}doctor "),
+        format!("          {prefix}doctor --repo OWNER/REPO "),
         format!("  Rung 3  {prefix}connections list "),
         format!("  Rung 4  {prefix}connections list "),
     ] {
@@ -460,10 +460,16 @@ async fn a_terminal_gets_the_ladder_and_brief_adds_the_pointer() {
         ),
         format!("Rung 2  Repository YAML\n          {target}config get --explain "),
         format!("{target}config get --explain --repo OWNER/REPO "),
-        format!("{target}doctor "),
     ] {
         assert!(shown.contains(&format!("  {command}")), "{shown}");
     }
+    let validation_command = format!("{target}doctor --repo OWNER/REPO ");
+    let validation = shown
+        .lines()
+        .find(|line| line.trim_start().starts_with(&validation_command))
+        .expect("the ladder names the repository in the validation command");
+    assert!(validation.contains("that repository's checkout"), "{shown}");
+    assert!(validation.contains("current write access"), "{shown}");
     for command in ["reviews candidates", "setup candidates", "review --repo"] {
         assert!(!shown.contains(command), "{shown}");
     }
@@ -696,7 +702,10 @@ async fn a_fresh_setup_sign_in_gets_the_org_read_step_before_every_optional_rung
         "{ladder}"
     );
     assert_eq!(lines.next(), Some("  Rung 2  Repository YAML"));
-    for subcommand in ["config get --explain --repo OWNER/REPO", "doctor"] {
+    for subcommand in [
+        "config get --explain --repo OWNER/REPO",
+        "doctor --repo OWNER/REPO",
+    ] {
         assert!(
             lines
                 .next()

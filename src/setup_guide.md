@@ -1,6 +1,6 @@
 # Proofline setup brief
 
-Brief version 4
+Brief version 5
 
 `proofline init` prints the setup ladder for one organization. Climb it one
 rung at a time and stop when the person has what they asked for.
@@ -17,10 +17,12 @@ rung at a time and stop when the person has what they asked for.
 - **Rungs 2 to 4 need `org:read`.** When the ladder prints a sign-in command
   above Rung 2, run it before whichever optional rung the person picks.
 - **Rung 2, repository YAML.** Start only when the person asks. The ladder's
-  `config get --explain --repo OWNER/REPO` reads the effective settings
-  document and its sources. Plain `config get` lists setup gaps and repair
-  operations. File ownership is unknown while the default-branch capture is
-  pending.
+  `config get --explain --repo OWNER/REPO` reads effective settings and their
+  sources using Proofline's default-branch capture. File ownership is unknown
+  while that capture is pending. Plain `config get` lists setup gaps and repair
+  operations. Use the same repository in `doctor --repo OWNER/REPO` and run it
+  in that repository's checkout to validate the local YAML draft. Validation
+  requires current write access to that repository.
 - **Rungs 3 and 4.** Follow the ladder for Slack or cloud evidence only when
   the person asks for it.
 

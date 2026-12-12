@@ -481,14 +481,15 @@ fn ladder(
             "approve org:read in the browser",
         ));
     }
+    let repository = "OWNER/REPO";
     optional_steps.extend([
         (
-            format!("{indented}config get --explain --repo OWNER/REPO"),
+            format!("{indented}config get --explain --repo {repository}"),
             "read the effective settings and their sources",
         ),
         (
-            format!("{indented}doctor"),
-            "check this checkout's .proofline.yaml",
+            format!("{indented}doctor --repo {repository}"),
+            "run in that repository's checkout to validate the local draft (requires current write access)",
         ),
         (
             format!("Rung 3  {prefix}connections list"),
@@ -906,7 +907,7 @@ mod tests {
         assert_eq!(lines[5], "Optional, when the person asks for one:");
         let prefix = format!("proofline --org {organization} ");
         assert_eq!(line(&lines, "Rung 2"), "Rung 2  Repository YAML");
-        line(&lines, &format!("{prefix}doctor "));
+        line(&lines, &format!("{prefix}doctor --repo OWNER/REPO "));
         for (rung, command) in [
             ("Rung 3", format!("{prefix}connections list ")),
             ("Rung 4", format!("{prefix}connections list ")),
@@ -1090,7 +1091,7 @@ mod tests {
                     .trim_start()
                     .starts_with(&format!("{prefix}config get --explain --repo OWNER/REPO "))
         }));
-        line(&lines, &format!("{prefix}doctor "));
+        line(&lines, &format!("{prefix}doctor --repo OWNER/REPO "));
 
         let loopback = Origin::parse("http://[::1]:8080").unwrap();
         let lines = ladder(
