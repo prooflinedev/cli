@@ -559,6 +559,83 @@ pub(crate) async fn remote_repository(remote: &str) -> Result<RemoteRepository, 
     RemoteRepository::parse(&url).ok_or(GitError::UnknownRemote)
 }
 
+/// The most `ssh -G` may take; it reads configuration and does not connect.
+const SSH_CONFIG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The host SSH connects to for `host`, from `ssh -G`, when it differs: an
+/// alias's host. `None` when `host` is no alias or SSH cannot say.
+pub(crate) async fn ssh_host(host: &str) -> Option<String> {
+    let url = url::Url::parse(&format!("ssh://{host}/")).ok()?;
+    let Some(url::Host::Domain(name)) = url.host() else {
+        return None;
+    };
+    // A host that starts with `-` would be read as an option, as Git refuses.
+    if name.starts_with('-') {
+        return None;
+    }
+    let mut command = Command::new("ssh");
+    command.arg("-G");
+    if let Some(port) = url.port() {
+        command.arg("-p").arg(port.to_string());
+    }
+    command
+        .arg("--")
+        .arg(name)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(SSH_CONFIG_TIMEOUT, command.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    ssh_destination(
+        name,
+        url.port().is_some(),
+        &String::from_utf8_lossy(&output.stdout),
+    )
+}
+
+/// The `hostname` and `port` in `ssh -G` output, as `parse` writes a host,
+/// when they name another lookup than `name` with its port, if `named_port`.
+/// GitHub's SSH over port 443 (`ssh.github.com`) is github.com.
+fn ssh_destination(name: &str, named_port: bool, config: &str) -> Option<String> {
+    let value = |key: &str| {
+        config
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix(' '))
+    };
+    let hostname = value("hostname")?;
+    if hostname.is_empty()
+        || hostname.starts_with('-')
+        || hostname.contains(|character: char| {
+            character.is_whitespace()
+                || character.is_control()
+                || matches!(character, '/' | '\\' | '?' | '#' | '@')
+        })
+    {
+        return None;
+    }
+    let mut hostname = url::Url::parse(&format!("ssh://{hostname}/"))
+        .ok()?
+        .host_str()?
+        .to_ascii_lowercase();
+    let mut port = value("port").and_then(|port| port.parse::<u16>().ok());
+    if hostname == "ssh.github.com" {
+        hostname = "github.com".to_owned();
+        port = None;
+    }
+    let same_host = hostname.eq_ignore_ascii_case(name);
+    let destination = match port {
+        Some(22) | None => hostname,
+        Some(port) => format!("{hostname}:{port}"),
+    };
+    // The same host is a new lookup only without the port the remote named.
+    (!same_host || (named_port && !destination.contains(':'))).then_some(destination)
+}
+
 /// The checkout's `HEAD` commit.
 pub async fn head() -> Result<String, GitError> {
     let sha = git(&["rev-parse", "--verify", "HEAD^{commit}"]).await?;
@@ -578,10 +655,13 @@ pub fn commit_sha(raw: &str) -> Result<String, GitError> {
 
 /// Coordinates from a clone URL. Only the server can establish whether this
 /// host and project belong to the selected organization.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RemoteRepository {
     pub(crate) host: String,
     pub(crate) full_name: String,
+    /// Reached over SSH (an `ssh://` or scp-style URL), where `host` may be an
+    /// alias in the SSH config.
+    pub(crate) ssh: bool,
 }
 
 impl RemoteRepository {
@@ -624,6 +704,7 @@ impl RemoteRepository {
         Some(Self {
             host,
             full_name: full_name.to_owned(),
+            ssh: scheme == "ssh",
         })
     }
 }
@@ -653,7 +734,8 @@ mod tests {
             RemoteRepository::parse("git@gitlab.com:Group/Team/web.git"),
             Some(RemoteRepository {
                 host: "gitlab.com".to_owned(),
-                full_name: "Group/Team/web".to_owned()
+                full_name: "Group/Team/web".to_owned(),
+                ssh: true,
             })
         );
         assert_eq!(
@@ -662,9 +744,80 @@ mod tests {
                 .host,
             "git.example:8443"
         );
+        assert!(
+            !RemoteRepository::parse("https://github.com/acme/web")
+                .unwrap()
+                .ssh
+        );
+        assert!(
+            RemoteRepository::parse("ssh://git@github.com/acme/web")
+                .unwrap()
+                .ssh
+        );
         assert!(RemoteRepository::parse("https://gitlab.com/group/../web.git").is_none());
         assert_eq!(full_name("https://github.com/"), None);
         assert_eq!(full_name("/srv/repo"), None);
+    }
+
+    #[test]
+    fn an_ssh_alias_reads_as_the_host_ssh_connects_to() {
+        let config =
+            |hostname: &str, port: &str| format!("user git\nhostname {hostname}\nport {port}\n");
+        assert_eq!(
+            ssh_destination("github-work", false, &config("github.com", "22")).as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            ssh_destination("ghe-work", false, &config("GHE.example.com", "2222")).as_deref(),
+            Some("ghe.example.com:2222")
+        );
+        // GitHub's SSH over port 443 reaches github.com, so it is github.com.
+        assert_eq!(
+            ssh_destination("github-work", false, &config("ssh.github.com", "443")).as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            ssh_destination("github.com", false, &config("ssh.github.com", "443")),
+            None
+        );
+        // `ssh://git@github.com:443/` reaches ssh.github.com, so its lookup
+        // as `github.com:443` is tried again as github.com.
+        assert_eq!(
+            ssh_destination("github.com", true, &config("ssh.github.com", "443")).as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            ssh_destination("github.com", true, &config("github.com", "443")),
+            None
+        );
+        // A host that is no alias keeps its lookup, whatever port SSH uses.
+        assert_eq!(
+            ssh_destination("github.com", false, &config("github.com", "2222")),
+            None
+        );
+        assert_eq!(
+            ssh_destination("GitHub.com", false, &config("github.com", "22")),
+            None
+        );
+        // Output that names no usable host leaves the remote's host.
+        for output in [
+            "user git\nport 22\n".to_owned(),
+            config("", "22"),
+            config("-oProxyCommand=x", "22"),
+            config("a b", "22"),
+            config("evil.example/acme", "22"),
+        ] {
+            assert_eq!(
+                ssh_destination("github-work", false, &output),
+                None,
+                "{output:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ssh_is_never_asked_about_a_host_that_reads_as_an_option() {
+        assert_eq!(ssh_host("-oProxyCommand=touch").await, None);
     }
 
     #[test]
