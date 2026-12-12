@@ -1,8 +1,10 @@
 //! The noninteractive install contract exercised through the shipped binary.
 
 use std::fs;
+use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::thread;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -28,6 +30,20 @@ fn command(binary: &Path, home: &Path) -> Command {
     command
 }
 
+fn run_output(command: &mut Command) -> Output {
+    // On Linux, a sibling test thread that forks while `fs::copy` holds a
+    // write descriptor to the freshly copied binary can briefly trigger
+    // `ETXTBSY` until the child reaches `execve`, a window of microseconds.
+    for _ in 0..1000 {
+        match command.output() {
+            Ok(output) => return output,
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => thread::yield_now(),
+            Err(error) => panic!("failed to run command: {error}"),
+        }
+    }
+    command.output().unwrap()
+}
+
 #[test]
 fn unattended_registration_preserves_settings_and_uses_the_installed_binary() {
     let root = TempDir::new().unwrap();
@@ -40,7 +56,10 @@ fn unattended_registration_preserves_settings_and_uses_the_installed_binary() {
     } else {
         "proofline"
     });
-    fs::copy(env!("CARGO_BIN_EXE_proofline"), &binary).unwrap();
+    let source = Path::new(env!("CARGO_BIN_EXE_proofline"));
+    if fs::hard_link(source, &binary).is_err() {
+        fs::copy(source, &binary).unwrap();
+    }
     let executable = binary.canonicalize().unwrap();
     for (client, relative) in [
         ("claude-code", ".claude.json"),
@@ -57,10 +76,8 @@ fn unattended_registration_preserves_settings_and_uses_the_installed_binary() {
             .to_string()
         };
         fs::write(&path, &original).unwrap();
-        let installed = command(&binary, &home)
-            .args(["agent", "install", client, "--yes"])
-            .output()
-            .unwrap();
+        let installed =
+            run_output(command(&binary, &home).args(["agent", "install", client, "--yes"]));
         assert!(
             installed.status.success(),
             "{}",
@@ -86,10 +103,8 @@ fn unattended_registration_preserves_settings_and_uses_the_installed_binary() {
             server["args"],
             json!(["--base-url", "https://proofline.sh", "mcp"])
         );
-        let replay = command(&binary, &home)
-            .args(["agent", "install", client, "--yes"])
-            .output()
-            .unwrap();
+        let replay =
+            run_output(command(&binary, &home).args(["agent", "install", client, "--yes"]));
         assert!(replay.status.success());
         assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
     }

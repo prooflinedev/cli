@@ -32,14 +32,17 @@ storage_members AS (
 ),
 member_estimates AS (
     SELECT m.table_oid,
-           CASE WHEN c.relkind IN ('r', 'm') AND c.reltuples >= 0
-                THEN greatest(c.reltuples::bigint, s.n_live_tup)
+           -- An unknown or zero estimate can predate inserts. Bound it by
+           -- main-fork pages for heaps, including zero for a zero-page heap.
+           CASE WHEN c.relkind IN ('r', 'm')
+                     AND (c.reltuples < 0 OR greatest(c.reltuples::bigint, s.n_live_tup) = 0)
+                     AND c.relam = (SELECT oid FROM pg_catalog.pg_am WHERE amname = 'heap')
                 -- A heap page has a 24-byte header. Each tuple needs at least
                 -- 24 aligned bytes and a 4-byte line pointer (MaxHeapTuplesPerPage).
-                WHEN c.reltuples < 0 AND c.relkind IN ('r', 'm')
-                     AND c.relam = (SELECT oid FROM pg_catalog.pg_am WHERE amname = 'heap')
                 THEN (pg_catalog.pg_relation_size(c.oid::regclass, 'main') / layout.block_size)
-                     * ((layout.block_size - 24) / 28) END AS rows,
+                     * ((layout.block_size - 24) / 28)
+                WHEN c.relkind IN ('r', 'm') AND c.reltuples >= 0
+                THEN greatest(c.reltuples::bigint, s.n_live_tup) END AS rows,
            CASE WHEN c.relkind IN ('r', 'm')
                 THEN pg_catalog.pg_total_relation_size(c.oid::regclass) END AS bytes
     FROM storage_members m
@@ -53,6 +56,60 @@ estimates AS (
            CASE WHEN count(bytes) = count(*) THEN sum(bytes)::bigint END AS estimated_bytes
     FROM member_estimates
     GROUP BY table_oid
+),
+index_dependencies AS (
+    SELECT conindid, bool_or(contype IN ('p', 'u', 'x')) AS owned,
+           bool_or(contype = 'f') AS foreign_key_referenced
+    FROM pg_catalog.pg_constraint
+    WHERE contype IN ('p', 'u', 'x', 'f')
+    GROUP BY conindid
+),
+table_indexes AS (
+    SELECT x.indrelid, jsonb_agg(jsonb_build_object(
+        'name', i.relname,
+        'method', am.amname,
+        'columns', cols.names,
+        'key_column_count', x.indnkeyatts,
+        'unique', x.indisunique,
+        'immediate', x.indimmediate,
+        'partial', x.indpred IS NOT NULL,
+        'valid', x.indisvalid,
+        'constraint_owned', coalesce(dependencies.owned, false),
+        'foreign_key_referenced', coalesce(dependencies.foreign_key_referenced, false),
+        'attached_to_parent', EXISTS (
+            SELECT 1 FROM pg_catalog.pg_inherits parent
+            WHERE parent.inhrelid = x.indexrelid
+        ),
+        'attachment_sorting_checked', true,
+        -- pg_index gained indnullsnotdistinct in PostgreSQL 15. An older
+        -- server has no such index, and its row has no such key.
+        'nulls_not_distinct', coalesce(
+            (pg_catalog.to_jsonb(x) ->> 'indnullsnotdistinct')::boolean, false),
+        'attachable', CASE WHEN x.indisunique AND x.indisvalid AND am.amname = 'btree'
+            AND x.indexprs IS NULL AND x.indpred IS NULL
+            AND 0 = ALL (x.indoption::smallint[])
+            AND r.relkind = 'r' AND NOT coalesce(dependencies.owned, false)
+            -- PostgreSQL omits the opclass and collation from the full
+            -- definition only for the column's defaults. Opclass options
+            -- also decorate a key. INCLUDE and storage options follow ')'.
+            THEN pg_catalog.starts_with(pg_catalog.pg_get_indexdef(i.oid),
+                pg_catalog.format('CREATE UNIQUE INDEX %I ON %I.%I USING %I (%s)',
+                    i.relname, r.schema_name, r.table_name, am.amname, cols.plain_keys))
+            ELSE false END
+    ) ORDER BY i.relname) AS indexes
+    FROM relations r
+    JOIN pg_catalog.pg_index x ON x.indrelid = r.oid
+    JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+    JOIN pg_catalog.pg_am am ON am.oid = i.relam
+    CROSS JOIN LATERAL (
+        SELECT jsonb_agg(a.attname ORDER BY key.position) AS names,
+               string_agg(pg_catalog.quote_ident(a.attname), ', ' ORDER BY key.position)
+                   FILTER (WHERE key.position <= x.indnkeyatts) AS plain_keys
+        FROM unnest(x.indkey::smallint[]) WITH ORDINALITY AS key(number, position)
+        LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = r.oid AND a.attnum = key.number
+    ) cols
+    LEFT JOIN index_dependencies dependencies ON dependencies.conindid = x.indexrelid
+    GROUP BY x.indrelid
 ),
 table_metadata AS (
     SELECT r.schema_name, r.table_name, r.relkind = 'p' AS partitioned,
@@ -91,52 +148,7 @@ table_metadata AS (
                FROM pg_catalog.pg_attribute a
                WHERE a.attrelid = r.oid AND a.attnum > 0 AND NOT a.attisdropped
            ), '[]'::jsonb) AS columns,
-           coalesce((
-               SELECT jsonb_agg(jsonb_build_object(
-                   'name', i.relname,
-                   'method', am.amname,
-                   'columns', cols.names,
-                   'key_column_count', x.indnkeyatts,
-                   'unique', x.indisunique,
-                   'partial', x.indpred IS NOT NULL,
-                   'valid', x.indisvalid,
-                   'constraint_owned', dependencies.owned,
-                   'foreign_key_referenced', dependencies.foreign_key_referenced,
-                   'attached_to_parent', EXISTS (
-                       SELECT 1 FROM pg_catalog.pg_inherits parent
-                       WHERE parent.inhrelid = x.indexrelid
-                   ),
-                   'attachment_sorting_checked', true,
-                   'attachable', CASE WHEN x.indisunique AND x.indisvalid AND am.amname = 'btree'
-                       AND x.indexprs IS NULL AND x.indpred IS NULL
-                       AND 0 = ALL (x.indoption::smallint[])
-                       AND r.relkind = 'r' AND NOT dependencies.owned
-                       -- PostgreSQL omits the opclass and collation from the full
-                       -- definition only for the column's defaults. Opclass options
-                       -- also decorate a key. INCLUDE and storage options follow ')'.
-                       THEN pg_catalog.starts_with(pg_catalog.pg_get_indexdef(i.oid),
-                           pg_catalog.format('CREATE UNIQUE INDEX %I ON %I.%I USING %I (%s)',
-                               i.relname, r.schema_name, r.table_name, am.amname, cols.plain_keys))
-                       ELSE false END
-               ) ORDER BY i.relname)
-               FROM pg_catalog.pg_index x
-               JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
-               JOIN pg_catalog.pg_am am ON am.oid = i.relam
-               CROSS JOIN LATERAL (
-                   SELECT jsonb_agg(a.attname ORDER BY key.position) AS names,
-                          string_agg(pg_catalog.quote_ident(a.attname), ', ' ORDER BY key.position)
-                              FILTER (WHERE key.position <= x.indnkeyatts) AS plain_keys
-                   FROM unnest(x.indkey::smallint[]) WITH ORDINALITY AS key(number, position)
-                   LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = r.oid AND a.attnum = key.number
-               ) cols
-               CROSS JOIN LATERAL (
-                   SELECT coalesce(bool_or(k.contype IN ('p', 'u', 'x')), false) AS owned,
-                          coalesce(bool_or(k.contype = 'f'), false) AS foreign_key_referenced
-                   FROM pg_catalog.pg_constraint k
-                   WHERE k.conindid = x.indexrelid
-               ) dependencies
-               WHERE x.indrelid = r.oid
-           ), '[]'::jsonb) AS indexes,
+           coalesce(idx.indexes, '[]'::jsonb) AS indexes,
            coalesce((
                SELECT jsonb_agg(jsonb_build_object(
                    'name', k.conname,
@@ -147,6 +159,10 @@ table_metadata AS (
                        JOIN pg_catalog.pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = key.number
                    ), '[]'::jsonb),
                    'validated', k.convalidated,
+                   -- PostgreSQL 18 records `conenforced`; every constraint on an
+                   -- earlier server is enforced.
+                   'enforced', coalesce((pg_catalog.to_jsonb(k) ->> 'conenforced')::boolean,
+                                        pg_catalog.current_setting('server_version_num')::int < 180000),
                    -- Only whether the check is exactly `column IS NOT NULL` on its
                    -- one column; the expression itself stays out of the snapshot.
                    'not_null_check', k.contype = 'c' AND coalesce((
@@ -173,6 +189,7 @@ table_metadata AS (
                WHERE k.conrelid = r.oid
            ), '[]'::jsonb) AS constraints
     FROM relations r
+    LEFT JOIN table_indexes idx ON idx.indrelid = r.oid
     LEFT JOIN estimates e ON e.table_oid = r.oid
     LEFT JOIN pg_catalog.pg_inherits i ON r.relispartition AND i.inhrelid = r.oid
     LEFT JOIN pg_catalog.pg_class parent ON parent.oid = i.inhparent

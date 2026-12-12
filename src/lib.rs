@@ -38,6 +38,7 @@ mod severity;
 pub mod style;
 pub mod text;
 mod tls;
+mod unique_json;
 pub mod update;
 
 use std::io::{IsTerminal as _, Write as _};
@@ -403,7 +404,12 @@ enum Command {
     /// beta in the Proofline console.
     #[command(subcommand)]
     Session(tools::SessionCommand),
-    /// Read published wiki pages.
+    /// Retired: read wiki pages from an older Proofline server.
+    ///
+    /// The hosted Proofline service retired the codebase wiki and refuses
+    /// these reads. They still work against an older server that serves the
+    /// wiki. To ask a new question about code, run
+    /// `proofline ask --repo owner/name 'QUESTION'`.
     #[command(subcommand, hide = true)]
     Wiki(knowledge::WikiCommand),
     /// Ask about code or investigate a question about a linked environment.
@@ -420,7 +426,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Read a plan or start and inspect its approved implementation.
+    /// Retired: read plans and their implementations on an older Proofline server.
+    ///
+    /// The hosted Proofline service retired implementation plans and refuses
+    /// these calls, including starting an implementation. They still work
+    /// against an older server that serves plans. To ask a new question about
+    /// code, run `proofline ask --repo owner/name 'QUESTION'`.
     #[command(subcommand, hide = true)]
     Plan(knowledge::PlanCommand),
     /// Open browser onboarding, or read setup and its instructions from a shell.
@@ -438,7 +449,15 @@ enum Command {
         #[command(subcommand)]
         command: Option<setup::Command>,
     },
-    /// Rerun the original immutable review subject.
+    /// Rerun a pull request review at the commits it recorded.
+    ///
+    /// Only a pull request review can be rerun. The rerun reads the original
+    /// review's pinned head and base commits again, not the pull request's
+    /// current head; run `proofline review --pr` for that. The server refuses
+    /// a review of local changes, pushed commits or selected files, and a
+    /// merge-group, deployment or whole-repository review. A rerun needs a
+    /// token with `reviews:rerun`. The command waits for the new review;
+    /// `--no-wait` returns its link instead.
     Rerun(tools::RerunArgs),
     /// Check a finding or a fix pull request again, or list its re-checks.
     ///
@@ -497,20 +516,22 @@ enum Command {
     UpdateCheck,
     /// Configure a coding agent to use the existing local MCP bridge.
     Agent(agent::AgentArgs),
-    /// Sign in, wait for the GitHub App installation and print the setup brief
+    /// Sign in, wait for the GitHub App installation and print the setup ladder
     ///
     /// Uses `PROOFLINE_TOKEN` when set, then a stored sign-in that holds
     /// `setup:write`, and otherwise signs in through the browser with the
     /// setup scopes. When the organization has no GitHub App installation, it
     /// prints the install address and waits for setup status to record one.
-    /// The setup brief for a coding agent goes to standard output when that is
-    /// not a terminal or `--brief` is set. In a terminal, a short summary of
-    /// the setup gaps and next steps takes its place. Progress goes to
-    /// standard error.
+    /// It then prints the setup ladder: Rung 0 the sign-in, Rung 1 the first
+    /// pull request review, and the optional Rungs 2 to 4 for
+    /// `.proofline.yaml`, Slack and cloud evidence. Its commands run this
+    /// binary by full path when `proofline` on `PATH` is another one. When
+    /// standard output is not a terminal or `--brief` is set, the
+    /// coding-agent pointer that `setup guide` prints follows the ladder.
+    /// Progress goes to standard error.
     ///
     /// Exit codes:
-    ///   0  signed in, the GitHub App is installed, and the brief or summary
-    ///      is printed
+    ///   0  signed in, the GitHub App is installed, and the ladder is printed
     ///   2  the GitHub App installation was not recorded within `--timeout`
     ///   3  sign-in was refused, expired, cannot be kept on this host, or the
     ///      token was refused for setup
@@ -2278,7 +2299,7 @@ fn status_lines(report: &StatusReport) -> Vec<String> {
         .collect();
     if !report.setup_lines.is_empty() {
         lines.push(String::new());
-        lines.push("Setup gaps:".to_owned());
+        lines.push("Setup status:".to_owned());
         lines.extend(report.setup_lines.iter().map(|line| {
             if line.is_empty() {
                 String::new()
@@ -2385,7 +2406,7 @@ async fn setup_diagnostics(
                         setup::Layout::Blocks,
                     )
                 };
-                let gaps = setup::status_lines(
+                let gaps = setup::status_command_lines(
                     setup::status_data(&result),
                     &setup::command_prefix(Some(http.origin()), target),
                     layout,
@@ -4531,6 +4552,28 @@ mod tests {
             assert!(help_has(name), "{name} was missing from help");
             assert!(completion_has(name), "{name} was missing from completions");
         }
+        // Asked for by name, their help says the hosted service retired them
+        // and points a new code question to `proofline ask`.
+        for args in [
+            &["wiki", "--help"][..],
+            &["help", "wiki"],
+            &["wiki", "list", "--help"],
+            &["wiki", "get", "--help"],
+            &["plan", "--help"],
+            &["help", "plan"],
+            &["plan", "get", "--help"],
+            &["plan", "implement", "--help"],
+            &["plan", "implementation", "--help"],
+        ] {
+            let help = Cli::grouped_command()
+                .try_get_matches_from(std::iter::once("proofline").chain(args.iter().copied()))
+                .unwrap_err();
+            assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp, "{args:?}");
+            let help = help.to_string();
+            assert!(help.contains("Retired:"), "{args:?}: {help}");
+            assert!(help.contains("hosted"), "{args:?}: {help}");
+            assert!(help.contains("proofline ask --repo"), "{args:?}: {help}");
+        }
         assert!(Cli::try_parse_from(["proofline", "wiki", "list", "--repo", "owner/name"]).is_ok());
         assert!(
             Cli::try_parse_from([
@@ -4823,7 +4866,7 @@ mod tests {
                 "Server:        accepted the token for reviews",
                 "Setup:         delegated for setup",
                 "",
-                "Setup gaps:",
+                "Setup status:",
                 "  Organization  GITHUB_APP_NOT_INSTALLED",
                 "    Install the GitHub App.",
                 "      proofline init",
@@ -4837,7 +4880,7 @@ mod tests {
             lines[1],
             "Organization:  00000000-0000-0000-0000-000000000001"
         );
-        assert!(!lines.iter().any(|line| line.starts_with("Setup gaps")));
+        assert!(!lines.iter().any(|line| line.starts_with("Setup status")));
 
         let mut scan = report(None, Vec::new());
         scan.scopes = Some(vec!["scans:request".to_owned()]);

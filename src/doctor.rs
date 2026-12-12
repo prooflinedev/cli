@@ -440,14 +440,8 @@ async fn status(
     org: Option<Uuid>,
     json: bool,
 ) -> anyhow::Result<Verdict> {
-    // A stored sign-in selects its own organization, so its commands need no --org.
-    let stored = token.is_none();
-    // Each printed command names the selected service, so it reaches the same
-    // one when copied into the same shell.
-    let service = crate::setup::command_prefix(Some(&origin), None);
-    let selected = origin.clone();
     let (org, answer) = crate::config::organization_request(
-        origin,
+        origin.clone(),
         token,
         org,
         "doctor --status",
@@ -458,6 +452,7 @@ async fn status(
         None,
     )
     .await?;
+    let service = crate::setup::command_prefix(Some(&origin), None);
     let status = match answer {
         Ok(status) => status,
         Err(ApiError::Problem {
@@ -484,9 +479,30 @@ async fn status(
         )?;
     } else {
         let layout = crate::setup::Layout::for_stdout();
-        let prefix = crate::setup::command_prefix(Some(&selected), (!stored).then_some(org));
+        // A follow-up can use a different stored sign-in than the API read.
+        let prefix = crate::setup::command_prefix(Some(&origin), Some(org));
         for line in crate::setup::gap_list_lines(gaps, &prefix, layout)? {
             writeln!(stdout, "{line}")?;
+        }
+        // The install page also shows a request waiting for an organization
+        // owner, so it serves both a missing App and a pending request. Only
+        // an HTTPS address is printed; without one the gap's command stands.
+        let app_missing = gaps.as_array().is_some_and(|gaps| {
+            gaps.iter()
+                .any(|gap| gap["code"] == "GITHUB_APP_NOT_INSTALLED")
+        });
+        let install_url = status["github_app_install_url"]
+            .as_str()
+            .filter(|url| app_missing && url.starts_with("https://"));
+        if let Some(url) = install_url {
+            if layout == crate::setup::Layout::Blocks {
+                writeln!(stdout)?;
+            }
+            writeln!(
+                stdout,
+                "Install the GitHub App, or see a request waiting for an organization owner's approval, at {}",
+                crate::text::one_line(url)
+            )?;
         }
         if let Some(url) = status["github_repository_access_url"].as_str() {
             if layout == crate::setup::Layout::Blocks {
@@ -494,7 +510,7 @@ async fn status(
             }
             writeln!(
                 stdout,
-                "Manage GitHub access at {}",
+                "Manage GitHub access in the existing installation's settings at {}",
                 crate::text::one_line(url)
             )?;
         }

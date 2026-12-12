@@ -2710,12 +2710,12 @@
           },
           {
             "const": "DEPLOY_REGRESSION",
-            "description": "A deploy that regressed after it landed, or after it failed\n once its rollout began. Its source is Verify's check of that\n deploy.",
+            "description": "A deploy that regressed after it landed, or after it failed\n once its rollout began. Its source is Verify's check of that\n deploy. Delivery requires admission to the Verify private beta.",
             "type": "string"
           },
           {
             "const": "INVESTIGATION_RESULT",
-            "description": "An alert investigation that found a likely cause or ranked leads.\n Its source is the investigation, which spans its\n environment's repositories, so the notice names no repository.",
+            "description": "An alert investigation that found a likely cause or ranked leads.\n Its source is the investigation, which spans its\n environment's repositories, so the notice names no repository.\n Delivery requires admission to the Investigations private beta.",
             "type": "string"
           },
           {
@@ -2750,7 +2750,7 @@
           },
           {
             "const": "TRIAL_ENDING",
-            "description": "A free review month funded a review in its last seven days. Its\n source is the organization, which has one free review month.",
+            "description": "A hosted trial funded its first qualifying review debit of its last\n seven days. Either enrollment cohort sends it: a free review month or\n a capped hosted trial. Its source is the organization, which has one\n hosted trial.",
             "type": "string"
           },
           {
@@ -2760,17 +2760,17 @@
           },
           {
             "const": "LATENT_RISK_FOUND",
-            "description": "An environment check recorded new problems that no earlier\n environment check of that environment reported. Its source is that\n check, which examines an environment and no change, so the notice\n names no repository.",
+            "description": "An environment check recorded new problems that no earlier\n environment check of that environment reported. Its source is that\n check, which examines an environment and no change, so the notice\n names no repository.\n Delivery requires admission to the Scheduled scans private beta.",
             "type": "string"
           },
           {
             "const": "FIX_OFFERED",
-            "description": "Proofline marked a fix pull request ready for review after Kian's\n re-check of its commit found no counterexample. Its source\n is that re-check, and its repository the fix's.",
+            "description": "Proofline marked a fix pull request ready for review after Kian's\n re-check of its commit found no counterexample. Its source\n is that re-check, and its repository the fix's.\n Delivery requires admission to the Fixes private beta.",
             "type": "string"
           },
           {
             "const": "FIX_RECHECK_FAILED",
-            "description": "Kian's re-check of a fix pull request's commit found that the problem\n remains. Its source is that re-check.",
+            "description": "Kian's re-check of a fix pull request's commit found that the problem\n remains. Its source is that re-check.\n Delivery requires admission to the Fixes private beta.",
             "type": "string"
           },
           {

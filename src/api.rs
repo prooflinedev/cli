@@ -865,8 +865,10 @@ impl Api {
             if let Some(repository) = repository {
                 query.append_pair("repository", &repository.to_string());
             }
+            // `query`, as the console's Reviews search sends it, parses
+            // qualifiers such as `type:scan`; `search` matches text alone.
             if let Some(search) = search {
-                query.append_pair("search", search);
+                query.append_pair("query", search);
             }
             if let Some(cursor) = cursor {
                 query.append_pair("cursor", cursor);

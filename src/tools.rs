@@ -234,7 +234,14 @@ pub(crate) async fn recheck(
         return json(&document);
     }
     let lines = if args.list {
-        crate::render::rechecks(&document, subject, args.id, style)?
+        crate::render::rechecks(
+            &document,
+            subject,
+            args.id,
+            |id| api.review_url(id),
+            |id| api.investigation_url(id),
+            style,
+        )?
     } else {
         crate::render::recheck(
             &document,
@@ -330,10 +337,16 @@ pub(crate) struct ListArgs {
     pub repository_id: Option<Uuid>,
     /// Search text, as the console's Reviews search takes it. A full head
     /// commit SHA returns the latest run at that commit.
+    ///
+    /// List saved whole-repository reviews you have access to with
+    /// `proofline reviews --repository-id UUID --search type:scan`.
+    /// Starting a new whole-repository review requires admission to the
+    /// Scheduled scans private beta. You can read saved reviews without it.
     #[arg(long)]
     pub search: Option<String>,
-    /// Continue from the `next_cursor` of the preceding page; keep the same
-    /// filters.
+    /// If there is another page, repeat the command with `--cursor` and the
+    /// value from `More: --cursor CURSOR` in the table or `next_cursor` in
+    /// JSON. Keep the same repository and search filters.
     #[arg(long)]
     pub cursor: Option<String>,
     /// Only runs of this pull request in `--repository-id`: at most the 20
@@ -346,6 +359,9 @@ pub(crate) struct ListArgs {
     pub head_sha: Option<String>,
     /// Print the JSON document instead of the table. Output that is not a
     /// terminal is always JSON.
+    ///
+    /// In the table, FINDINGS shows `in report` only when the row records
+    /// an audit mode.
     #[arg(long)]
     pub json: bool,
 }

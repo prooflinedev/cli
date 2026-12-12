@@ -501,6 +501,10 @@ fn kind_label(kind: &str) -> String {
     match kind {
         "LATENT_RISK_FOUND" => format!("{key} (New problems)"),
         "WEEKLY_SUMMARY" => format!("{key} (Weekly digest)"),
+        "DEPLOY_REGRESSION" => format!("{key} (Deploy regressions)"),
+        "INVESTIGATION_RESULT" => format!("{key} (Alert investigations)"),
+        "FIX_OFFERED" => format!("{key} (Fix pull requests ready for review)"),
+        "FIX_RECHECK_FAILED" => format!("{key} (Fix re-checks that find the problem remains)"),
         _ => key,
     }
 }
@@ -766,7 +770,7 @@ fn page(document: Value, continued: bool, style: Style) -> anyhow::Result<Vec<St
                 style.paint_if(tone, &level)
             ));
             if !item.kinds.is_empty() {
-                let kinds: Vec<String> = item.kinds.iter().map(|kind| one_line(kind)).collect();
+                let kinds: Vec<String> = item.kinds.iter().map(|kind| kind_label(kind)).collect();
                 out.push(format!(
                     "  {} {}",
                     style.paint(Sgr::Dim, "kinds:"),
@@ -974,6 +978,58 @@ mod tests {
     }
 
     #[test]
+    fn beta_kinds_show_their_console_labels_beside_unchanged_keys() {
+        let off = json!({"enabled": false, "default": false, "available": false, "override": null});
+        let on = json!({"enabled": true, "default": true, "available": true, "override": null});
+        let document = json!({
+            "revision": "r9",
+            "email": {"address": null, "addresses": [], "routed": false},
+            "choices": {
+                "DEPLOY_REGRESSION": {"INBOX": on, "EMAIL": on},
+                "INVESTIGATION_RESULT": {"INBOX": off, "EMAIL": off},
+                "FIX_OFFERED": {"INBOX": on, "EMAIL": off},
+                "FIX_RECHECK_FAILED": {"INBOX": off, "EMAIL": on}
+            }
+        });
+        let plain = settings(document.clone(), Style::default()).unwrap();
+        assert_eq!(
+            plain[plain.len() - 6..],
+            [
+                "KIND                                                              INBOX              EMAIL",
+                "DEPLOY_REGRESSION (Deploy regressions)                            on                 on",
+                "FIX_OFFERED (Fix pull requests ready for review)                  on                 off (unavailable)",
+                "FIX_RECHECK_FAILED (Fix re-checks that find the problem remains)  off (unavailable)  on",
+                "INVESTIGATION_RESULT (Alert investigations)                       off (unavailable)  off (unavailable)",
+                "Revision: r9",
+            ]
+        );
+        let styled = settings(document, crate::style::Color::Always.stdout()).unwrap();
+        assert!(styled.iter().any(|line| {
+            line.starts_with("INVESTIGATION_RESULT (Alert investigations)")
+                && line.contains("\x1b[2m (unavailable)\x1b[0m")
+        }));
+        assert!(styled.iter().any(
+            |line| line.starts_with("DEPLOY_REGRESSION (Deploy regressions)")
+                && line.contains("\x1b[32mon\x1b[0m")
+        ));
+        let request = notifications(&[
+            "set",
+            "--revision",
+            "r9",
+            "--kind",
+            "FIX_RECHECK_FAILED",
+            "--channel",
+            "email",
+            "--enabled",
+            "off",
+        ]);
+        assert_eq!(
+            request.write.unwrap().body["change"]["kind"],
+            "FIX_RECHECK_FAILED"
+        );
+    }
+
+    #[test]
     fn settings_print_the_route_the_choices_and_the_revision() {
         let document = json!({
             "revision": "r7",
@@ -1039,7 +1095,7 @@ mod tests {
             [
                 "SUBJECT        LEVEL   REVISION",
                 "repository:a   CUSTOM  s1",
-                "  kinds: DEPLOY_REGRESSION",
+                "  kinds: DEPLOY_REGRESSION (Deploy regressions)",
                 "environment:b  IGNORE  s2",
                 "More: --cursor next",
             ]

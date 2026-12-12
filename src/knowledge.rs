@@ -38,6 +38,10 @@ impl Repository {
 }
 #[derive(Debug, Subcommand)]
 pub(crate) enum WikiCommand {
+    /// Retired: list wiki pages on an older Proofline server.
+    ///
+    /// The hosted service refuses this read. To ask a new question about
+    /// code, run `proofline ask --repo owner/name 'QUESTION'`.
     List {
         #[command(flatten)]
         repository: Repository,
@@ -46,6 +50,10 @@ pub(crate) enum WikiCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Retired: print a wiki page from an older Proofline server.
+    ///
+    /// The hosted service refuses this read. To ask a new question about
+    /// code, run `proofline ask --repo owner/name 'QUESTION'`.
     Get {
         page_key: String,
         #[command(flatten)]
@@ -82,6 +90,11 @@ impl WikiCommand {
     }
 }
 #[derive(Debug, Args)]
+#[command(mut_arg("commit", |arg| arg.help(
+    "Full commit SHA for a code question. \
+     A usable navigation index or a saved, completed wiki build must exist at that commit. \
+     Omit to use the commit of the newest usable navigation index for this repository."
+)))]
 pub(crate) struct AskArgs {
     question: String,
     #[command(flatten)]
@@ -147,7 +160,20 @@ pub(crate) async fn ask(
                         render::environment_answer(receipt, style)
                     });
                 }
-                tools::json(&outcome)?;
+                let lines = (!tools::prints_json(args.json, std::io::stdout().is_terminal()))
+                    .then(|| render::environment_refusal(&outcome, &args.repository.repo, style))
+                    .flatten();
+                match lines {
+                    Some(lines) => {
+                        let mut out = std::io::stdout().lock();
+                        for line in lines {
+                            writeln!(out, "{line}")?;
+                        }
+                    }
+                    None => {
+                        tools::json(&outcome)?;
+                    }
+                }
                 return Ok(Verdict::Blocked);
             }
             Err(denial) if denial.status() == Some(403) && !private_beta(&denial) => {
@@ -232,16 +258,22 @@ where
 }
 #[derive(Debug, Subcommand)]
 pub(crate) enum PlanCommand {
-    Get {
-        plan_id: Uuid,
-    },
-    /// Start implementation of this exact approved, published plan version.
-    Implement {
-        plan_id: Uuid,
-    },
-    Implementation {
-        implementation_id: Uuid,
-    },
+    /// Retired: read a plan from an older Proofline server.
+    ///
+    /// The hosted service refuses this read. To ask a new question about
+    /// code, run `proofline ask --repo owner/name 'QUESTION'`.
+    Get { plan_id: Uuid },
+    /// Retired: start a plan's implementation on an older Proofline server.
+    ///
+    /// The hosted service no longer starts plan implementations and refuses
+    /// this call. To ask a new question about code, run
+    /// `proofline ask --repo owner/name 'QUESTION'`.
+    Implement { plan_id: Uuid },
+    /// Retired: read a plan implementation from an older Proofline server.
+    ///
+    /// The hosted service refuses this read. To ask a new question about
+    /// code, run `proofline ask --repo owner/name 'QUESTION'`.
+    Implementation { implementation_id: Uuid },
 }
 impl PlanCommand {
     pub fn request(self) -> Request {

@@ -1,9 +1,8 @@
 //! Add one server while retaining the user's other configuration.
 
-use std::collections::HashSet;
 use std::fmt;
 
-use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
+use serde::de::{MapAccess, Visitor};
 use serde::ser::SerializeMap as _;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
@@ -12,6 +11,7 @@ use toml_edit::{Array, DocumentMut, InlineTable, Item, Table};
 
 use super::{Client, InstallError};
 use crate::origin::Origin;
+use crate::unique_json::UniqueJson;
 
 pub(super) enum Update {
     Existing,
@@ -209,65 +209,5 @@ impl<'de> Visitor<'de> for RawObjectVisitor {
             object.push(entry);
         }
         Ok(RawObject(object))
-    }
-}
-
-#[derive(Debug)]
-struct UniqueJson;
-
-impl<'de> Deserialize<'de> for UniqueJson {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(UniqueVisitor)
-    }
-}
-
-#[derive(Debug)]
-struct UniqueVisitor;
-
-impl<'de> Visitor<'de> for UniqueVisitor {
-    type Value = UniqueJson;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a JSON value with unique object members")
-    }
-
-    fn visit_bool<E: serde::de::Error>(self, _value: bool) -> Result<Self::Value, E> {
-        Ok(UniqueJson)
-    }
-
-    fn visit_i64<E: serde::de::Error>(self, _value: i64) -> Result<Self::Value, E> {
-        Ok(UniqueJson)
-    }
-
-    fn visit_u64<E: serde::de::Error>(self, _value: u64) -> Result<Self::Value, E> {
-        Ok(UniqueJson)
-    }
-
-    fn visit_f64<E: serde::de::Error>(self, _value: f64) -> Result<Self::Value, E> {
-        Ok(UniqueJson)
-    }
-
-    fn visit_str<E: serde::de::Error>(self, _value: &str) -> Result<Self::Value, E> {
-        Ok(UniqueJson)
-    }
-
-    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-        Ok(UniqueJson)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut values: A) -> Result<Self::Value, A::Error> {
-        while values.next_element::<UniqueJson>()?.is_some() {}
-        Ok(UniqueJson)
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut values: A) -> Result<Self::Value, A::Error> {
-        let mut keys = HashSet::new();
-        while let Some(key) = values.next_key::<String>()? {
-            if !keys.insert(key) {
-                return Err(A::Error::custom("duplicate JSON member"));
-            }
-            values.next_value::<UniqueJson>()?;
-        }
-        Ok(UniqueJson)
     }
 }

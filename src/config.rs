@@ -21,6 +21,7 @@ use crate::{
     render::{self, RuleOwner},
     style::Style,
     tools,
+    unique_json::UniqueJson,
 };
 
 /// The command that signs in for setup and configuration with
@@ -302,7 +303,16 @@ fn parameter(value: &str) -> Result<(String, String), String> {
 }
 
 fn json_value(value: &str) -> Result<Value, String> {
-    serde_json::from_str(value).map_err(|error| format!("expected one JSON value: {error}"))
+    let parsed =
+        serde_json::from_str(value).map_err(|error| format!("expected one JSON value: {error}"))?;
+    // `Value` keeps only the last of repeated members, so a repeated member
+    // would silently drop part of the setting.
+    serde_json::from_str::<UniqueJson>(value).map_err(|error| {
+        format!(
+            "the JSON value is ambiguous: {error}; keep one member with that name in each object"
+        )
+    })?;
+    Ok(parsed)
 }
 
 fn reviewed_revision(revision: &str) -> Result<String, String> {
@@ -468,6 +478,14 @@ pub(crate) async fn run(
                 .with_context(|| format!("could not read {}", file.display()))?;
             let mut change: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)
                 .with_context(|| format!("{} must contain a JSON change object", file.display()))?;
+            // A map keeps only the last of repeated members, so a repeated
+            // member would silently drop part of the proposal.
+            if let Err(error) = serde_json::from_slice::<UniqueJson>(&bytes) {
+                bail!(
+                    "{} is ambiguous: {error}; keep one member with that name in each object",
+                    file.display()
+                );
+            }
             // The path names the organization. A file that names one must
             // name the selected one, checked before anything is sent.
             if let Some(target) = change.remove("organization_id") {
@@ -648,11 +666,11 @@ pub(crate) async fn run(
                 Ok(plan) => plan,
                 Err(refusal) => return refusal.print(json),
             };
+            // Read validity before printing, so a terminal, a pipe and
+            // `--json` agree on it and a malformed plan prints nothing.
+            let refused = !render::plan_lists(&plan)?.1.is_empty();
             print_view(&plan, json, || render::config_plan(&plan, style))?;
-            let has_refusals = plan["validation"]
-                .as_array()
-                .is_some_and(|validation| !validation.is_empty());
-            return Ok(if has_refusals {
+            return Ok(if refused {
                 Verdict::Blocked
             } else {
                 Verdict::Done
@@ -736,8 +754,9 @@ async fn write_configuration(
             ("Idempotency-Key", idempotency_key.to_string()),
         ],
     });
+    let environment_token = token.is_some();
     let (_, answer) = send_organization_operation(
-        origin,
+        origin.clone(),
         token,
         org,
         command,
@@ -788,6 +807,8 @@ async fn write_configuration(
                 command,
                 target,
                 &binding.token_scope,
+                &origin,
+                environment_token,
             ))
         }
     }
@@ -798,6 +819,8 @@ fn configuration_write_refusal(
     command: &str,
     target: &str,
     scope: &str,
+    origin: &Origin,
+    environment_token: bool,
 ) -> anyhow::Error {
     let detail = match error.configuration() {
         Some(ConfigurationProblem::InvalidConfiguration { errors }) if !errors.is_empty() => {
@@ -817,13 +840,17 @@ fn configuration_write_refusal(
         )),
         _ => None,
     };
-    let refusal = organization_refusal(
-        error,
-        &format!("`{command}` on the {target}"),
-        target,
-        scope,
-        &format!("proofline login --add-scope {scope}"),
-    );
+    let what = format!("`{command}` on the {target}");
+    let refusal =
+        configuration_refusal(error, &what, &[scope], origin, environment_token, |error| {
+            organization_refusal(
+                error,
+                &what,
+                target,
+                scope,
+                &format!("proofline login --add-scope {scope}"),
+            )
+        });
     match detail {
         Some(detail) => refusal.context(detail),
         None => refusal,
@@ -2151,6 +2178,14 @@ async fn configuration_input(
         .await
         .with_context(|| format!("could not read {}", file.display()))?;
     let input = if let Ok(input) = serde_json::from_slice::<Value>(&bytes) {
+        // `Value` keeps only the last of repeated members, so a repeated member
+        // would silently drop a setting from the request.
+        if let Err(error) = serde_json::from_slice::<UniqueJson>(&bytes) {
+            bail!(
+                "{} is ambiguous: {error}; keep one member with that name in each object",
+                file.display()
+            );
+        }
         input
     } else {
         let text = std::str::from_utf8(&bytes)

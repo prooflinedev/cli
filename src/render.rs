@@ -2096,15 +2096,24 @@ fn plan_refusal(refusal: &serde_json::Value) -> String {
         .map_or_else(|| "-".to_owned(), one_line);
     let owner = &refusal["owner"];
     let why = match refusal["code"].as_str() {
-        Some("key_locked") => owner["layer"].as_str().map_or_else(
-            || "locked".to_owned(),
-            |layer| format!("locked by the {} layer", one_line(layer)),
-        ),
-        Some("key_owned_by_file") => match (owner["path"].as_str(), owner["line"].as_u64()) {
-            (Some(path), Some(line)) => format!("set in {}:{line}", one_line(path)),
-            (Some(path), None) => format!("set in {}", one_line(path)),
-            _ => "set in the repository file".to_owned(),
+        Some("key_locked") => match (owner["layer"].as_str(), owner["resource_id"].as_str()) {
+            (Some(layer), Some(resource)) => {
+                format!("locked by {} {}", one_line(layer), one_line(resource))
+            }
+            (Some(layer), None) => format!("locked by the {} layer", one_line(layer)),
+            (None, _) => "locked".to_owned(),
         },
+        Some("key_owned_by_file") => {
+            let place = match (owner["path"].as_str(), owner["line"].as_u64()) {
+                (Some(path), Some(line)) => format!("set in {}:{line}", one_line(path)),
+                (Some(path), None) => format!("set in {}", one_line(path)),
+                (None, _) => "set in the repository file".to_owned(),
+            };
+            match owner["commit_sha"].as_str() {
+                Some(sha) => format!("{place} at {}", short_sha(Some(sha))),
+                None => place,
+            }
+        }
         Some("invalid_configuration") => refusal["reason"].as_str().map_or_else(
             || "invalid".to_owned(),
             |reason| format!("invalid: {}", one_line(reason)),
@@ -2115,20 +2124,29 @@ fn plan_refusal(refusal: &serde_json::Value) -> String {
     format!("{key}: {why}")
 }
 
+/// The `diff` and `validation` lists of a configuration plan. A plan
+/// without either list is not the published document, so neither its
+/// changes nor its validity can be read from it.
+pub(crate) fn plan_lists(
+    document: &serde_json::Value,
+) -> anyhow::Result<(&[serde_json::Value], &[serde_json::Value])> {
+    let list = |key: &str| {
+        document[key].as_array().map(Vec::as_slice).ok_or_else(|| {
+            anyhow::anyhow!(
+                "the service's configuration plan is not the published document: no {key} list"
+            )
+        })
+    };
+    Ok((list("diff")?, list("validation")?))
+}
+
 /// `proofline config plan`: whether the plan is valid, each change with its
 /// old and new value, each refusal, and the approval categories it needs.
 pub(crate) fn config_plan(
     document: &serde_json::Value,
     style: Style,
 ) -> anyhow::Result<Vec<String>> {
-    let list = |key: &str| {
-        document[key].as_array().ok_or_else(|| {
-            anyhow::anyhow!(
-                "the service's configuration plan is not the published document: no {key} list"
-            )
-        })
-    };
-    let (diff, validation) = (list("diff")?, list("validation")?);
+    let (diff, validation) = plan_lists(document)?;
     let revision = document["revision"].as_str().map(one_line);
     let against = revision.map_or_else(String::new, |revision| {
         format!(" against revision {revision}")
@@ -2818,6 +2836,93 @@ pub(crate) fn code_answer(result: &serde_json::Value, style: Style) -> anyhow::R
     Ok(out)
 }
 
+/// Why an environment question did not start, as the question route
+/// returns it.
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "outcome", rename_all = "SCREAMING_SNAKE_CASE")]
+enum QuestionRefusal {
+    ChooseEnvironment {
+        environments: Vec<QuestionEnvironment>,
+        #[serde(default)]
+        named: Vec<QuestionEnvironment>,
+    },
+    NoEnvironment,
+    UnusableStart {
+        detail: String,
+    },
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct QuestionEnvironment {
+    key: String,
+    name: String,
+}
+
+/// The terminal lines for an environment question that did not start, or
+/// `None` for an outcome this CLI does not know, which the caller prints as
+/// JSON.
+pub(crate) fn environment_refusal(
+    outcome: &serde_json::Value,
+    repository: &str,
+    style: Style,
+) -> Option<Vec<String>> {
+    let refusal = <QuestionRefusal as serde::Deserialize>::deserialize(outcome).ok()?;
+    let repository = one_line(repository);
+    let mut out = Vec::new();
+    match refusal {
+        QuestionRefusal::ChooseEnvironment {
+            environments,
+            named,
+        } => {
+            out.push(
+                style
+                    .paint(Sgr::Bold, "Name one environment in the question")
+                    .to_string(),
+            );
+            let (lead, listed) = if named.is_empty() {
+                (
+                    format!("  Several environments linked to {repository} can answer it."),
+                    environments,
+                )
+            } else {
+                (
+                    format!("  The question names several environments linked to {repository}."),
+                    named,
+                )
+            };
+            out.push(lead);
+            out.push("  Ask again naming one of these:".to_owned());
+            for environment in listed {
+                out.push(format!(
+                    "    {} ({})",
+                    one_line(&environment.name),
+                    one_line(&environment.key)
+                ));
+            }
+        }
+        QuestionRefusal::NoEnvironment => {
+            out.push(
+                style
+                    .paint(Sgr::Bold, "No environment to investigate")
+                    .to_string(),
+            );
+            out.push(format!(
+                "  No current environment is linked to {repository}. To ask about its code, leave environments out of the question."
+            ));
+        }
+        QuestionRefusal::UnusableStart { detail } => {
+            out.push(
+                style
+                    .paint(Sgr::Bold, "The question's start time cannot be used")
+                    .to_string(),
+            );
+            out.push(format!("  {}", one_line(&detail)));
+        }
+    }
+    out.push(style.paint(Sgr::Dim, "Nothing started.").to_string());
+    Some(out)
+}
+
 #[derive(Debug, serde::Deserialize)]
 struct PrivateQuestionReceipt {
     id: String,
@@ -3193,6 +3298,21 @@ impl Recheck {
             other => (one_line(other), None),
         }
     }
+
+    fn record_link(
+        &self,
+        review_url: &impl Fn(uuid::Uuid) -> Url,
+        investigation_url: &impl Fn(uuid::Uuid) -> Url,
+    ) -> Option<(&'static str, Url)> {
+        let record = self.record.as_ref()?;
+        match record.kind.as_str() {
+            "review" => Some(("Review", review_url(record.id))),
+            "fix_recheck" if self.outcome != "pending" => {
+                Some(("Investigation", investigation_url(record.id)))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// `proofline recheck`: the re-check's state, commit, result, start time and
@@ -3219,24 +3339,20 @@ pub(crate) fn recheck(
         out.push(format!("Result: {}", one_line(reason)));
     }
     out.push(format!("Requested: {}", one_line(&recheck.started_at)));
-    match &recheck.record {
-        Some(record) if record.kind == "review" => {
-            out.push(format!("Review: {}", review_url(record.id)));
-        }
-        Some(record) if record.kind == "fix_recheck" && recheck.outcome != "pending" => {
-            out.push(format!("Investigation: {}", investigation_url(record.id)));
-        }
-        _ => {}
+    if let Some((label, url)) = recheck.record_link(&review_url, &investigation_url) {
+        out.push(format!("{label}: {url}"));
     }
     Ok(out)
 }
 
-/// `proofline recheck --list`: one row per re-check, newest first, or one
-/// line naming the subject when it has none.
+/// `proofline recheck --list`: one row per re-check, newest first, with a
+/// deciding record link when available. An empty list names the subject.
 pub(crate) fn rechecks(
     document: &serde_json::Value,
     subject: &str,
     id: uuid::Uuid,
+    review_url: impl Fn(uuid::Uuid) -> Url,
+    investigation_url: impl Fn(uuid::Uuid) -> Url,
     style: Style,
 ) -> anyhow::Result<Vec<String>> {
     let list: RecheckList = parse(document, "re-check list")?;
@@ -3255,10 +3371,13 @@ pub(crate) fn rechecks(
                     .as_deref()
                     .map_or_else(|| "-".to_owned(), one_line),
                 one_line(&recheck.started_at),
+                recheck
+                    .record_link(&review_url, &investigation_url)
+                    .map_or_else(|| "-".to_owned(), |(_, url)| url.into()),
             ]
         })
         .collect();
-    let mut table = columns(&["STATE", "COMMIT", "RESULT", "REQUESTED"], &rows);
+    let mut table = columns(&["STATE", "COMMIT", "RESULT", "REQUESTED", "RECORD"], &rows);
     let header = style.paint(Sgr::Bold, &table[0]).to_string();
     table[0] = header;
     Ok(table)
@@ -3452,6 +3571,77 @@ mod table_tests {
     }
 
     #[test]
+    fn an_environment_question_that_did_not_start_explains_its_next_step() {
+        let choose = json!({
+            "outcome": "CHOOSE_ENVIRONMENT",
+            "environments": [
+                {"key": "prod", "name": "Production"},
+                {"key": "stage", "name": "Staging"},
+                {"key": "dev", "name": "Development"}
+            ],
+            "named": []
+        });
+        assert_eq!(
+            environment_refusal(&choose, "acme/api", Style::default()).unwrap(),
+            [
+                "Name one environment in the question",
+                "  Several environments linked to acme/api can answer it.",
+                "  Ask again naming one of these:",
+                "    Production (prod)",
+                "    Staging (stage)",
+                "    Development (dev)",
+                "Nothing started.",
+            ]
+        );
+        let named = json!({
+            "outcome": "CHOOSE_ENVIRONMENT",
+            "environments": [
+                {"key": "prod", "name": "Production"},
+                {"key": "stage", "name": "Staging"},
+                {"key": "dev", "name": "Development"}
+            ],
+            "named": [{"key": "prod", "name": "Production"}, {"key": "stage", "name": "Staging"}]
+        });
+        assert_eq!(
+            environment_refusal(&named, "acme/api", Style::default()).unwrap()[1..4],
+            [
+                "  The question names several environments linked to acme/api.",
+                "  Ask again naming one of these:",
+                "    Production (prod)",
+            ]
+        );
+        assert_eq!(
+            environment_refusal(
+                &json!({"outcome": "NO_ENVIRONMENT"}),
+                "acme/api",
+                Style::default()
+            )
+            .unwrap(),
+            [
+                "No environment to investigate",
+                "  No current environment is linked to acme/api. To ask about its code, leave environments out of the question.",
+                "Nothing started.",
+            ]
+        );
+        let unusable = json!({
+            "outcome": "UNUSABLE_START",
+            "detail": "The start 2026-12-13T00:00:00Z is after the question was asked."
+        });
+        assert_eq!(
+            environment_refusal(&unusable, "acme/api", Style::default()).unwrap(),
+            [
+                "The question's start time cannot be used",
+                "  The start 2026-12-13T00:00:00Z is after the question was asked.",
+                "Nothing started.",
+            ]
+        );
+        assert!(
+            environment_refusal(&json!({"outcome": "LATER"}), "acme/api", Style::default())
+                .is_none()
+        );
+    }
+
+    #[test]
     fn a_private_environment_answer_shows_how_to_read_a_running_question() {
         let receipt = json!({
             "id": "question-id", "environment_id": "environment-id",
@@ -3635,9 +3825,15 @@ mod table_tests {
             "diff": [],
             "validation": [
                 {"key": "model", "code": "key_locked",
-                 "owner": {"layer": "enterprise", "resource_id": "e", "revision": "2", "author": "a"}},
+                 "owner": {"layer": "enterprise", "resource_id": "e\u{1b}[2J1", "revision": "2", "author": "a"}},
                 {"key": "strictness", "code": "key_owned_by_file",
-                 "owner": {"layer": "file", "path": ".proofline.yaml", "commit_sha": "abc", "line": 3}},
+                 "owner": {"layer": "file", "path": ".proofline\u{1b}[2J.yaml",
+                           "commit_sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "line": 3}},
+                {"key": "proof", "code": "key_locked", "owner": {"layer": "organization"}},
+                {"key": "inline_ceiling", "code": "key_owned_by_file",
+                 "owner": {"path": ".proofline.yaml", "line": 7}},
+                {"key": "review_model", "code": "key_owned_by_file"},
+                {"key": "task_model", "code": "key_locked"},
                 {"key": "limit", "code": "invalid_configuration", "reason": "too \u{1b}[2J large"}
             ],
             "approval_categories": []
@@ -3647,8 +3843,12 @@ mod table_tests {
             [
                 "Plan is refused against revision 4; nothing would change.",
                 "Refused:",
-                "  model: locked by the enterprise layer",
-                "  strictness: set in .proofline.yaml:3",
+                "  model: locked by enterprise e\u{fffd}[2J1",
+                "  strictness: set in .proofline\u{fffd}[2J.yaml:3 at 4b825dc642cb",
+                "  proof: locked by the organization layer",
+                "  inline_ceiling: set in .proofline.yaml:7",
+                "  review_model: set in the repository file",
+                "  task_model: locked",
                 "  limit: invalid: too \u{fffd}[2J large",
             ]
         );
@@ -4810,22 +5010,58 @@ mod recheck_tests {
     #[test]
     fn a_recheck_list_prints_one_row_each_or_names_the_empty_subject() {
         let id: uuid::Uuid = REVIEW.parse().unwrap();
+        let investigation = "4aef82dd-5f8d-4ed1-8d0b-a47f136190ab";
         let document = json!({"rechecks": [
-            {"subject": "fix", "subject_id": REVIEW, "commit_sha": SHA, "outcome": "not_found",
-             "reason": "NO_COUNTEREXAMPLE", "started_at": "2026-12-09T08:00:00Z"},
+            {"subject": "finding", "subject_id": REVIEW, "commit_sha": SHA, "outcome": "found",
+             "reason": "STILL_PRESENT", "record": {"kind": "review", "id": REVIEW},
+             "started_at": "2026-12-10T08:00:00Z"},
+            {"subject": "fix", "subject_id": REVIEW, "commit_sha": "0123456789abcdef", "outcome": "not_found",
+             "reason": "NO_COUNTEREXAMPLE", "record": {"kind": "fix_recheck", "id": investigation},
+             "started_at": "2026-12-09T08:00:00Z"},
             {"subject": "fix", "subject_id": REVIEW, "commit_sha": SHA, "outcome": "pending",
-             "started_at": "2026-12-08T08:00:00Z"}
+             "record": {"kind": "fix_recheck", "id": investigation}, "started_at": "2026-12-08T08:00:00Z"},
+            {"subject": "fix", "subject_id": REVIEW, "commit_sha": SHA, "outcome": "not_established",
+             "started_at": "2026-12-07T08:00:00Z"},
+            {"subject": "fix", "subject_id": REVIEW, "commit_sha": SHA, "outcome": "not_found",
+             "record": {"kind": "evidence_recheck", "id": REVIEW}, "started_at": "2026-12-06T08:00:00Z"}
         ]});
         assert_eq!(
-            rechecks(&document, "fix", id, Style::default()).unwrap(),
+            rechecks(
+                &document,
+                "fix",
+                id,
+                review_url,
+                investigation_url,
+                Style::default()
+            )
+            .unwrap(),
             [
-                "STATE      COMMIT        RESULT             REQUESTED",
-                "Not found  4b825dc642cb  NO_COUNTEREXAMPLE  2026-12-09T08:00:00Z",
-                "Pending    4b825dc642cb  -                  2026-12-08T08:00:00Z",
+                "STATE            COMMIT        RESULT             REQUESTED             RECORD"
+                    .to_owned(),
+                format!(
+                    "Found            4b825dc642cb  STILL_PRESENT      2026-12-10T08:00:00Z  https://app.proofline.sh/reviews/{REVIEW}"
+                ),
+                format!(
+                    "Not found        0123456789ab  NO_COUNTEREXAMPLE  2026-12-09T08:00:00Z  https://app.proofline.sh/investigations/{investigation}"
+                ),
+                "Pending          4b825dc642cb  -                  2026-12-08T08:00:00Z  -"
+                    .to_owned(),
+                "Not established  4b825dc642cb  -                  2026-12-07T08:00:00Z  -"
+                    .to_owned(),
+                "Not found        4b825dc642cb  -                  2026-12-06T08:00:00Z  -"
+                    .to_owned(),
             ]
         );
         assert_eq!(
-            rechecks(&json!({"rechecks": []}), "fix", id, Style::default()).unwrap(),
+            rechecks(
+                &json!({"rechecks": []}),
+                "fix",
+                id,
+                review_url,
+                investigation_url,
+                Style::default()
+            )
+            .unwrap(),
             [format!("No re-checks of fix {REVIEW}.")]
         );
     }

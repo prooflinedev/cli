@@ -3787,6 +3787,9 @@ async fn setup_status_reports_the_recorded_first_review_ahead_of_its_gaps() {
     let failed_line = format!(
         "First review {REVIEW}  Proofline could not finish reviewing the first pull request. {next}  {open}\n"
     );
+    let without_promise = format!(
+        "First review {REVIEW}  Proofline could not finish reviewing the first pull request.  {open}\n"
+    );
     let completed_line = "First pull request review complete.\n";
     let cases = [
         // A retry runs after an incomplete attempt: the running review wins.
@@ -3802,8 +3805,20 @@ async fn setup_status_reports_the_recorded_first_review_ahead_of_its_gaps() {
         ),
         (
             json!({"gaps":[], "blockers":[], "stopped_first_review":stopped("FAILED"),
-                "first_pull_request_review_complete":false}),
+                "first_pull_request_review_complete":false, "code_review":"ON"}),
             failed_line.clone(),
+        ),
+        // #72920: with code review off, or a server that omits the policy, the
+        // stopped review keeps its command but promises no next review.
+        (
+            json!({"gaps":[], "blockers":[], "stopped_first_review":stopped("FAILED"),
+                "first_pull_request_review_complete":false, "code_review":"OFF"}),
+            without_promise.clone(),
+        ),
+        (
+            json!({"gaps":[], "blockers":[], "stopped_first_review":stopped("FAILED"),
+                "first_pull_request_review_complete":false}),
+            without_promise.clone(),
         ),
         (
             json!({"gaps":[], "blockers":[], "stopped_first_review":stopped("INCOMPLETE"),
@@ -3813,9 +3828,17 @@ async fn setup_status_reports_the_recorded_first_review_ahead_of_its_gaps() {
             ),
         ),
         (
+            // #72058: a gap or a repository import stands before the next
+            // review, so the stopped review promises none.
             json!({"gaps":[gap.clone()], "blockers":[], "stopped_first_review":stopped("FAILED"),
-                "first_pull_request_review_complete":false}),
-            format!("{failed_line}{gap_line}"),
+                "first_pull_request_review_complete":false, "code_review":"ON"}),
+            format!("{without_promise}{gap_line}"),
+        ),
+        (
+            json!({"gaps":[], "blockers":[{"code":"GITHUB_IMPORT_FAILED",
+                "detail":"The import failed."}], "stopped_first_review":stopped("FAILED"),
+                "first_pull_request_review_complete":false, "code_review":"ON"}),
+            format!("{without_promise}GitHub repository import failed: The import failed.\n"),
         ),
         (
             json!({"gaps":[], "blockers":[], "stopped_first_review":null,
@@ -3854,6 +3877,25 @@ async fn setup_status_reports_the_recorded_first_review_ahead_of_its_gaps() {
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
             on(&server.origin, &expected)
+        );
+        // #72058: plain status ends with the same lines from its one read.
+        let output = cli(&server.origin, &["status"]).await;
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.ends_with(&format!(
+                "setup delegation: active for setup:write\n{}",
+                on(&server.origin, &expected)
+            )),
+            "{stdout}"
+        );
+        assert_eq!(server.requests().len(), 2);
+        let output = cli(&server.origin, &["status", "--json"]).await;
+        assert!(output.status.success(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            report["setup"]["gaps"],
+            result["structuredContent"]["data"]["gaps"]
         );
         let output = cli(&server.origin, &["setup", "status", "--json"]).await;
         assert!(output.status.success());
@@ -5453,6 +5495,61 @@ async fn ask_starts_and_reads_a_private_question_with_the_personal_grant_alone()
     assert_eq!(asked[0]["question"], "production: why did checkout fail?");
     assert_eq!(asked[0]["request_key"], asked[1]["request_key"]);
     assert_eq!(asked[0]["request_key"].as_str().unwrap().len(), 64);
+}
+
+#[tokio::test]
+async fn ask_blocks_on_a_refused_environment_start_without_another_call() {
+    let directory = tempfile::tempdir().unwrap();
+    for outcome in [
+        json!({
+            "outcome": "CHOOSE_ENVIRONMENT",
+            "environments": [{"key": "prod", "name": "Production"}, {"key": "stage", "name": "Staging"}],
+            "named": []
+        }),
+        json!({"outcome": "NO_ENVIRONMENT"}),
+        json!({"outcome": "UNUSABLE_START", "detail": "The start is after the question was asked."}),
+    ] {
+        let served = outcome.clone();
+        let routes = Router::new()
+            .route(
+                &format!("/api/v1/organizations/{ORG}/investigations/questions"),
+                post(move || {
+                    let served = served.clone();
+                    async move { Json(served) }
+                }),
+            )
+            .route(
+                &format!("/api/v1/organizations/{ORG}/investigations/questions/{{id}}"),
+                get(|| async { panic!("a refused start has no investigation to read") }),
+            );
+        let server = ConfigServer::with_token(
+            configuration_result(json!({"status": "ANSWERED"})),
+            routes,
+            PERSONAL_ASK_TOKEN,
+        )
+        .await;
+        for json_flag in [false, true] {
+            let mut args = vec!["ask", "--repo", "acme/api", "why did checkout fail?"];
+            if json_flag {
+                args.push("--json");
+            }
+            let output = cli_with_token(
+                &server.origin,
+                &args,
+                directory.path(),
+                ORG,
+                false,
+                PERSONAL_ASK_TOKEN,
+            )
+            .await;
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                outcome
+            );
+        }
+        assert_eq!(server.frames.load(Ordering::SeqCst), 0, "{outcome}");
+    }
 }
 
 #[tokio::test]

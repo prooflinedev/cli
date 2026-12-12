@@ -742,13 +742,39 @@ async fn doctor_status_prints_the_v2_setup_gaps_without_a_checkout() {
         "Organization  Restore the GitHub App.  proofline --org {ORG} doctor --status\n\
          Organization  Accept the new permissions.  proofline --org {ORG} doctor --status\n"
     );
-    let linked_lines = format!("{owner_lines}Manage GitHub access at {access_url}\n");
-    let no_gaps = format!(
-        "No setup gaps were reported. This view does not show waits such as the GitHub repository import. Run `proofline setup status --org {ORG}` for details.\n"
+    let linked_lines = format!(
+        "{owner_lines}Manage GitHub access in the existing installation's settings at {access_url}\n"
     );
     let expected_gaps = format!(
         "Organization  Install the GitHub App.  proofline --org {ORG} init\n\
          acme/web\u{FFFD}[2J  Enable code reviews.  proofline --org {ORG} config get --repo OWNER/REPO\n"
+    );
+    // A missing App prints the recorded install page, which also shows a
+    // request waiting for approval; a legacy response without it, or an
+    // address that is not HTTPS, leaves the gap's command alone.
+    let install_url = "https://github.com/apps/proofline/installations/new?state=abc";
+    let mut missing = status.clone();
+    missing["github_app_install_url"] = json!(install_url);
+    let missing_lines = format!(
+        "{expected_gaps}Install the GitHub App, or see a request waiting for an organization owner's approval, at {install_url}\n"
+    );
+    let request_url = "https://github.com/organizations/acme/settings/installations/requests/7";
+    let mut pending = status.clone();
+    pending["github_app_install_url"] = json!(request_url);
+    let pending_lines = missing_lines.replace(install_url, request_url);
+    let mut unusable = status.clone();
+    unusable["github_app_install_url"] = json!("javascript:alert(1)");
+    // Each address keeps its own label when a read carries both.
+    let mut both = missing.clone();
+    both["github_repository_access_url"] = json!(access_url);
+    let both_lines = format!(
+        "{missing_lines}Manage GitHub access in the existing installation's settings at {access_url}\n"
+    );
+    // The install page names no installation step once the App gap closed.
+    let mut closed = owner_gaps.clone();
+    closed["github_app_install_url"] = json!(install_url);
+    let no_gaps = format!(
+        "No setup gaps were reported. This view does not show waits such as the GitHub repository import. Run `proofline setup status --org {ORG}` for details.\n"
     );
     // The model and cloud gap sentences point to the setup blockers, so the
     // text names the setup read that carries them, once for any number.
@@ -776,6 +802,11 @@ async fn doctor_status_prints_the_v2_setup_gaps_without_a_checkout() {
         (blocker_gaps, blocker_lines.as_str()),
         (environment_gap, environment_lines.as_str()),
         (status.clone(), expected_gaps.as_str()),
+        (missing, missing_lines.as_str()),
+        (pending, pending_lines.as_str()),
+        (unusable, expected_gaps.as_str()),
+        (both, both_lines.as_str()),
+        (closed, owner_lines.as_str()),
         (owner_gaps, owner_lines.as_str()),
         (linked, linked_lines.as_str()),
         // The v2 gap list is empty while the repository import runs.
@@ -875,6 +906,86 @@ async fn doctor_status_refuses_an_environment_token_without_an_organization() {
     assert_eq!(*reads.lock().unwrap(), 0);
 }
 
+fn stored_command(home: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/proofline-test-unavailable-bus",
+        )
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .current_dir(home)
+        .kill_on_drop(true);
+    command
+}
+
+#[tokio::test]
+async fn doctor_status_pins_gap_commands_to_the_stored_api_organization() {
+    const MCP_ORG: &str = "0190f3a0-0000-7000-8000-000000000002";
+    let (origin, reads) = serve_status(answer(json!({"gaps": [
+        {"code": "CLOUD_ACCESS_FAILING", "scope": {"kind": "organization"},
+         "sentence": "Read the cloud blockers.", "command": "proofline setup status --json"},
+        {"code": "CODE_REVIEWS_OFF",
+         "scope": {"kind": "repository", "repository_id": REPOSITORY, "full_name": "acme/web"},
+         "sentence": "Enable code reviews.", "command": "proofline config get --repo OWNER/REPO"}
+    ]})))
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("proofline");
+    std::fs::create_dir_all(&config).unwrap();
+    let file = config.join("credentials.json");
+    let records = json!({
+        format!("{origin}#clerk-api"): {"token": TOKEN, "organization_id": ORG},
+        format!("{origin}#clerk-mcp"): {"token": "test-mcp-token", "organization_id": MCP_ORG}
+    });
+    std::fs::write(&file, records.to_string()).unwrap();
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+
+    for global in [&[][..], &["--org", ORG]] {
+        let before = *reads.lock().unwrap();
+        let output = stored_command(home.path())
+            .args(["--base-url", &origin])
+            .args(global)
+            .args(["doctor", "--status"])
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert_eq!(*reads.lock().unwrap(), before + 1);
+        let stdout = text(&output.stdout);
+        let mut lines = stdout.lines();
+        let setup = lines
+            .next()
+            .unwrap()
+            .strip_prefix("Organization  Read the cloud blockers.  ")
+            .unwrap();
+        let prefix = format!("proofline --base-url {origin} --org {ORG}");
+        assert_eq!(setup, format!("{prefix} setup status --json"));
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("acme/web  Enable code reviews.  {prefix} config get --repo acme/web")
+        );
+
+        let copied = stored_command(home.path())
+            .args(setup.strip_prefix("proofline ").unwrap().split_whitespace())
+            .output()
+            .await
+            .unwrap();
+        let stderr = text(&copied.stderr);
+        assert!(!copied.status.success());
+        assert!(
+            stderr.contains(&format!(
+                "MCP sign-in to {origin} is for organization {MCP_ORG}"
+            )),
+            "{stderr}"
+        );
+        assert_eq!(*reads.lock().unwrap(), before + 1);
+    }
+}
+
 /// A stored sign-in that lacks `org:read` gets the login on the selected
 /// service, never a token (#70460).
 #[tokio::test]
@@ -902,18 +1013,9 @@ async fn doctor_gives_a_stored_sign_in_the_scope_login_on_its_service() {
     let checkout = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(checkout.path().join(".git")).unwrap();
     std::fs::write(checkout.path().join(".proofline.yaml"), YAML).unwrap();
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+    let output = stored_command(home.path())
         .args(["--base-url", &origin, "doctor", "--repo", "acme/web"])
-        .env_clear()
-        .env("HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.path())
-        .env(
-            "DBUS_SESSION_BUS_ADDRESS",
-            "unix:path=/proofline-test-unavailable-bus",
-        )
-        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
         .current_dir(checkout.path())
-        .kill_on_drop(true)
         .output()
         .await
         .unwrap();

@@ -4065,7 +4065,7 @@
             "description": "What paid for `cost_microcredits`, read from each debit's own funding\n records, and the own-key equivalent beside it. Present exactly when\n `cost_microcredits` is."
           },
           "cost_microcredits": {
-            "description": "The credits this run was charged so far, in microcredits, whoever\n paid: the plan, the free review month or the organization's credits.\n Null for a caller who is not a member of the organization.",
+            "description": "The credits charged for this run so far, in microcredits. The total\n includes charges covered by the plan, Proofline-hosted trial funding,\n and the organization's shared credit balance.\n Null for a caller who is not a member of the organization.",
             "format": "int64",
             "type": [
               "integer",
@@ -4463,7 +4463,7 @@
                 "type": "null"
               }
             ],
-            "description": "The depth the run's code assessment recorded on its allocation:\n `QUICK`, `STANDARD` (the Normal depth) or `DEEP`, the deepest where\n the run allocated more than once. An Ultra Deep run reports `DEEP`.\n Absent when the run recorded no allocation, such as a run that has\n not allocated yet or one without a code assessment."
+            "description": "The depth the run's code assessment recorded on its allocation: Standard\n (`STANDARD`) or Deep (`DEEP`). `QUICK` is a legacy recorded value.\n If the run allocated more than once, this field reports the deepest\n recorded depth. An Ultra Deep run reports `DEEP`.\n Absent when the run recorded no allocation, such as a run that has\n not allocated yet or one without a code assessment."
           },
           "review_retracted_at": {
             "description": "When a submitted pull request review was marked retracted, a marker\n only older versions set. Null otherwise.",
@@ -8096,12 +8096,12 @@
           },
           {
             "const": "DEPLOY_REGRESSION",
-            "description": "A deploy that regressed after it landed, or after it failed\n once its rollout began. Its source is Verify's check of that\n deploy.",
+            "description": "A deploy that regressed after it landed, or after it failed\n once its rollout began. Its source is Verify's check of that\n deploy. Delivery requires admission to the Verify private beta.",
             "type": "string"
           },
           {
             "const": "INVESTIGATION_RESULT",
-            "description": "An alert investigation that found a likely cause or ranked leads.\n Its source is the investigation, which spans its\n environment's repositories, so the notice names no repository.",
+            "description": "An alert investigation that found a likely cause or ranked leads.\n Its source is the investigation, which spans its\n environment's repositories, so the notice names no repository.\n Delivery requires admission to the Investigations private beta.",
             "type": "string"
           },
           {
@@ -8136,7 +8136,7 @@
           },
           {
             "const": "TRIAL_ENDING",
-            "description": "A free review month funded a review in its last seven days. Its\n source is the organization, which has one free review month.",
+            "description": "A hosted trial funded its first qualifying review debit of its last\n seven days. Either enrollment cohort sends it: a free review month or\n a capped hosted trial. Its source is the organization, which has one\n hosted trial.",
             "type": "string"
           },
           {
@@ -8146,17 +8146,17 @@
           },
           {
             "const": "LATENT_RISK_FOUND",
-            "description": "An environment check recorded new problems that no earlier\n environment check of that environment reported. Its source is that\n check, which examines an environment and no change, so the notice\n names no repository.",
+            "description": "An environment check recorded new problems that no earlier\n environment check of that environment reported. Its source is that\n check, which examines an environment and no change, so the notice\n names no repository.\n Delivery requires admission to the Scheduled scans private beta.",
             "type": "string"
           },
           {
             "const": "FIX_OFFERED",
-            "description": "Proofline marked a fix pull request ready for review after Kian's\n re-check of its commit found no counterexample. Its source\n is that re-check, and its repository the fix's.",
+            "description": "Proofline marked a fix pull request ready for review after Kian's\n re-check of its commit found no counterexample. Its source\n is that re-check, and its repository the fix's.\n Delivery requires admission to the Fixes private beta.",
             "type": "string"
           },
           {
             "const": "FIX_RECHECK_FAILED",
-            "description": "Kian's re-check of a fix pull request's commit found that the problem\n remains. Its source is that re-check.",
+            "description": "Kian's re-check of a fix pull request's commit found that the problem\n remains. Its source is that re-check.\n Delivery requires admission to the Fixes private beta.",
             "type": "string"
           },
           {
@@ -10760,7 +10760,7 @@
                 "type": "null"
               }
             ],
-            "description": "The current grant, or null when the repository has none."
+            "description": "The retained authorization, which an authorized administrator can read or revoke, or null when none is saved. Proofline no longer grants new environment check ticket authorizations or files tickets from them."
           },
           "repository_id": {
             "format": "uuid",
@@ -10948,10 +10948,10 @@
         "type": "object"
       },
       "ReviewCostFunding": {
-        "description": "What paid for a run's credit cost, as Usage splits a day. The plan, free\n review month and organization parts add up to the cost; the own-key\n equivalent is apart from it.",
+        "description": "What paid for a run's credit cost, as Usage splits a day. The plan, hosted\n trial and organization parts add up to the cost. The own-key equivalent\n is reported separately.",
         "properties": {
           "free_review_microcredits": {
-            "description": "Paid by the free review month: the same organization's\n `free-review:{debit_id}` grants for the run's debits.",
+            "description": "Paid by the Proofline-hosted trial, as recorded by the same organization's\n `free-review:{debit_id}` grants for the run's debits. Trials with a\n review cap use the same grant key format as earlier enrollments.",
             "format": "int64",
             "type": "integer"
           },
@@ -12652,7 +12652,7 @@
                 "$ref": "#/components/schemas/ExistingProblemChannelView"
               }
             ],
-            "description": "The organization's Slack channel for new problems."
+            "description": "The organization's New problems channel, the Slack channel that receives New problems notices."
           },
           "items": {
             "description": "Destinations ordered by ascending ID.",
@@ -13008,7 +13008,7 @@
           },
           "free_review_microcredits": {
             "default": 0,
-            "description": "The part the free review month paid: this organization's\n `free-review:{debit}` grants for the row's debits.",
+            "description": "The part paid by the Proofline-hosted trial, as recorded by this\n organization's `free-review:{debit_id}` grants for the row's debits.\n Trials with a review cap use the same grant key format as earlier enrollments.",
             "format": "int64",
             "type": "integer"
           },
@@ -14186,7 +14186,7 @@
     },
     "/api/v1/organizations/{org_id}/findings/{finding_id}/agent-session-prompt": {
       "get": {
-        "description": "Returns the exact prompt and target a coding-agent session on this pull request finding would send, with every protected value withheld, the prompt digest a start names, and the ID and vendor of each active connection that allowlists the target repository. Requires access to every repository in the review.",
+        "description": "Returns the exact prompt and target a coding-agent session on this pull request finding would send, with every protected value withheld, the prompt digest a start names, and the ID and vendor of each active connection that allowlists the target repository. Requires access to every repository in the review. Coding-agent sessions are in the Fixes private beta: an organization that is not admitted gets 403 with the problem code `private_beta_required`.",
         "operationId": "get_agent_session_prompt",
         "parameters": [
           {
@@ -14243,7 +14243,7 @@
     },
     "/api/v1/organizations/{org_id}/findings/{finding_id}/agent-sessions": {
       "post": {
-        "description": "Starts one Cursor Cloud Agents or Devin session on the finding's reviewed pull request through an administrator's vendor connection, with the prompt whose digest the request names. Only a personal token or a browser session may start one, and it requires live GitHub write access to the repository. A repeated request starts another session, up to 3 per finding at one commit.",
+        "description": "Starts one Cursor Cloud Agents or Devin session on the finding's reviewed pull request through an administrator's vendor connection, with the prompt whose digest the request names. Only a personal token or a browser session may start one, and it requires live GitHub write access to the repository. A repeated request starts another session, up to 3 per finding at one commit. Coding-agent sessions are in the Fixes private beta: an organization that is not admitted gets 403 with the problem code `private_beta_required`.",
         "operationId": "start_agent_session",
         "parameters": [
           {
@@ -15182,11 +15182,11 @@
             "style": "form"
           },
           {
-            "description": "`only` lists whole-repository reviews that write a report; `none` leaves\n them out, so `kind=REVISION_SCAN&audits=none` lists whole-repository\n reviews without a report.",
+            "description": "`audits=only` lists reviews with a repository audit report entry,\n including audits in progress. `audits=none` lists reviews without one.\n Use `kind=REVISION_SCAN&audits=none` for whole-repository reviews\n without an audit report entry.",
             "in": "query",
             "name": "audits",
             "schema": {
-              "description": "`only` lists whole-repository reviews that write a report; `none` leaves\n them out, so `kind=REVISION_SCAN&audits=none` lists whole-repository\n reviews without a report.",
+              "description": "`audits=only` lists reviews with a repository audit report entry,\n including audits in progress. `audits=none` lists reviews without one.\n Use `kind=REVISION_SCAN&audits=none` for whole-repository reviews\n without an audit report entry.",
               "type": [
                 "string",
                 "null"
@@ -15270,11 +15270,11 @@
             "style": "form"
           },
           {
-            "description": "One review kind: `PULL_REQUEST`, `DEPLOYMENT`, `PATCH`, `COMMIT`,\n `FILES`, `MERGE_GROUP` or `REVISION_SCAN`.",
+            "description": "One review kind: `PULL_REQUEST`, `DEPLOYMENT`, `PATCH`, `COMMIT`,\n `FILES`, `MERGE_GROUP` or `REVISION_SCAN`. `REVISION_SCAN` selects\n whole-repository reviews.",
             "in": "query",
             "name": "kind",
             "schema": {
-              "description": "One review kind: `PULL_REQUEST`, `DEPLOYMENT`, `PATCH`, `COMMIT`,\n `FILES`, `MERGE_GROUP` or `REVISION_SCAN`.",
+              "description": "One review kind: `PULL_REQUEST`, `DEPLOYMENT`, `PATCH`, `COMMIT`,\n `FILES`, `MERGE_GROUP` or `REVISION_SCAN`. `REVISION_SCAN` selects\n whole-repository reviews.",
               "type": [
                 "string",
                 "null"
@@ -15295,11 +15295,11 @@
             "style": "form"
           },
           {
-            "description": "Qualifiers, quoted values, AND/OR, groups and minus exclusions.",
+            "description": "Qualifiers, quoted values, AND/OR, groups and minus exclusions.\n Use `type:scan` in the query or set `kind=REVISION_SCAN` to list\n whole-repository reviews you can access, including retained reviews.",
             "in": "query",
             "name": "query",
             "schema": {
-              "description": "Qualifiers, quoted values, AND/OR, groups and minus exclusions.",
+              "description": "Qualifiers, quoted values, AND/OR, groups and minus exclusions.\n Use `type:scan` in the query or set `kind=REVISION_SCAN` to list\n whole-repository reviews you can access, including retained reviews.",
               "type": [
                 "string",
                 "null"
@@ -15506,11 +15506,11 @@
             "style": "form"
           },
           {
-            "description": "`only` lists whole-repository reviews that write a report; `none` leaves\n them out, so `kind=REVISION_SCAN&audits=none` lists whole-repository\n reviews without a report.",
+            "description": "`audits=only` lists reviews with a repository audit report entry,\n including audits in progress. `audits=none` lists reviews without one.\n Use `kind=REVISION_SCAN&audits=none` for whole-repository reviews\n without an audit report entry.",
             "in": "query",
             "name": "audits",
             "schema": {
-              "description": "`only` lists whole-repository reviews that write a report; `none` leaves\n them out, so `kind=REVISION_SCAN&audits=none` lists whole-repository\n reviews without a report.",
+              "description": "`audits=only` lists reviews with a repository audit report entry,\n including audits in progress. `audits=none` lists reviews without one.\n Use `kind=REVISION_SCAN&audits=none` for whole-repository reviews\n without an audit report entry.",
               "type": [
                 "string",
                 "null"
@@ -15594,11 +15594,11 @@
             "style": "form"
           },
           {
-            "description": "One review kind: `PULL_REQUEST`, `DEPLOYMENT`, `PATCH`, `COMMIT`,\n `FILES`, `MERGE_GROUP` or `REVISION_SCAN`.",
+            "description": "One review kind: `PULL_REQUEST`, `DEPLOYMENT`, `PATCH`, `COMMIT`,\n `FILES`, `MERGE_GROUP` or `REVISION_SCAN`. `REVISION_SCAN` selects\n whole-repository reviews.",
             "in": "query",
             "name": "kind",
             "schema": {
-              "description": "One review kind: `PULL_REQUEST`, `DEPLOYMENT`, `PATCH`, `COMMIT`,\n `FILES`, `MERGE_GROUP` or `REVISION_SCAN`.",
+              "description": "One review kind: `PULL_REQUEST`, `DEPLOYMENT`, `PATCH`, `COMMIT`,\n `FILES`, `MERGE_GROUP` or `REVISION_SCAN`. `REVISION_SCAN` selects\n whole-repository reviews.",
               "type": [
                 "string",
                 "null"
@@ -15619,11 +15619,11 @@
             "style": "form"
           },
           {
-            "description": "Qualifiers, quoted values, AND/OR, groups and minus exclusions.",
+            "description": "Qualifiers, quoted values, AND/OR, groups and minus exclusions.\n Use `type:scan` in the query or set `kind=REVISION_SCAN` to list\n whole-repository reviews you can access, including retained reviews.",
             "in": "query",
             "name": "query",
             "schema": {
-              "description": "Qualifiers, quoted values, AND/OR, groups and minus exclusions.",
+              "description": "Qualifiers, quoted values, AND/OR, groups and minus exclusions.\n Use `type:scan` in the query or set `kind=REVISION_SCAN` to list\n whole-repository reviews you can access, including retained reviews.",
               "type": [
                 "string",
                 "null"
@@ -16181,6 +16181,26 @@
             },
             "description": "Preview against the current enterprise configuration."
           },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:invalid_request. The plan body is not a PUT or PATCH method with its input, or the enterprise reference is malformed."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:not_found. No enterprise configuration is visible to this caller."
+          },
           "default": {
             "content": {
               "application/problem+json": {
@@ -16455,6 +16475,26 @@
                 "style": "simple"
               }
             }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:invalid_request. The explain query parameter does not parse, or the enterprise reference is malformed."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:not_found. No enterprise configuration is visible to this caller."
           },
           "default": {
             "content": {
@@ -17557,7 +17597,8 @@
     },
     "/v2/orgs/{org_id}/audit-cadences": {
       "post": {
-        "description": "Adds a scheduled review of code that reviews one branch after pushes to it, from a baseline code-only whole-repository review of that repository that ended COMPLETED or INCOMPLETE, at most every 15 or 60 minutes, with a credit cap for each review and for each month's reviews. Takes a browser session. Requires admission to the Scheduled scans private beta.",
+        "deprecated": true,
+        "description": "This operation returns `409 Conflict` after the browser session, authorization, and Scheduled scans private beta checks pass.\n\nTo change a repository's schedules, plan a change to `scheduled_reviews` with `POST /v2/orgs/{org_id}/repos/{repo_id}/config:plan`. Apply the plan with `PATCH` or `PUT` to `/v2/orgs/{org_id}/repos/{repo_id}/config` using the plan revision and an idempotency key. A customer administrator must approve the resulting billing approval proposal in the browser before the change takes effect.",
         "operationId": "create_audit_cadence",
         "parameters": [
           {
@@ -17593,7 +17634,17 @@
                 }
               }
             },
-            "description": "Configuration receipt returned by cadence create and update. Always\n includes the saved configuration; includes repository-derived history only\n when the caller holds repository-read authority on the cadence's\n repository, omitting history fields with `history_access: WITHHELD`\n otherwise."
+            "description": "Historical response schema. This operation now refuses writes."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Legacy audit cadence writes are retired. This organization uses repository scheduled reviews."
           },
           "default": {
             "content": {
@@ -17611,7 +17662,7 @@
             "browserSession": []
           }
         ],
-        "summary": "Add a scheduled review of code"
+        "summary": "Adding a legacy code review schedule is unavailable"
       }
     },
     "/v2/orgs/{org_id}/audit-cadences/{cadence_id}": {
@@ -17670,7 +17721,8 @@
         "summary": "Remove a retained legacy scheduled review of code"
       },
       "patch": {
-        "description": "Changes a scheduled review of code: its interval, credit caps or whether it fires. Takes a browser session. Requires admission to the Scheduled scans private beta.",
+        "deprecated": true,
+        "description": "This operation returns `409 Conflict` after the browser session, authorization, and Scheduled scans private beta checks pass.\n\nTo change a repository's schedules, plan a change to `scheduled_reviews` with `POST /v2/orgs/{org_id}/repos/{repo_id}/config:plan`. Apply the plan with `PATCH` or `PUT` to `/v2/orgs/{org_id}/repos/{repo_id}/config` using the plan revision and an idempotency key. A customer administrator must approve the resulting billing approval proposal in the browser before the change takes effect.",
         "operationId": "update_audit_cadence",
         "parameters": [
           {
@@ -17714,7 +17766,17 @@
                 }
               }
             },
-            "description": "Configuration receipt returned by cadence create and update. Always\n includes the saved configuration; includes repository-derived history only\n when the caller holds repository-read authority on the cadence's\n repository, omitting history fields with `history_access: WITHHELD`\n otherwise."
+            "description": "Historical response schema. This operation now refuses writes."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Legacy audit cadence writes are retired. This organization uses repository scheduled reviews."
           },
           "default": {
             "content": {
@@ -17732,7 +17794,7 @@
             "browserSession": []
           }
         ],
-        "summary": "Change a scheduled review of code"
+        "summary": "Changing a legacy code review schedule is unavailable"
       }
     },
     "/v2/orgs/{org_id}/billing": {
@@ -21397,7 +21459,7 @@
     },
     "/v2/orgs/{org_id}/repos/{repo_id}/scan-ticket-authorization": {
       "get": {
-        "description": "Returns the repository's standing ticket authorization for new problems the environment check reports, or null in the authorization field when there is no grant. Proofline does not currently open tickets for these problems, even when the repository is authorized. Repository restrictions apply.",
+        "description": "Returns the repository's retained environment check ticket authorization, or null in the authorization field when none is saved. A retained authorization is a record that an authorized administrator can read or revoke. Proofline no longer grants new environment check ticket authorizations or files tickets from them. Repository restrictions apply.",
         "operationId": "get_scan_ticket_authorization",
         "parameters": [
           {
@@ -21760,7 +21822,7 @@
     },
     "/v2/orgs/{org_id}/scan-ticket-destinations": {
       "get": {
-        "description": "Returns a page of ticket destinations in ascending destination ID order and the organization's Slack channel for new problems. Requires access to every repository.",
+        "description": "Returns a page of ticket destinations in ascending destination ID order and the organization's New problems channel, the Slack channel that receives New problems notices. Requires access to every repository.",
         "operationId": "list_scan_ticket_destinations",
         "parameters": [
           {

@@ -113,6 +113,15 @@ struct Accepted {
 /// transaction, with system objects resolved from `pg_catalog` first. The
 /// session sends UTF-8 whatever client encoding libpq's environment or service
 /// chose, so identifiers in another encoding reach the snapshot intact.
+///
+/// `search_path` and `statement_timeout` are `SET LOCAL` inside the
+/// transaction. Behind a transaction-mode pooler a session-level `SET` lands
+/// on whichever server connection serves it: it would outlive this capture
+/// for that connection's other clients, and the projection could run on a
+/// connection that never received it. `client_encoding` stays session-level
+/// and first, because psql must decode every later result, including an
+/// error from `BEGIN`, as UTF-8; it is a startup parameter that poolers track
+/// for each client rather than leave on the server connection.
 fn script(check_database: bool) -> String {
     // psql quotes its variable as a SQL literal. Cast the database name to
     // text to compare the entire input, including names longer than NAMEDATALEN.
@@ -128,9 +137,9 @@ fn script(check_database: bool) -> String {
     };
     format!(
         "SET client_encoding = 'UTF8';\n\
-         SET search_path = pg_catalog;\n\
-         SET statement_timeout = '120s';\n\
          BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;\n\
+         SET LOCAL search_path = pg_catalog;\n\
+         SET LOCAL statement_timeout = '120s';\n\
          {guard}{CAPTURE_SQL}\
          COMMIT;\n"
     )
@@ -415,12 +424,28 @@ mod tests {
 
     #[test]
     fn script_runs_the_projection_in_one_read_only_transaction() {
-        let script = script(false);
-        assert!(script.starts_with(
-            "SET client_encoding = 'UTF8';\nSET search_path = pg_catalog;\nSET statement_timeout = '120s';\n\
-             BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;\n"
-        ));
-        assert!(script.ends_with(";\nCOMMIT;\n"));
+        const PREAMBLE: &str = "SET client_encoding = 'UTF8';\n\
+             BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;\n\
+             SET LOCAL search_path = pg_catalog;\nSET LOCAL statement_timeout = '120s';\n";
+        for check_database in [false, true] {
+            let script = script(check_database);
+            let body = script.strip_prefix(PREAMBLE).expect("the fixed preamble");
+            // The database-name guard runs inside the transaction, before the projection.
+            assert_eq!(
+                body.starts_with("SELECT current_database()"),
+                check_database
+            );
+            assert!(body.ends_with(";\nCOMMIT;\n"));
+            // Neither setting is ever sent at session level.
+            for line in script.lines() {
+                let line = line.trim_start().to_ascii_lowercase();
+                assert!(
+                    !line.starts_with("set search_path")
+                        && !line.starts_with("set statement_timeout"),
+                    "{line}"
+                );
+            }
+        }
     }
 
     #[test]
