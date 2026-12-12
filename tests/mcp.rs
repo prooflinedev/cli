@@ -21,7 +21,7 @@ const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
 const OTHER_ORG: &str = "0190f3a0-0000-7000-8000-000000000002";
 const TOKEN: &str = "pld_CLI_MCP_SYNTHETIC_TOKEN_CANARY";
 const PROTOCOL: &str = "2025-11-25";
-const FRAME_LIMIT: usize = 8192;
+const FRAME_LIMIT: usize = 1024 * 1024;
 const BODY_LIMIT: usize = 8 * 1024 * 1024;
 const WAIT: Duration = Duration::from_secs(10);
 const REFUSAL_CANARY: &str = "RAW_REFUSAL_BODY_CANARY";
@@ -672,6 +672,38 @@ async fn the_bridge_needs_no_organization_and_relays_each_calls_target() {
     let finished = bridge.finish(true).await;
     assert!(finished.status.success(), "{:?}", finished.diagnostic);
     assert_eq!(fixture.finish().await.len(), 3);
+}
+
+/// The server's `ask_codebase` takes a question of up to 4,000 characters, and
+/// in a CJK script that is about 12 KB on the wire. The bridge relays it under
+/// its own id, and the session carries on.
+#[tokio::test]
+async fn a_full_length_question_in_a_cjk_script_is_relayed_and_the_session_continues() {
+    let mut fixture = Fixture::start().await;
+    let mut bridge = Bridge::start(&fixture.origin, ORG);
+    negotiate(&mut bridge, &mut fixture, false).await;
+    let call = json!({"jsonrpc":"2.0","id":30,"method":"tools/call","params":{
+        "name":"ask_codebase",
+        "arguments":{"repository":"owner/name","question":"代".repeat(4000)}
+    }});
+    assert!(serde_json::to_vec(&call).unwrap().len() > 12_000);
+    exchange_value(
+        &mut bridge,
+        &mut fixture,
+        call,
+        result(json!(30), json!({"isError":false,"content":[]})),
+    )
+    .await;
+    exchange_value(
+        &mut bridge,
+        &mut fixture,
+        request(json!(31), "ping"),
+        result(json!(31), json!({})),
+    )
+    .await;
+    let finished = bridge.finish(true).await;
+    assert!(finished.status.success(), "{:?}", finished.diagnostic);
+    assert_eq!(fixture.finish().await.len(), 4);
 }
 
 #[tokio::test]
