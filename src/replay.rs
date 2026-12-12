@@ -28,18 +28,46 @@ pub(crate) struct ReplayArgs {
 pub(crate) async fn run(args: &ReplayArgs, proofline: &str) -> anyhow::Result<Verdict> {
     let checkout = Path::new(".");
     let remote = &args.remote;
-    let repository = git::remote_repository(remote).await;
-    if matches!(repository, Err(git::GitError::UnknownRemote)) {
-        bail!("the remote {remote} names no hosted repository; choose another with --remote");
+    if remote.starts_with('-') {
+        bail!("{remote} is not a remote name; choose another --remote");
     }
-    let git::RemoteRepository { host, full_name } = repository?;
-    let provider = SourceProvider::for_host(None, &host).as_str();
+    let fetch = git::fetch_url(remote).await?;
+    // An SSH host can be an alias, but ssh.github.com is GitHub's.
+    let github = |mut repository: git::RemoteRepository| {
+        if repository.host.split(':').next() == Some("ssh.github.com") {
+            repository.host = "github.com".to_owned();
+        }
+        format!("{}/{}", repository.host, repository.full_name)
+    };
+    let part = |p: &str| {
+        p.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    let web = |name: &String| {
+        let parts: Vec<_> = name.split('/').collect();
+        let named = matches!(parts[..], [_, owner, name] if part(owner) && part(name));
+        named && (fetch.starts_with("https://") || name.starts_with("github.com/"))
+    };
+    let Some(fetches) = git::RemoteRepository::parse(&fetch).map(github).filter(web) else {
+        bail!(
+            "the remote {remote} names no GitHub repository by its web address; use an https remote URL or choose another --remote"
+        );
+    };
+    let (host, _) = fetches.split_once('/').unwrap_or_default();
+    let provider = SourceProvider::for_host(None, host).as_str();
     if provider != "github" {
         bail!("`proofline replay` opens a GitHub pull request; {host} is a {provider} host");
     }
-    let fetches = format!("{host}/{full_name}");
+    for key in ["receivepack", "vcs"] {
+        let set = git::config(checkout, &format!("remote.{remote}.{key}")).await?;
+        if set.is_some() {
+            bail!(
+                "remote.{remote}.{key} is set, so a push may not reach {fetches}; choose another --remote"
+            );
+        }
+    }
     for push in git::push_repositories(remote).await? {
-        let pushes = format!("{}/{}", push.host, push.full_name);
+        let pushes = github(push);
         if !pushes.eq_ignore_ascii_case(&fetches) {
             bail!(
                 "{remote} fetches from {fetches} but pushes to {pushes}; choose another --remote"
@@ -76,15 +104,15 @@ pub(crate) async fn run(args: &ReplayArgs, proofline: &str) -> anyhow::Result<Ve
         "Created the local branches {base} and {head}. Nothing was pushed: run these commands yourself, with the pull request's number for NUMBER."
     ));
     let title = title(&git::describe(checkout, &change.head_commit_sha, "%s%n%b").await?);
-    let [title, remote, url] = [&title, remote, &format!("https://{host}/{full_name}")]
+    let [title, remote, url] = [&title, remote, &format!("https://{fetches}")]
         .map(|value| format!("'{}'", value.replace('\'', r"'\''")));
     writeln!(
         std::io::stdout().lock(),
-        "git push {remote} {base} {head}
+        "git push --no-follow-tags --recurse-submodules=no {remote} refs/heads/{base}:refs/heads/{base} refs/heads/{head}:refs/heads/{head}
 gh pr create --repo {url} --draft --base {base} --head {head} --title {title} --body ''
 {proofline}review --pr NUMBER --repo {url}
 gh pr close NUMBER --repo {url}
-git push {remote} --delete {base} {head}
+git push --no-follow-tags {remote} --delete refs/heads/{base} refs/heads/{head}
 git branch -D {base} {head}"
     )?;
     Ok(Verdict::Done)

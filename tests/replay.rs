@@ -11,20 +11,21 @@ fn run(dir: &Path, program: &str, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-/// A checkout whose `origin` reads as GitHub and pushes to a bare repository.
+/// A checkout whose `origin` is GitHub's acme/web, with bare repositories that
+/// stand in for acme/web and fork/web only when printed commands run.
 struct Repo(tempfile::TempDir);
 
 impl Repo {
     fn new() -> Self {
         let repo = Self(tempfile::tempdir().unwrap());
-        let bare = repo.0.path().join("bare");
-        run(repo.0.path(), "git", &["init", "-q", "--bare", "bare"]);
-        run(repo.0.path(), "git", &["init", "-q", "-b", "main", "web"]);
+        for owner in ["acme", "fork", "web"] {
+            let bare = if owner == "web" { "-q" } else { "--bare" };
+            repo.git_in(owner, &["init", "-q", bare, "-b", "main", "."]);
+        }
         for (key, value) in [
             ("user.name", "dev"),
             ("user.email", "dev@example.com"),
             ("remote.origin.url", "git@github.com:acme/web.git"),
-            ("remote.origin.pushurl", bare.to_str().unwrap()),
         ] {
             repo.git(&["config", key, value]);
         }
@@ -38,7 +39,13 @@ impl Repo {
     }
 
     fn git(&self, args: &[&str]) -> String {
-        run(&self.dir(), "git", args)
+        self.git_in("web", args)
+    }
+
+    fn git_in(&self, directory: &str, args: &[&str]) -> String {
+        let directory = self.0.path().join(directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        run(&directory, "git", args)
     }
 
     fn write(&self, path: &str, text: &str) {
@@ -68,12 +75,35 @@ impl Repo {
             .unwrap()
     }
 
+    fn sh(&self, commands: &[&str]) {
+        let mut command = Command::new("sh");
+        let command = command
+            .current_dir(self.dir())
+            .args(["-c", &commands.join(" && ")]);
+        command
+            .env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_SSH_COMMAND", "false");
+        for (index, owner) in ["acme", "fork"].into_iter().enumerate() {
+            let bare = self.0.path().join(owner).display().to_string();
+            let key = format!("url.{bare}.insteadOf");
+            command.env(format!("GIT_CONFIG_KEY_{index}"), key);
+            let url = format!("git@github.com:{owner}/web.git");
+            command.env(format!("GIT_CONFIG_VALUE_{index}"), url);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{commands:?}: {output:?}");
+    }
+
+    fn refs(&self, owner: &str) -> String {
+        self.git_in(owner, &["for-each-ref", "--format=%(refname)"])
+    }
+
     fn rebuilt(&self, args: &[&str]) -> (String, String, String) {
         let output = self.replay(args);
         assert!(output.status.success(), "{args:?}: {output:?}");
         let commands = String::from_utf8(output.stdout).unwrap();
-        let (_, head) = commands.lines().next().unwrap().rsplit_once(' ').unwrap();
-        let head = head.to_owned();
+        let push = commands.lines().next().unwrap();
+        let head = push.rsplit_once(['/', ' ']).unwrap().1.to_owned();
         (commands, head, String::from_utf8(output.stderr).unwrap())
     }
 
@@ -156,60 +186,116 @@ fn printed_commands_hide_the_original_and_run_in_a_shell() {
         for hint in ["#12", "GH-12", "acme.test", "replay"] {
             assert!(!(commands.clone() + &messages).contains(hint), "{commands}");
         }
-        let commands: Vec<_> = commands.lines().collect();
-        let bare = repo.0.path().join("bare");
-        run(&repo.dir(), "sh", &["-c", commands[0]]);
-        let pushed = run(&bare, "git", &["branch", "--format=%(refname:short)"]);
-        assert_eq!(pushed, format!("{head}\n{head}-base"));
-        run(&repo.dir(), "sh", &["-c", &commands[4..].join(" && ")]);
-        assert_eq!(run(&bare, "git", &["branch"]), "");
-        assert_eq!(repo.git(&["branch", "--list", "change-*"]), "");
+        pushes_and_cleans_up(&repo, &commands, &head);
     }
 }
 
 #[test]
 fn a_fork_checkout_uses_only_the_upstream_repository() {
     let repo = Repo::new();
-    let (fork, upstream) = (repo.0.path().join("bare"), repo.0.path().join("upstream"));
-    run(repo.0.path(), "git", &["init", "-q", "--bare", "upstream"]);
-    let push = upstream.to_str().unwrap();
     repo.git(&["remote", "set-url", "origin", "git@github.com:fork/web.git"]);
     repo.git(&["remote", "add", "upstream", "git@github.com:acme/web.git"]);
-    repo.git(&["remote", "set-url", "--push", "upstream", push]);
     repo.land();
     repo.commit("src/app.rs", "landed upstream\n", "Change");
     repo.git(&["update-ref", "refs/remotes/upstream/main", "main"]);
     repo.refused(&["--commit", "main"], "no remote-tracking branch of origin");
 
     let (commands, head, _) = repo.rebuilt(&["--commit", "main", "--remote", "upstream"]);
-    assert_eq!(commands.matches("git push 'upstream' ").count(), 2);
+    assert_eq!(commands.matches(" 'upstream' ").count(), 2);
     let target = "--repo 'https://github.com/acme/web'";
     assert_eq!(commands.matches(target).count(), 3, "{commands}");
     assert!(!commands.contains("origin") && !commands.contains("fork"));
-    let commands: Vec<_> = commands.lines().collect();
-    run(&repo.dir(), "sh", &["-c", commands[0]]);
-    let pushed = run(&upstream, "git", &["branch", "--format=%(refname:short)"]);
-    assert_eq!(pushed, format!("{head}\n{head}-base"));
-    assert_eq!(run(&fork, "git", &["branch"]), "");
-    run(&repo.dir(), "sh", &["-c", &commands[4..].join(" && ")]);
-    assert_eq!(run(&upstream, "git", &["branch"]), "");
+    pushes_and_cleans_up(&repo, &commands, &head);
 
     repo.land();
     let mismatch = ["--commit", "main", "--repo", "acme/web"];
     repo.refused(&mismatch, "unexpected argument '--repo'");
-    let replay = ["--commit", "main", "--remote", "upstream"];
-    let set_push = |url| repo.git(&["remote", "set-url", "--push", "upstream", url]);
+}
+
+/// Runs the printed push and cleanup, which must reach acme/web alone, under
+/// the exact branch names.
+fn pushes_and_cleans_up(repo: &Repo, commands: &str, head: &str) {
+    let commands: Vec<_> = commands.lines().collect();
+    repo.sh(&commands[..1]);
+    let pushed = format!("refs/heads/{head}\nrefs/heads/{head}-base");
+    assert_eq!((repo.refs("acme"), repo.refs("fork")), (pushed, "".into()));
+    repo.sh(&commands[4..]);
+    let left = repo.refs("acme") + &repo.git(&["branch", "--list", "change-*"]);
+    assert_eq!(left, "");
+}
+
+#[test]
+fn a_push_that_may_miss_the_pull_request_repository_is_refused() {
+    let repo = Repo::new();
+    repo.commit("src/app.rs", "landed\n", "Change");
+    repo.land();
+    let commit = ["--commit", "main"];
+    let set_push = |url: &str| repo.git(&["remote", "set-url", "--push", "origin", url]);
+    let mirror = repo.0.path().join("acme").display().to_string();
+    set_push(&mirror);
+    repo.refused(&commit, &format!("origin pushes to {mirror}, not an https"));
+    set_push("ftp://me:secret@mirror.example/web");
+    repo.refused(&commit, "pushes to ftp://mirror.example/web, not");
+    set_push("http://github.com/acme/web");
+    repo.refused(&commit, "pushes to http://github.com/acme/web, not");
+    set_push("");
+    repo.refused(&commit, "pushes to an empty URL");
+    let dash = ["--commit=main", "--remote=--mirror"];
+    repo.refused(&dash, "--mirror is not a remote");
     set_push("git@github.com:fork/web.git");
-    let reason = "fetches from github.com/acme/web but pushes to github.com/fork/web";
-    repo.refused(&replay, reason);
-    set_push("https://github.com/Acme/web.git");
-    repo.rebuilt(&replay);
+    let fork = "origin fetches from github.com/acme/web but pushes to github.com/fork/web";
+    repo.refused(&commit, fork);
+    repo.git(&["config", "--unset", "remote.origin.pushurl"]);
+    for key in ["remote.origin.receivepack", "remote.origin.vcs"] {
+        repo.git(&["config", key, "x"]);
+        repo.refused(&commit, &format!("{key} is set"));
+        repo.git(&["config", "--unset", key]);
+    }
+    let to_fork = "url.git@github.com:fork/";
+    repo.git(&[
+        "config",
+        &format!("{to_fork}.pushInsteadOf"),
+        "git@github.com:acme/",
+    ]);
+    repo.refused(&commit, fork);
+    repo.git(&["config", "--remove-section", to_fork]);
+    let alias = "git@github.com-work:acme/web.git";
+    repo.git(&["remote", "set-url", "origin", alias]);
+    repo.refused(&commit, "use an https remote URL");
+    let home = "ssh://git@github.com/~/acme/web";
+    repo.git(&["remote", "set-url", "origin", home]);
+    repo.refused(&commit, "use an https remote URL");
+
+    repo.git(&["remote", "set-url", "origin", "https://github.com/acme/web"]);
+    set_push("ssh://git@ssh.github.com:443/Acme/web.git");
+    repo.rebuilt(&commit);
+}
+
+#[test]
+fn a_renaming_push_refspec_and_github_enterprise_still_work() {
+    let repo = Repo::new();
+    repo.commit("src/app.rs", "landed\n", "Change");
+    repo.land();
+    let rename = "refs/heads/*:refs/heads/mine/*";
+    repo.git(&["config", "remote.origin.push", rename]);
+    repo.git(&["config", "push.followTags", "true"]);
+    repo.git(&["tag", "-am", "Release", "v1", "main~1"]);
+    let (commands, head, _) = repo.rebuilt(&["--commit", "main"]);
+    pushes_and_cleans_up(&repo, &commands, &head);
+    let enterprise = "https://ghe.example:8443/acme/web.git";
+    repo.git(&["remote", "set-url", "origin", enterprise]);
+    let (commands, _, _) = repo.rebuilt(&["--commit", "main"]);
+    let target = "--repo 'https://ghe.example:8443/acme/web'";
+    assert_eq!(commands.matches(target).count(), 3, "{commands}");
 }
 
 #[test]
 fn what_should_not_be_pushed_is_refused_without_branches() {
     let repo = Repo::new();
     let commit = ["--commit", "main"];
+    let fork = "git@github.com:fork/web.git";
+    repo.git(&["remote", "add", "origin/fork", fork]);
+    repo.git(&["update-ref", "refs/remotes/origin/fork/main", "main"]);
     repo.refused(&commit, "no remote-tracking branch of origin");
     repo.land();
     repo.refused(&commit, "no files to review outside");
@@ -236,5 +322,5 @@ fn what_should_not_be_pushed_is_refused_without_branches() {
     repo.git(&["remote", "set-url", "origin", gitlab]);
     repo.refused(&allowed, "gitlab.com is a gitlab host");
     repo.git(&["remote", "set-url", "origin", "/srv/web.git"]);
-    repo.refused(&allowed, "the remote origin names no hosted repository");
+    repo.refused(&allowed, "the remote origin names no GitHub repository");
 }
