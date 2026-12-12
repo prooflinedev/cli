@@ -13,7 +13,6 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use tempfile::NamedTempFile;
 
 use super::{Client, InstallError, Scope, claude_user_path, config};
-use crate::origin::Origin;
 
 const MAX_BYTES: u64 = 1024 * 1024;
 const LOCK_NAME: &str = ".proofline-agent-install.lock";
@@ -211,11 +210,11 @@ impl Layout {
         &self,
         before: &Snapshot,
         bytes: &[u8],
-        origin: &Origin,
+        launch: &config::Launch<'_>,
     ) -> Result<Saved, InstallError> {
         let after_prompt = self.read()?;
         if matches!(
-            config::prepare(self.client, after_prompt.bytes(), origin)?,
+            config::prepare(self.client, after_prompt.bytes(), launch)?,
             config::Update::Existing
         ) {
             return Ok(Saved::Existing);
@@ -238,7 +237,7 @@ impl Layout {
         let lease = self.acquire_lock()?;
         let current = self.read()?;
         if matches!(
-            config::prepare(self.client, current.bytes(), origin)?,
+            config::prepare(self.client, current.bytes(), launch)?,
             config::Update::Existing
         ) {
             return Ok(Saved::Existing);

@@ -30,8 +30,17 @@ impl fmt::Debug for Update {
     }
 }
 
-pub(super) fn snippet(client: Client, origin: &Origin) -> Result<String, InstallError> {
-    match prepare(client, None, origin)? {
+/// What the registered server command reaches and trusts.
+pub(super) struct Launch<'a> {
+    pub(super) origin: &'a Origin,
+    /// The absolute path of a root bundle given by `--ca-cert` or
+    /// `PROOFLINE_CA_CERT`. The agent starts the server without this
+    /// shell's environment, so the entry names the file itself.
+    pub(super) ca_cert: Option<&'a str>,
+}
+
+pub(super) fn snippet(client: Client, launch: &Launch<'_>) -> Result<String, InstallError> {
+    match prepare(client, None, launch)? {
         Update::Change(bytes) => {
             String::from_utf8(bytes).map_err(|_| InstallError::InvalidConfig(client))
         }
@@ -42,18 +51,23 @@ pub(super) fn snippet(client: Client, origin: &Origin) -> Result<String, Install
 pub(super) fn prepare(
     client: Client,
     original: Option<&[u8]>,
-    origin: &Origin,
+    launch: &Launch<'_>,
 ) -> Result<Update, InstallError> {
     match client {
-        Client::Codex => codex(original, origin),
+        Client::Codex => codex(original, launch),
         Client::ClaudeCode | Client::Cursor | Client::Gemini | Client::Kiro => {
-            json(client, original, origin)
+            json(client, original, launch)
         }
     }
 }
 
-fn arguments(origin: &Origin) -> [String; 3] {
-    ["--base-url".to_owned(), origin.as_key(), "mcp".to_owned()]
+fn arguments(launch: &Launch<'_>) -> Vec<String> {
+    let mut arguments = vec!["--base-url".to_owned(), launch.origin.as_key()];
+    if let Some(ca_cert) = launch.ca_cert {
+        arguments.extend(["--ca-cert".to_owned(), ca_cert.to_owned()]);
+    }
+    arguments.push("mcp".to_owned());
+    arguments
 }
 
 fn executable() -> Result<String, InstallError> {
@@ -64,7 +78,7 @@ fn executable() -> Result<String, InstallError> {
         .map_err(|_| InstallError::ExecutableEncoding)
 }
 
-fn codex(original: Option<&[u8]>, origin: &Origin) -> Result<Update, InstallError> {
+fn codex(original: Option<&[u8]>, launch: &Launch<'_>) -> Result<Update, InstallError> {
     let raw = std::str::from_utf8(original.unwrap_or_default())
         .map_err(|_| InstallError::InvalidConfig(Client::Codex))?;
     // TOML diagnostics quote private configuration lines. Keep them out of errors.
@@ -72,7 +86,7 @@ fn codex(original: Option<&[u8]>, origin: &Origin) -> Result<Update, InstallErro
         .parse()
         .map_err(|_| InstallError::InvalidConfig(Client::Codex))?;
     let mut args = Array::new();
-    for argument in arguments(origin) {
+    for argument in arguments(launch) {
         args.push(argument);
     }
     match document.get_mut("mcp_servers") {
@@ -150,7 +164,11 @@ pub(super) fn claude_registered(bytes: &[u8]) -> Result<bool, InstallError> {
     Ok(servers.has_proofline())
 }
 
-fn json(client: Client, original: Option<&[u8]>, origin: &Origin) -> Result<Update, InstallError> {
+fn json(
+    client: Client,
+    original: Option<&[u8]>,
+    launch: &Launch<'_>,
+) -> Result<Update, InstallError> {
     let (mut document, position, mut servers) = json_servers(client, original)?;
     if servers.has_proofline() {
         return Ok(Update::Existing);
@@ -162,7 +180,7 @@ fn json(client: Client, original: Option<&[u8]>, origin: &Origin) -> Result<Upda
     server.insert("command".to_owned(), Value::String(executable()?));
     server.insert(
         "args".to_owned(),
-        Value::Array(arguments(origin).into_iter().map(Value::String).collect()),
+        Value::Array(arguments(launch).into_iter().map(Value::String).collect()),
     );
     servers.0.push((
         "proofline".to_owned(),

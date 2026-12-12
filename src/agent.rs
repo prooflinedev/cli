@@ -123,6 +123,10 @@ enum InstallError {
     Executable(io::Error),
     #[error("the running Proofline executable path is not UTF-8")]
     ExecutableEncoding,
+    #[error(
+        "the --ca-cert path is not UTF-8; move the bundle to a UTF-8 path and run this command again"
+    )]
+    CaCertEncoding,
     #[error("--scope project is supported for Claude Code only")]
     ProjectClient,
     #[error("Claude Code uses the managed MCP configuration at {}. Ask your administrator to add the printed server entry there.", .0.display())]
@@ -213,6 +217,102 @@ pub(crate) fn managed_mcp_path() -> &'static Path {
     })
 }
 
+/// Claude Code reads `allowedMcpServers` and `deniedMcpServers` from this
+/// administrator policy, beside the managed MCP configuration.
+pub(crate) fn managed_settings_path() -> &'static Path {
+    Path::new(if cfg!(target_os = "macos") {
+        "/Library/Application Support/ClaudeCode/managed-settings.json"
+    } else if cfg!(windows) {
+        r"C:\Program Files\ClaudeCode\managed-settings.json"
+    } else {
+        "/etc/claude-code/managed-settings.json"
+    })
+}
+
+/// What Claude Code's managed MCP server lists decide for the `proofline` server.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum McpPolicy {
+    Absent,
+    /// The reason never quotes the file, which may hold other private settings.
+    Unreadable(String),
+    Admits,
+    /// Names the list that excludes Proofline.
+    Blocks(&'static str),
+}
+
+#[derive(serde::Deserialize)]
+struct ManagedSettings {
+    #[serde(rename = "allowedMcpServers")]
+    allowed: Option<Vec<ServerRule>>,
+    #[serde(rename = "deniedMcpServers")]
+    denied: Option<Vec<ServerRule>>,
+}
+
+#[derive(serde::Deserialize)]
+struct ServerRule {
+    #[serde(rename = "serverName")]
+    name: Option<String>,
+    #[serde(rename = "serverCommand")]
+    command: Option<Vec<String>>,
+}
+
+impl ServerRule {
+    fn names_proofline(&self) -> bool {
+        self.name.as_deref() == Some("proofline") || self.runs_proofline()
+    }
+
+    /// Command rules match the registered command and arguments exactly. The
+    /// preflight cannot know the arguments an administrator registered, so it
+    /// accepts any rule that runs a `proofline` executable.
+    fn runs_proofline(&self) -> bool {
+        self.command
+            .as_ref()
+            .and_then(|command| command.first())
+            .and_then(|program| Path::new(program).file_stem())
+            .is_some_and(|stem| stem == "proofline")
+    }
+}
+
+/// Applies Claude Code's rules: a denylist match always blocks, an absent
+/// allowlist admits every server, and an allowlist with command rules admits a
+/// stdio server only through one of them.
+pub(crate) fn claude_mcp_policy(path: &Path) -> McpPolicy {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return McpPolicy::Absent,
+        Err(error) => return McpPolicy::Unreadable(error.to_string()),
+    };
+    let Ok(settings) = serde_json::from_slice::<ManagedSettings>(&bytes) else {
+        return McpPolicy::Unreadable(
+            "not a JSON object whose allowedMcpServers and deniedMcpServers are lists of server rules"
+                .to_owned(),
+        );
+    };
+    if settings
+        .denied
+        .iter()
+        .flatten()
+        .any(ServerRule::names_proofline)
+    {
+        return McpPolicy::Blocks("deniedMcpServers");
+    }
+    let Some(allowed) = settings.allowed else {
+        return McpPolicy::Admits;
+    };
+    let admitted = if allowed.iter().any(|rule| rule.command.is_some()) {
+        allowed.iter().any(ServerRule::runs_proofline)
+    } else {
+        allowed
+            .iter()
+            .any(|rule| rule.name.as_deref() == Some("proofline"))
+    };
+    if admitted {
+        McpPolicy::Admits
+    } else {
+        McpPolicy::Blocks("allowedMcpServers")
+    }
+}
+
 pub(crate) fn claude_config_dir() -> Option<PathBuf> {
     std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|dir| !dir.is_empty())
@@ -236,11 +336,19 @@ struct InstallEnvironment<'a> {
     codex_home: Option<&'a OsStr>,
     claude_profile: Option<&'a Path>,
     managed: &'a Path,
+    managed_settings: &'a Path,
 }
 
-pub(crate) async fn run(args: AgentArgs, origin: Origin) -> anyhow::Result<()> {
+/// `ca_cert` is the bundle `--ca-cert` or `PROOFLINE_CA_CERT` selected, which
+/// the registered server names as an absolute path.
+pub(crate) async fn run(
+    args: AgentArgs,
+    origin: Origin,
+    ca_cert: Option<PathBuf>,
+) -> anyhow::Result<()> {
     tokio::task::spawn_blocking(move || {
         let AgentCommand::Install(args) = args.command;
+        let ca_cert = ca_cert.map(ca_cert_argument).transpose()?;
         let home = std::env::home_dir().ok_or(InstallError::Home)?;
         let codex_home = std::env::var_os("CODEX_HOME");
         let claude_profile = claude_config_dir();
@@ -261,9 +369,13 @@ pub(crate) async fn run(args: AgentArgs, origin: Origin) -> anyhow::Result<()> {
                 codex_home: codex_home.as_deref(),
                 claude_profile: claude_profile.as_deref(),
                 managed: managed_mcp_path(),
+                managed_settings: managed_settings_path(),
             },
             &args,
-            &origin,
+            &config::Launch {
+                origin: &origin,
+                ca_cert: ca_cert.as_deref(),
+            },
             &signed_in,
             &mut stdin.lock(),
             &mut stdout.lock(),
@@ -275,10 +387,20 @@ pub(crate) async fn run(args: AgentArgs, origin: Origin) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The bundle as the absolute path the agent's server process resolves from
+/// any working directory.
+fn ca_cert_argument(path: PathBuf) -> Result<String, InstallError> {
+    std::path::absolute(&path)
+        .unwrap_or(path)
+        .into_os_string()
+        .into_string()
+        .map_err(|_| InstallError::CaCertEncoding)
+}
+
 fn install(
     environment: &InstallEnvironment<'_>,
     args: &InstallArgs,
-    origin: &Origin,
+    launch: &config::Launch<'_>,
     signed_in: &dyn Fn() -> bool,
     input: &mut impl BufRead,
     output: &mut impl Write,
@@ -288,7 +410,7 @@ fn install(
         return Err(InstallError::ProjectClient);
     }
     let home = environment.home;
-    let snippet = config::snippet(args.client, origin)?;
+    let snippet = config::snippet(args.client, launch)?;
     if args.print {
         output
             .write_all(snippet.as_bytes())
@@ -304,6 +426,9 @@ fn install(
             .is_some_and(|selected| Path::new(selected) != home.join(".codex"))
     {
         return Err(InstallError::CustomCodexHome);
+    }
+    if args.client == Client::ClaudeCode && !args.quiet {
+        warn_policy(environment.managed_settings, diagnostics)?;
     }
     let profile = environment
         .claude_profile
@@ -343,7 +468,7 @@ fn install(
     }
     let layout = store::Layout::new(home, args.client, args.scope, profile)?;
     let before = layout.read()?;
-    let config::Update::Change(bytes) = config::prepare(args.client, before.bytes(), origin)?
+    let config::Update::Change(bytes) = config::prepare(args.client, before.bytes(), launch)?
     else {
         existing(layout.target(), diagnostics)?;
         return Ok(Outcome::Existing);
@@ -377,7 +502,8 @@ fn install(
             return Ok(Outcome::Cancelled);
         }
     }
-    match layout.save(&before, &bytes, origin)? {
+    let origin = launch.origin;
+    match layout.save(&before, &bytes, launch)? {
         store::Saved::Existing => {
             existing(layout.target(), diagnostics)?;
             Ok(Outcome::Existing)
@@ -420,4 +546,21 @@ fn existing(target: &Path, diagnostics: &mut impl Write) -> Result<(), InstallEr
         target.display()
     )
     .map_err(|error| InstallError::console("report the existing entry", error))
+}
+
+/// The entry stays correct while the policy blocks it, so the installer warns
+/// and continues; the administrator's fix needs no new registration.
+fn warn_policy(path: &Path, diagnostics: &mut impl Write) -> Result<(), InstallError> {
+    let location = path.display();
+    let warning = match claude_mcp_policy(path) {
+        McpPolicy::Absent | McpPolicy::Admits => return Ok(()),
+        McpPolicy::Blocks(list) => format!(
+            "{location} excludes the proofline server through {list}, so Claude Code will not start it. Ask your administrator to admit proofline in that policy."
+        ),
+        McpPolicy::Unreadable(reason) => format!(
+            "Could not read the Claude Code MCP policy in {location}: {reason}. Run proofline doctor --env after your administrator fixes it."
+        ),
+    };
+    writeln!(diagnostics, "{warning}")
+        .map_err(|error| InstallError::console("report the managed MCP policy", error))
 }

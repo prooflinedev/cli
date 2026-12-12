@@ -1320,7 +1320,9 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             tools::session(&api, command).await
         }
-        Command::Agent(args) => agent::run(args, origin).await.map(|()| Verdict::Done),
+        Command::Agent(args) => agent::run(args, origin, cli.ca_cert)
+            .await
+            .map(|()| Verdict::Done),
         Command::Init(args) => init::run(Http::new(origin)?, token, cli.org, &args).await,
         Command::Login(mut args) => {
             let http = Http::new(origin)?;

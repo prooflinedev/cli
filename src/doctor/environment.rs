@@ -167,6 +167,31 @@ fn registration(name: &'static str, path: &Path, install: Option<&str>) -> Check
     }
 }
 
+fn mcp_policy(path: &Path) -> Check {
+    const NAME: &str = "Claude Code managed MCP policy";
+    let location = path.display();
+    match agent::claude_mcp_policy(path) {
+        agent::McpPolicy::Absent => Check::new(NAME, format!("{location} is absent")),
+        agent::McpPolicy::Admits => {
+            Check::new(NAME, format!("{location} admits the proofline server"))
+        }
+        agent::McpPolicy::Blocks(list) => Check::problem(
+            NAME,
+            format!("{location} excludes the proofline server through {list}"),
+            if list == "deniedMcpServers" {
+                "Ask your administrator to remove the rule naming proofline from deniedMcpServers in the managed settings."
+            } else {
+                "Ask your administrator to add {\"serverName\": \"proofline\"} to allowedMcpServers in the managed settings, or the registered proofline command when the list holds serverCommand rules."
+            },
+        ),
+        agent::McpPolicy::Unreadable(reason) => Check::problem(
+            NAME,
+            format!("{location}: {reason}"),
+            "Ask your administrator to make the managed settings readable JSON with allowedMcpServers and deniedMcpServers as lists of server rules.",
+        ),
+    }
+}
+
 fn proxy(name: &'static str) -> Check {
     let lowercase = name.to_ascii_lowercase();
     let setting = std::env::var(name)
@@ -248,6 +273,7 @@ pub(crate) fn inspect(
             None,
         )
         .claude_only(),
+        mcp_policy(agent::managed_settings_path()).claude_only(),
         proxy("HTTPS_PROXY"),
         proxy("NO_PROXY"),
     ];
@@ -321,6 +347,44 @@ mod tests {
         let sign_in = String::from_utf8(out).unwrap();
         assert!(sign_in.contains("ask your administrator"), "{sign_in}");
         assert!(sign_in.contains("CLI setup continues"), "{sign_in}");
+    }
+
+    #[test]
+    fn a_managed_policy_that_excludes_proofline_blocks_only_the_claude_checks() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("managed-settings.json");
+        assert!(mcp_policy(&settings).detail.ends_with("is absent"));
+        assert!(mcp_policy(&settings).fix.is_none());
+
+        std::fs::write(
+            &settings,
+            br#"{"allowedMcpServers":[{"serverName":"github"}]}"#,
+        )
+        .unwrap();
+        let checks = [mcp_policy(&settings).claude_only()];
+        assert!(checks[0].detail.contains("through allowedMcpServers"));
+        let mut out = Vec::new();
+        assert_eq!(
+            report(&checks, false, Purpose::Claude, &mut out).unwrap(),
+            Verdict::Blocked
+        );
+        let mut out = Vec::new();
+        assert_eq!(
+            report(&checks, false, Purpose::SignIn, &mut out).unwrap(),
+            Verdict::Done
+        );
+        let sign_in = String::from_utf8(out).unwrap();
+        assert!(sign_in.contains("Ask your administrator"), "{sign_in}");
+        assert!(sign_in.contains("CLI setup continues"), "{sign_in}");
+
+        std::fs::write(&settings, b"[").unwrap();
+        assert!(mcp_policy(&settings).fix.is_some());
+        std::fs::write(
+            &settings,
+            br#"{"allowedMcpServers":[{"serverName":"proofline"}]}"#,
+        )
+        .unwrap();
+        assert!(mcp_policy(&settings).fix.is_none());
     }
 
     #[test]
