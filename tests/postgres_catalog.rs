@@ -288,6 +288,38 @@ async fn capture_redacts_the_password_and_refuses_anything_but_one_snapshot_obje
     );
     assert!(!stderr.contains(password) && !text(&output.stdout).contains(password));
 
+    // A password placed across the pre-cap window or across the 16 KiB stderr
+    // cap itself is still redacted without leaking a prefix.
+    for prefix_bytes in [16_384 - password.len() - 12, 16_384 - 12] {
+        let boundary = tempfile::tempdir().unwrap();
+        let script = format!(
+            "{{ head -c {prefix_bytes} /dev/zero | tr '\\0' 'x'; printf '%s' \"$PGPASSWORD\"; \
+             head -c 64 /dev/zero | tr '\\0' 'y'; }} >&2\nexit 2"
+        );
+        let psql = fake_psql(boundary.path(), &script);
+        let output = cli(
+            None,
+            &[("PGPASSWORD", password)],
+            &[
+                "postgres-catalog",
+                "capture",
+                "--psql",
+                psql.to_str().unwrap(),
+            ],
+        )
+        .await;
+        let stderr = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            stderr.contains("[redacted]"),
+            "offset {prefix_bytes}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("pw-in-") && !stderr.contains("ci-environment"),
+            "offset {prefix_bytes} leaked password fragment: {stderr}"
+        );
+    }
+
     for (name, body) in [
         ("array", "echo '[]'".to_owned()),
         (
