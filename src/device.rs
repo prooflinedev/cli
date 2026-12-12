@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::api::{ApiError, Http, Reply};
 use crate::credentials::{Credential, Source};
+use crate::text::terminal_safe;
 
 pub mod clerk;
 
@@ -49,6 +50,49 @@ struct TokenBody {
 #[derive(Deserialize)]
 struct OAuthError {
     error: String,
+    /// Any JSON, so a description that is not text never hides the code.
+    error_description: Option<serde_json::Value>,
+}
+
+impl OAuthError {
+    /// The refusal in the server's own words: its description, else its code,
+    /// else the status text when both are blank. `sent`, a secret this request
+    /// sent, never prints.
+    fn refusal(self, http: &Http, reply: &Reply, sent: Option<&str>) -> ApiError {
+        let hide = |text: &str| match sent {
+            Some(secret) if !secret.is_empty() => text.replace(secret, "[device code]"),
+            _ => text.to_owned(),
+        };
+        let description = self
+            .error_description
+            .as_ref()
+            .and_then(|value| value.as_str());
+        let Some(detail) = [description, Some(&self.error)]
+            .into_iter()
+            .flatten()
+            .find(|text| !text.trim().is_empty())
+            .map(|text| terminal_safe(&hide(text)))
+        else {
+            return http.problem(reply);
+        };
+        ApiError::Problem {
+            origin: http.origin().to_string(),
+            status: reply.status.as_u16(),
+            detail,
+            code: Some(hide(&self.error)),
+            problem_type: None,
+            configuration: None,
+        }
+    }
+}
+
+/// Sign-in refusals use OAuth's error body (RFC 6749 section 5.2), not the
+/// API's problem details.
+fn refused(http: &Http, reply: &Reply, sent: Option<&str>) -> ApiError {
+    serde_json::from_slice::<OAuthError>(&reply.body).map_or_else(
+        |_| http.problem(reply),
+        |error| error.refusal(http, reply, sent),
+    )
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -121,7 +165,7 @@ pub async fn start(
     }
     let (reply, _) = http.send(http.post(url).json(&body)).await?;
     if !reply.status.is_success() {
-        return Err(http.problem(&reply).into());
+        return Err(refused(http, &reply, None).into());
     }
     let body: ChallengeBody =
         serde_json::from_slice(&reply.body).map_err(|error| http.protocol(error.to_string()))?;
@@ -160,7 +204,7 @@ pub async fn finish(
             Some("access_denied") => Err(DeviceError::Refused(
                 "the approving user no longer has access to that organization".to_owned(),
             )),
-            _ => Err(http.problem(&reply).into()),
+            _ => Err(refused(http, &reply, Some(challenge.device_code.expose_secret())).into()),
         }
     })
     .await?

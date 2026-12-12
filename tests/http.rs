@@ -651,6 +651,141 @@ async fn a_server_that_omits_the_organization_needs_one_named() {
     assert_eq!(named.organization_id, org());
 }
 
+/// A sign-in server that refuses `knowledge:read` and every token poll with
+/// OAuth error bodies (RFC 6749 section 5.2).
+async fn refusing_sign_in(token_error: Value) -> Http {
+    let app = Router::new()
+        .route(
+            "/auth/device/code",
+            post(|Json(body): Json<Value>| async move {
+                if body["scopes"] != json!(["knowledge:read"]) {
+                    return code().await.into_response();
+                }
+                let error = json!({
+                    "error": "invalid_scope",
+                    "error_description": "Choose one to ten supported API permissions.\u{1b}[2J",
+                });
+                (StatusCode::BAD_REQUEST, Json(error)).into_response()
+            }),
+        )
+        .route(
+            "/auth/device/token",
+            post(move || async move { (StatusCode::BAD_REQUEST, Json(token_error)) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Http::new(Origin::parse(&format!("http://{address}")).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_refused_sign_in_shows_the_servers_oauth_error() {
+    let refusal = |error: DeviceError| {
+        let text = error.to_string();
+        match error {
+            DeviceError::Api(ApiError::Problem { status, code, .. }) => (status, code, text),
+            other => panic!("expected the server's refusal, got {other}"),
+        }
+    };
+    let http = refusing_sign_in(json!({
+        "error": "invalid_grant",
+        "error_description": "This sign-in code was already used.",
+    }))
+    .await;
+    let (status, code, text) = refusal(
+        device::start(&http, &["knowledge:read".to_owned()], None)
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!((status, code.as_deref()), (400, Some("invalid_scope")));
+    // The description is server text, so terminal controls stay escaped.
+    assert!(
+        text.ends_with("HTTP 400: Choose one to ten supported API permissions.\u{FFFD}[2J"),
+        "{text}"
+    );
+    let challenge = device::start(&http, &[], None).await.unwrap();
+    let (_, code, text) = refusal(device::finish(&http, &challenge, None).await.unwrap_err());
+    assert_eq!(code.as_deref(), Some("invalid_grant"));
+    assert!(
+        text.ends_with("HTTP 400: This sign-in code was already used."),
+        "{text}"
+    );
+    // Without a description, the error code says more than the status text.
+    for error in [
+        json!({ "error": "invalid_request" }),
+        json!({ "error": "invalid_request", "error_description": " " }),
+    ] {
+        let http = refusing_sign_in(error).await;
+        let challenge = device::start(&http, &[], None).await.unwrap();
+        let (_, code, text) = refusal(device::finish(&http, &challenge, None).await.unwrap_err());
+        assert_eq!(code.as_deref(), Some("invalid_request"));
+        assert!(text.ends_with("HTTP 400: invalid_request"), "{text}");
+    }
+    // With nothing to show, the status text stays, as before.
+    for error in [
+        json!({ "error": " " }),
+        json!({ "error": "", "error_description": " " }),
+    ] {
+        let http = refusing_sign_in(error).await;
+        let challenge = device::start(&http, &[], None).await.unwrap();
+        let (_, code, text) = refusal(device::finish(&http, &challenge, None).await.unwrap_err());
+        assert_eq!(code, None);
+        assert!(text.ends_with("HTTP 400: Bad Request"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_refusal_never_prints_the_device_code() {
+    let device_code = "d".repeat(52);
+    let http = refusing_sign_in(json!({
+        "error": format!("unknown_{device_code}"),
+        "error_description": format!("No sign-in waits for {device_code}."),
+    }))
+    .await;
+    let challenge = device::start(&http, &[], None).await.unwrap();
+    let error = device::finish(&http, &challenge, None).await.unwrap_err();
+    let text = error.to_string();
+    assert!(!text.contains(&device_code), "{text}");
+    assert!(
+        text.ends_with("HTTP 400: No sign-in waits for [device code]."),
+        "{text}"
+    );
+    let DeviceError::Api(ApiError::Problem { code, .. }) = error else {
+        panic!("expected the server's refusal, got {text}");
+    };
+    assert_eq!(code.as_deref(), Some("unknown_[device code]"));
+}
+
+/// `authorization_pending` keeps the poll going whatever the server puts in
+/// its description; the next refusal ends it.
+#[tokio::test]
+async fn a_pending_sign_in_keeps_polling_past_a_description_that_is_not_text() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let counted = polls.clone();
+    let app = Router::new().route("/auth/device/code", post(code)).route(
+        "/auth/device/token",
+        post(move || {
+            let polls = counted.clone();
+            async move {
+                let body = if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    json!({ "error": "authorization_pending", "error_description": 5 })
+                } else {
+                    json!({ "error": "access_denied", "error_description": "Denied." })
+                };
+                (StatusCode::BAD_REQUEST, Json(body))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = Http::new(Origin::parse(&format!("http://{address}")).unwrap()).unwrap();
+    let challenge = device::start(&http, &[], None).await.unwrap();
+    let error = device::finish(&http, &challenge, None).await.unwrap_err();
+    assert_eq!(polls.load(Ordering::SeqCst), 2, "{error}");
+    assert!(matches!(error, DeviceError::Refused(_)), "{error}");
+}
+
 #[tokio::test]
 async fn a_review_reads_with_unknown_fields_and_keeps_its_gap() {
     let published = json!({
