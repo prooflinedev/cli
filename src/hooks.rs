@@ -167,18 +167,56 @@ pub(crate) async fn manage(args: HooksArgs) -> anyhow::Result<()> {
                 return Ok(());
             }
             let dir = git::hooks_dir(here).await?;
+            if hooks_dir_is_external(&dir).await? {
+                for hook in selection.hooks() {
+                    say(&format!(
+                        "{} resolves outside this repository's Git directory, so nothing was written. Add this line to its {} hook by hand: {}",
+                        dir.display(),
+                        hook.name(),
+                        hook.line()
+                    ));
+                }
+                return Ok(());
+            }
             for hook in selection.hooks() {
                 install(&dir, hook).await?;
             }
         }
         HooksAction::Uninstall(selection) => {
             let dir = git::hooks_dir(here).await?;
+            if let Some(path) = git::config(here, "core.hooksPath").await? {
+                for hook in selection.hooks() {
+                    say(&format!(
+                        "core.hooksPath is {}, so remove this line from its {} hook by hand if you added it: {}",
+                        one_line(&path),
+                        hook.name(),
+                        hook.line()
+                    ));
+                }
+            }
+            if hooks_dir_is_external(&dir).await? {
+                say(&format!(
+                    "{} resolves outside this repository's Git directory, so its hooks were left unchanged. Remove Proofline hooks there by hand if you own that directory.",
+                    dir.display()
+                ));
+                return Ok(());
+            }
             for hook in selection.hooks() {
                 uninstall(&dir, hook).await?;
             }
         }
     }
     Ok(())
+}
+
+async fn hooks_dir_is_external(dir: &Path) -> anyhow::Result<bool> {
+    let common_dir = dir.parent().context("Git hooks directory has no parent")?;
+    let common_dir = tokio::fs::canonicalize(common_dir).await?;
+    match tokio::fs::canonicalize(dir).await {
+        Ok(resolved) => Ok(!resolved.starts_with(common_dir)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn install(dir: &Path, hook: Hook) -> anyhow::Result<()> {

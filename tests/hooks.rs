@@ -371,6 +371,111 @@ async fn install_writes_only_its_own_scripts_and_uninstall_removes_only_them() {
 }
 
 #[tokio::test]
+async fn uninstall_keeps_hooks_path_owned_by_another_tool() {
+    let checkout = Checkout::new().await;
+    let unused = "http://127.0.0.1:9";
+    let install = checkout.proofline(unused, &["hooks", "install"], "").await;
+    assert!(install.status.success(), "{}", stderr(&install));
+
+    let shared = checkout.root().join(".husky");
+    tokio::fs::create_dir_all(&shared).await.unwrap();
+    let copied_script = read(&checkout.hook("pre-commit")).unwrap();
+    tokio::fs::write(shared.join("pre-commit"), &copied_script)
+        .await
+        .unwrap();
+    checkout.git(&["config", "core.hooksPath", ".husky"]).await;
+
+    let uninstall = checkout
+        .proofline(unused, &["hooks", "uninstall"], "")
+        .await;
+    assert!(uninstall.status.success(), "{}", stderr(&uninstall));
+    assert_eq!(read(&checkout.hook("pre-commit")), None);
+    assert_eq!(read(&checkout.hook("pre-push")), None);
+    assert_eq!(
+        read(&shared.join("pre-commit")).as_deref(),
+        Some(copied_script.as_str())
+    );
+    assert!(stderr(&uninstall).contains("remove this line from its pre-commit hook by hand"));
+}
+
+#[tokio::test]
+async fn uninstall_from_linked_worktree_removes_shared_git_hooks() {
+    let checkout = Checkout::new().await;
+    let install = checkout
+        .proofline("http://127.0.0.1:9", &["hooks", "install"], "")
+        .await;
+    assert!(install.status.success(), "{}", stderr(&install));
+
+    let linked = checkout.temporary.path().join("linked");
+    checkout
+        .git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            linked.to_str().unwrap(),
+        ])
+        .await;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command.args(["hooks", "uninstall"]);
+    checkout.environment(&mut command);
+    let uninstall = command.current_dir(&linked).output().await.unwrap();
+
+    assert!(uninstall.status.success(), "{}", stderr(&uninstall));
+    assert_eq!(read(&checkout.hook("pre-commit")), None);
+    assert_eq!(read(&checkout.hook("pre-push")), None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn install_does_not_follow_symlinked_git_hooks_directory() {
+    let checkout = Checkout::new().await;
+    let hooks = checkout.root().join(".git/hooks");
+    let original = checkout.temporary.path().join("original-hooks");
+    let shared = checkout.temporary.path().join("shared-hooks");
+    tokio::fs::rename(&hooks, &original).await.unwrap();
+    tokio::fs::create_dir_all(&shared).await.unwrap();
+    std::os::unix::fs::symlink(&shared, &hooks).unwrap();
+
+    let install = checkout
+        .proofline("http://127.0.0.1:9", &["hooks", "install"], "")
+        .await;
+    assert!(install.status.success(), "{}", stderr(&install));
+    assert_eq!(read(&shared.join("pre-commit")), None);
+    assert_eq!(read(&shared.join("pre-push")), None);
+    assert!(stderr(&install).contains("nothing was written"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn uninstall_does_not_follow_symlinked_git_hooks_directory() {
+    for custom_path in [false, true] {
+        let checkout = Checkout::new().await;
+        let install = checkout
+            .proofline("http://127.0.0.1:9", &["hooks", "install"], "")
+            .await;
+        assert!(install.status.success(), "{}", stderr(&install));
+
+        let shared = checkout.temporary.path().join("shared-hooks");
+        let hooks = checkout.root().join(".git/hooks");
+        tokio::fs::rename(&hooks, &shared).await.unwrap();
+        std::os::unix::fs::symlink(&shared, &hooks).unwrap();
+        if custom_path {
+            checkout.git(&["config", "core.hooksPath", ".husky"]).await;
+        }
+
+        let uninstall = checkout
+            .proofline("http://127.0.0.1:9", &["hooks", "uninstall"], "")
+            .await;
+        assert!(uninstall.status.success(), "{}", stderr(&uninstall));
+        assert!(read(&shared.join("pre-commit")).is_some());
+        assert!(read(&shared.join("pre-push")).is_some());
+        assert!(stderr(&uninstall).contains("resolves outside this repository's Git directory"));
+    }
+}
+
+#[tokio::test]
 async fn the_exit_policy_blocks_only_on_request_and_never_reads_a_gap_as_clean() {
     let checkout = Checkout::new().await;
     let uploads = Uploads::default();
