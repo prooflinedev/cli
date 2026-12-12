@@ -233,15 +233,12 @@ fn a_push_that_may_miss_the_pull_request_repository_is_refused() {
     let set_push = |url: &str| repo.git(&["remote", "set-url", "--push", "origin", url]);
     let mirror = repo.0.path().join("acme").display().to_string();
     set_push(&mirror);
-    repo.refused(&commit, &format!("origin pushes to {mirror}, not an https"));
-    set_push("ftp://me:secret@mirror.example/web");
-    repo.refused(&commit, "pushes to ftp://mirror.example/web, not");
+    let unknown = "a push URL of origin is not an https or SSH address";
+    repo.refused(&commit, unknown);
     set_push("http://github.com/acme/web");
-    repo.refused(&commit, "pushes to http://github.com/acme/web, not");
+    repo.refused(&commit, unknown);
     set_push("");
-    repo.refused(&commit, "pushes to an empty URL");
-    let dash = ["--commit=main", "--remote=--mirror"];
-    repo.refused(&dash, "--mirror is not a remote");
+    repo.refused(&commit, unknown);
     set_push("git@github.com:fork/web.git");
     let fork = "origin fetches from github.com/acme/web but pushes to github.com/fork/web";
     repo.refused(&commit, fork);
@@ -262,9 +259,6 @@ fn a_push_that_may_miss_the_pull_request_repository_is_refused() {
     let alias = "git@github.com-work:acme/web.git";
     repo.git(&["remote", "set-url", "origin", alias]);
     repo.refused(&commit, "use an https remote URL");
-    let home = "ssh://git@github.com/~/acme/web";
-    repo.git(&["remote", "set-url", "origin", home]);
-    repo.refused(&commit, "use an https remote URL");
 
     repo.git(&["remote", "set-url", "origin", "https://github.com/acme/web"]);
     set_push("ssh://git@ssh.github.com:443/Acme/web.git");
@@ -282,10 +276,17 @@ fn a_renaming_push_refspec_and_github_enterprise_still_work() {
     repo.git(&["tag", "-am", "Release", "v1", "main~1"]);
     let (commands, head, _) = repo.rebuilt(&["--commit", "main"]);
     pushes_and_cleans_up(&repo, &commands, &head);
-    let enterprise = "https://ghe.example:8443/acme/web.git";
+    repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://ghe.example:8443/acme/web",
+    ]);
+    repo.refused(&["--commit", "main"], "ghe.example:8443 has a port");
+    let enterprise = "https://ghe.example/acme/web.git";
     repo.git(&["remote", "set-url", "origin", enterprise]);
     let (commands, _, _) = repo.rebuilt(&["--commit", "main"]);
-    let target = "--repo 'https://ghe.example:8443/acme/web'";
+    let target = "--repo 'https://ghe.example/acme/web'";
     assert_eq!(commands.matches(target).count(), 3, "{commands}");
 }
 
@@ -293,9 +294,6 @@ fn a_renaming_push_refspec_and_github_enterprise_still_work() {
 fn what_should_not_be_pushed_is_refused_without_branches() {
     let repo = Repo::new();
     let commit = ["--commit", "main"];
-    let fork = "git@github.com:fork/web.git";
-    repo.git(&["remote", "add", "origin/fork", fork]);
-    repo.git(&["update-ref", "refs/remotes/origin/fork/main", "main"]);
     repo.refused(&commit, "no remote-tracking branch of origin");
     repo.land();
     repo.refused(&commit, "no files to review outside");

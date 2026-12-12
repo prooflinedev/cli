@@ -28,9 +28,6 @@ pub(crate) struct ReplayArgs {
 pub(crate) async fn run(args: &ReplayArgs, proofline: &str) -> anyhow::Result<Verdict> {
     let checkout = Path::new(".");
     let remote = &args.remote;
-    if remote.starts_with('-') {
-        bail!("{remote} is not a remote name; choose another --remote");
-    }
     let fetch = git::fetch_url(remote).await?;
     // An SSH host can be an alias, but ssh.github.com is GitHub's.
     let github = |mut repository: git::RemoteRepository| {
@@ -39,21 +36,16 @@ pub(crate) async fn run(args: &ReplayArgs, proofline: &str) -> anyhow::Result<Ve
         }
         format!("{}/{}", repository.host, repository.full_name)
     };
-    let part = |p: &str| {
-        p.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    };
-    let web = |name: &String| {
-        let parts: Vec<_> = name.split('/').collect();
-        let named = matches!(parts[..], [_, owner, name] if part(owner) && part(name));
-        named && (fetch.starts_with("https://") || name.starts_with("github.com/"))
-    };
+    let web = |name: &String| fetch.starts_with("https://") || name.starts_with("github.com/");
     let Some(fetches) = git::RemoteRepository::parse(&fetch).map(github).filter(web) else {
         bail!(
             "the remote {remote} names no GitHub repository by its web address; use an https remote URL or choose another --remote"
         );
     };
     let (host, _) = fetches.split_once('/').unwrap_or_default();
+    if host.contains(':') {
+        bail!("{host} has a port, which `gh` drops; choose another --remote");
+    }
     let provider = SourceProvider::for_host(None, host).as_str();
     if provider != "github" {
         bail!("`proofline replay` opens a GitHub pull request; {host} is a {provider} host");

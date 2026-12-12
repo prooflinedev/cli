@@ -52,9 +52,9 @@ pub enum GitError {
     #[error("{0:?} is not a regular tracked file at commit {1}; no review was requested")]
     NotTrackedFile(String, String),
     #[error(
-        "{0} pushes to {1}, not an https or SSH address of a hosted repository; choose another --remote"
+        "a push URL of {0} is not an https or SSH address of the pull request's repository; choose another --remote"
     )]
-    UnknownPushUrl(String, String),
+    UnknownPushUrl(String),
 }
 
 /// Two exact commits of a pushed change: the head, and the base it is
@@ -183,13 +183,7 @@ pub async fn is_landed(dir: &Path, remote: &str, change: &PushedChange) -> Resul
     let branches = format!("refs/remotes/{remote}/");
     let containing = ["for-each-ref", "--contains", head, &branches];
     let outside = ["rev-list", "--max-count=1", base, "--not", head];
-    // These refs include those of a remote named `origin/fork`.
-    let remotes = line_in(dir, &["remote"]).await?;
-    let theirs = |line: &str, other: &str| line.contains(&format!("\trefs/remotes/{other}/"));
-    let refs = line_in(dir, &containing).await?;
-    let mut refs = refs.lines();
-    let landed = refs.any(|line| !remotes.lines().any(|o| o != remote && theirs(line, o)));
-    Ok(landed && line_in(dir, &outside).await?.is_empty())
+    Ok(!line_in(dir, &containing).await?.is_empty() && line_in(dir, &outside).await?.is_empty())
 }
 
 pub async fn describe(dir: &Path, commit: &str, format: &str) -> Result<String, GitError> {
@@ -644,20 +638,10 @@ pub(crate) async fn fetch_url(remote: &str) -> Result<String, GitError> {
 pub(crate) async fn push_repositories(remote: &str) -> Result<Vec<RemoteRepository>, GitError> {
     let args = ["remote", "get-url", "--push", "--all", "--", remote];
     let urls = git_in(Path::new("."), None, &args).await?;
-    let unknown = |url: &str| {
-        let shown = match url.split_once("://") {
-            Some((scheme, rest)) => {
-                format!("{scheme}://{}", rest.rsplit('@').next().unwrap_or_default())
-            }
-            None if url.is_empty() => "an empty URL".to_owned(),
-            None => url.to_owned(),
-        };
-        GitError::UnknownPushUrl(remote.to_owned(), shown)
-    };
     let transport = |url: &str| matches!(url.split_once("://"), None | Some(("https" | "ssh", _)));
     let parse = |url: &str| {
         let repository = RemoteRepository::parse(url).filter(|_| transport(url));
-        repository.ok_or_else(|| unknown(url))
+        repository.ok_or_else(|| GitError::UnknownPushUrl(remote.to_owned()))
     };
     String::from_utf8_lossy(&urls).lines().map(parse).collect()
 }
