@@ -518,7 +518,7 @@ async fn wait_with_output(
         }
         if let Some(verdict) = verdict {
             if args.json {
-                writeln!(stdout, "{}", serde_json::to_string_pretty(raw)?)?;
+                writeln!(stdout, "{}", crate::tools::pretty(raw)?)?;
             } else {
                 for (deploy, label) in selected.iter().zip(deploy_labels(selected.iter().copied()))
                 {
