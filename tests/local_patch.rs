@@ -723,6 +723,49 @@ async fn exact_overrides_keep_other_paths_blocked_and_upload_the_original_patch(
 }
 
 #[tokio::test]
+async fn terraform_state_refuses_before_http_and_keeps_the_lock_file_reviewable() {
+    let password = "db-password-from-state";
+    let checkout = Checkout::new(&[]).await;
+    checkout
+        .write(
+            "infra/terraform.tfstate",
+            &format!("{{\"resources\":[{{\"password\":\"{password}\"}}]}}\n"),
+        )
+        .await;
+    checkout
+        .write("infra/.terraform.lock.hcl", "# provider locks\n")
+        .await;
+    checkout
+        .write("infra/main.tf", "resource \"null\" \"x\" {}\n")
+        .await;
+    let expected = checkout.staged_patch().await;
+    assert!(expected.contains(password));
+    let index = checkout.index().await;
+    let server = Server::start(true).await;
+    let output = checkout.review(&server, &[], &[]).await;
+    assert_refusal(
+        &output,
+        "Terraform state path \"infra/terraform.tfstate\"",
+        password,
+    );
+    server.assert_no_requests();
+    assert_eq!(checkout.index().await, index);
+    let output = checkout
+        .review(&server, &["infra/terraform.tfstate"], &[])
+        .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        *server.fixture.uploads.lock().unwrap(),
+        vec![json!({ "base_commit_sha": checkout.base, "patch": expected })]
+    );
+    server.close().await;
+}
+
+#[tokio::test]
 async fn a_sensitive_rename_requires_both_exact_endpoints() {
     let private = "-----BEGIN PRIVATE KEY-----";
     let checkout = Checkout::new(&[(".env.old", private)]).await;
