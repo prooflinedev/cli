@@ -236,7 +236,13 @@ async fn capture(args: &PsqlArgs) -> anyhow::Result<Vec<u8>> {
     else {
         bail!("psql started without its standard streams");
     };
-    let stderr = tokio::spawn(read_capped(stderr, MAX_STDERR_BYTES));
+    let password = std::env::var("PGPASSWORD").unwrap_or_default();
+    // Read enough lookahead past `MAX_STDERR_BYTES` to match any password or
+    // multi-byte UTF-8 sequence that starts before the cap.
+    let stderr = tokio::spawn(read_capped(
+        stderr,
+        MAX_STDERR_BYTES.saturating_add(password.len().max(3)),
+    ));
     let deadline = Duration::from_secs(args.timeout);
     let script = script(args.expect_database.is_some());
     let Ok(captured) =
@@ -251,16 +257,11 @@ async fn capture(args: &PsqlArgs) -> anyhow::Result<Vec<u8>> {
         );
     };
     let (status, output) = captured?;
-    let mut stderr = stderr.await.context("could not read psql's error output")?;
+    let stderr = stderr.await.context("could not read psql's error output")?;
     if !status.success() {
-        let password = std::env::var("PGPASSWORD").unwrap_or_default();
-        // A cut at the cap could leave the start of the password unmatched.
-        if stderr.len() >= MAX_STDERR_BYTES {
-            stderr.truncate(MAX_STDERR_BYTES.saturating_sub(password.len()));
-        }
         bail!(
             "psql could not capture the catalog ({status}):\n{}",
-            redact(&stderr, &password).trim_end()
+            redact_capped(&stderr, &password, MAX_STDERR_BYTES).trim_end()
         );
     }
     if args.expect_database.is_some() && output == b"database_name_mismatch\n" {
@@ -316,16 +317,31 @@ async fn read_capped(mut stream: impl AsyncRead + Unpin, cap: usize) -> Vec<u8> 
     kept
 }
 
-/// psql's error output, safe for a terminal, with every occurrence of a
-/// non-empty `password` replaced.
-fn redact(stderr: &[u8], password: &str) -> String {
+/// `psql`'s error output, safe for a terminal, capped at `cap` bytes after
+/// replacing every non-empty `password` occurrence that starts before `cap`.
+fn redact_capped(stderr: &[u8], password: &str, cap: usize) -> String {
     let text = String::from_utf8_lossy(stderr);
-    let text = if password.is_empty() {
-        text.into_owned()
-    } else {
-        text.replace(password, "[redacted]")
-    };
-    terminal_safe(&text)
+    let limit = text.floor_char_boundary(cap);
+    if password.is_empty() {
+        return terminal_safe(text.get(..limit).unwrap_or_default());
+    }
+    let mut redacted = String::with_capacity(limit);
+    let mut cursor = 0;
+    while cursor < limit {
+        match text.get(cursor..).and_then(|rest| rest.find(password)) {
+            Some(offset) if cursor + offset < limit => {
+                let start = cursor + offset;
+                redacted.push_str(text.get(cursor..start).unwrap_or_default());
+                redacted.push_str("[redacted]");
+                cursor = start + password.len();
+            }
+            _ => {
+                redacted.push_str(text.get(cursor..limit).unwrap_or_default());
+                break;
+            }
+        }
+    }
+    terminal_safe(&redacted)
 }
 
 /// The snapshot document from psql's output: one JSON object line with
@@ -420,7 +436,7 @@ async fn upload(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_SNAPSHOT_BYTES, redact, script, validate};
+    use super::{MAX_SNAPSHOT_BYTES, MAX_STDERR_BYTES, redact_capped, script, validate};
 
     #[test]
     fn script_runs_the_projection_in_one_read_only_transaction() {
@@ -452,10 +468,56 @@ mod tests {
     fn redaction_replaces_every_occurrence_of_the_password() {
         let stderr = b"FATAL: password \"hunter2\" for hunter2\x1b[2J";
         assert_eq!(
-            redact(stderr, "hunter2"),
+            redact_capped(stderr, "hunter2", MAX_STDERR_BYTES),
             "FATAL: password \"[redacted]\" for [redacted]\u{FFFD}[2J"
         );
-        assert_eq!(redact(b"no password", ""), "no password");
+        assert_eq!(
+            redact_capped(b"no password", "", MAX_STDERR_BYTES),
+            "no password"
+        );
+    }
+
+    #[test]
+    fn redaction_never_leaks_a_password_split_across_the_truncation_window() {
+        let password = "SuperSecretDbPassword!";
+        let cap = 32;
+        // Sweep every start offset from 0 through cap + 4, including offsets
+        // inside [cap - 2 * len + 1 .. cap - len] where truncating before
+        // redacting previously sliced the password in half.
+        for start in 0..=(cap + 4) {
+            let mut stream = vec![b'x'; start];
+            stream.extend_from_slice(password.as_bytes());
+            stream.extend_from_slice(&[b'y'; 40]);
+            let read_limit = cap + password.len().max(3);
+            let kept = stream
+                .get(..read_limit.min(stream.len()))
+                .unwrap_or(&stream);
+            let output = redact_capped(kept, password, cap);
+            assert!(
+                !output.contains("Super")
+                    && !output.contains("Secret")
+                    && !output.contains("Password"),
+                "leaked at start={start}: {output:?}"
+            );
+            if start < cap {
+                assert!(
+                    output.contains("[redacted]"),
+                    "missing redaction at start={start}: {output:?}"
+                );
+            } else {
+                assert_eq!(output, "x".repeat(cap));
+            }
+        }
+        // Adjacent overlapping matches crossing the cap also leave no fragment.
+        assert_eq!(
+            redact_capped(b"xabaaba_", "aba", 5),
+            "x[redacted][redacted]"
+        );
+        // A password longer than the cap still preserves non-secret diagnostics.
+        assert_eq!(
+            redact_capped(b"FATAL: connection refused\n", &"p".repeat(64), 25),
+            "FATAL: connection refused"
+        );
     }
 
     #[test]
