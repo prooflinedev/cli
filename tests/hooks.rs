@@ -591,6 +591,114 @@ async fn the_exit_policy_blocks_only_on_request_and_never_reads_a_gap_as_clean()
     assert!(staged.contains("+fn main() { retry() }"));
 }
 
+/// A pre-commit patch starts at the upstream merge-base, so a file the
+/// preflight refuses in an unpushed commit is refused again at every later
+/// commit. `allowPath` is the hook's `--allow-path`: each exact path it lists
+/// is uploaded, and a refusal names it instead of the flag a hook cannot take.
+#[tokio::test]
+async fn allow_path_lets_later_commits_past_a_refusal_in_unpushed_history() {
+    let checkout = Checkout::new().await;
+    checkout
+        .commit(".env.example", "DATABASE_URL=postgres://localhost/dev\n")
+        .await;
+    let token = format!("ghp_{}", "A".repeat(36));
+    checkout
+        .commit("config.rs", &format!("const TOKEN: &str = \"{token}\";\n"))
+        .await;
+    tokio::fs::write(checkout.root().join("orders.rs"), "fn main() { retry() }\n")
+        .await
+        .unwrap();
+    checkout.git(&["add", "orders.rs"]).await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "WARNING", false).await;
+    let run = ["hook", "run", "pre-commit"];
+    checkout
+        .git(&["config", "proofline.hook.pre-commit.onIncomplete", "block"])
+        .await;
+    let key = "proofline.hook.pre-commit.allowPath";
+
+    let env_file = checkout.proofline(&origin, &run, "").await;
+    let text = stderr(&env_file);
+    assert_eq!(env_file.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(
+            "sensitive .env path \".env.example\"; remove it before upload, or allow that exact path with git config --add proofline.hook.pre-commit.allowPath"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("--allow-path"), "{text}");
+
+    checkout
+        .git(&["config", "--add", key, ".env.example"])
+        .await;
+    let secret = checkout.proofline(&origin, &run, "").await;
+    let text = stderr(&secret);
+    assert_eq!(secret.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(
+            "a GitHub token at \"config.rs\":1 (new line); remove it before upload, or allow that exact path with git config --add proofline.hook.pre-commit.allowPath"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains(&token), "{text}");
+    assert!(uploads.lock().unwrap().is_empty());
+
+    checkout.git(&["config", "--add", key, "config.rs"]).await;
+    let reviewed = checkout.proofline(&origin, &run, "").await;
+    let text = stderr(&reviewed);
+    assert_eq!(reviewed.status.code(), Some(0), "{text}");
+    assert!(text.contains("WARNING  orders.rs:1"), "{text}");
+    let patch = uploads.lock().unwrap()[0]["patch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(patch.contains("+DATABASE_URL=postgres://localhost/dev"));
+    assert!(patch.contains("+fn main() { retry() }"));
+
+    // A value that is not an exact repository-relative path is refused by
+    // name before anything is read or sent, as the other settings are.
+    for invalid in ["/config.rs", "./config.rs", "src//config.rs", ""] {
+        checkout.git(&["config", "--add", key, invalid]).await;
+        let refused = checkout.proofline(&origin, &run, "").await;
+        let text = stderr(&refused);
+        assert_eq!(refused.status.code(), Some(1), "{invalid:?}: {text}");
+        assert!(
+            text.contains(&format!(
+                "{key} is {invalid:?}; set it to an exact repository-relative path from the refusal"
+            )),
+            "{invalid:?}: {text}"
+        );
+        checkout
+            .git(&["config", "--unset", "--fixed-value", key, invalid])
+            .await;
+    }
+
+    // A value that is not UTF-8 is refused by name too. Read lossily, it
+    // would match any path whose invalid bytes read the same way.
+    let mut config = tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(checkout.root().join(".git/config"))
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::write_all(
+        &mut config,
+        b"[proofline \"hook.pre-commit\"]\n\tallowPath = config\xff.rs\n",
+    )
+    .await
+    .unwrap();
+    drop(config);
+    let not_utf8 = checkout.proofline(&origin, &run, "").await;
+    let text = stderr(&not_utf8);
+    assert_eq!(not_utf8.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(&format!(
+            "{key} is \"config\u{FFFD}.rs\", which is not UTF-8; set it to an exact repository-relative path from the refusal"
+        )),
+        "{text}"
+    );
+    assert_eq!(uploads.lock().unwrap().len(), 1);
+}
+
 // The hook's deadline ends the wait for a running review, and the finding its
 // last read recorded still blocks. Which read the deadline keeps is tested on
 // a paused clock beside `poll_until` in `src/lib.rs`.
