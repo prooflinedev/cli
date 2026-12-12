@@ -421,8 +421,11 @@ async fn recorded_first_reviews_show_their_status_without_requesting_another() {
             "Rung 1  First review: done. Setup can stop here.".to_owned(),
         ),
     ] {
-        let mut data =
-            json!({"blockers": [], "gaps": [], "github_installation_settings_url": SETTINGS});
+        let mut data = json!({
+            "blockers": [], "gaps": [], "github_installation_settings_url": SETTINGS,
+            "first_review_closed_only": true,
+            "console_url": "https://console.example/orgs/github/acme",
+        });
         data.as_object_mut()
             .unwrap()
             .extend(record.as_object().unwrap().clone());
@@ -431,13 +434,46 @@ async fn recorded_first_reviews_show_their_status_without_requesting_another() {
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
         let shown = ladder(&output);
         assert!(shown.contains(&expected), "{shown}");
-        for command in ["reviews candidates", "setup candidates", "review --repo"] {
-            assert!(!shown.contains(command), "{shown}");
+        for guidance in [
+            "reviews candidates",
+            "setup candidates",
+            "review --repo",
+            "step=review",
+        ] {
+            assert!(!shown.contains(guidance), "{shown}");
         }
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].params["name"], "get_setup_status");
     }
+}
+
+#[tokio::test]
+async fn a_closed_only_first_review_points_to_the_browser_step() {
+    let (origin, calls) = serve(vec![with_data(json!({
+        "blockers": [], "gaps": [], "github_installation_settings_url": SETTINGS,
+        "first_review_closed_only": true,
+        "console_url": "https://console.example/orgs/github/acme",
+        "first_review_candidates": [],
+    }))])
+    .await;
+    let output = init(&origin, &[]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let shown = ladder(&output);
+    assert!(
+        shown.contains(&format!(
+            "a recently closed one and asks you to confirm its review:\n    https://console.example/orgs/by-id/{ORG}/setup?step=review\n"
+        )),
+        "{shown}"
+    );
+    for command in ["reviews candidates", "review --repo"] {
+        assert!(!shown.contains(command), "{shown}");
+    }
+    assert!(shown.contains(" setup status "), "{shown}");
+    // The terminal reads setup status alone; the browser previews the pull request.
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].params["name"], "get_setup_status");
 }
 
 #[cfg(target_os = "linux")]

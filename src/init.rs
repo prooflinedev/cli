@@ -426,7 +426,8 @@ fn explicit_ca_cert(given: Option<&Path>, environment: Option<&OsStr>) -> Option
 /// the sign-in, with the binary later commands must run. Rung 1 is the first
 /// pull request review: done when setup status records one, and otherwise
 /// the recorded attempt or the setup gaps and the commands that find a pull
-/// request and request its review. Rungs 2 to 4 are optional and name the
+/// request and request its review, or the console's First review step when
+/// only a closed pull request qualifies. Rungs 2 to 4 are optional and name the
 /// commands that read their state, after the step that adds the org:read
 /// they all need when the credential lacks it. Setup status carries no organization name,
 /// so the ladder names the organization by its ID. Each command that reads the
@@ -462,16 +463,22 @@ fn ladder(
         lines.push("Rung 1  First review: not done.".to_owned());
         if recorded.is_empty() {
             lines.extend(gap_summary(status, &prefix));
+            let browser_page = (status["first_review_closed_only"] == true)
+                .then(|| first_review_page(status, organization))
+                .flatten();
             let needs_repository_access = status["gaps"].as_array().is_some_and(|gaps| {
-                gaps.iter().any(|gap| {
-                    matches!(
-                        gap["code"].as_str(),
-                        Some(
-                            "GITHUB_APP_NOT_INSTALLED"
-                                | "GITHUB_APP_SUSPENDED"
-                                | "NO_REPOSITORY_ACCESS"
-                        )
-                    )
+                gaps.iter().any(|gap| match gap["code"].as_str() {
+                    Some(
+                        "GITHUB_APP_NOT_INSTALLED"
+                        | "GITHUB_APP_SUSPENDED"
+                        | "NO_REPOSITORY_ACCESS",
+                    ) => true,
+                    // These gaps also have GitHub actions, but can coexist with
+                    // an open candidate in a repository the App still reaches.
+                    Some("GITHUB_PERMISSIONS_PENDING" | "REPOSITORY_ACCESS_LOST") => {
+                        browser_page.is_some()
+                    }
+                    _ => false,
                 })
             });
             let import_unfinished = status["blockers"].as_array().is_some_and(|blockers| {
@@ -483,7 +490,17 @@ fn ladder(
                 })
             });
             let mut steps = Vec::new();
-            if !needs_repository_access && !import_unfinished {
+            let ready = !needs_repository_access && !import_unfinished;
+            if let (true, Some(page)) = (ready, browser_page) {
+                // The browser previews the closed pull request and confirms
+                // the review with the person's session; the terminal never
+                // reads closed pull requests.
+                lines.push(
+                    "  No open pull request can take the first review. The First review step in the browser shows a recently closed one and asks you to confirm its review:"
+                        .to_owned(),
+                );
+                lines.push(format!("    {page}"));
+            } else if ready {
                 steps.extend([
                     (
                         format!("{prefix}reviews candidates"),
@@ -558,6 +575,17 @@ fn ladder(
         "`proofline setup guide` prints the pointer a coding agent follows from here.".to_owned(),
     );
     lines
+}
+
+/// The console's First review step for the organization, on the origin of
+/// the status read's console address. None when that address is missing, not
+/// HTTPS or not a URL.
+fn first_review_page(status: &Value, organization: Uuid) -> Option<String> {
+    let console = url::Url::parse(&https(status.get("console_url"))?).ok()?;
+    Some(format!(
+        "{}/orgs/by-id/{organization}/setup?step=review",
+        console.origin().ascii_serialization()
+    ))
 }
 
 /// Up to [`SUMMARY_GAPS`] setup gaps from the status read, indented under
@@ -1083,6 +1111,141 @@ mod tests {
             lines[candidates].find("   list open pull requests"),
             lines[candidates + 2].find("   read the first")
         );
+    }
+
+    #[test]
+    fn a_closed_only_first_review_hands_off_to_the_browser_step() {
+        let organization = Uuid::from_u128(42);
+        let page = format!("https://console.example/orgs/by-id/{organization}/setup?step=review");
+        let closed_only = |extra: serde_json::Value| {
+            let mut status = json!({"gaps": [], "blockers": [], "first_review_closed_only": true,
+                "console_url": "https://console.example/orgs/github/acme"});
+            status
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            ladder_of(&status, organization)
+        };
+        let lines = closed_only(json!({}));
+        let rung = lines
+            .iter()
+            .position(|line| line == "Rung 1  First review: not done.")
+            .unwrap();
+        assert_eq!(
+            lines[rung + 1..rung + 4],
+            [
+                "  Setup has no gaps.".to_owned(),
+                "  No open pull request can take the first review. The First review step in the browser shows a recently closed one and asks you to confirm its review:".to_owned(),
+                format!("    {page}"),
+            ]
+        );
+        assert!(
+            lines[rung + 4]
+                .trim_start()
+                .starts_with(&format!("proofline --org {organization} setup status")),
+            "{lines:#?}"
+        );
+        for line in &lines {
+            assert!(!line.contains("review --repo"), "{lines:#?}");
+            assert!(!line.contains("reviews candidates"), "{lines:#?}");
+        }
+
+        // Without the flag, or with no usable console address, the open
+        // candidates stay the way to a first review.
+        for status in [
+            json!({"first_review_closed_only": false}),
+            json!({"console_url": "http://console.example/orgs/github/acme"}),
+            json!({"console_url": "https://"}),
+            json!({"console_url": null}),
+        ] {
+            let lines = closed_only(status);
+            assert!(
+                lines.iter().any(|l| l.contains("reviews candidates")),
+                "{lines:#?}"
+            );
+            assert!(
+                lines.iter().all(|l| !l.contains("step=review")),
+                "{lines:#?}"
+            );
+        }
+        let older = ladder_of(&json!({"gaps": [], "blockers": []}), organization);
+        assert!(
+            older.iter().any(|l| l.contains("reviews candidates")),
+            "{older:#?}"
+        );
+
+        // Repository access and a recorded review come before the handoff.
+        let review = Uuid::from_u128(7);
+        for (extra, kept) in [
+            (
+                json!({"gaps": [{"code": "NO_REPOSITORY_ACCESS", "scope": {"kind": "organization"},
+                    "sentence": "The App reaches no repository.", "command": "proofline setup status"}]}),
+                "The App reaches no repository.".to_owned(),
+            ),
+            (
+                json!({"blockers": [{"code": "GITHUB_IMPORT_RUNNING"}]}),
+                "GitHub repository import is running".to_owned(),
+            ),
+            (
+                json!({"stopped_first_review": {"review_id": review, "outcome": "FAILED"}}),
+                format!("findings --review {review}"),
+            ),
+            (
+                json!({"first_pull_request_review_complete": true}),
+                "Rung 1  First review: done. Setup can stop here.".to_owned(),
+            ),
+        ] {
+            let lines = closed_only(extra);
+            assert!(lines.iter().any(|l| l.contains(&kept)), "{lines:#?}");
+            assert!(
+                lines.iter().all(|l| !l.contains("step=review")),
+                "{lines:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn github_access_actions_take_precedence_over_the_closed_only_handoff() {
+        let settings = "https://github.com/organizations/acme/settings/installations/42";
+        let repository = Uuid::from_u128(7);
+        for (code, scope) in [
+            (
+                "GITHUB_PERMISSIONS_PENDING",
+                json!({"kind": "organization"}),
+            ),
+            (
+                "REPOSITORY_ACCESS_LOST",
+                json!({"kind": "repository", "repository_id": repository, "full_name": "acme/app"}),
+            ),
+        ] {
+            let mut status = json!({
+                "first_review_closed_only": true,
+                "console_url": "https://console.example/orgs/github/acme",
+                "github_repository_access_url": settings,
+                "gaps": [{"code": code, "scope": scope,
+                    "sentence": "An App owner takes action at github_repository_access_url.",
+                    "command": "proofline setup status"}],
+            });
+            let lines = ladder_of(&status, Uuid::from_u128(42));
+            assert!(
+                lines.iter().any(|line| line.contains(settings)),
+                "{lines:#?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| !line.contains("step=review")
+                        && !line.contains("reviews candidates")),
+                "{lines:#?}"
+            );
+
+            status["first_review_closed_only"] = json!(false);
+            let lines = ladder_of(&status, Uuid::from_u128(42));
+            assert!(
+                lines.iter().any(|line| line.contains("reviews candidates")),
+                "{lines:#?}"
+            );
+        }
     }
 
     #[test]

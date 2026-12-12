@@ -18382,6 +18382,36 @@
             },
             "description": "One target's effective settings with the layer that supplied each."
           },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:invalid_request. A query parameter does not parse."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:not_found. No configuration at this path is visible to this caller."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The repository's configuration file at its default branch is not read yet, or could not be verified. Retry after the next default-branch capture."
+          },
           "default": {
             "content": {
               "application/problem+json": {
