@@ -142,6 +142,39 @@ Native knowledge, fix and configuration commands send the selected organization 
 
 `proofline review --path src/main.rs` reviews only that file's local changes against the normal merge-base. The path is literal and repository-relative; the command refuses directories, globs, and `..`. Combine it with `--staged` to read the index, or `--include-untracked` to select a new, non-ignored file. The command preserves the real index and applies the usual secret preflight. You cannot combine `--path` with pushed-commit, range, or pull-request review.
 
+`proofline review --preview` prepares the same local snapshot as a normal local review and prints what it would upload without contacting Proofline. It runs the same literal path checks, patch limits and secret preflight, and uses the same `--staged`, `--include-untracked`, `--path`, `--allow-path` and `--remote` selections. Add `--json` for one versioned manifest on standard output; human output lists the base commit, selection, changed file paths, patch byte count, patch SHA-256 and local preflight status. Preview is local-checkout-only: `--pr`, `--commit`, `--range`, `--files`, `--verify`, `--full`, `--no-wait`, `--fail-on`, `--schema`, an explicit `--repo` and an explicit `--timeout` are refused. It exits 0 when local checks pass, including an explicit empty patch, and 1 when preflight blocks the patch or the snapshot cannot be prepared. A preview never creates, looks up or polls a hosted review; `upload_performed` is always false.
+
+```text
+proofline review --preview
+proofline review --preview --staged
+proofline review --preview --include-untracked --json
+proofline review --preview --path src/main.rs
+```
+
+The manifest schema is `proofline.review-preview.v1`. `selection` is `TRACKED`, `STAGED` or `INCLUDE_UNTRACKED`; `path` is the exact selected path or null; `files` holds one nullable `old`/`new` pair per patch entry in patch order; `patch_bytes` counts UTF-8 bytes; and `patch_sha256` is the local SHA-256 of exactly the patch bytes that a normal review would send. That digest is not the server's `patch_digest`, a commit SHA or an attestation. `preflight.status` is `PASSED`, `BLOCKED` or `EMPTY`, and `preflight.code` is a stable `SENSITIVE_PATH`, `SECRET`, `INVALID_PATCH` or `INVALID_ALLOW_PATH` code only when blocked. The detailed diagnostic remains on standard error. A blocked manifest sets `patch_sha256` to null so it does not publish a fingerprint of a rejected secret-bearing patch. An empty patch has the SHA-256 of zero bytes. Failures before a valid snapshot exists, such as an invalid path, Git unavailable, an unsupported external filter, an oversized patch or a missing object, exit nonzero without a partial manifest.
+
+```json
+{
+  "schema": "proofline.review-preview.v1",
+  "base_commit_sha": "<full commit SHA>",
+  "selection": "TRACKED",
+  "path": null,
+  "changed_files": 2,
+  "patch_bytes": 49357,
+  "patch_sha256": "<64 lowercase hex characters>",
+  "files": [
+    {"old": "src/main.rs", "new": "src/main.rs"},
+    {"old": null, "new": "src/preview.rs"}
+  ],
+  "preflight": {"status": "PASSED", "code": null},
+  "upload_performed": false
+}
+```
+
+A preview reads no credentials, skips release discovery, blocks Git transports and lazy fetching, disables Git hooks and fsmonitor helpers, and makes no Proofline request. Working-tree previews refuse paths whose effective Git attributes select an external clean or process filter, because such a filter is an arbitrary program (Git LFS is one example) that could run outside the isolated snapshot. The diagnostic recommends staging the intended files and using `--staged`, which reads the existing index without running a filter, or running the normal review knowingly. Normal local reviews keep configured filter behavior for compatibility. Preview is not a hardened sandbox for a malicious repository, Git executable or environment, and it does not claim network isolation beyond these tested blocks.
+
+Local review preparation copies the index into a temporary directory and now also writes new Git objects to a scratch object store. The checkout's object store is attached as a read-only alternate, so existing commits, packs and alternates remain readable without copying the repository. The real index, refs, configuration and working tree are not changed. The guarantee covers Git's own snapshot object writes, not arbitrary code an external filter may run during a normal review. Scratch state is removed when preparation finishes normally or unwinds; abrupt termination such as `SIGKILL` cannot be guaranteed to clean up, and this is not secure deletion. Temporary object storage can exceed the patch size because Git stores complete blobs.
+
 `proofline reviews --repo OWNER/NAME` returns the repository's 20 newest reviews, each with its console link, and sets `truncated` when more exist. It resolves the full repository path, including any subgroups, within the selected organization. An unknown or unreadable repository returns a not-found error. Use `--repository-id UUID` to select by ID. The two selectors are mutually exclusive. Both use the API v2 operation `find_repository_reviews` and require `reviews:read`. Add `--pr NUMBER` or `--head-sha SHA` (a full commit SHA) to narrow the results to one pull request or commit; both need `--repo` or `--repository-id`.
 
 Add `--search TEXT` or `--cursor CURSOR` with `--repository-id` instead to page the repository's reviews, one page with its continuation metadata. They cannot be combined with `--repo`, `--pr` or `--head-sha`. `--search` takes the console's Reviews search: plain words must each appear in the repository name, title, number, author or head commit, quotes keep a phrase together, and qualifiers such as `type:scan` filter by field. Without a repository selector, `proofline reviews` pages the organization's reviews.

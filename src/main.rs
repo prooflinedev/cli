@@ -10,7 +10,8 @@ use proofline_cli::{Cli, Verdict, run};
 use secrecy::SecretString;
 
 fn main() -> ExitCode {
-    if let Err(error) = use_user_session_bus() {
+    let preview = proofline_cli::preview_requested(std::env::args_os().skip(1));
+    if !preview && let Err(error) = use_user_session_bus() {
         report_error(
             requested_color().stderr(),
             &format!("could not connect to the user session bus: {error}"),
@@ -42,10 +43,15 @@ fn main() -> ExitCode {
     let stderr = cli.stderr_style();
     cli.check_for_updates();
     // Read here rather than through clap, so the value never appears in help.
-    let token = std::env::var("PROOFLINE_TOKEN")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .map(SecretString::from);
+    // A preview never reads credentials, including the environment token.
+    let token = if preview {
+        None
+    } else {
+        std::env::var("PROOFLINE_TOKEN")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(SecretString::from)
+    };
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

@@ -30,6 +30,7 @@ mod progress;
 pub mod render;
 mod repositories;
 mod result;
+mod review_preview;
 mod sarif;
 mod scan;
 mod secret;
@@ -41,6 +42,7 @@ mod tls;
 mod unique_json;
 pub mod update;
 
+use std::ffi::OsString;
 use std::io::{IsTerminal as _, Write as _};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -573,7 +575,8 @@ enum Command {
     /// Review local changes, pushed commits or an open pull request.
     ///
     /// Reviews the checkout's local changes, its pushed commits, or an open
-    /// pull request's current head.
+    /// pull request's current head. With --preview, prepare the local patch and
+    /// run its preflight without contacting Proofline.
     Review(ReviewArgs),
     /// Stop your own pending or running local patch, pushed-commit or named-file review.
     Stop(StopArgs),
@@ -858,6 +861,27 @@ struct LocalSelectionArgs {
     /// Add untracked files that Git does not ignore to the working-tree review.
     #[arg(long, conflicts_with_all = ["pr", "staged"])]
     include_untracked: bool,
+    /// Prepare and print the local review snapshot without contacting Proofline.
+    ///
+    /// Runs the normal local preflight and reports whether it passed. No
+    /// credentials are read, no review is requested and no update check runs.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "schema",
+            "pr",
+            "commit",
+            "files",
+            "range",
+            "verify",
+            "full",
+            "no_wait",
+            "fail_on",
+            "repo",
+            "timeout"
+        ]
+    )]
+    preview: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1003,15 +1027,19 @@ impl Cli {
 
     /// These writes contact only the organization API.
     pub fn check_for_updates(&self) {
-        if !matches!(
-            self.command,
-            Command::Doctor(doctor::DoctorArgs { env: true, .. })
-                | Command::Secret(_)
-                | Command::Disconnect(_)
-                | Command::Config(
-                    config::Command::Apply { file: Some(_), .. } | config::Command::Set { .. }
-                )
-        ) {
+        let preview =
+            matches!(&self.command, Command::Review(args) if args.local_selection.preview);
+        if !preview
+            && !matches!(
+                &self.command,
+                Command::Doctor(doctor::DoctorArgs { env: true, .. })
+                    | Command::Secret(_)
+                    | Command::Disconnect(_)
+                    | Command::Config(
+                        config::Command::Apply { file: Some(_), .. } | config::Command::Set { .. }
+                    )
+            )
+        {
             update::on_invocation();
         }
     }
@@ -1075,8 +1103,19 @@ impl Cli {
     }
 }
 
+/// Whether the command line names `review --preview`. This scans the raw
+/// arguments so a help or usage result still skips release discovery.
+pub fn preview_requested<I: IntoIterator<Item = OsString>>(args: I) -> bool {
+    review_preview::requested(args)
+}
+
 /// Runs one command. `token` is `PROOFLINE_TOKEN`, read by the caller.
 pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdict> {
+    if let Command::Review(args) = &cli.command
+        && args.local_selection.preview
+    {
+        return review_preview::run(args).await;
+    }
     if let Command::Doctor(args) = &cli.command
         && args.env
     {
@@ -2843,16 +2882,20 @@ async fn review(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
     .await
 }
 
-/// Reviews the checkout's local changes against the commit they build on.
-/// Nothing is pushed: GitHub needs only the base commit.
-async fn review_local(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
-    let selection = if args.local_selection.staged {
+fn local_selection(args: &ReviewArgs) -> git::LocalSelection {
+    if args.local_selection.staged {
         git::LocalSelection::Staged
     } else if args.local_selection.include_untracked {
         git::LocalSelection::IncludeUntracked
     } else {
         git::LocalSelection::Tracked
-    };
+    }
+}
+
+/// Reviews the checkout's local changes against the commit they build on.
+/// Nothing is pushed: GitHub needs only the base commit.
+async fn review_local(api: &Api, args: &ReviewArgs) -> anyhow::Result<Verdict> {
+    let selection = local_selection(args);
     let changes = git::local_changes(
         std::path::Path::new("."),
         &args.repository.remote,

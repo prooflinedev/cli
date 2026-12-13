@@ -92,6 +92,9 @@ pub fn on_invocation() {
         return;
     }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if crate::preview_requested(args.iter().cloned()) {
+        return;
+    }
     if args
         .iter()
         // A shell evaluates `completions` at every start-up; keep it offline.

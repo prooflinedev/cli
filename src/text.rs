@@ -3,7 +3,7 @@
 //! that could move the cursor or rewrite earlier lines never reach the terminal.
 
 /// Returns whether a character is a Unicode bidirectional formatting control.
-fn is_bidi_control(character: char) -> bool {
+pub(crate) fn is_bidi_control(character: char) -> bool {
     matches!(
         character as u32,
         0x061C

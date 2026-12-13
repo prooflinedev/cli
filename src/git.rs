@@ -1,8 +1,11 @@
 //! What the current checkout names: its source repository, its commit and its
 //! local changes.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
+use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 
 /// The largest patch the server reviews.
@@ -51,6 +54,14 @@ pub enum GitError {
     InvalidLocalPath(String),
     #[error("{0:?} is not a regular tracked file at commit {1}; no review was requested")]
     NotTrackedFile(String, String),
+    #[error(
+        "the preview would run the external Git filter configured for {0:?}; stage the intended files and use --staged, or run the normal review knowingly"
+    )]
+    ExternalFilter(String),
+    #[error("could not read the effective Git attributes; no preview was prepared")]
+    InvalidAttributes,
+    #[error("could not represent the Git object directory {0:?} in the preview environment")]
+    AlternatePath(PathBuf),
 }
 
 /// Two exact commits of a pushed change: the head, and the base it is
@@ -185,10 +196,32 @@ async fn git(args: &[&str]) -> Result<String, GitError> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+/// A preview must not fetch, run a transport, or start a fsmonitor helper.
+fn apply_snapshot_policy(command: &mut Command, policy: SnapshotPolicy) {
+    if policy == SnapshotPolicy::Preview {
+        command
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["-c", "core.fsmonitor=false"]);
+    }
+}
+
 /// Runs git in `dir` and returns its standard output untouched.
 async fn git_in(dir: &Path, index: Option<&Path>, args: &[&str]) -> Result<Vec<u8>, GitError> {
+    git_in_with_policy(dir, index, args, SnapshotPolicy::Review).await
+}
+
+async fn git_in_with_policy(
+    dir: &Path,
+    index: Option<&Path>,
+    args: &[&str],
+    policy: SnapshotPolicy,
+) -> Result<Vec<u8>, GitError> {
     let mut command = Command::new("git");
-    command.arg("-C").arg(dir).args(args);
+    command.arg("-C").arg(dir);
+    apply_snapshot_policy(&mut command, policy);
+    command.args(args);
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
     }
@@ -208,6 +241,116 @@ async fn git_in(dir: &Path, index: Option<&Path>, args: &[&str]) -> Result<Vec<u
 async fn line_in(dir: &Path, args: &[&str]) -> Result<String, GitError> {
     let output = git_in(dir, None, args).await?;
     Ok(String::from_utf8_lossy(&output).trim().to_owned())
+}
+
+/// A path Git printed on its own line. Only the delimiter is removed, so a
+/// path that itself contains spaces, newlines or non-UTF-8 bytes survives.
+async fn path_in(dir: &Path, args: &[&str]) -> Result<PathBuf, GitError> {
+    path_in_with_policy(dir, args, SnapshotPolicy::Review).await
+}
+
+async fn path_in_with_policy(
+    dir: &Path,
+    args: &[&str],
+    policy: SnapshotPolicy,
+) -> Result<PathBuf, GitError> {
+    let output = git_in_with_policy(dir, None, args, policy).await?;
+    path_output(&output)
+}
+
+fn path_output(output: &[u8]) -> Result<PathBuf, GitError> {
+    #[cfg(windows)]
+    let path = output
+        .strip_suffix(b"\r\n")
+        .or_else(|| output.strip_suffix(b"\n"))
+        .unwrap_or(output);
+    #[cfg(unix)]
+    let path = output.strip_suffix(b"\n").unwrap_or(output);
+    if path.is_empty() {
+        return Err(GitError::Unavailable(
+            "Git returned an empty path".to_owned(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        Ok(PathBuf::from(OsString::from_vec(path.to_vec())))
+    }
+    #[cfg(windows)]
+    {
+        Ok(PathBuf::from(String::from_utf8(path.to_vec()).map_err(
+            |_| GitError::Unavailable("Git returned a path that is not UTF-8".to_owned()),
+        )?))
+    }
+}
+
+/// Git's alternate-list encoding: one quoted entry per path, joined with the
+/// platform separator. Quoting keeps separators and escapes unambiguous.
+#[cfg(unix)]
+fn alternate_list(primary: &Path, inherited: Option<&OsStr>) -> Result<OsString, GitError> {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+    let bytes = primary.as_os_str().as_bytes();
+    if bytes.contains(&0) {
+        return Err(GitError::AlternatePath(primary.to_path_buf()));
+    }
+    let mut value = Vec::with_capacity(bytes.len() + 2);
+    value.push(b'"');
+    for byte in bytes {
+        match byte {
+            b'"' | b'\\' => {
+                value.push(b'\\');
+                value.push(*byte);
+            }
+            0x20..=0x7e => value.push(*byte),
+            _ => value.extend_from_slice(format!("\\{byte:03o}").as_bytes()),
+        }
+    }
+    value.push(b'"');
+    if let Some(inherited) = inherited.filter(|value| !value.is_empty()) {
+        value.push(b':');
+        value.extend_from_slice(inherited.as_bytes());
+    }
+    Ok(OsString::from_vec(value))
+}
+
+#[cfg(windows)]
+fn alternate_list(primary: &Path, inherited: Option<&OsStr>) -> Result<OsString, GitError> {
+    let primary = primary
+        .to_str()
+        .ok_or_else(|| GitError::AlternatePath(primary.to_path_buf()))?;
+    let mut value = quote_alternate(primary);
+    if let Some(inherited) = inherited.filter(|value| !value.is_empty()) {
+        let inherited = inherited
+            .to_str()
+            .ok_or_else(|| GitError::AlternatePath(PathBuf::from("<non-UTF-8 path>")))?;
+        value.push(';');
+        value.push_str(inherited);
+    }
+    Ok(OsString::from(value))
+}
+
+#[cfg(windows)]
+fn quote_alternate(path: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut value = String::from("\"");
+    for character in path.chars() {
+        match character {
+            '"' | '\\' => {
+                value.push('\\');
+                value.push(character);
+            }
+            character if character.is_control() => {
+                for byte in character.to_string().bytes() {
+                    let _ = write!(value, "\\{byte:03o}");
+                }
+            }
+            character => value.push(character),
+        }
+    }
+    value.push('"');
+    value
 }
 
 /// The checkout's local changes against the commit they build on.
@@ -253,14 +396,24 @@ async fn merge_base(
 }
 
 /// The merge-base of `HEAD` with its upstream branch, or with `remote`'s
-/// default branch when there is no upstream.
-async fn base(dir: &Path, remote: &str) -> Result<String, GitError> {
+/// default branch when there is no upstream. Snapshot reads use the same
+/// scratch object environment as the staging that follows them.
+async fn base_with(snapshot: &Snapshot, dir: &Path, remote: &str) -> Result<String, GitError> {
     let default = format!("refs/remotes/{remote}/HEAD");
-    merge_base(dir, remote, "HEAD", &["@{upstream}", default.as_str()]).await
+    for target in ["@{upstream}", default.as_str()] {
+        if snapshot
+            .line(dir, &["rev-parse", "--verify", "--quiet", target])
+            .await
+            .is_ok()
+        {
+            return commit_sha(&snapshot.line(dir, &["merge-base", "HEAD", target]).await?);
+        }
+    }
+    Err(GitError::NoBase(remote.to_owned()))
 }
 
 /// Which local bytes contribute to the patch against its pinned base.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalSelection {
     /// Tracked working-tree files, including staged additions and deletions.
     Tracked,
@@ -270,51 +423,263 @@ pub enum LocalSelection {
     IncludeUntracked,
 }
 
+/// Whether snapshot preparation is an ordinary review or an offline preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SnapshotPolicy {
+    Review,
+    Preview,
+}
+
+/// One isolated snapshot: a copied index, a scratch object store, and the
+/// original store as a read-only alternate. The temporary directory lives as
+/// long as every Git subprocess that reads or writes the snapshot.
+struct Snapshot {
+    _directory: tempfile::TempDir,
+    index: PathBuf,
+    objects: PathBuf,
+    hooks: PathBuf,
+    alternates: OsString,
+    policy: SnapshotPolicy,
+}
+
+impl Snapshot {
+    async fn new(root: &Path, policy: SnapshotPolicy) -> Result<Self, GitError> {
+        let directory = tempfile::tempdir()
+            .map_err(|error| GitError::Unavailable(format!("no temporary directory: {error}")))?;
+        let objects = directory.path().join("objects");
+        tokio::fs::create_dir_all(&objects).await.map_err(|error| {
+            GitError::Unavailable(format!(
+                "could not create the scratch object store: {error}"
+            ))
+        })?;
+        let hooks = directory.path().join("hooks");
+        if policy == SnapshotPolicy::Preview {
+            tokio::fs::create_dir_all(&hooks).await.map_err(|error| {
+                GitError::Unavailable(format!(
+                    "could not create the preview hooks directory: {error}"
+                ))
+            })?;
+        }
+        let index = directory.path().join("index");
+        let original_objects = path_in_with_policy(
+            root,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "objects",
+            ],
+            policy,
+        )
+        .await?;
+        let inherited = std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES");
+        let alternates = alternate_list(&original_objects, inherited.as_deref())?;
+        let snapshot = Self {
+            _directory: directory,
+            index,
+            objects,
+            hooks,
+            alternates,
+            policy,
+        };
+        if copy_index(root, &snapshot.index, policy).await? {
+            // A split index's shared file belongs to the original Git
+            // directory. Expand the copy so every later write stays scratch-side.
+            snapshot
+                .run(root, &["update-index", "--no-split-index"])
+                .await?;
+        }
+        Ok(snapshot)
+    }
+
+    fn command(&self, root: &Path) -> Command {
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(root)
+            .env("GIT_INDEX_FILE", &self.index)
+            .env("GIT_OBJECT_DIRECTORY", &self.objects)
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.alternates)
+            .args([
+                "-c",
+                "core.splitIndex=false",
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                "gc.auto=0",
+            ])
+            .kill_on_drop(true);
+        apply_snapshot_policy(&mut command, self.policy);
+        if self.policy == SnapshotPolicy::Preview {
+            let mut hooks = OsString::from("core.hooksPath=");
+            hooks.push(&self.hooks);
+            command.arg("-c").arg(hooks);
+        }
+        command
+    }
+
+    async fn run(&self, root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
+        let output = self
+            .command(root)
+            .args(args)
+            .output()
+            .await
+            .map_err(|error| GitError::Unavailable(error.to_string()))?;
+        if !output.status.success() {
+            return Err(GitError::Failed {
+                command: args.join(" "),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+        Ok(output.stdout)
+    }
+
+    async fn line(&self, root: &Path, args: &[&str]) -> Result<String, GitError> {
+        let output = self.run(root, args).await?;
+        Ok(String::from_utf8_lossy(&output).trim().to_owned())
+    }
+
+    async fn run_with_stdin(
+        &self,
+        root: &Path,
+        args: &[&str],
+        input: &[u8],
+    ) -> Result<Vec<u8>, GitError> {
+        let mut child = self
+            .command(root)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| GitError::Unavailable(error.to_string()))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| GitError::Unavailable("could not write to git check-attr".to_owned()))?;
+        let input = input.to_vec();
+        let writer = tokio::spawn(async move {
+            stdin.write_all(&input).await?;
+            stdin.shutdown().await
+        });
+        let output = child
+            .wait_with_output()
+            .await
+            .map_err(|error| GitError::Unavailable(error.to_string()))?;
+        let written = writer
+            .await
+            .map_err(|error| GitError::Unavailable(error.to_string()))?;
+        if !output.status.success() {
+            return Err(GitError::Failed {
+                command: args.join(" "),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+        written.map_err(|error| GitError::Unavailable(error.to_string()))?;
+        Ok(output.stdout)
+    }
+
+    /// Preview refuses a configuration that would let `git add` run an
+    /// external clean or process filter. Nothing here invokes one: the
+    /// candidate list comes from the index and the untracked scan, and the
+    /// attributes are read by Git itself.
+    async fn check_preview_filters(
+        &self,
+        root: &Path,
+        selection: LocalSelection,
+    ) -> Result<(), GitError> {
+        if self.policy != SnapshotPolicy::Preview || selection == LocalSelection::Staged {
+            return Ok(());
+        }
+        let mut candidates = self.run(root, &["ls-files", "-z", "--cached"]).await?;
+        if selection == LocalSelection::IncludeUntracked {
+            candidates.extend_from_slice(
+                &self
+                    .run(root, &["ls-files", "-z", "--others", "--exclude-standard"])
+                    .await?,
+            );
+        }
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let output = self
+            .run_with_stdin(
+                root,
+                &["check-attr", "-z", "--stdin", "filter"],
+                &candidates,
+            )
+            .await?;
+        let mut fields = output.split(|byte| *byte == 0);
+        while let Some(path) = fields.next() {
+            if path.is_empty() {
+                break;
+            }
+            let attribute = fields.next().ok_or(GitError::InvalidAttributes)?;
+            let value = fields.next().ok_or(GitError::InvalidAttributes)?;
+            if attribute != b"filter" {
+                return Err(GitError::InvalidAttributes);
+            }
+            if value != b"unspecified" && value != b"unset" {
+                return Err(GitError::ExternalFilter(
+                    String::from_utf8_lossy(path).into_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Local changes against one merge-base. A copied index collects the selected
-/// bytes, so the person's index is untouched.
+/// bytes, so the person's index is untouched. New objects are written to a
+/// scratch object store; the checkout's object store is only an alternate.
 pub async fn local_changes(
     dir: &Path,
     remote: &str,
     selection: LocalSelection,
     path: Option<&str>,
 ) -> Result<LocalChanges, GitError> {
-    let root = line_in(dir, &["rev-parse", "--show-toplevel"]).await?;
-    let root = Path::new(&root);
-    let base_commit_sha = base(root, remote).await?;
-    let scratch = tempfile::tempdir()
-        .map_err(|error| GitError::Unavailable(format!("no temporary directory: {error}")))?;
-    let index = scratch.path().join("index");
-    copy_index(root, &index).await?;
+    local_changes_with_policy(dir, remote, selection, path, SnapshotPolicy::Review).await
+}
+
+pub(crate) async fn local_changes_with_policy(
+    dir: &Path,
+    remote: &str,
+    selection: LocalSelection,
+    path: Option<&str>,
+    policy: SnapshotPolicy,
+) -> Result<LocalChanges, GitError> {
+    let root = path_in_with_policy(dir, &["rev-parse", "--show-toplevel"], policy).await?;
+    let snapshot = Snapshot::new(&root, policy).await?;
+    let base_commit_sha = base_with(&snapshot, &root, remote).await?;
     let add = match selection {
         LocalSelection::Tracked => Some("--update"),
         LocalSelection::Staged => None,
         LocalSelection::IncludeUntracked => Some("--all"),
     };
     if let Some(add) = add {
-        git_in(
-            root,
-            Some(&index),
-            &["-c", "advice.addEmbeddedRepo=false", "add", add],
-        )
-        .await?;
+        snapshot.check_preview_filters(&root, selection).await?;
+        snapshot
+            .run(&root, &["-c", "advice.addEmbeddedRepo=false", "add", add])
+            .await?;
     }
     if let Some(path) = path {
-        check_one_path(root, &index, &base_commit_sha, path).await?;
+        check_one_path(&root, &snapshot, &base_commit_sha, path).await?;
     }
-    diff(root, Some(&index), base_commit_sha, None, path).await
+    diff_with(&root, Some(&snapshot), base_commit_sha, None, path).await
 }
 
 /// Copies the repository's index to `index`. A repository with nothing
 /// staged yet has no index, which leaves `index` absent too.
-async fn copy_index(root: &Path, index: &Path) -> Result<(), GitError> {
-    let current = line_in(
+async fn copy_index(root: &Path, index: &Path, policy: SnapshotPolicy) -> Result<bool, GitError> {
+    let current = path_in_with_policy(
         root,
         &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        policy,
     )
     .await?;
     match tokio::fs::copy(&current, index).await {
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(GitError::Unavailable(format!(
             "could not copy the index: {error}"
         ))),
@@ -325,34 +690,31 @@ async fn copy_index(root: &Path, index: &Path) -> Result<(), GitError> {
 /// directory in the scratch `index` or the base, or a path in neither.
 async fn check_one_path(
     root: &Path,
-    index: &Path,
+    snapshot: &Snapshot,
     base_commit_sha: &str,
     path: &str,
 ) -> Result<(), GitError> {
     if path.contains('\0') || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
         return Err(GitError::InvalidLocalPath(path.to_owned()));
     }
-    let indexed = git_in(
-        root,
-        Some(index),
-        &["--literal-pathspecs", "ls-files", "-z", "--", path],
-    )
-    .await?;
-    let base_paths = git_in(
-        root,
-        None,
-        &[
-            "--literal-pathspecs",
-            "ls-tree",
-            "-r",
-            "--name-only",
-            "-z",
-            base_commit_sha,
-            "--",
-            path,
-        ],
-    )
-    .await?;
+    let indexed = snapshot
+        .run(root, &["--literal-pathspecs", "ls-files", "-z", "--", path])
+        .await?;
+    let base_paths = snapshot
+        .run(
+            root,
+            &[
+                "--literal-pathspecs",
+                "ls-tree",
+                "-r",
+                "--name-only",
+                "-z",
+                base_commit_sha,
+                "--",
+                path,
+            ],
+        )
+        .await?;
     let exact = |entries: &[u8]| {
         entries
             .split(|byte| *byte == 0)
@@ -373,9 +735,9 @@ async fn check_one_path(
 /// options as a local review. Both are full commit SHAs from Git's pre-push
 /// input or a merge-base.
 pub async fn range_changes(dir: &Path, base: &str, head: &str) -> Result<LocalChanges, GitError> {
-    let root = line_in(dir, &["rev-parse", "--show-toplevel"]).await?;
+    let root = path_in(dir, &["rev-parse", "--show-toplevel"]).await?;
     let head = commit_sha(head)?;
-    diff(Path::new(&root), None, commit_sha(base)?, Some(&head), None).await
+    diff_with(&root, None, commit_sha(base)?, Some(&head), None).await
 }
 
 /// The base of a branch the remote does not have yet: its merge-base with
@@ -386,10 +748,11 @@ pub async fn new_branch_base(dir: &Path, remote: &str, head: &str) -> Result<Str
 }
 
 /// The patch from `base_commit_sha` to `head`, or to `index` when `head` is
-/// `None`.
-async fn diff(
+/// `None`. A snapshot reads the index and new objects from its scratch stores;
+/// a pushed range reads the checkout's own stores unchanged.
+async fn diff_with(
     root: &Path,
-    index: Option<&Path>,
+    snapshot: Option<&Snapshot>,
     base_commit_sha: String,
     head: Option<&str>,
     path: Option<&str>,
@@ -432,7 +795,10 @@ async fn diff(
     args.extend(head);
     args.push("--");
     args.extend(path);
-    let output = git_in(root, index, &args).await?;
+    let output = match snapshot {
+        Some(snapshot) => snapshot.run(root, &args).await?,
+        None => git_in(root, None, &args).await?,
+    };
     let (paths, patch) = diff_paths(&output)?;
     if patch.len() > MAX_PATCH_BYTES {
         return Err(GitError::TooLarge(patch.len().div_ceil(1 << 20)));
@@ -686,6 +1052,39 @@ mod tests {
             .unwrap();
         assert!(output.status.success(), "git {args:?}: {output:?}");
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn printed_paths_keep_spaces_and_embedded_newlines() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        for (output, expected) in [
+            (&b"/tmp/space \n"[..], &b"/tmp/space "[..]),
+            (&b"/tmp/new\nline\n"[..], &b"/tmp/new\nline"[..]),
+        ] {
+            assert_eq!(
+                path_output(output).unwrap().as_os_str().as_bytes(),
+                expected
+            );
+        }
+        assert!(path_output(b"\n").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alternate_lists_quote_separators_and_preserve_inherited_entries() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let value = alternate_list(
+            Path::new("/tmp/primary:objects"),
+            Some(OsStr::new("/tmp/extra:objects")),
+        )
+        .unwrap();
+        assert_eq!(
+            value.as_os_str().as_bytes(),
+            b"\"/tmp/primary:objects\":/tmp/extra:objects"
+        );
     }
 
     #[tokio::test]
