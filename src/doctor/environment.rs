@@ -901,21 +901,47 @@ mod tests {
         );
     }
 
-    const PROBE_CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/probe-ca.pem");
+    /// Ephemeral CA and 127.0.0.1 leaf certificate generated per test run so
+    /// no private key material is stored in the repository or public archive.
+    struct ProbeTls {
+        ca_pem: String,
+        chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+        key: rustls::pki_types::PrivateKeyDer<'static>,
+    }
 
-    /// Serves HTTPS on 127.0.0.1 with a certificate from the test CA and
-    /// answers every request with `status` and `body`.
-    fn tls_server(status: &'static str, body: String) -> Origin {
-        use rustls::pki_types::pem::PemObject as _;
-        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    fn probe_tls() -> ProbeTls {
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca_params, &ca_key);
+
+        let server_key = rcgen::KeyPair::generate().unwrap();
+        let mut server_params =
+            rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+        server_params.is_ca = rcgen::IsCa::ExplicitNoCa;
+        server_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        server_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let server_cert = server_params.signed_by(&server_key, &issuer).unwrap();
+
+        ProbeTls {
+            ca_pem: ca_cert.pem(),
+            chain: vec![server_cert.der().clone(), ca_cert.der().clone()],
+            key: rustls::pki_types::PrivateKeyDer::Pkcs8(server_key.serialize_der().into()),
+        }
+    }
+
+    /// Serves HTTPS on 127.0.0.1 with an ephemeral certificate from a fresh
+    /// test CA and answers every request with `status` and `body`. Returns the
+    /// loopback origin and the test CA PEM.
+    fn tls_server(status: &'static str, body: String) -> (Origin, String) {
         use std::io::Read as _;
 
-        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-        let chain = CertificateDer::pem_file_iter(format!("{fixtures}/probe-server.pem"))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let key = PrivateKeyDer::from_pem_file(format!("{fixtures}/probe-server-key.pem")).unwrap();
+        let material = probe_tls();
         let config = std::sync::Arc::new(
             #[expect(deprecated, reason = "the CLI's client uses the same ring provider")]
             rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
@@ -924,7 +950,7 @@ mod tests {
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
-            .with_single_cert(chain, key)
+            .with_single_cert(material.chain, material.key)
             .unwrap(),
         );
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -949,7 +975,10 @@ mod tests {
                 let _ = stream.flush();
             }
         });
-        Origin::parse(&format!("https://127.0.0.1:{port}")).unwrap()
+        (
+            Origin::parse(&format!("https://127.0.0.1:{port}")).unwrap(),
+            material.ca_pem,
+        )
     }
 
     /// An origin on a local port nothing listens on.
@@ -960,12 +989,15 @@ mod tests {
         Origin::parse(&format!("https://127.0.0.1:{port}")).unwrap()
     }
 
-    fn client(trust_test_ca: bool) -> reqwest::Client {
+    fn client(trust_ca_pem: Option<&str>) -> reqwest::Client {
         let builder = crate::api::client_builder()
             .no_proxy()
             .timeout(PROBE_TIMEOUT);
-        let builder = if trust_test_ca {
-            builder.tls_certs_merge(tls::read(PROBE_CA.as_ref()).unwrap())
+        let builder = if let Some(ca_pem) = trust_ca_pem {
+            let directory = tempfile::tempdir().unwrap();
+            let ca_path = directory.path().join("probe-ca.pem");
+            std::fs::write(&ca_path, ca_pem).unwrap();
+            builder.tls_certs_merge(tls::read(&ca_path).unwrap())
         } else {
             builder
         };
@@ -975,12 +1007,12 @@ mod tests {
     #[tokio::test]
     async fn the_probe_reaches_a_trusted_origin_and_the_issuer_it_publishes() {
         let issuer = closed_port();
-        let origin = tls_server(
+        let (origin, ca_pem) = tls_server(
             "200 OK",
             serde_json::json!({"issuer": issuer.to_string(), "client_id": "test", "default": true})
                 .to_string(),
         );
-        let [reached, unreachable] = reachability(&client(true), &origin, None, &[]).await;
+        let [reached, unreachable] = reachability(&client(Some(&ca_pem)), &origin, None, &[]).await;
         assert!(reached.fix.is_none(), "{}", reached.detail);
         assert!(
             reached
@@ -1002,8 +1034,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_untrusted_certificate_names_the_ca_setting_to_add() {
-        let origin = tls_server("404 Not Found", String::new());
-        let [untrusted, issuer] = reachability(&client(false), &origin, None, &[]).await;
+        let (origin, ca_pem) = tls_server("404 Not Found", String::new());
+        let [untrusted, issuer] = reachability(&client(None), &origin, None, &[]).await;
         assert!(
             untrusted
                 .detail
@@ -1020,13 +1052,8 @@ mod tests {
 
         // An explicit issuer is probed even when the origin is not trusted,
         // and the fix names the CA settings already in use.
-        let [_, untrusted] = reachability(
-            &client(false),
-            &origin,
-            Some(origin.clone()),
-            &["--ca-cert"],
-        )
-        .await;
+        let [_, untrusted] =
+            reachability(&client(None), &origin, Some(origin.clone()), &["--ca-cert"]).await;
         assert!(
             untrusted.detail.starts_with("TLS verification failed"),
             "{}",
@@ -1043,7 +1070,7 @@ mod tests {
         );
 
         // A deployment without Clerk publishes nothing to probe.
-        let [reached, issuer] = reachability(&client(true), &origin, None, &[]).await;
+        let [reached, issuer] = reachability(&client(Some(&ca_pem)), &origin, None, &[]).await;
         assert!(reached.fix.is_none(), "{}", reached.detail);
         assert_eq!(
             issuer.detail,
