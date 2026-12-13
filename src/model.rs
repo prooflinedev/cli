@@ -86,6 +86,10 @@ pub struct ReviewDetail {
     pub head_commit_sha: Option<String>,
     pub open_items: Option<OpenItems>,
     pub pull_request_number: Option<i64>,
+    /// For a `MERGE_GROUP` review, the pull requests the merge queue grouped,
+    /// in number order. Absent until Proofline has read the group's members.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_group_pull_request_numbers: Option<Vec<i64>>,
     /// The review's repository. Set only on a single-review read, and
     /// absent there when the review names no repository. Stable across a
     /// repository rename, unlike `repository_full_name`.
