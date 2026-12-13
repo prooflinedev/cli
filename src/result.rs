@@ -4,8 +4,8 @@ use serde_json::{Map, Value, json};
 
 pub(crate) const FORMAT: &str = "proofline.review-result.v1";
 
-/// The outcome of a repository audit read as a review: its findings are in
-/// its report at `review_url`, and it is never a pass.
+/// The outcome of a whole-repository review read as a review: its findings
+/// are in its report at `review_url`, and it is never a pass.
 pub(crate) const REPOSITORY_AUDIT: &str = "REPOSITORY_AUDIT";
 
 #[derive(Debug, thiserror::Error)]
@@ -48,7 +48,7 @@ pub(crate) fn schema() -> Result<Value, SchemaError> {
             "schema": { "const": FORMAT },
             "outcome": {
                 "enum": ["COMPLETED", "INCOMPLETE", "FAILED", "STOPPED", REPOSITORY_AUDIT, null],
-                "description": "The CLI's reading of completeness; null while the review runs. REPOSITORY_AUDIT is an audit, whose findings are in its report at review_url."
+                "description": "The CLI's reading of completeness; null while the review runs. REPOSITORY_AUDIT is a whole-repository review, whose findings are in its report at review_url."
             },
             "review_url": { "type": "string", "format": "uri" },
             "review": { "$ref": "#/$defs/CustomerReviewDetail" }

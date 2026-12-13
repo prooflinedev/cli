@@ -22,10 +22,10 @@ use crate::{
 
 pub(crate) const READ_REFUSAL_HELP: &str = "https://proofline.sh/help/ci-deploy-refused-read/";
 const SAME_RUN: &str = "Proofline records the landing of a run's deploy only after the run completes. Read it from a separate workflow";
-/// Printed with a reading that has no deploy checks. The response does not say
+/// Printed with a reading that has no Verify result. The response does not say
 /// why it has none, so the line names the private beta as one cause.
-const PRIVATE_BETA: &str = "Deploy verification is in private beta. If this organization has not joined it, an organization administrator can request access on the Private beta page of the organization's settings.";
-const SELECT_DEPLOY: &str = "Proofline recorded deploys of this commit in more than one Proofline environment. Select the intended deploy with --environment, --environment-id, --aws-run, --deployment or --run";
+const PRIVATE_BETA: &str = "Verify is in private beta. If this organization has not joined it, an organization administrator can request access on the Private beta page of the organization's settings.";
+const SELECT_DEPLOY: &str = "Proofline recorded deploys of this commit in more than one Proofline environment. Select the intended deploy with --github-environment, --environment-id, --aws-run, --deployment or --run";
 
 /// How many reads in a row may fail in transport, time out or get a 5xx
 /// answer before a wait ends with exit 4. A wait for the day check makes
@@ -75,12 +75,13 @@ pub(crate) struct CiDeployArgs {
     /// `GITHUB_SHA`.
     #[arg(long, value_name = "SHA")]
     pub(crate) commit: Option<String>,
-    /// Only deploys to this GitHub Environment.
-    #[arg(long, value_name = "NAME")]
-    environment: Option<String>,
+    /// Only deploys to this GitHub Environment, by the name GitHub gives it.
+    // `--environment` is the hidden earlier spelling, kept for existing
+    // pipelines.
+    #[arg(long, value_name = "NAME", alias = "environment")]
+    github_environment: Option<String>,
     /// Only deploys recorded in this Proofline environment: a deploy's
-    /// `environment_id` in `--json`, not the GitHub Environment name that
-    /// `--environment` matches. A GitHub deployment recorded in two
+    /// `environment_id` in `--json`, not a GitHub Environment name. A GitHub deployment recorded in two
     /// Proofline environments is a deploy in each, and this tells them apart.
     #[arg(long, value_name = "UUID")]
     environment_id: Option<Uuid>,
@@ -230,7 +231,7 @@ impl CiDeployArgs {
 
     /// A task can run in several environments. It is not a target selector.
     fn has_target_selector(&self) -> bool {
-        self.environment.is_some()
+        self.github_environment.is_some()
             || self.environment_id.is_some()
             || self.aws_run.is_some()
             || self.deployment.is_some()
@@ -245,7 +246,7 @@ impl CiDeployArgs {
             .is_none_or(|id| deploy.environment_id == id)
             && matches(self.aws_run.as_deref(), deploy.aws_run_id.as_deref())
             && matches(
-                self.environment.as_deref(),
+                self.github_environment.as_deref(),
                 deploy.github_environment.as_deref(),
             )
             && matches(self.task.as_deref(), deploy.deployment_task.as_deref())
@@ -555,7 +556,7 @@ async fn wait_with_output(
                      its timeout. Read the checks from a later pipeline.",
                 );
             }
-            if let Some(note) = private_beta_note(&readings) {
+            if let Some(note) = private_beta_note(&readings, &read.deploys) {
                 say(note);
             }
             say(&ended);
@@ -628,7 +629,7 @@ fn label(deploy: &CommitDeploy) -> String {
         deploy
             .github_environment
             .as_deref()
-            .map_or_else(|| "(no environment)".to_owned(), text::one_line),
+            .map_or_else(|| "(no GitHub Environment)".to_owned(), text::one_line),
     ];
     if let Some(task) = &deploy.deployment_task {
         label.push(text::one_line(task));
@@ -808,7 +809,7 @@ fn ending(
             causes(judged)
         ),
         _ if readings.is_empty() && recorded > 0 => format!(
-            "Proofline recorded {} of {name} at {commit}, and none matches --environment-id, --aws-run, --environment, --task, --deployment, --run or --attempt after {minutes} minutes. The result is not established.",
+            "Proofline recorded {} of {name} at {commit}, and none matches --environment-id, --aws-run, --github-environment, --task, --deployment, --run or --attempt after {minutes} minutes. The result is not established.",
             count(recorded)
         ),
         _ if readings.is_empty() => format!(
@@ -840,12 +841,12 @@ fn ending(
             pages(judged, Reading::Superseded)
         ),
         _ if only(&readings, Reading::Ended) => format!(
-            "The deploy checks of {} of {name} at {commit} ended without recording the {checkpoint} check, so it will not be recorded{}. The result is not established.",
+            "Verify stopped checking {} of {name} at {commit} before the {checkpoint} check, so that check will not be recorded{}. The result is not established.",
             this(&readings, Reading::Ended),
             pages(judged, Reading::Ended)
         ),
         _ if only(&readings, Reading::Unverified) => format!(
-            "Proofline has no deploy checks of {} of {name} at {commit}, as when deploy checks were off at its landing{}. The result is not established.",
+            "Proofline has no Verify result for {} of {name} at {commit}, as when Verify was off at its landing{}. The result is not established.",
             this(&readings, Reading::Unverified),
             pages(judged, Reading::Unverified)
         ),
@@ -869,11 +870,28 @@ fn ending(
     }
 }
 
-/// The private beta line, for a commit Proofline verified no deploy of: it
-/// recorded none, or a deploy it recorded has no checks. An organization
-/// outside the beta reads both.
-fn private_beta_note(readings: &[Reading]) -> Option<&'static str> {
-    (readings.is_empty() || readings.contains(&Reading::Unverified)).then_some(PRIVATE_BETA)
+/// Whether a deploy holds recorded verification evidence (at least one
+/// checkpoint recorded a result).
+fn has_recorded_verification(deploy: &CommitDeploy) -> bool {
+    deploy
+        .checkpoints
+        .iter()
+        .any(|check| check.result.is_some())
+}
+
+/// The private beta line, for a commit read where verification evidence is
+/// absent: either a selected deploy has no checks (`UNVERIFIED`), or no deploy
+/// matched and none of the commit's recorded deploys holds a recorded
+/// checkpoint. When another deploy on the commit already has recorded
+/// verification and the job's filters excluded it, omitting the note avoids
+/// suggesting that joining the beta can fix a selector mismatch.
+fn private_beta_note(readings: &[Reading], deploys: &[CommitDeploy]) -> Option<&'static str> {
+    let absent = if readings.is_empty() {
+        !deploys.iter().any(has_recorded_verification)
+    } else {
+        readings.contains(&Reading::Unverified)
+    };
+    absent.then_some(PRIVATE_BETA)
 }
 
 /// The readings of a deploy that can no longer record the named check.
@@ -903,9 +921,9 @@ fn terminal_reasons(judged: &[(&CommitDeploy, Reading)]) -> String {
                     format!("{these} never landed{pages}.")
                 }
                 Reading::Ended => {
-                    format!("The deploy checks of {these} ended without it{pages}.")
+                    format!("Verify stopped checking {these} before the check{pages}.")
                 }
-                _ => format!("Proofline has no deploy checks of {these}{pages}."),
+                _ => format!("Proofline has no Verify result for {these}{pages}."),
             }
         })
         .collect::<Vec<_>>()
@@ -1287,7 +1305,7 @@ mod tests {
         .await;
         let error = verdict.unwrap_err().to_string();
         for expected in [
-            "--environment",
+            "--github-environment",
             "--environment-id",
             "--aws-run",
             "--deployment",
@@ -1320,14 +1338,59 @@ mod tests {
         assert_eq!(reads, 1);
     }
 
-    /// A commit with no verified deploy gets the private beta line, since an
-    /// organization outside the beta reads exactly that. A verified deploy
-    /// gets none.
+    /// `--environment` still selects by GitHub Environment, so pipelines
+    /// written before `--github-environment` keep their deploy.
+    #[tokio::test(start_paused = true)]
+    async fn both_github_environment_spellings_select_the_same_deploy() {
+        let [mut staging, production] = healthy_staging_and_production();
+        staging["checkpoints"][0]["result"] = json!("REGRESSED");
+        let deploys = [staging, production];
+        let mut outputs = Vec::new();
+        for flag in ["--github-environment", "--environment"] {
+            let (verdict, reads, _, out) = run_args_with_delay(
+                None,
+                &args(&[flag, "production"]),
+                vec![recorded(&deploys)],
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(verdict.unwrap(), Verdict::Done, "{flag}");
+            assert_eq!(reads, 1, "{flag}");
+            outputs.push(String::from_utf8(out).unwrap());
+        }
+        assert!(outputs[0].starts_with("production "), "{}", outputs[0]);
+        assert_eq!(outputs[0], outputs[1]);
+    }
+
+    /// A commit read without verification evidence gets the private beta line,
+    /// including an unverified selected deploy even when another deploy on the
+    /// commit has recorded verification. A selector mismatch when another
+    /// deploy on the commit already has a recorded checkpoint gets none.
     #[test]
     fn only_a_commit_without_checks_names_the_private_beta() {
-        assert_eq!(private_beta_note(&[]), Some(PRIVATE_BETA));
+        let verified_json = deploy("deploy:api", &[1], &["HEALTHY"], &[]);
+        let mut unverified_json = deploy("deploy:api", &[1], &[], &[]);
+        unverified_json["state"] = json!("UNVERIFIED");
+        let parsed = |value: &Value| serde_json::from_value::<CommitDeploy>(value.clone()).unwrap();
+
+        assert_eq!(private_beta_note(&[], &[]), Some(PRIVATE_BETA));
         assert_eq!(
-            private_beta_note(&[Reading::NoRegression, Reading::Unverified]),
+            private_beta_note(&[], &[parsed(&unverified_json)]),
+            Some(PRIVATE_BETA)
+        );
+        assert_eq!(private_beta_note(&[], &[parsed(&verified_json)]), None);
+        assert_eq!(
+            private_beta_note(
+                &[Reading::Unverified],
+                &[parsed(&verified_json), parsed(&unverified_json)]
+            ),
+            Some(PRIVATE_BETA)
+        );
+        assert_eq!(
+            private_beta_note(
+                &[Reading::NoRegression, Reading::Unverified],
+                &[parsed(&verified_json), parsed(&unverified_json)]
+            ),
             Some(PRIVATE_BETA)
         );
         for verified in [
@@ -1336,7 +1399,10 @@ mod tests {
             Reading::Waiting,
             Reading::Superseded,
         ] {
-            assert_eq!(private_beta_note(&[verified]), None);
+            assert_eq!(
+                private_beta_note(&[verified], &[parsed(&verified_json)]),
+                None
+            );
         }
     }
 
@@ -2313,7 +2379,7 @@ mod tests {
             ),
             (
                 "A failed, B healthy",
-                &["--deployment", "102", "--environment", "production"][..],
+                &["--deployment", "102", "--github-environment", "production"][..],
                 vec![recorded(&[a_failed.clone(), standalone(102, &["HEALTHY"])])],
                 Verdict::Done,
             ),
@@ -2645,7 +2711,7 @@ mod tests {
                 "The LANDING check will not be recorded for 3 deploys of acme/app at {COMMIT}. \
                  A later deploy replaced the deploy before the check: https://console.proofline.example/deploys/2. \
                  The deploy never landed: https://console.proofline.example/deploys/3. \
-                 Proofline has no deploy checks of the deploy: https://console.proofline.example/deploys/4. \
+                 Proofline has no Verify result for the deploy: https://console.proofline.example/deploys/4. \
                  The result is not established."
             )
         );
@@ -2711,8 +2777,8 @@ mod tests {
             ),
             (
                 &[&ended, &unverified, &waiting][..],
-                "The deploy checks of the deploy ended without it: https://console.proofline.example/deploys/4. \
-                 Proofline has no deploy checks of the deploy: https://console.proofline.example/deploys/5. ",
+                "Verify stopped checking the deploy before the check: https://console.proofline.example/deploys/4. \
+                 Proofline has no Verify result for the deploy: https://console.proofline.example/deploys/5. ",
             ),
             (&[&waiting][..], ""),
         ] {
@@ -2733,6 +2799,52 @@ mod tests {
                 format!(
                     "The LANDING check was not recorded after 5 minutes. {reasons}The result is not established."
                 )
+            );
+        }
+    }
+
+    /// A deploy whose Verify checks stopped before the checkpoint reads
+    /// differently from one with no Verify result at all.
+    #[test]
+    fn single_ending_tells_an_ended_verify_from_none() {
+        let at = |mut deploy: Value| {
+            deploy["deploy_url"] = json!("https://console.proofline.example/deploys/1");
+            serde_json::from_value::<CommitDeploy>(deploy).unwrap()
+        };
+        let mut ended = deploy("deploy", &[1], &[], &[]);
+        ended["verification_ended"] = json!(true);
+        let mut unverified = deploy("deploy", &[1], &[], &[]);
+        unverified["state"] = json!("UNVERIFIED");
+        for (selected, expected) in [
+            (
+                at(ended),
+                format!(
+                    "Verify stopped checking the deploy of acme/app at {COMMIT} before the LANDING check, \
+                     so that check will not be recorded: https://console.proofline.example/deploys/1. \
+                     The result is not established."
+                ),
+            ),
+            (
+                at(unverified),
+                format!(
+                    "Proofline has no Verify result for the deploy of acme/app at {COMMIT}, \
+                     as when Verify was off at its landing: https://console.proofline.example/deploys/1. \
+                     The result is not established."
+                ),
+            ),
+        ] {
+            let judged = [(&selected, judge(&selected, Until::Landing))];
+            assert_eq!(
+                ending(
+                    Verdict::NotComplete,
+                    &judged,
+                    1,
+                    "acme/app",
+                    COMMIT,
+                    "LANDING",
+                    0
+                ),
+                expected
             );
         }
     }

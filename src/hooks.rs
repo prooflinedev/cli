@@ -560,7 +560,10 @@ fn code_line(code: &CodeAssessment, complete: bool) -> String {
 /// about a review that is still running, failed or lacks an assessment, so
 /// "no findings" appears only in a complete review.
 fn assessment_line(assessment: &Assessment, complete: bool) -> String {
-    let name = one_line(&assessment.environment_display_name);
+    let name = format!(
+        "Environment check {}",
+        one_line(&assessment.environment_display_name)
+    );
     match outcome::gap(assessment) {
         Some(reasons) => format!(
             "  {name}: {} (incomplete: {})",
@@ -749,6 +752,31 @@ mod tests {
             on_incomplete,
             timeout: Duration::from_secs(60),
         }
+    }
+
+    #[test]
+    fn a_mixed_review_labels_the_environment_check_apart_from_the_code_lane() {
+        let detail = review(
+            Some(code("COMPLETED", Some("TIME_BUDGET_EXHAUSTED"), &[])),
+            &[environment("COMPLETED", &[], &[finding("SERIOUS", "OPEN")])],
+        );
+        let lane = outcome::code_assessment(&detail).unwrap();
+        assert_eq!(
+            code_line(lane, true),
+            "  Code-only: COMPLETED (incomplete: TIME_BUDGET_EXHAUSTED)"
+        );
+        assert_eq!(
+            assessment_line(&detail.assessments[0], true),
+            "  Environment check production: COMPLETED, 1 findings"
+        );
+        let gap = review(
+            None,
+            &[environment("INCOMPLETE", &["WORLD_UNAVAILABLE"], &[])],
+        );
+        assert_eq!(
+            assessment_line(&gap.assessments[0], false),
+            "  Environment check production: INCOMPLETE (incomplete: WORLD_UNAVAILABLE)"
+        );
     }
 
     #[test]

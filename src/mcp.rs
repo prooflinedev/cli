@@ -8,16 +8,16 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Stdin, Stdo
 use uuid::Uuid;
 
 use crate::api::{Http, McpHttpError};
-use crate::credentials::Credential;
+use crate::credentials::{Credential, McpSignIn};
 
-const FRAME_LIMIT: usize = 8192;
+const FRAME_LIMIT: usize = 256 * 1024;
 const PROTOCOL: &str = "2025-11-25";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum McpError {
     #[error(transparent)]
     Http(#[from] McpHttpError),
-    #[error("MCP input exceeds 8192 bytes")]
+    #[error("MCP input exceeds {FRAME_LIMIT} bytes")]
     TooLarge,
     #[error("MCP input is not UTF-8")]
     Utf8,
@@ -39,14 +39,35 @@ pub(crate) enum McpError {
     Organization,
     #[error("MCP output could not be written")]
     Output,
+    /// A signed-in agent needs a person to replace its credential.
+    #[error("{message}")]
+    SignIn {
+        message: String,
+        command: Option<String>,
+        http_status: Option<u16>,
+    },
+    #[error(
+        "The MCP sign-in could not be renewed. Check connectivity and access to the credential store, then restart the agent's MCP server"
+    )]
+    Renewal,
 }
 
 impl McpError {
+    fn refused(sign_in: &McpSignIn) -> Self {
+        Self::SignIn {
+            message: sign_in.renew.clone(),
+            command: sign_in.command.clone(),
+            http_status: Some(401),
+        }
+    }
+
     fn code(&self) -> i32 {
         match self {
             Self::Utf8 | Self::Parse => -32700,
             Self::TooLarge | Self::Incomplete | Self::Envelope | Self::Organization => -32600,
             Self::Http(_)
+            | Self::SignIn { .. }
+            | Self::Renewal
             | Self::Input
             | Self::Lifecycle
             | Self::Version
@@ -58,6 +79,7 @@ impl McpError {
     fn category(&self) -> &'static str {
         match self {
             Self::Http(error) => error.category(),
+            Self::SignIn { .. } | Self::Renewal => "http",
             Self::TooLarge | Self::Utf8 | Self::Incomplete | Self::Input | Self::Organization => {
                 "input"
             }
@@ -70,8 +92,22 @@ impl McpError {
 
     fn response(&self, id: Option<&RequestId>) -> Value {
         let mut data = json!({"category": self.category()});
-        if let Self::Http(McpHttpError::Http(status)) = self {
-            data["http_status"] = json!(status);
+        match self {
+            Self::Http(McpHttpError::Http(status)) => data["http_status"] = json!(status),
+            Self::SignIn {
+                command,
+                http_status,
+                ..
+            } => {
+                if let Some(status) = http_status {
+                    data["http_status"] = json!(status);
+                }
+                data["action"] = command.as_ref().map_or_else(
+                    || json!({"type":"replace_environment_token", "variable":"PROOFLINE_TOKEN", "restart_mcp":true}),
+                    |command| json!({"type":"reauthenticate", "command":command, "restart_mcp":true}),
+                );
+            }
+            _ => {}
         }
         json!({
             "jsonrpc": "2.0",
@@ -245,7 +281,7 @@ impl Session {
 }
 
 async fn read_frame(input: &mut BufReader<Stdin>) -> Result<Option<Vec<u8>>, McpError> {
-    let mut frame = Vec::with_capacity(FRAME_LIMIT);
+    let mut frame = Vec::new();
     loop {
         let available = input.fill_buf().await.map_err(|_| McpError::Input)?;
         if available.is_empty() {
@@ -323,8 +359,56 @@ async fn write(output: &mut Stdout, response: &Value) -> Result<(), McpError> {
     output.flush().await.map_err(|_| McpError::Output)
 }
 
-pub(crate) async fn run(http: &Http, token: &SecretString) -> Result<(), McpError> {
-    let mut input = BufReader::with_capacity(FRAME_LIMIT, tokio::io::stdin());
+async fn relay_signed_in(
+    http: &Http,
+    sign_in: &mut McpSignIn,
+    session: &mut Session,
+    message: &Message,
+    frame: Vec<u8>,
+) -> Result<Option<Value>, McpError> {
+    let expiring = sign_in
+        .clerk_expires_at
+        .is_some_and(|expiry| expiry <= crate::device::now());
+    if expiring
+        && !sign_in
+            .refresh(http.origin())
+            .await
+            .map_err(|_| McpError::Renewal)?
+    {
+        let command = sign_in.command.clone();
+        return Err(McpError::SignIn {
+            message: format!(
+                "The MCP sign-in expired. Run `{}`, then restart the agent's MCP server",
+                command.as_deref().unwrap_or("proofline login --mcp")
+            ),
+            command,
+            http_status: None,
+        });
+    }
+    let retry = (sign_in.clerk_organization.is_some() && !expiring).then(|| frame.clone());
+    let mut result = relay(http, &sign_in.token, session, message, frame).await;
+    if matches!(result, Err(McpError::Http(McpHttpError::Http(401))))
+        && let Some(frame) = retry
+    {
+        if !sign_in
+            .refresh(http.origin())
+            .await
+            .map_err(|_| McpError::Renewal)?
+        {
+            return Err(McpError::refused(sign_in));
+        }
+        result = relay(http, &sign_in.token, session, message, frame).await;
+    }
+    match result {
+        Err(McpError::Http(McpHttpError::Http(401))) => Err(McpError::refused(sign_in)),
+        result => result,
+    }
+}
+
+/// The bridge renews an expired Clerk token before use or once on an HTTP
+/// 401. A timeout or connection failure never repeats a tool call.
+pub(crate) async fn run(http: &Http, mut sign_in: McpSignIn) -> Result<(), McpError> {
+    let mut input = BufReader::new(tokio::io::stdin());
     let mut output = tokio::io::stdout();
     let mut session = Session::New;
     loop {
@@ -345,7 +429,7 @@ pub(crate) async fn run(http: &Http, token: &SecretString) -> Result<(), McpErro
                 return Err(error);
             }
         };
-        match relay(http, token, &mut session, &message, frame).await {
+        match relay_signed_in(http, &mut sign_in, &mut session, &message, frame).await {
             Ok(Some(response)) => write(&mut output, &response).await?,
             Ok(None) => {}
             Err(error) => {
@@ -406,6 +490,28 @@ pub(crate) async fn sole_organization(
             .and_then(|id| serde_json::from_value(id.clone()).ok()),
         _ => None,
     })
+}
+
+/// The GitHub login the server lists for the credential's own organization,
+/// read from `list_organizations`; `None` when the listing omits the
+/// organization or records no GitHub login for it.
+pub(crate) async fn github_login(
+    http: &Http,
+    credential: &Credential,
+) -> Result<Option<String>, McpError> {
+    let listed = exchange(http, &credential.token, "list_organizations", json!({})).await?;
+    Ok(listed
+        .pointer("/structuredContent/data/organizations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|listed| {
+            listed
+                .get("organization_id")
+                .and_then(|id| serde_json::from_value::<Uuid>(id.clone()).ok())
+                == Some(credential.organization_id)
+        })
+        .and_then(|listed| listed.get("github_login")?.as_str().map(str::to_owned)))
 }
 
 async fn exchange(

@@ -2,12 +2,13 @@
 //! installed and not-installed paths. The scoped sign-in case also exercises
 //! the device flow and credential file for a host without a keychain.
 
+use std::path::Path;
 use std::process::Output;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::post;
 use serde_json::{Value, json};
@@ -16,6 +17,12 @@ const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
 const TOKEN: &str = "pld_CLI_INIT_SYNTHETIC_TOKEN";
 const INSTALL: &str = "https://github.com/apps/proofline/installations/new";
 const GUIDE: &str = include_str!("../src/setup_guide.md");
+const APPROVAL: &str = "https://proofline.example/auth/device";
+const ENDED: &str = "The browser sign-in that approved this agent has ended; sign in to Proofline in the browser, then reconnect the agent and approve setup:write again.";
+const RENEWED: &str = "fixture-renewed";
+/// The scopes `proofline init` asks for; a stored sign-in holding them all is reused.
+const SETUP_SCOPES: &str =
+    "reviews:read findings:read guidance:read reviews:request setup:write org:configure";
 
 /// One answer to a `tools/call`: an HTTP failure, or a tool result.
 #[derive(Clone)]
@@ -29,6 +36,15 @@ fn status(blockers: &Value) -> Answer {
         "isError": false,
         "content": [],
         "structuredContent": {"ok": true, "data": {"blockers": blockers, "refresh_after_ms": 10}},
+    }))
+}
+
+fn tool_error(code: &str, message: &str, retryable: bool) -> Answer {
+    Answer::Result(json!({
+        "isError": true,
+        "content": [],
+        "structuredContent": {"ok": false, "error": {
+            "code": code, "message": message, "retryable": retryable}},
     }))
 }
 
@@ -51,20 +67,48 @@ fn approval_pending() -> Answer {
     }]))
 }
 
+const SETTINGS: &str = "https://github.com/organizations/acme/settings/installations/7";
+
+/// A connected installation: setup status names its settings address.
 fn installed() -> Answer {
-    status(&json!([{"code": "MODEL_MISSING"}]))
+    with_data(json!({"blockers": [{"code": "MODEL_MISSING"}],
+        "first_pull_request_review_complete": false, "gaps": [],
+        "github_installation_settings_url": SETTINGS, "refresh_after_ms": 10}))
 }
 
-/// Serves `answers` in order, repeating the last, and counts the calls.
-async fn serve(answers: Vec<Answer>) -> (String, Arc<Mutex<Vec<Value>>>) {
+/// No GitHub blocker and no installation receipt, as the server answers for a
+/// GitLab organization, and an older server for any organization.
+fn unconfirmed() -> Answer {
+    with_data(json!({"blockers": [{"code": "MODEL_MISSING"}], "refresh_after_ms": 10}))
+}
+
+fn with_data(data: Value) -> Answer {
+    Answer::Result(json!({
+        "isError": false,
+        "content": [],
+        "structuredContent": {"ok": true, "data": data},
+    }))
+}
+
+struct StatusRead {
+    params: Value,
+    authorization: String,
+}
+
+async fn serve(answers: Vec<Answer>) -> (String, Arc<Mutex<Vec<StatusRead>>>) {
+    serve_with(Router::new(), answers).await
+}
+
+/// Serves `answers` in order, repeating the last, and records the calls.
+async fn serve_with(app: Router, answers: Vec<Answer>) -> (String, Arc<Mutex<Vec<StatusRead>>>) {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&calls);
-    let app = Router::new().route(
+    let app = app.route(
         "/mcp",
-        post(move |body: axum::Json<Value>| {
+        post(move |headers: HeaderMap, body: axum::Json<Value>| {
             let seen = Arc::clone(&seen);
             let answers = answers.clone();
-            async move { answer(&body.0, &seen, &answers) }
+            async move { answer(&headers, &body.0, &seen, &answers) }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -73,7 +117,12 @@ async fn serve(answers: Vec<Answer>) -> (String, Arc<Mutex<Vec<Value>>>) {
     (origin, calls)
 }
 
-fn answer(body: &Value, seen: &Mutex<Vec<Value>>, answers: &[Answer]) -> Response {
+fn answer(
+    headers: &HeaderMap,
+    body: &Value,
+    seen: &Mutex<Vec<StatusRead>>,
+    answers: &[Answer],
+) -> Response {
     match body["method"].as_str().unwrap() {
         "initialize" => axum::Json(json!({"jsonrpc": "2.0", "id": 1,
             "result": {"protocolVersion": "2025-11-25"}}))
@@ -81,7 +130,10 @@ fn answer(body: &Value, seen: &Mutex<Vec<Value>>, answers: &[Answer]) -> Respons
         "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
         "tools/call" => {
             let mut seen = seen.lock().unwrap();
-            seen.push(body["params"].clone());
+            seen.push(StatusRead {
+                params: body["params"].clone(),
+                authorization: headers[header::AUTHORIZATION].to_str().unwrap().to_owned(),
+            });
             match &answers[(seen.len() - 1).min(answers.len() - 1)] {
                 Answer::Http(status) => status.into_response(),
                 Answer::Result(result) => {
@@ -95,12 +147,38 @@ fn answer(body: &Value, seen: &Mutex<Vec<Value>>, answers: &[Answer]) -> Respons
 
 async fn init(origin: &str, args: &[&str]) -> Output {
     let home = tempfile::tempdir().unwrap();
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    let mut command = init_command(origin, home.path());
     command
-        .args(["--base-url", origin, "--org", ORG, "init", "--no-browser"])
+        .args(["--org", ORG])
         .args(args)
-        .env("PROOFLINE_TOKEN", TOKEN)
-        .env("HOME", home.path())
+        .env("PATH", "")
+        .env("PROOFLINE_TOKEN", TOKEN);
+    run_init(command).await
+}
+
+fn init_command(origin: &str, home: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command.args(["--base-url", origin, "init", "--no-browser"]);
+    isolate(&mut command, home);
+    command.env(
+        "PATH",
+        Path::new(env!("CARGO_BIN_EXE_proofline")).parent().unwrap(),
+    );
+    command
+}
+
+/// Keeps a run away from the developer's sign-ins, keychain and update check.
+fn isolate(command: &mut tokio::process::Command, home: &Path) {
+    command
+        .env_remove("PROOFLINE_TOKEN")
+        .env_remove("PROOFLINE_ORGANIZATION_ID")
+        .env_remove("PROOFLINE_CA_CERT")
+        .env_remove("PROOFLINE_CLERK_DISCOVERY")
+        .env_remove("PROOFLINE_CLERK_ISSUER")
+        .env_remove("PROOFLINE_CLERK_CLIENT_ID")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
         // An environment token must work without a reachable keychain bus.
         .env(
             "DBUS_SESSION_BUS_ADDRESS",
@@ -108,11 +186,34 @@ async fn init(origin: &str, args: &[&str]) -> Output {
         )
         .env("PROOFLINE_NO_UPDATE_CHECK", "1")
         .env("PATH", "")
-        .current_dir(home.path());
+        .current_dir(home);
+}
+
+async fn run_init(mut command: tokio::process::Command) -> Output {
     tokio::time::timeout(Duration::from_secs(15), command.kill_on_drop(true).output())
         .await
         .unwrap()
         .unwrap()
+}
+
+/// The ladder a piped init printed before the pointer, which follows it
+/// after one blank line.
+fn ladder(output: &Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let ladder = stdout
+        .strip_suffix(&format!("\n{GUIDE}"))
+        .unwrap_or_else(|| panic!("the pointer does not end the output: {stdout}"));
+    assert!(ladder.contains("\nRung 1  First review: "), "{ladder}");
+    ladder.to_owned()
+}
+
+/// What the ladder runs this test binary as: its path, since the isolated
+/// PATH finds no `proofline`.
+fn program() -> String {
+    std::fs::canonicalize(env!("CARGO_BIN_EXE_proofline"))
+        .unwrap()
+        .display()
+        .to_string()
 }
 
 fn stderr(output: &Output) -> String {
@@ -124,12 +225,363 @@ async fn an_installed_organization_gets_the_brief_and_exit_zero() {
     let (origin, calls) = serve(vec![installed()]).await;
     let output = init(&origin, &[]).await;
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert_eq!(String::from_utf8_lossy(&output.stdout), GUIDE);
-    assert!(!stderr(&output).contains(INSTALL));
-    assert_eq!(
-        *calls.lock().unwrap(),
-        [json!({"name": "get_setup_status", "arguments": {"organization_id": ORG}})]
+    let ladder = ladder(&output);
+    // A piped run runs this binary by its full path, since PATH finds none.
+    let program = program();
+    let prefix = format!("{program} --base-url {origin} --org {ORG} ");
+    assert!(
+        ladder.starts_with(&format!(
+            "Signed in to Proofline organization {ORG}.\n\
+             The GitHub App is installed.\n\
+             \n\
+             Rung 0  Sign-in: done. `proofline` on PATH is not this CLI; run later commands as {program}.\n\
+             Rung 1  First review: not done.\n"
+        )),
+        "{ladder}"
     );
+    for command in [
+        format!("  {prefix}reviews candidates "),
+        format!("  {prefix}review --repo OWNER/REPO --pr N "),
+        format!(
+            "PROOFLINE_TOKEN takes precedence over a stored sign-in: replace it with a token that also grants org:read, or unset it and sign in:\n          {prefix}login --add-scope org:read "
+        ),
+        format!(
+            "org:read in the browser\n  Rung 2  Repository YAML\n          {prefix}config get "
+        ),
+        format!("          {prefix}config get --explain --repo OWNER/REPO "),
+        format!("          {prefix}doctor --repo OWNER/REPO "),
+        format!("  Rung 3  {prefix}connections list "),
+        format!("  Rung 4  {prefix}connections list "),
+    ] {
+        assert!(ladder.contains(&command), "{command}\n{ladder}");
+    }
+    let slack_rung = ladder
+        .lines()
+        .find(|line| line.starts_with("  Rung 3  "))
+        .expect("the ladder includes the Slack rung");
+    assert!(
+        slack_rung.ends_with(
+            "Connecting requires admission to the Slack private beta. https://proofline.sh/help/connect-slack/"
+        ),
+        "{slack_rung}"
+    );
+    assert!(ladder.contains("use the repository and pull request number from the list"));
+    // The pointer names each hosted tool beside its command and restates no
+    // setting, schema or exit-code rule of its own.
+    for tool in [
+        "`get_setup_status` | `proofline setup status --json`",
+        "`get_config` | `proofline config get --explain`",
+        "`plan_config` | `proofline config plan --file change.yaml`",
+        "`apply_config`",
+        "`proofline config apply --file change.yaml --revision REVISION --idempotency-key UUID`",
+        "`list_operations` | `proofline config operations`",
+        "`proofline config schema KEY --json`",
+        "`describe_operation` | `proofline config describe OPERATION --param NAME=VALUE`",
+    ] {
+        assert!(GUIDE.contains(tool), "{tool}");
+    }
+    assert!(GUIDE.lines().count() < 60);
+    assert!(!stderr(&output).contains(INSTALL));
+    let calls = calls.lock().unwrap();
+    let [read] = calls.as_slice() else {
+        panic!("expected exactly one setup status read");
+    };
+    assert_eq!(
+        read.params,
+        json!({"name": "get_setup_status", "arguments": {"organization_id": ORG}})
+    );
+    assert_eq!(read.authorization, format!("Bearer {TOKEN}"));
+}
+
+#[tokio::test]
+async fn the_brief_reports_the_tokens_resolved_organization() {
+    for args in [&[][..], &["--brief"][..]] {
+        let listed = with_data(json!({"organizations": [{"organization_id": ORG}]}));
+        let status = with_data(json!({
+            "blockers": [],
+            "gaps": [],
+            "github_installation_settings_url": SETTINGS,
+        }));
+        let (origin, calls) = serve(vec![listed, status]).await;
+        let home = tempfile::tempdir().unwrap();
+        let mut command = init_command(&origin, home.path());
+        command.args(args).env("PROOFLINE_TOKEN", TOKEN);
+        let output = run_init(command).await;
+        let receipt = stderr(&output);
+        let brief = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(0), "{receipt}");
+        assert!(!receipt.contains(TOKEN));
+        assert!(!brief.contains(TOKEN));
+        ladder(&output);
+        let organization = receipt
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("Signed in to Proofline organization ")?
+                    .strip_suffix('.')
+            })
+            .unwrap_or_else(|| panic!("missing organization receipt for {args:?}: {receipt}"));
+        assert_eq!(organization, ORG);
+
+        let mut follow_up = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+        isolate(&mut follow_up, home.path());
+        follow_up
+            .args([
+                "--base-url",
+                &origin,
+                "--org",
+                organization,
+                "setup",
+                "status",
+            ])
+            .env("PROOFLINE_TOKEN", TOKEN);
+        let output = run_init(follow_up).await;
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "Setup has no gaps.\n"
+        );
+
+        let calls = calls.lock().unwrap();
+        let [lookup, init_status, follow_up_status] = calls.as_slice() else {
+            panic!("expected an organization lookup and two setup status reads");
+        };
+        assert_eq!(
+            lookup.params,
+            json!({"name": "list_organizations", "arguments": {}})
+        );
+        for read in [init_status, follow_up_status] {
+            assert_eq!(
+                read.params,
+                json!({"name": "get_setup_status", "arguments": {"organization_id": ORG}})
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_token_with_several_organizations_needs_a_selection() {
+    let listed = with_data(json!({"organizations": [
+        {"organization_id": ORG},
+        {"organization_id": "0190f3a0-0000-7000-8000-000000000002"},
+    ]}));
+    let (origin, calls) = serve(vec![listed]).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut command = init_command(&origin, home.path());
+    command.args(["--brief"]).env("PROOFLINE_TOKEN", TOKEN);
+    let output = run_init(command).await;
+    let stderr = stderr(&output);
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert!(
+        stderr.contains("does not name a single organization"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Signed in to Proofline organization"));
+    assert!(!stderr.contains(TOKEN));
+    let calls = calls.lock().unwrap();
+    let [lookup] = calls.as_slice() else {
+        panic!("expected only an organization lookup");
+    };
+    assert_eq!(lookup.params["name"], "list_organizations");
+}
+
+/// Runs init under `script`, so its standard output is a terminal, and
+/// returns the exit code and what the terminal showed.
+#[cfg(target_os = "linux")]
+async fn init_in_terminal(origin: &str, flags: &str) -> (Option<i32>, String) {
+    let home = tempfile::tempdir().unwrap();
+    let line = format!(
+        "'{}' --base-url '{origin}' init --no-browser --org {ORG} {flags}",
+        env!("CARGO_BIN_EXE_proofline")
+    );
+    let mut command = tokio::process::Command::new("/usr/bin/script");
+    command.args(["--quiet", "--return", "--command", &line, "/dev/null"]);
+    isolate(&mut command, home.path());
+    command
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env("SHELL", "/bin/sh");
+    let output = run_init(command).await;
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+    )
+}
+
+#[tokio::test]
+async fn recorded_first_reviews_show_their_status_without_requesting_another() {
+    let review = "0190f3a0-0000-7000-8000-000000000002";
+    for (record, expected) in [
+        (
+            json!({"blockers": [{
+                "code": "FIRST_REVIEW_RUNNING", "detail": "Proofline is reviewing acme/api #7."
+            }]}),
+            "Proofline is reviewing acme/api #7.".to_owned(),
+        ),
+        (
+            json!({"stopped_first_review": {"review_id": review, "outcome": "FAILED"}}),
+            format!("findings --review {review}"),
+        ),
+        (
+            json!({"first_pull_request_review_complete": true}),
+            "Rung 1  First review: done. Setup can stop here.".to_owned(),
+        ),
+    ] {
+        let mut data = json!({
+            "blockers": [], "gaps": [], "github_installation_settings_url": SETTINGS,
+            "first_review_closed_only": true,
+            "console_url": "https://console.example/orgs/github/acme",
+        });
+        data.as_object_mut()
+            .unwrap()
+            .extend(record.as_object().unwrap().clone());
+        let (origin, calls) = serve(vec![with_data(data)]).await;
+        let output = init(&origin, &[]).await;
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let shown = ladder(&output);
+        assert!(shown.contains(&expected), "{shown}");
+        for guidance in [
+            "reviews candidates",
+            "setup candidates",
+            "review --repo",
+            "step=review",
+        ] {
+            assert!(!shown.contains(guidance), "{shown}");
+        }
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params["name"], "get_setup_status");
+    }
+}
+
+#[tokio::test]
+async fn a_closed_only_first_review_points_to_the_browser_step() {
+    let (origin, calls) = serve(vec![with_data(json!({
+        "blockers": [], "gaps": [], "github_installation_settings_url": SETTINGS,
+        "first_review_closed_only": true,
+        "console_url": "https://console.example/orgs/github/acme",
+        "first_review_candidates": [],
+    }))])
+    .await;
+    let output = init(&origin, &[]).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let shown = ladder(&output);
+    assert!(
+        shown.contains(&format!(
+            "a recently closed one and asks you to confirm its review:\n    https://console.example/orgs/by-id/{ORG}/setup?step=review\n"
+        )),
+        "{shown}"
+    );
+    for command in ["reviews candidates", "review --repo"] {
+        assert!(!shown.contains(command), "{shown}");
+    }
+    assert!(shown.contains(" setup status "), "{shown}");
+    // The terminal reads setup status alone; the browser previews the pull request.
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].params["name"], "get_setup_status");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_terminal_gets_the_ladder_and_brief_adds_the_pointer() {
+    let (origin, _) = serve(vec![with_data(json!({
+        "blockers": [], "gaps": [{
+            "code": "NO_REPOSITORY_ACCESS",
+            "scope": {"kind": "organization"},
+            "sentence": "Add a repository in the installation settings at github_repository_access_url.",
+            "command": "proofline setup status --json"
+        }],
+        "github_installation_settings_url": SETTINGS,
+        "github_repository_access_url": SETTINGS
+    }))])
+    .await;
+    let (code, shown) = init_in_terminal(&origin, "").await;
+    assert_eq!(code, Some(0), "{shown}");
+    // The test service is a non-default origin given only on the command
+    // line, so each copied command names it and the organization.
+    let program = program();
+    let target = format!("{program} --base-url {origin} --org {ORG} ");
+    let ladder = format!(
+        "Signed in to Proofline organization {ORG}.\n\
+         The GitHub App is installed.\n\
+         \n\
+         Rung 0  Sign-in: done. `proofline` on PATH is not this CLI; run later commands as {program}.\n\
+         Rung 1  First review: not done.\n  \
+         Setup gaps:\n    \
+         Organization  Add a repository in the installation settings at {SETTINGS}.  {target}setup status --json\n"
+    );
+    assert!(shown.contains(&ladder), "{shown}");
+    for command in [
+        format!("{target}setup status "),
+        format!(
+            "Rungs 2 to 4 need org:read. PROOFLINE_TOKEN takes precedence over a stored sign-in: replace it with a token that also grants org:read, or unset it and sign in:\n          {target}login --add-scope org:read "
+        ),
+        format!("Rung 2  Repository YAML\n          {target}config get --explain "),
+        format!("{target}config get --explain --repo OWNER/REPO "),
+    ] {
+        assert!(shown.contains(&format!("  {command}")), "{shown}");
+    }
+    let validation_command = format!("{target}doctor --repo OWNER/REPO ");
+    let validation = shown
+        .lines()
+        .find(|line| line.trim_start().starts_with(&validation_command))
+        .expect("the ladder names the repository in the validation command");
+    assert!(validation.contains("that repository's checkout"), "{shown}");
+    assert!(validation.contains("current write access"), "{shown}");
+    for command in ["reviews candidates", "setup candidates", "review --repo"] {
+        assert!(!shown.contains(command), "{shown}");
+    }
+    assert!(
+        shown.contains("`proofline setup guide` prints the pointer"),
+        "{shown}"
+    );
+    assert!(!shown.contains(TOKEN), "{shown}");
+    assert!(!shown.contains("Brief version"), "{shown}");
+
+    let (code, shown) = init_in_terminal(&origin, "--brief").await;
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(
+        shown.contains(&format!("Signed in to Proofline organization {ORG}.\n")),
+        "{shown}"
+    );
+    assert!(shown.contains(&GUIDE.replace("\r\n", "\n")), "{shown}");
+}
+
+const UNCONFIRMED: &str = "Setup status neither records a GitHub App installation nor asks for one, as for an organization whose code is on another provider. `proofline setup status` lists what setup needs.";
+
+#[tokio::test]
+async fn an_organization_without_a_github_receipt_gets_the_brief_without_an_install_claim() {
+    let (origin, calls) = serve(vec![unconfirmed()]).await;
+    let output = init(&origin, &[]).await;
+    let stderr = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    ladder(&output);
+    assert!(
+        stderr.contains(&format!("{UNCONFIRMED} The setup brief follows.")),
+        "{stderr}"
+    );
+    for claim in ["is installed", "Install", "Waiting", "github.com"] {
+        assert!(!stderr.contains(claim), "{stderr}");
+    }
+    // Waiting cannot change an answer that names no GitHub step.
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_terminal_summary_without_a_github_receipt_claims_no_installation() {
+    let (origin, _) = serve(vec![unconfirmed()]).await;
+    let (code, shown) = init_in_terminal(&origin, "").await;
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(
+        shown.contains(&format!(
+            "Signed in to Proofline organization {ORG}.\n{UNCONFIRMED}\n"
+        )),
+        "{shown}"
+    );
+    for claim in ["is installed", "Install", "Waiting"] {
+        assert!(!shown.contains(claim), "{shown}");
+    }
 }
 
 #[tokio::test]
@@ -138,10 +590,55 @@ async fn a_missing_installation_prints_its_link_and_continues_once_recorded() {
     let output = init(&origin, &[]).await;
     let stderr = stderr(&output);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
-    assert_eq!(String::from_utf8_lossy(&output.stdout), GUIDE);
+    ladder(&output);
     // The address stands alone on its line, once, however long the wait.
     assert_eq!(stderr.lines().filter(|line| *line == INSTALL).count(), 1);
     assert_eq!(calls.lock().unwrap().len(), 3);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn headless_init_prints_its_sign_in_and_install_addresses() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let challenges = Arc::new(Mutex::new(Vec::new()));
+    let (origin, calls) = serve_with(
+        device_routes(ORG, &challenges),
+        vec![not_installed(), installed()],
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let browser = home.path().join("lynx");
+    std::fs::write(
+        &browser,
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" >> opened-addresses\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    isolate(&mut command, home.path());
+    command
+        .args(["--base-url", &origin, "init"])
+        .env("BROWSER", &browser)
+        .env("SSH_CONNECTION", "remote")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WSL_INTEROP");
+
+    let output = run_init(command).await;
+    let shown = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{shown}");
+    ladder(&output);
+    assert!(shown.lines().any(|line| line == APPROVAL), "{shown}");
+    assert!(shown.lines().any(|line| line == INSTALL), "{shown}");
+    assert_eq!(challenges.lock().unwrap().len(), 1);
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    let launched = home.path().join("opened-addresses");
+    assert!(
+        !launched.exists(),
+        "{:?}",
+        std::fs::read_to_string(launched)
+    );
 }
 
 #[tokio::test]
@@ -157,52 +654,447 @@ async fn an_installation_not_recorded_in_time_exits_two_without_the_brief() {
 
 #[tokio::test]
 async fn a_refused_token_exits_three() {
-    let not_authorized = Answer::Result(json!({
-        "isError": true,
-        "content": [],
-        "structuredContent": {"ok": false, "error": {
-            "code": "NOT_AUTHORIZED", "message": "setup:write is required", "retryable": false}},
-    }));
-    for answer in [Answer::Http(StatusCode::UNAUTHORIZED), not_authorized] {
-        let (origin, _) = serve(vec![answer]).await;
+    for (answer, reason) in [
+        (Answer::Http(StatusCode::UNAUTHORIZED), "HTTP 401"),
+        (
+            tool_error("NOT_AUTHORIZED", "setup:write is required", false),
+            "setup:write is required",
+        ),
+        (tool_error("NOT_AUTHENTICATED", ENDED, false), ENDED),
+    ] {
+        let challenges = Arc::new(Mutex::new(Vec::new()));
+        let (origin, _) = serve_with(device_routes(ORG, &challenges), vec![answer]).await;
         let output = init(&origin, &[]).await;
         let stderr = stderr(&output);
         assert_eq!(output.status.code(), Some(3), "{stderr}");
         assert!(output.stdout.is_empty());
+        assert!(stderr.contains(reason), "{stderr}");
         assert!(stderr.contains("proofline setup guide"), "{stderr}");
         assert!(!stderr.contains(TOKEN));
+        assert!(challenges.lock().unwrap().is_empty());
     }
 }
 
 #[tokio::test]
 async fn an_api_failure_exits_four() {
-    let (origin, _) = serve(vec![Answer::Http(StatusCode::SERVICE_UNAVAILABLE)]).await;
-    let output = init(&origin, &[]).await;
-    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
-    assert!(output.stdout.is_empty());
+    for answer in [
+        Answer::Http(StatusCode::SERVICE_UNAVAILABLE),
+        tool_error("BACKEND_UNAVAILABLE", "setup status failed", true),
+    ] {
+        let (origin, _) = serve(vec![answer]).await;
+        let output = init(&origin, &[]).await;
+        assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+        assert!(output.stdout.is_empty());
+    }
 
-    // Nothing listens on a port the listener released.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
-    let output = init(&closed, &[]).await;
+    let output = init(&closed_origin(), &[]).await;
     assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
 }
 
-/// A scoped signup must leave another team's valid sign-in untouched if the
-/// browser returns a credential for the wrong team.
+/// Nothing listens on a port the listener released.
+fn closed_origin() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    closed
+}
+
+/// A token without an organization ID asks the server for its organization;
+/// an outage there is a retry, not a refusal.
+#[tokio::test]
+async fn an_unavailable_organization_lookup_exits_four() {
+    let run = |origin: String| async move {
+        let home = tempfile::tempdir().unwrap();
+        let mut command = init_command(&origin, home.path());
+        command.env("PROOFLINE_TOKEN", TOKEN);
+        run_init(command).await
+    };
+    let mut origins = Vec::new();
+    for status in [
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        origins.push(serve(vec![Answer::Http(status)]).await.0);
+    }
+    origins.push(closed_origin());
+    for origin in origins {
+        let output = run(origin).await;
+        let stderr = stderr(&output);
+        assert_eq!(output.status.code(), Some(4), "{stderr}");
+        assert!(output.stdout.is_empty());
+        assert!(stderr.contains("try again later"), "{stderr}");
+        assert!(!stderr.contains(TOKEN));
+    }
+
+    let (origin, _) = serve(vec![Answer::Http(StatusCode::UNAUTHORIZED)]).await;
+    let output = run(origin).await;
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+}
+
+/// A fresh sign-in reads the deployment's sign-in configuration first; an
+/// outage there is a retry, while a 404 still selects the device flow.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn scoped_init_refuses_another_organization_before_status_or_storage() {
-    use std::os::unix::fs::PermissionsExt as _;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+async fn an_unavailable_sign_in_configuration_exits_four() {
+    let mut origins = Vec::new();
+    for status in [
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        let challenges = Arc::new(Mutex::new(Vec::new()));
+        let routes = device_routes(ORG, &challenges).route(
+            "/auth/clerk/cli-config",
+            axum::routing::get(move || async move { status }),
+        );
+        origins.push(serve_with(routes, vec![installed()]).await.0);
+    }
+    origins.push(closed_origin());
+    for origin in origins {
+        let home = tempfile::tempdir().unwrap();
+        let mut command = init_command(&origin, home.path());
+        command.args(["--org", ORG]);
+        let output = run_init(command).await;
+        assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+        assert!(output.stdout.is_empty());
+    }
+}
 
-    const OTHER: &str = "0190f3a0-0000-7000-8000-000000000002";
+#[tokio::test]
+async fn a_broken_ca_bundle_points_to_the_offline_preflight() {
     let challenges = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&challenges);
-    let status_calls = Arc::new(AtomicUsize::new(0));
-    let calls = Arc::clone(&status_calls);
-    let app = Router::new()
+    let (origin, calls) = serve_with(device_routes(ORG, &challenges), vec![installed()]).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut command = init_command(&origin, home.path());
+    command.args(["--org", ORG, "--ca-cert", "missing.pem"]);
+    let output = run_init(command).await;
+    let diagnostics = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{diagnostics}");
+    assert!(diagnostics.contains("missing.pem"), "{diagnostics}");
+    assert!(diagnostics.contains("doctor --env"), "{diagnostics}");
+    assert!(output.stdout.is_empty());
+    assert!(challenges.lock().unwrap().is_empty());
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+/// A bundle given with `--ca-cert` reaches every copied service command as
+/// one quoted shell word naming the file, never its contents. The same file
+/// selected by `PROOFLINE_CA_CERT` stays in the environment that later
+/// commands from the same shell inherit, so the ladder prints as without one.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_explicit_ca_bundle_reaches_every_copied_command() {
+    let home = tempfile::tempdir().unwrap();
+    let directory = home.path().join("corp certs");
+    std::fs::create_dir_all(&directory).unwrap();
+    let bundle = directory.join("it's root.pem");
+    let pem = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/ca-cert.pem"
+    ))
+    .unwrap();
+    std::fs::write(&bundle, &pem).unwrap();
+    let bundle = std::fs::canonicalize(bundle).unwrap();
+    let quoted = format!("'{}'", bundle.display().to_string().replace('\'', r"'\''"));
+
+    let (origin, _) = serve(vec![installed()]).await;
+    let mut command = init_command(&origin, home.path());
+    command
+        .args(["--org", ORG, "--ca-cert"])
+        .arg(&bundle)
+        .env("PATH", "")
+        .env("PROOFLINE_TOKEN", TOKEN);
+    let output = run_init(command).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let explicit = ladder(&output);
+    let prefix = format!(
+        "{} --base-url {origin} --org {ORG} --ca-cert {quoted} ",
+        program()
+    );
+    for command in [
+        "reviews candidates ",
+        "review --repo OWNER/REPO --pr N ",
+        "setup status ",
+        "login --add-scope org:read ",
+        "config get --explain --repo OWNER/REPO ",
+        "doctor --repo OWNER/REPO ",
+        "connections list ",
+    ] {
+        assert!(
+            explicit.contains(&format!("{prefix}{command}")),
+            "{command}: {explicit}"
+        );
+    }
+    assert_eq!(
+        explicit.matches(&program()).count(),
+        explicit.matches(&prefix).count() + 1,
+        "{explicit}"
+    );
+    let body = pem.lines().nth(1).unwrap();
+    assert!(!explicit.contains("BEGIN CERTIFICATE") && !explicit.contains(body));
+    assert!(!explicit.contains(TOKEN));
+
+    let (inherited_origin, _) = serve(vec![installed()]).await;
+    let mut command = init_command(&inherited_origin, home.path());
+    command
+        .args(["--org", ORG])
+        .env("PROOFLINE_CA_CERT", &bundle)
+        .env("PATH", "")
+        .env("PROOFLINE_TOKEN", TOKEN);
+    let output = run_init(command).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let inherited = ladder(&output);
+    assert!(!inherited.contains("--ca-cert"), "{inherited}");
+    assert_eq!(
+        inherited.replace(&inherited_origin, "ORIGIN"),
+        explicit
+            .replace(&format!(" --ca-cert {quoted}"), "")
+            .replace(&origin, "ORIGIN")
+    );
+}
+
+/// Init's ladder and `doctor --env` resolve `proofline` on PATH the same way:
+/// the first entry the user may execute, with symbolic links followed, so a
+/// non-executable file cannot shadow the running binary in either.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_ladder_and_doctor_agree_on_the_proofline_path_runs() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let binary = Path::new(env!("CARGO_BIN_EXE_proofline"));
+    let bins = tempfile::tempdir().unwrap();
+    let entry = |directory: &str, mode: Option<u32>| {
+        let directory = bins.path().join(directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("proofline");
+        match mode {
+            Some(mode) => {
+                std::fs::write(&file, "#!/bin/sh\nexit 0\n").unwrap();
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            None => std::os::unix::fs::symlink(binary, &file).unwrap(),
+        }
+        directory
+    };
+    let plain = entry("plain", Some(0o644));
+    let alternate = entry("alternate", Some(0o755));
+    let linked = entry("linked", None);
+    let running = binary.parent().unwrap().to_path_buf();
+    let this = "Rung 0  Sign-in: done.\n".to_owned();
+    let other = format!(
+        "Rung 0  Sign-in: done. `proofline` on PATH is not this CLI; run later commands as {}.\n",
+        program()
+    );
+    for (path, rung) in [
+        (Some(vec![plain.clone(), running.clone()]), &this),
+        (Some(vec![plain.clone(), linked.clone()]), &this),
+        (
+            Some(vec![plain.clone(), alternate.clone(), running]),
+            &other,
+        ),
+        (None, &other),
+    ] {
+        let path = path.map(|directories| std::env::join_paths(directories).unwrap());
+        let (origin, _) = serve(vec![installed()]).await;
+        let home = tempfile::tempdir().unwrap();
+        let mut init = init_command(&origin, home.path());
+        let mut doctor = tokio::process::Command::new(binary);
+        doctor.args(["doctor", "--env", "--offline", "--json"]);
+        isolate(&mut doctor, home.path());
+        for command in [&mut init, &mut doctor] {
+            match &path {
+                Some(path) => command.env("PATH", path),
+                None => command.env_remove("PATH"),
+            };
+        }
+        init.args(["--org", ORG]).env("PROOFLINE_TOKEN", TOKEN);
+        let output = run_init(init).await;
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let ladder = ladder(&output);
+        assert!(ladder.contains(rung.as_str()), "{path:?}: {ladder}");
+
+        let report: Value = serde_json::from_slice(&run_init(doctor).await.stdout).unwrap();
+        let check = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "PATH")
+            .unwrap();
+        if rung == &this {
+            assert_eq!(check["detail"], program(), "{path:?}");
+            assert!(check.get("fix").is_none(), "{path:?}: {check}");
+        } else {
+            assert!(check["fix"].is_string(), "{path:?}: {check}");
+        }
+    }
+}
+
+/// Runs a fresh init by its absolute path with `path` as PATH and the
+/// working directory's `.mcp.json` set to `project_config` when given, and
+/// returns its output after one device sign-in for setup.
+#[cfg(target_os = "linux")]
+async fn absolute_path_init(path: Option<&str>, project_config: Option<&[u8]>) -> Output {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let challenges = Arc::new(Mutex::new(Vec::new()));
+    let (origin, calls) = serve_with(device_routes(ORG, &challenges), vec![installed()]).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut command = init_command(&origin, home.path());
+    command.args(["--org", ORG]).env("PATH", "");
+    if let Some(script) = path {
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let other = bin.join("proofline");
+        std::fs::write(&other, script).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o700)).unwrap();
+        command.env("PATH", bin);
+    }
+    if let Some(config) = project_config {
+        std::fs::write(home.path().join(".mcp.json"), config).unwrap();
+    }
+    let output = run_init(command).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(challenges.lock().unwrap().len(), 1, "one setup sign-in");
+    assert_eq!(calls.lock().unwrap().len(), 1, "one setup status read");
+    // Init registers no MCP server on its way through.
+    assert_eq!(
+        std::fs::read(home.path().join(".mcp.json")).ok().as_deref(),
+        project_config
+    );
+    assert!(!home.path().join(".claude.json").exists());
+    output
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_absolute_path_init_signs_in_when_path_finds_another_cli_or_none() {
+    for (path, found) in [
+        (None, "proofline was not found"),
+        (
+            Some("#!/bin/sh\nexit 0\n"),
+            "resolves before the running executable",
+        ),
+    ] {
+        let output = absolute_path_init(path, None).await;
+        let diagnostics = stderr(&output);
+        // The shared PATH diagnostic precedes the sign-in, which proceeds.
+        let diagnostic = diagnostics.find(found).expect(&diagnostics);
+        assert!(diagnostic < diagnostics.find(APPROVAL).expect(&diagnostics));
+        assert!(diagnostics.contains("first on PATH"), "{diagnostics}");
+        assert!(diagnostics.contains("CLI setup continues"), "{diagnostics}");
+        let ladder = ladder(&output);
+        assert!(
+            ladder.contains(&format!(
+                "Rung 0  Sign-in: done. `proofline` on PATH is not this CLI; run later commands as {}.",
+                program()
+            )),
+            "{ladder}"
+        );
+        assert!(
+            ladder.contains(&format!("{} --base-url ", program())),
+            "{ladder}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn unreadable_claude_configuration_reports_its_fix_and_lets_init_sign_in() {
+    let output = absolute_path_init(None, Some(b"not json")).await;
+    let diagnostics = stderr(&output);
+    assert!(
+        diagnostics.contains("Claude Code project config: "),
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics.contains("contains a JSON object with an mcpServers object"),
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics.find("CLI setup continues").expect(&diagnostics)
+            < diagnostics.find(APPROVAL).expect(&diagnostics)
+    );
+    ladder(&output);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_fresh_setup_sign_in_gets_the_org_read_step_before_every_optional_rung() {
+    // An older deployment without Clerk discovery signs in through the device flow.
+    let challenges = Arc::new(Mutex::new(Vec::new()));
+    let (origin, _) = serve_with(device_routes(ORG, &challenges), vec![installed()]).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut command = init_command(&origin, home.path());
+    command.args(["--org", ORG]);
+    let output = run_init(command).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let challenges = challenges.lock().unwrap();
+    let [challenge] = challenges.as_slice() else {
+        panic!("expected one sign-in for setup");
+    };
+    assert_eq!(
+        challenge["scopes"],
+        json!(SETUP_SCOPES.split_whitespace().collect::<Vec<_>>())
+    );
+
+    let ladder = ladder(&output);
+    assert!(GUIDE.contains("`doctor --env`"));
+    let diagnostics = stderr(&output);
+    let preflight = diagnostics
+        .find("Claude Code project config:")
+        .expect(&diagnostics);
+    assert!(preflight < diagnostics.find(APPROVAL).expect(&diagnostics));
+    let prefix = format!("proofline --base-url {origin} --org {ORG} ");
+    let (first_review, optional) = ladder
+        .split_once("\nOptional, when the person asks for one:\n")
+        .unwrap_or_else(|| panic!("the optional rungs are missing: {ladder}"));
+    assert!(
+        first_review.contains(&format!("{prefix}review --repo OWNER/REPO --pr N ")),
+        "{ladder}"
+    );
+    assert!(!first_review.contains("login --add-scope"), "{ladder}");
+    // The org:read step comes before Rung 2, so Slack or cloud evidence can
+    // follow it with the YAML rung skipped.
+    let mut lines = optional.lines();
+    assert_eq!(
+        lines.next(),
+        Some("  Rungs 2 to 4 need org:read, which this sign-in lacks:")
+    );
+    assert!(
+        lines
+            .next()
+            .unwrap_or_default()
+            .trim_start()
+            .starts_with(&format!("{prefix}login --add-scope org:read ")),
+        "{ladder}"
+    );
+    assert_eq!(lines.next(), Some("  Rung 2  Repository YAML"));
+    for subcommand in [
+        "config get --explain --repo OWNER/REPO",
+        "doctor --repo OWNER/REPO",
+    ] {
+        assert!(
+            lines
+                .next()
+                .unwrap_or_default()
+                .trim_start()
+                .starts_with(&format!("{prefix}{subcommand} ")),
+            "{ladder}"
+        );
+    }
+    for rung in ["Rung 3", "Rung 4"] {
+        assert!(
+            lines
+                .next()
+                .unwrap_or_default()
+                .starts_with(&format!("  {rung}  {prefix}connections list ")),
+            "{ladder}"
+        );
+    }
+}
+
+fn device_routes(approved_org: &'static str, challenges: &Arc<Mutex<Vec<Value>>>) -> Router {
+    let seen = Arc::clone(challenges);
+    Router::new()
         .route(
             "/auth/device/code",
             post(move |body: axum::Json<Value>| {
@@ -210,7 +1102,7 @@ async fn scoped_init_refuses_another_organization_before_status_or_storage() {
                 async {
                     axum::Json(json!({
                         "device_code": "fixture", "user_code": "TEST-CODE",
-                        "verification_uri": "https://proofline.example/auth/device",
+                        "verification_uri": APPROVAL,
                         "expires_in": 300, "interval": 1
                     }))
                 }
@@ -218,67 +1110,320 @@ async fn scoped_init_refuses_another_organization_before_status_or_storage() {
         )
         .route(
             "/auth/device/token",
-            post(|| async {
+            post(move || async move {
                 axum::Json(
-                    json!({"access_token": "fixture-returned", "organization_id": OTHER,
-                "scope": "setup:write", "expires_in": 300}),
+                    json!({"access_token": RENEWED, "organization_id": approved_org,
+                "scope": SETUP_SCOPES, "expires_in": 300}),
                 )
             }),
         )
-        .route(
-            "/mcp",
-            post(move || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                async { StatusCode::FORBIDDEN }
-            }),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+}
 
-    let home = tempfile::tempdir().unwrap();
-    let directory = home.path().join("proofline");
+#[cfg(target_os = "linux")]
+fn store_sign_in(home: &Path, origin: &str, org: &str) -> (std::path::PathBuf, String) {
+    store_sign_in_with(home, origin, org, SETUP_SCOPES)
+}
+
+#[cfg(target_os = "linux")]
+fn store_sign_in_with(
+    home: &Path,
+    origin: &str,
+    org: &str,
+    scope: &str,
+) -> (std::path::PathBuf, String) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = home.join("proofline");
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
     let file = directory.join("credentials.json");
-    let stored = json!({(&origin): {
-        "token": "fixture-stored", "organization_id": OTHER, "scope": "setup:write",
+    let stored = json!({(origin): {
+        "token": "fixture-stored", "organization_id": org, "scope": scope,
         "expires_at": proofline_cli::device::now() + 3600
     }})
     .to_string();
     std::fs::write(&file, &stored).unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    (file, stored)
+}
 
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
-    command
-        .args([
-            "--base-url",
-            &origin,
-            "init",
-            "--org",
-            ORG,
-            "--organization",
-            "github/Northstar",
-            "--no-browser",
-        ])
-        .env_remove("PROOFLINE_TOKEN")
-        .env("XDG_CONFIG_HOME", home.path())
-        .env(
-            "DBUS_SESSION_BUS_ADDRESS",
-            "unix:path=/proofline-test-unavailable-bus",
-        )
-        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
-        .current_dir(home.path());
-    let output = tokio::time::timeout(Duration::from_secs(15), command.kill_on_drop(true).output())
-        .await
-        .unwrap()
-        .unwrap();
+/// A scoped signup must leave another team's valid sign-in untouched if the
+/// browser returns a credential for the wrong team.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn scoped_init_refuses_another_organization_before_status_or_storage() {
+    const OTHER: &str = "0190f3a0-0000-7000-8000-000000000002";
+    let challenges = Arc::new(Mutex::new(Vec::new()));
+    let (origin, status_calls) =
+        serve_with(device_routes(OTHER, &challenges), vec![installed()]).await;
+    let home = tempfile::tempdir().unwrap();
+    let (file, stored) = store_sign_in(home.path(), &origin, OTHER);
+    let mut command = init_command(&origin, home.path());
+    command.args(["--org", ORG, "--organization", "github/Northstar"]);
+    let output = run_init(command).await;
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     let challenges = challenges.lock().unwrap();
     assert_eq!(challenges.len(), 1);
     assert_eq!(challenges[0]["organization"], "github/Northstar");
-    assert_eq!(status_calls.load(Ordering::SeqCst), 0);
+    assert!(status_calls.lock().unwrap().is_empty());
     assert_eq!(std::fs::read_to_string(file).unwrap(), stored);
+}
+
+/// `--organization` alone names the target, and the stored grant is for
+/// another organization or one the server does not confirm: the stored token
+/// reads only its own organization listing, and setup starts after the named
+/// sign-in.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_named_organization_signs_in_again_when_the_stored_grant_is_not_confirmed_as_it() {
+    const OTHER: &str = "0190f3a0-0000-7000-8000-000000000002";
+    for listed in [
+        json!([{"organization_id": OTHER, "github_login": "acme"}]),
+        json!([{"organization_id": OTHER, "github_login": null}]),
+        json!([{"organization_id": ORG, "github_login": "northstar"}]),
+    ] {
+        let challenges = Arc::new(Mutex::new(Vec::new()));
+        let (origin, calls) = serve_with(
+            device_routes(ORG, &challenges),
+            vec![with_data(json!({"organizations": listed})), installed()],
+        )
+        .await;
+        let home = tempfile::tempdir().unwrap();
+        let scope = format!("{SETUP_SCOPES} scans:request");
+        store_sign_in_with(home.path(), &origin, OTHER, &scope);
+        let mut command = init_command(&origin, home.path());
+        command.args(["--organization", "github/Northstar"]);
+        let output = run_init(command).await;
+        let stderr = stderr(&output);
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "The stored sign-in for organization {OTHER} is not confirmed as github/Northstar."
+            )),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("Signed in to Proofline organization {ORG}.")),
+            "{stderr}"
+        );
+        let challenges = challenges.lock().unwrap();
+        assert_eq!(challenges.len(), 1);
+        assert_eq!(challenges[0]["organization"], "github/Northstar");
+        let requested: Vec<&str> = challenges[0]["scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|scope| scope.as_str().unwrap())
+            .collect();
+        for scope in scope.split_whitespace() {
+            assert!(requested.contains(&scope), "{requested:?} lacks {scope}");
+        }
+        let calls = calls.lock().unwrap();
+        let [lookup, status] = calls.as_slice() else {
+            panic!("expected an organization lookup and one setup status read");
+        };
+        assert_eq!(
+            lookup.params,
+            json!({"name": "list_organizations", "arguments": {}})
+        );
+        assert_eq!(lookup.authorization, "Bearer fixture-stored");
+        assert_eq!(
+            status.params,
+            json!({"name": "get_setup_status", "arguments": {"organization_id": ORG}})
+        );
+        assert_eq!(status.authorization, format!("Bearer {RENEWED}"));
+    }
+}
+
+/// The server confirms the stored grant's organization as the named one, so
+/// init reuses the grant without a sign-in.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_named_organization_reuses_the_stored_grant_the_server_confirms() {
+    const OTHER: &str = "0190f3a0-0000-7000-8000-000000000002";
+    let challenges = Arc::new(Mutex::new(Vec::new()));
+    let listed = with_data(json!({"organizations": [
+        {"organization_id": OTHER, "github_login": "acme"},
+        {"organization_id": ORG, "github_login": "northstar"},
+    ]}));
+    let (origin, calls) =
+        serve_with(device_routes(OTHER, &challenges), vec![listed, installed()]).await;
+    let home = tempfile::tempdir().unwrap();
+    let (file, stored) = store_sign_in(home.path(), &origin, ORG);
+    let mut command = init_command(&origin, home.path());
+    command.args(["--organization", "github/Northstar"]);
+    let output = run_init(command).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(challenges.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), stored);
+    let calls = calls.lock().unwrap();
+    let [lookup, status] = calls.as_slice() else {
+        panic!("expected an organization lookup and one setup status read");
+    };
+    assert_eq!(lookup.params["name"], "list_organizations");
+    assert_eq!(
+        status.params,
+        json!({"name": "get_setup_status", "arguments": {"organization_id": ORG}})
+    );
+    assert_eq!(status.authorization, "Bearer fixture-stored");
+}
+
+/// A Clerk API sign-in on the same machine must not send the commands `init`
+/// prints to a second MCP consent: they read with the setup grant it used.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_printed_setup_reads_keep_the_setup_grant_beside_a_clerk_api_sign_in() {
+    let (origin, calls) = serve(vec![installed()]).await;
+    let home = tempfile::tempdir().unwrap();
+    let (file, _) = store_sign_in(home.path(), &origin, ORG);
+    let mut records: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    records[format!("{origin}#clerk-api")] = json!({
+        "token": "fixture-clerk-api", "organization_id": ORG, "scope": null,
+        "expires_at": proofline_cli::device::now() + 3600
+    });
+    let stored = records.to_string();
+    std::fs::write(&file, &stored).unwrap();
+
+    let output = run_init(init_command(&origin, home.path())).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let ladder = ladder(&output);
+    let prefix = format!("proofline --base-url {origin} --org {ORG} ");
+    assert!(
+        ladder.contains(&format!("{prefix}setup status ")),
+        "{ladder}"
+    );
+
+    for read in ["setup status", "setup candidates"] {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command.args(format!("{prefix}{read}").split_whitespace().skip(1));
+        isolate(&mut command, home.path());
+        let output = run_init(command).await;
+        assert_eq!(output.status.code(), Some(0), "{read}: {}", stderr(&output));
+        assert!(!stderr(&output).contains("login"), "{}", stderr(&output));
+    }
+    assert_eq!(std::fs::read_to_string(file).unwrap(), stored);
+    let calls = calls.lock().unwrap();
+    let tools: Vec<_> = calls
+        .iter()
+        .map(|call| call.params["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tools,
+        [
+            "get_setup_status",
+            "get_setup_status",
+            "list_setup_candidates"
+        ]
+    );
+    for call in calls.iter() {
+        assert_eq!(call.authorization, "Bearer fixture-stored");
+        assert_eq!(call.params["arguments"]["organization_id"], ORG);
+    }
+}
+
+/// `--org` or `PROOFLINE_TOKEN` already selects the organization, so a rerun
+/// that also names it resumes with that selection and no lookup.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_explicit_selector_resumes_without_confirming_the_named_organization() {
+    for token in [None, Some(TOKEN)] {
+        let challenges = Arc::new(Mutex::new(Vec::new()));
+        let (origin, calls) = serve_with(device_routes(ORG, &challenges), vec![installed()]).await;
+        let home = tempfile::tempdir().unwrap();
+        store_sign_in(home.path(), &origin, ORG);
+        let mut command = init_command(&origin, home.path());
+        command.args(["--org", ORG, "--organization", "github/Northstar"]);
+        if let Some(token) = token {
+            command.env("PROOFLINE_TOKEN", token);
+        }
+        let output = run_init(command).await;
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert!(challenges.lock().unwrap().is_empty());
+        let calls = calls.lock().unwrap();
+        let [status] = calls.as_slice() else {
+            panic!("expected only a setup status read");
+        };
+        assert_eq!(status.params["name"], "get_setup_status");
+        assert_eq!(
+            status.authorization,
+            format!("Bearer {}", token.unwrap_or("fixture-stored"))
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_ended_setup_session_renews_a_stored_sign_in_only_once() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for (second, exit) in [
+        (installed(), 0),
+        (tool_error("NOT_AUTHENTICATED", ENDED, false), 3),
+    ] {
+        let challenges = Arc::new(Mutex::new(Vec::new()));
+        let (origin, reads) = serve_with(
+            device_routes(ORG, &challenges),
+            vec![tool_error("NOT_AUTHENTICATED", ENDED, false), second],
+        )
+        .await;
+        let home = tempfile::tempdir().unwrap();
+        store_sign_in(home.path(), &origin, ORG);
+        let browser = home.path().join("browser");
+        std::fs::write(&browser, "#!/bin/sh\n: > opened-address\n").unwrap();
+        std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = init_command(&origin, home.path());
+        command
+            .args(["--org", ORG, "--organization", "github/Northstar"])
+            .env("BROWSER", &browser);
+        let output = run_init(command).await;
+        let stderr = stderr(&output);
+        assert_eq!(output.status.code(), Some(exit), "{stderr}");
+        if exit == 0 {
+            ladder(&output);
+        } else {
+            assert!(output.stdout.is_empty());
+        }
+        assert!(stderr.lines().any(|line| line == APPROVAL), "{stderr}");
+        assert!(!home.path().join("opened-address").exists());
+        if exit == 3 {
+            assert!(
+                stderr
+                    .lines()
+                    .any(|line| line == format!("proofline: {ENDED}")),
+                "{stderr}"
+            );
+        }
+        let challenges = challenges.lock().unwrap();
+        assert_eq!(challenges.len(), 1);
+        assert_eq!(challenges[0]["organization"], "github/Northstar");
+        let reads = reads.lock().unwrap();
+        let [first, retry] = reads.as_slice() else {
+            panic!("expected an initial check and one retry")
+        };
+        assert_eq!(first.authorization, "Bearer fixture-stored");
+        assert_eq!(retry.authorization, format!("Bearer {RENEWED}"));
+        assert_eq!(retry.params, first.params);
+        assert_eq!(retry.params["arguments"]["organization_id"], ORG);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn renewal_cannot_replace_the_stored_organization_when_no_org_flag_was_set() {
+    const OTHER: &str = "0190f3a0-0000-7000-8000-000000000002";
+    let challenges = Arc::new(Mutex::new(Vec::new()));
+    let (origin, reads) = serve_with(
+        device_routes(OTHER, &challenges),
+        vec![tool_error("NOT_AUTHENTICATED", ENDED, false), installed()],
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let (file, stored) = store_sign_in(home.path(), &origin, ORG);
+    let output = run_init(init_command(&origin, home.path())).await;
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(output.stdout.is_empty());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), stored);
+    assert_eq!(reads.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -287,7 +1432,7 @@ async fn a_pending_request_names_the_owner_and_continues_once_approved() {
     let output = init(&origin, &[]).await;
     let stderr = stderr(&output);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
-    assert_eq!(String::from_utf8_lossy(&output.stdout), GUIDE);
+    ladder(&output);
     assert!(stderr.contains("organization owner to approve"), "{stderr}");
     assert!(
         !stderr.contains("has no GitHub App installation"),

@@ -626,7 +626,8 @@ async fn a_finding_read_before_the_timeout_still_blocks() {
     let text = stderr(&output);
     assert_eq!(reads.load(Ordering::SeqCst), 1, "{text}");
     assert_eq!(output.status.code(), Some(1), "{text}");
-    assert!(text.contains("checking again in 5 seconds"), "{text}");
+    assert!(text.contains("Review is RUNNING (0s)...\n"), "{text}");
+    assert!(!text.contains('\r'), "{text:?}");
     assert!(
         text.contains("blocked this commit: a finding at or above SERIOUS."),
         "{text}"
@@ -666,7 +667,10 @@ async fn only_a_complete_review_prints_no_findings() {
         let text = stderr(&output);
         let case = format!("{status} with {assessment_count} assessments: {text}");
         assert_eq!(output.status.code(), Some(0), "{case}");
-        assert!(text.contains("production: COMPLETED"), "{case}");
+        assert!(
+            text.contains("  Environment check production: COMPLETED"),
+            "{case}"
+        );
         assert_eq!(text.contains("no findings"), complete, "{case}");
         assert_eq!(
             text.contains("The commit proceeds without a complete review."),

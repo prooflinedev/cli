@@ -176,7 +176,7 @@ fn assert_refused(output: &Output, requested: &str, returned: &str) {
     assert!(out.is_empty(), "{out}");
     assert!(!err.contains(CLAIM), "{err}");
     let expected = format!(
-        "proofline: proofline asked for the review of {requested}, but the server returned head commit {returned}"
+        "error: proofline asked for the review of {requested}, but the server returned head commit {returned}"
     );
     assert!(err.contains(&expected), "{err}");
 }

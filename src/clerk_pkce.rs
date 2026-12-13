@@ -21,8 +21,70 @@ use url::Url;
 const CALLBACK_PATH: &str = "/callback";
 const MAX_TOKEN_RESPONSE: usize = 64 * 1024;
 
+#[cfg(target_os = "linux")]
+fn has_container_marker() -> bool {
+    let root = std::path::Path::new("/");
+    // The CLI integration tests exercise both environments inside CI's container.
+    #[cfg(debug_assertions)]
+    let test_root = std::env::var_os("PROOFLINE_TEST_CONTAINER_ROOT");
+    #[cfg(debug_assertions)]
+    let root = test_root.as_deref().map_or(root, std::path::Path::new);
+    root.join(".dockerenv").exists() || root.join("run/.containerenv").exists()
+}
+
+/// A launcher can exit successfully in SSH or on a headless desktop while
+/// its browser has no route back to this process's loopback listener.
+pub(crate) fn browser_available() -> bool {
+    if !has_local_browser_session(|name| {
+        std::env::var_os(name).is_some_and(|value| !value.is_empty())
+    }) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if has_container_marker() {
+        return false;
+    }
+    webbrowser::Browser::is_available()
+}
+
+fn has_local_browser_session(set: impl Fn(&str) -> bool) -> bool {
+    let remote = [
+        "SSH_CONNECTION",
+        "SSH_CLIENT",
+        "SSH_TTY",
+        "container",
+        "KUBERNETES_SERVICE_HOST",
+    ]
+    .into_iter()
+    .any(&set);
+    !remote
+        && (!cfg!(target_os = "linux")
+            || ["DISPLAY", "WAYLAND_DISPLAY", "WSL_INTEROP"]
+                .into_iter()
+                .any(set))
+}
+
+/// Tries to open an address that the caller can also show for manual use.
+pub(crate) fn try_open_browser(address: &str, no_browser: bool) -> bool {
+    !no_browser
+        && browser_available()
+        && address
+            .parse::<Url>()
+            .is_ok_and(|url| webbrowser::open(url.as_str()).is_ok())
+}
+
+/// A terminal browser may block its launcher until the window closes. The
+/// callback and timeout can finish while this thread is still waiting.
+pub(crate) async fn open_browser(url: Url) -> io::Result<()> {
+    let (opened, result) = oneshot::channel();
+    std::thread::Builder::new().spawn(move || {
+        let _ = opened.send(webbrowser::open(url.as_str()));
+    })?;
+    result.await.map_err(io::Error::other)?
+}
+
 /// Trusted public application settings for one Clerk instance. Register
-/// `http://127.0.0.1/callback` with Clerk; the OS chooses the port per sign-in.
+/// `http://127.0.0.1/callback` with Clerk; the port can vary per sign-in.
 #[derive(Debug)]
 pub struct PublicClient {
     pub client_id: String,
@@ -36,34 +98,52 @@ pub struct PublicClient {
 #[error("could not open the browser for Clerk sign-in")]
 pub struct BrowserUnavailable;
 
+/// Clerk returned a validated denial of the browser authorization.
+#[derive(Debug, thiserror::Error)]
+#[error("Clerk sign-in was cancelled or refused")]
+pub(crate) struct AuthorizationRefused;
+
+/// The tokens Clerk issued. The caller keeps the refresh token only for an
+/// unscoped sign-in, and drops it with the access token after an exchange.
+#[derive(Debug)]
+pub struct SignIn {
+    pub access_token: SecretString,
+    pub refresh_token: Option<SecretString>,
+    /// Seconds since the Unix epoch, when Clerk gave a lifetime.
+    pub expires_at: Option<u64>,
+}
+
 #[derive(Deserialize)]
 struct Token {
     access_token: SecretString,
+    refresh_token: Option<SecretString>,
     token_type: String,
+    expires_in: Option<u64>,
 }
 
 impl PublicClient {
     /// Opens the system browser and returns the access token to the caller
     /// for audience, scope and organization-grant verification.
     pub async fn authorize(&self, scopes: &[String], timeout: Duration) -> Result<SecretString> {
-        self.authorize_with(scopes, timeout, |url| async move {
-            // A terminal browser can keep its launcher blocked until its window
-            // closes. Let the callback or timeout finish independently of it.
-            let (opened, result) = oneshot::channel();
-            std::thread::Builder::new().spawn(move || {
-                let _ = opened.send(webbrowser::open(url.as_str()));
-            })?;
-            result.await.map_err(io::Error::other)?
-        })
-        .await
+        Ok(self.authorize_sign_in(scopes, timeout).await?.access_token)
     }
 
-    async fn authorize_with<F>(
+    pub(crate) async fn authorize_sign_in(
         &self,
         scopes: &[String],
         timeout: Duration,
-        open: impl FnOnce(Url) -> F,
-    ) -> Result<SecretString>
+    ) -> Result<SignIn> {
+        self.authorize_with(scopes, timeout, 0, |url, _| open_browser(url))
+            .await
+    }
+
+    pub(crate) async fn authorize_with<F>(
+        &self,
+        scopes: &[String],
+        timeout: Duration,
+        port: u16,
+        open: impl FnOnce(Url, u16) -> F,
+    ) -> Result<SignIn>
     where
         F: Future<Output = io::Result<()>>,
     {
@@ -71,7 +151,7 @@ impl PublicClient {
             scopes,
             timeout,
             open,
-            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)),
+            TcpListener::bind((Ipv4Addr::LOCALHOST, port)),
         )
         .await
     }
@@ -80,9 +160,9 @@ impl PublicClient {
         &self,
         scopes: &[String],
         timeout: Duration,
-        open: impl FnOnce(Url) -> F,
+        open: impl FnOnce(Url, u16) -> F,
         listener: impl Future<Output = io::Result<L>>,
-    ) -> Result<SecretString>
+    ) -> Result<SignIn>
     where
         F: Future<Output = io::Result<()>>,
         L: Listener<Addr = SocketAddr>,
@@ -99,7 +179,7 @@ impl PublicClient {
             );
         }
         let listener = listener.await?;
-        let address = listener.local_addr()?.to_string();
+        let address = listener.local_addr()?;
         let redirect = format!("http://{address}{CALLBACK_PATH}");
         let state = random_value()?;
         let verifier = SecretString::from(random_value()?);
@@ -120,11 +200,11 @@ impl PublicClient {
         }
 
         let code = tokio::time::timeout(timeout, async {
-            let callback = receive_code(listener, address, state);
+            let callback = receive_code(listener, address.to_string(), state);
             tokio::pin!(callback);
             tokio::select! {
                 code = &mut callback => code,
-                opened = open(url) => {
+                opened = open(url, address.port()) => {
                     opened.map_err(|_| BrowserUnavailable)?;
                     callback.await
                 }
@@ -141,7 +221,7 @@ impl PublicClient {
         redirect: &str,
         code: SecretString,
         verifier: SecretString,
-    ) -> Result<SecretString> {
+    ) -> Result<SignIn> {
         let client = crate::api::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -185,7 +265,15 @@ impl PublicClient {
                 && !token.access_token.expose_secret().trim().is_empty(),
             "Clerk did not return a bearer access token"
         );
-        Ok(token.access_token)
+        Ok(SignIn {
+            access_token: token.access_token,
+            refresh_token: token
+                .refresh_token
+                .filter(|token| !token.expose_secret().trim().is_empty()),
+            expires_at: token
+                .expires_in
+                .map(|seconds| crate::device::now().saturating_add(seconds)),
+        })
     }
 }
 
@@ -220,8 +308,10 @@ fn callback_code(request: &Request, address: &str, state: &str) -> Result<Secret
         callback.state == state,
         "Clerk callback state did not match"
     );
-    if callback.error.is_some() {
-        bail!("Clerk sign-in was cancelled or refused");
+    match callback.error.as_deref() {
+        Some("access_denied") if callback.code.is_none() => bail!(AuthorizationRefused),
+        Some(_) => bail!("Clerk sign-in was cancelled or refused"),
+        None => {}
     }
     callback
         .code

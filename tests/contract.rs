@@ -249,7 +249,7 @@ fn operations_the_cli_calls_exist() {
         ),
         (
             "post",
-            "/api/v1/organizations/{org_id}/repositories/{repo_id}/pull-requests/{number}/review",
+            "/v2/orgs/{org_id}/repos/{repo_id}/pulls/{number}/reviews",
         ),
         (
             "post",
@@ -289,8 +289,8 @@ fn operations_the_cli_calls_exist() {
             "the review list lacks the {name} parameter"
         );
     }
-    let operation = &document["paths"]["/api/v1/organizations/{org_id}/repositories/{repo_id}/pull-requests/{number}/review"]
-        ["post"];
+    let operation =
+        &document["paths"]["/v2/orgs/{org_id}/repos/{repo_id}/pulls/{number}/reviews"]["post"];
     let body = &operation["requestBody"];
     assert_ne!(body["required"], true, "the default request has no body");
     let request = resolve(&document, &body["content"]["application/json"]["schema"]);

@@ -1,14 +1,17 @@
 //! Extra root certificates the CLI trusts beside its bundled public roots.
 //!
-//! A TLS-inspecting proxy re-signs every connection with a private root that
-//! the system roots do not contain. `--ca-cert` (or `PROOFLINE_CA_CERT`) names
-//! a PEM file whose certificates are added to, never substituted for, the
-//! existing roots; certificate and hostname verification stay on.
+//! Corporate roots come from the standard CA bundle environment variables
+//! and the optional `--ca-cert` file. The CLI retains the platform and
+//! bundled roots and verifies both certificates and hostnames.
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use reqwest::{Certificate, ClientBuilder};
+
+pub(crate) const CA_BUNDLE_VARIABLES: [&str; 3] =
+    ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"];
 
 static EXTRA_ROOTS: OnceLock<Vec<Certificate>> = OnceLock::new();
 
@@ -39,12 +42,25 @@ pub fn read(path: &Path) -> Result<Vec<Certificate>, CaCertError> {
     Ok(roots)
 }
 
-/// Trusts the certificates in the PEM file at `path` for every client this
-/// process builds afterwards. Called once, before the first request.
-pub fn trust(path: &Path) -> Result<(), CaCertError> {
-    let roots = read(path)?;
-    if EXTRA_ROOTS.set(roots).is_err() {
-        // Set once at start-up; a second call keeps the first file.
+/// Loads the configured bundles before creating any HTTP clients. Several
+/// tools may point at the same corporate bundle.
+pub fn trust(explicit: Option<&Path>) -> Result<(), CaCertError> {
+    let standard = CA_BUNDLE_VARIABLES
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let paths: BTreeSet<_> = explicit
+        .into_iter()
+        .map(Path::to_owned)
+        .chain(standard)
+        .collect();
+    let mut roots = Vec::new();
+    for path in paths {
+        roots.extend(read(&path)?);
+    }
+    if !roots.is_empty() {
+        let _ = EXTRA_ROOTS.set(roots);
     }
     Ok(())
 }

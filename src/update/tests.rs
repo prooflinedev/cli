@@ -226,6 +226,20 @@ fn notices_are_suppressed_for_machine_and_hook_commands() {
     }
 }
 
+#[test]
+fn windows_update_messages_require_checksum_and_attestation() {
+    let refusal = release_os("windows").unwrap_err().to_string();
+    let notice = notice("9.0.0", Updater::WindowsDownload);
+    for message in [&refusal, &notice] {
+        assert!(message.contains("SHA256SUMS"), "{message}");
+        assert!(message.contains("gh attestation verify"), "{message}");
+        assert!(
+            message.contains("https://proofline.sh/docs/cli/#windows"),
+            "{message}"
+        );
+    }
+}
+
 // This same test executable supplies a real child fixture. All endpoint and
 // fixture-mode injection lives in cfg(test), never in the customer binary.
 #[tokio::test]
