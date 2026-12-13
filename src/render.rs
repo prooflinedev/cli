@@ -1230,6 +1230,35 @@ fn setting_source(source: &serde_json::Value, defaults: &[String]) -> String {
     }
 }
 
+pub(crate) fn config_overrides(groups: &[crate::config::OverrideGroup]) -> Vec<String> {
+    if groups.is_empty() {
+        return vec!["No repository overrides found.".to_owned()];
+    }
+    let mut lines = Vec::new();
+    for group in groups {
+        lines.push(format!(
+            "{} ({})",
+            one_line(&group.key),
+            group.repositories.len()
+        ));
+        for repository in &group.repositories {
+            let source = repository.file_source.as_ref().map_or_else(
+                || one_line(&repository.source),
+                |file| {
+                    format!(
+                        "{}:{} at {}",
+                        one_line(&file.path),
+                        file.line,
+                        short_sha(Some(&file.commit_sha))
+                    )
+                },
+            );
+            lines.push(format!("  {}  {source}", one_line(&repository.full_name)));
+        }
+    }
+    lines
+}
+
 /// `proofline config get --explain`: each setting's effective value and
 /// source, with the owner of any lock, and the pinned file line that owns
 /// edits when it is not the source itself: a key the file names inherits its
@@ -4316,6 +4345,29 @@ mod table_tests {
                 "Guideline files not read: 2",
             ]
         );
+    }
+
+    #[test]
+    fn config_overrides_names_the_key_repositories_and_pinned_file() {
+        let groups = serde_json::from_value::<Vec<_>>(json!([{
+            "key": "strictness", "count": 2, "repositories": [
+                {"repository_id": "0190f3a0-0000-7000-8000-000000000001",
+                 "full_name": "team/api", "source": "api"},
+                {"repository_id": "0190f3a0-0000-7000-8000-000000000002",
+                 "full_name": "team/site", "source": "file",
+                 "file_source": {"path": ".proofline.yaml", "line": 3, "commit_sha": SHA}}
+            ]
+        }]))
+        .unwrap();
+        assert_eq!(
+            config_overrides(&groups),
+            [
+                "strictness (2)",
+                "  team/api  api",
+                "  team/site  .proofline.yaml:3 at 4b825dc642cb",
+            ]
+        );
+        assert_eq!(config_overrides(&[]), ["No repository overrides found."]);
     }
 
     #[test]

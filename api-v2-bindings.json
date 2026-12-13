@@ -654,6 +654,77 @@
         "token_scope": "org:read"
       }
     ],
+    "config overrides": [
+      {
+        "method": "GET",
+        "operation_id": "list_repository_configuration_overrides",
+        "parameters": [
+          {
+            "description": "The preceding page\u2019s next_cursor for the same organization and key.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "The preceding page\u2019s next_cursor for the same organization and key.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Return the repositories overriding this organization key.",
+            "in": "query",
+            "name": "key",
+            "schema": {
+              "description": "Return the repositories overriding this organization key.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Candidate repositories to visit on this page, from 1 to 25. Defaults to 25.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Candidate repositories to visit on this page, from 1 to 25. Defaults to 25.",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/config/overrides",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
     "config plan": [
       {
         "method": "POST",

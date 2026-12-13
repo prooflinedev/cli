@@ -8,7 +8,7 @@ use anyhow::{Context as _, bail};
 use clap::{Subcommand, ValueEnum};
 use reqwest::header;
 use secrecy::{ExposeSecret as _, SecretString};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -57,6 +57,14 @@ pub(crate) const SETUP_SCOPES: [&str; 6] = [
 pub(crate) enum Command {
     #[command(flatten)]
     Tool(Tool),
+    /// List visible repositories overriding organization settings, grouped by key.
+    Overrides {
+        /// List only repositories overriding this setting.
+        key: Option<String>,
+        /// Print JSON. This is also the default when stdout is not a terminal.
+        #[arg(long)]
+        json: bool,
+    },
     /// Read whether a configuration approval is still pending, with its
     /// expiry and redacted change. Reads only. At a terminal, prints a
     /// summary. With `--json` or when stdout is not a terminal, prints the
@@ -396,6 +404,123 @@ impl Tool {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct OverrideGroup {
+    pub key: String,
+    count: usize,
+    pub repositories: Vec<OverrideRepository>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct OverrideRepository {
+    repository_id: Uuid,
+    pub full_name: String,
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_source: Option<OverrideFile>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct OverrideFile {
+    pub path: String,
+    pub line: usize,
+    pub commit_sha: String,
+}
+
+async fn override_pages<T: serde::de::DeserializeOwned>(
+    origin: &Origin,
+    token: Option<&SecretString>,
+    org: Option<Uuid>,
+    key: Option<&str>,
+) -> anyhow::Result<Vec<T>> {
+    #[derive(Deserialize)]
+    struct Page<T> {
+        items: Vec<T>,
+        next_cursor: Option<String>,
+    }
+
+    let mut items = Vec::new();
+    let mut cursor = None;
+    loop {
+        // The service visits at most 25 candidates per request. A page can
+        // have a continuation even when none of its candidates are visible.
+        let query: Vec<_> = [("key", key), ("cursor", cursor.as_deref())]
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?)))
+            .collect();
+        let document = organization_document(
+            origin.clone(),
+            token.cloned(),
+            org,
+            "config overrides",
+            "organization",
+            &[],
+            &query,
+            None,
+        )
+        .await?;
+        let page: Page<T> =
+            serde_json::from_value(document).context("invalid repository override page")?;
+        items.extend(page.items);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Ok(items);
+        }
+    }
+}
+
+async fn overrides(
+    origin: &Origin,
+    token: Option<&SecretString>,
+    org: Option<Uuid>,
+    key: Option<String>,
+    json: bool,
+) -> anyhow::Result<Verdict> {
+    let as_json = tools::prints_json(json, std::io::stdout().is_terminal());
+    let groups = if let Some(key) = key {
+        let repositories = override_pages(origin, token, org, Some(&key)).await?;
+        if as_json {
+            return tools::json(&json!({"items": repositories, "next_cursor": null}));
+        }
+        vec![OverrideGroup {
+            key,
+            count: repositories.len(),
+            repositories,
+        }]
+    } else {
+        let mut groups = std::collections::BTreeMap::new();
+        for page in override_pages::<OverrideGroup>(origin, token, org, None).await? {
+            let group = groups
+                .entry(page.key.clone())
+                .or_insert_with(|| OverrideGroup {
+                    key: page.key,
+                    count: 0,
+                    repositories: Vec::new(),
+                });
+            group.count += page.count;
+            group.repositories.extend(page.repositories);
+        }
+        // Summary pages include only five examples per key. A key-specific
+        // traversal has its own cursor and replaces the samples entirely.
+        for group in groups.values_mut() {
+            if group.count > group.repositories.len() {
+                group.repositories = override_pages(origin, token, org, Some(&group.key)).await?;
+                group.count = group.repositories.len();
+            }
+        }
+        let groups: Vec<_> = groups.into_values().collect();
+        if as_json {
+            return tools::json(&json!({"items": groups, "next_cursor": null}));
+        }
+        groups
+    };
+    let mut out = std::io::stdout().lock();
+    for line in render::config_overrides(&groups) {
+        writeln!(out, "{line}")?;
+    }
+    Ok(Verdict::Done)
+}
+
 /// Prints a `config get --explain` document, which a successful read must
 /// carry as an `explain` object: an empty object explains no settings. The
 /// check comes before the output choice so a script never takes an
@@ -446,6 +571,9 @@ pub(crate) async fn run(
     style: Style,
 ) -> anyhow::Result<Verdict> {
     let (command, summarize) = match command {
+        Command::Overrides { key, json } => {
+            return overrides(&origin, token.as_ref(), org, key, json).await;
+        }
         Command::Tool(Tool::Get {
             enterprise: Some(enterprise),
             explain,
@@ -1739,7 +1867,7 @@ async fn organization_answer(
     let config_scopes: &[&str] = match command {
         "config describe" => &["org:read", "org:configure"],
         "config plan" | "config propose" => &["org:configure"],
-        "config get" | "config operations" | "config schema" => &["org:read"],
+        "config get" | "config operations" | "config schema" | "config overrides" => &["org:read"],
         _ => &[],
     };
     let (scope, login) = match (command, &body) {

@@ -292,6 +292,7 @@ proofline config get --repo owner/name --explain
 proofline config get --repo owner/name --explain review.depth proof
 proofline config get --gcp-installer CONNECTION_ID --namespace NAMESPACE --namespace NAMESPACE
 proofline config schema [KEY...] [--json]
+proofline config overrides [KEY] [--json]
 proofline config operations --area REPOSITORY_REVIEW_SETTINGS --subject repository
 proofline config operations --agent-access console_only
 proofline config describe OPERATION --param repo_id=REPOSITORY_ID
@@ -304,6 +305,10 @@ proofline config set KEY JSON_VALUE --revision REVISION --idempotency-key UUID [
 proofline config unset KEY [KEY...] --revision REVISION --idempotency-key UUID [--repo REPOSITORY_ID]
 PROOFLINE_TOKEN=ENTERPRISE_CONFIGURE_GRANT proofline config plan --enterprise ENTERPRISE_ID --file change.yaml [--method put|patch]
 ```
+
+Before changing an organization default, run `proofline config overrides` to see which repositories override each setting. The command requires `org:read` and lists only repositories you can access. To check one setting, run `proofline config overrides strictness`. The terminal lists each key with its repository count, then the repository names and sources. A file source includes the path, line and abbreviated commit.
+
+The CLI follows every page. With `--json` or when you pipe the output, `items` contains groups with `key`, `count` and `repositories`. If you supply a key, `items` contains the matching repositories directly. Proofline checks settings and access on each request, so changes during the read can affect the results.
 
 At a terminal, `config get` without `--explain`, with or without `--environment` or `--repo`, prints a summary: the organization, environment or repository it read, each environment with its status and delivery mechanism, each setup problem on one line with its repair command or link, and the pending changes with their approval links or apply commands. Each repair and apply command keeps a non-default `--base-url` and any `--org` or `PROOFLINE_ORGANIZATION_ID` the read used, so it reaches the same service and organization. When the read ran with `--ca-cert FILE`, each command also names that file with `--ca-cert`, as an absolute path quoted as one shell word, so it trusts the same corporate root; a bundle selected by `PROOFLINE_CA_CERT` stays in the environment instead. The `config apply` command that `config propose` prints does the same. It says so in one line when there are no problems or nothing is pending, and ends by naming `--json`, which prints the complete document. A `--gcp-installer` read always prints JSON.
 
