@@ -236,6 +236,7 @@ pub(crate) enum McpPolicy {
     Absent,
     /// The reason never quotes the file, which may hold other private settings.
     Unreadable(String),
+    UnknownCommand,
     Admits,
     /// Names the list that excludes Proofline.
     Blocks(&'static str),
@@ -257,27 +258,41 @@ struct ServerRule {
     command: Option<Vec<String>>,
 }
 
-impl ServerRule {
-    fn names_proofline(&self) -> bool {
-        self.name.as_deref() == Some("proofline") || self.runs_proofline()
+/// A literal match settles the list even if another rule needs expansion.
+/// Claude Code can expand variables from a different environment on each side.
+fn command_match(rules: &[ServerRule], entry: Option<&ClaudeEntry>) -> Option<bool> {
+    let mut commands = rules
+        .iter()
+        .filter_map(|rule| rule.command.as_ref())
+        .peekable();
+    if commands.peek().is_none() {
+        return Some(false);
     }
-
-    /// Command rules match the registered command and arguments exactly. The
-    /// preflight cannot know the arguments an administrator registered, so it
-    /// accepts any rule that runs a `proofline` executable.
-    fn runs_proofline(&self) -> bool {
-        self.command
-            .as_ref()
-            .and_then(|command| command.first())
-            .and_then(|program| Path::new(program).file_stem())
-            .is_some_and(|stem| stem == "proofline")
+    let Some(ClaudeEntry::Present {
+        command: Some(program),
+        args: Some(args),
+    }) = entry
+    else {
+        return None;
+    };
+    if program.is_empty() || program.contains("${") || args.iter().any(|arg| arg.contains("${")) {
+        return None;
     }
+    let mut matched = Some(false);
+    for rule in commands {
+        if rule.iter().any(|arg| arg.contains("${")) {
+            matched = None;
+        } else if rule.split_first() == Some((program, args.as_slice())) {
+            return Some(true);
+        }
+    }
+    matched
 }
 
 /// Applies Claude Code's rules: a denylist match always blocks, an absent
 /// allowlist admits every server, and an allowlist with command rules admits a
 /// stdio server only through one of them.
-pub(crate) fn claude_mcp_policy(path: &Path) -> McpPolicy {
+pub(crate) fn claude_mcp_policy(path: &Path, entry: Option<&ClaudeEntry>) -> McpPolicy {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return McpPolicy::Absent,
@@ -289,28 +304,23 @@ pub(crate) fn claude_mcp_policy(path: &Path) -> McpPolicy {
                 .to_owned(),
         );
     };
-    if settings
-        .denied
-        .iter()
-        .flatten()
-        .any(ServerRule::names_proofline)
-    {
+    let names_proofline = |rule: &ServerRule| rule.name.as_deref() == Some("proofline");
+    let denied = settings.denied.as_deref().unwrap_or_default();
+    let denied_command = command_match(denied, entry);
+    if denied.iter().any(names_proofline) || denied_command == Some(true) {
         return McpPolicy::Blocks("deniedMcpServers");
     }
-    let Some(allowed) = settings.allowed else {
-        return McpPolicy::Admits;
+    let admitted = match settings.allowed.as_deref() {
+        None => Some(true),
+        Some(rules) if rules.iter().any(|rule| rule.command.is_some()) => {
+            command_match(rules, entry)
+        }
+        Some(rules) => Some(rules.iter().any(names_proofline)),
     };
-    let admitted = if allowed.iter().any(|rule| rule.command.is_some()) {
-        allowed.iter().any(ServerRule::runs_proofline)
-    } else {
-        allowed
-            .iter()
-            .any(|rule| rule.name.as_deref() == Some("proofline"))
-    };
-    if admitted {
-        McpPolicy::Admits
-    } else {
-        McpPolicy::Blocks("allowedMcpServers")
+    match (admitted, denied_command) {
+        (Some(false), _) => McpPolicy::Blocks("allowedMcpServers"),
+        (Some(true), Some(false)) => McpPolicy::Admits,
+        _ => McpPolicy::UnknownCommand,
     }
 }
 
@@ -475,9 +485,8 @@ fn install(
     {
         return Err(InstallError::CustomCodexHome);
     }
-    if args.client == Client::ClaudeCode && !args.quiet {
-        warn_policy(environment.managed_settings, diagnostics)?;
-    }
+    let policy =
+        (args.client == Client::ClaudeCode && !args.quiet).then_some(environment.managed_settings);
     let profile = environment
         .claude_profile
         .filter(|_| args.client == Client::ClaudeCode);
@@ -490,13 +499,12 @@ fn install(
             )
         })?
     {
-        if matches!(
-            store::claude_registration(environment.managed),
-            Ok(Some(ClaudeEntry::Present { .. }))
-        ) {
-            existing(environment.managed, diagnostics)?;
-            return Ok(Outcome::Existing);
+        if let Ok(Some(entry @ ClaudeEntry::Present { .. })) =
+            store::claude_registration(environment.managed)
+        {
+            return existing(environment.managed, policy, Some(&entry), diagnostics);
         }
+        warn_proposed(policy, &snippet, diagnostics)?;
         output
             .write_all(snippet.as_bytes())
             .map_err(|error| InstallError::console("print the managed server entry", error))?;
@@ -516,11 +524,13 @@ fn install(
     }
     let layout = store::Layout::new(home, args.client, args.scope, profile)?;
     let before = layout.read()?;
-    let config::Update::Change(bytes) = config::prepare(args.client, before.bytes(), launch)?
-    else {
-        existing(layout.target(), diagnostics)?;
-        return Ok(Outcome::Existing);
+    let bytes = match config::prepare(args.client, before.bytes(), launch)? {
+        config::Update::Existing(entry) => {
+            return existing(layout.target(), policy, entry.as_ref(), diagnostics);
+        }
+        config::Update::Change(bytes) => bytes,
     };
+    warn_proposed(policy, &snippet, diagnostics)?;
     layout.writable(&before)?;
     if !args.quiet {
         writeln!(
@@ -552,9 +562,8 @@ fn install(
     }
     let origin = launch.origin;
     match layout.save(&before, &bytes, launch)? {
-        store::Saved::Existing => {
-            existing(layout.target(), diagnostics)?;
-            Ok(Outcome::Existing)
+        store::Saved::Existing(entry) => {
+            existing(layout.target(), policy, entry.as_ref(), diagnostics)
         }
         store::Saved::Installed if args.quiet => {
             writeln!(
@@ -595,23 +604,59 @@ fn sign_in_hint(origin: &Origin, ca_cert: Option<&Path>, sign_in: SignIn) -> Str
     }
 }
 
-fn existing(target: &Path, diagnostics: &mut impl Write) -> Result<(), InstallError> {
+fn warn_proposed(
+    policy: Option<&Path>,
+    snippet: &str,
+    diagnostics: &mut impl Write,
+) -> Result<(), InstallError> {
+    if let Some(path) = policy {
+        let entry = config::claude_entry(snippet.as_bytes())?;
+        warn_policy(path, &entry, diagnostics)?;
+    }
+    Ok(())
+}
+
+fn existing(
+    target: &Path,
+    policy: Option<&Path>,
+    entry: Option<&ClaudeEntry>,
+    diagnostics: &mut impl Write,
+) -> Result<Outcome, InstallError> {
+    if let (Some(path), Some(entry)) = (policy, entry) {
+        warn_policy(path, entry, diagnostics)?;
+    }
     writeln!(
         diagnostics,
         "A proofline entry already exists in {}; it stays unchanged.",
         target.display()
     )
-    .map_err(|error| InstallError::console("report the existing entry", error))
+    .map_err(|error| InstallError::console("report the existing entry", error))?;
+    Ok(Outcome::Existing)
 }
 
-/// The entry stays correct while the policy blocks it, so the installer warns
-/// and continues; the administrator's fix needs no new registration.
-fn warn_policy(path: &Path, diagnostics: &mut impl Write) -> Result<(), InstallError> {
+pub(crate) fn policy_fix(list: &str) -> &'static str {
+    if list == "deniedMcpServers" {
+        "Ask your administrator to remove the matching proofline name or command from deniedMcpServers in the managed settings."
+    } else {
+        "Ask your administrator to add the exact executable and ordered arguments to allowedMcpServers if it contains serverCommand rules. Otherwise, ask them to allow the server name proofline."
+    }
+}
+
+/// A policy change can unblock the server without a new registration.
+fn warn_policy(
+    path: &Path,
+    entry: &ClaudeEntry,
+    diagnostics: &mut impl Write,
+) -> Result<(), InstallError> {
     let location = path.display();
-    let warning = match claude_mcp_policy(path) {
+    let warning = match claude_mcp_policy(path, Some(entry)) {
         McpPolicy::Absent | McpPolicy::Admits => return Ok(()),
         McpPolicy::Blocks(list) => format!(
-            "{location} excludes the proofline server through {list}, so Claude Code will not start it. Ask your administrator to admit proofline in that policy."
+            "{location} excludes the proofline server through {list}, so Claude Code will not start it. {}",
+            policy_fix(list)
+        ),
+        McpPolicy::UnknownCommand => format!(
+            "Could not verify the Claude Code proofline command against {location}. Ask your administrator to compare the stdio executable and ordered arguments with the serverCommand rules."
         ),
         McpPolicy::Unreadable(reason) => format!(
             "Could not read the Claude Code MCP policy in {location}: {reason}. Run proofline doctor --env after your administrator fixes it."

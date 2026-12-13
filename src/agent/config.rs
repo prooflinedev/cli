@@ -14,14 +14,14 @@ use crate::origin::Origin;
 use crate::unique_json::UniqueJson;
 
 pub(super) enum Update {
-    Existing,
+    Existing(Option<ClaudeEntry>),
     Change(Vec<u8>),
 }
 
 impl fmt::Debug for Update {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Existing => formatter.write_str("Existing"),
+            Self::Existing(_) => formatter.write_str("Existing"),
             Self::Change(bytes) => formatter
                 .debug_struct("Change")
                 .field("bytes", &bytes.len())
@@ -44,7 +44,7 @@ pub(super) fn snippet(client: Client, launch: &Launch<'_>) -> Result<String, Ins
         Update::Change(bytes) => {
             String::from_utf8(bytes).map_err(|_| InstallError::InvalidConfig(client))
         }
-        Update::Existing => Err(InstallError::InvalidConfig(client)),
+        Update::Existing(_) => Err(InstallError::InvalidConfig(client)),
     }
 }
 
@@ -97,13 +97,13 @@ fn codex(original: Option<&[u8]>, launch: &Launch<'_>) -> Result<Update, Install
         }
         Some(Item::Table(servers)) => {
             if servers.contains_key("proofline") {
-                return Ok(Update::Existing);
+                return Ok(Update::Existing(None));
             }
             servers.insert("proofline", Item::Table(codex_server(args)?));
         }
         Some(Item::Value(toml_edit::Value::InlineTable(servers))) => {
             if servers.contains_key("proofline") {
-                return Ok(Update::Existing);
+                return Ok(Update::Existing(None));
             }
             let mut server = InlineTable::new();
             server.insert("command", executable()?.into());
@@ -160,21 +160,26 @@ fn json_servers(
 }
 
 /// Claude Code's `proofline` server entry in one configuration file.
-#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) enum ClaudeEntry {
     Missing,
     /// `command` is the executable a stdio entry launches, and `None` for a
     /// remote entry or one without a string command.
     Present {
         command: Option<String>,
+        /// Omitted arguments mean an empty list. Malformed arguments are unknown.
+        args: Option<Vec<String>>,
     },
 }
 
 pub(super) fn claude_entry(bytes: &[u8]) -> Result<ClaudeEntry, InstallError> {
     let (_, _, servers) = json_servers(Client::ClaudeCode, Some(bytes))?;
-    let Some((_, raw)) = servers.0.iter().find(|(key, _)| key == "proofline") else {
-        return Ok(ClaudeEntry::Missing);
-    };
+    Ok(servers
+        .proofline()
+        .map_or(ClaudeEntry::Missing, claude_server))
+}
+
+fn claude_server(raw: &RawValue) -> ClaudeEntry {
     // The raw value already parsed as JSON, so only a non-object yields no command.
     let server: Value = serde_json::from_str(raw.get()).unwrap_or(Value::Null);
     let stdio = server
@@ -185,7 +190,11 @@ pub(super) fn claude_entry(bytes: &[u8]) -> Result<ClaudeEntry, InstallError> {
         .and_then(Value::as_str)
         .filter(|_| stdio)
         .map(str::to_owned);
-    Ok(ClaudeEntry::Present { command })
+    let args = server.get("args").map_or_else(
+        || Some(Vec::new()),
+        |value| Vec::<String>::deserialize(value).ok(),
+    );
+    ClaudeEntry::Present { command, args }
 }
 
 fn json(
@@ -194,8 +203,9 @@ fn json(
     launch: &Launch<'_>,
 ) -> Result<Update, InstallError> {
     let (mut document, position, mut servers) = json_servers(client, original)?;
-    if servers.has_proofline() {
-        return Ok(Update::Existing);
+    if let Some(server) = servers.proofline() {
+        let entry = (client == Client::ClaudeCode).then(|| claude_server(server));
+        return Ok(Update::Existing(entry));
     }
     let mut server = Map::new();
     if matches!(client, Client::Cursor | Client::ClaudeCode) {
@@ -224,8 +234,11 @@ fn json(
 struct RawObject(Vec<(String, Box<RawValue>)>);
 
 impl RawObject {
-    fn has_proofline(&self) -> bool {
-        self.0.iter().any(|(key, _)| key == "proofline")
+    fn proofline(&self) -> Option<&RawValue> {
+        self.0
+            .iter()
+            .find(|(key, _)| key == "proofline")
+            .map(|(_, raw)| raw.as_ref())
     }
 }
 

@@ -108,9 +108,50 @@ fn path_check(binary: &Path) -> Check {
     }
 }
 
-fn registration(name: &'static str, path: &Path, install: Option<&str>) -> Check {
+fn claude_checks(project: &Path, user: &Path, managed: &Path, settings: &Path) -> [Check; 4] {
+    let project_entry = agent::claude_registration(project);
+    let user_entry = agent::claude_registration(user);
+    let managed_entry = agent::claude_registration(managed);
+    // A managed file is exclusive. A project entry overrides the whole user
+    // entry. Never look through an unreadable or malformed higher scope.
+    let entry = match &managed_entry {
+        Ok(None) => match &project_entry {
+            Ok(None | Some(ClaudeEntry::Missing)) => {
+                user_entry.as_ref().ok().and_then(Option::as_ref)
+            }
+            Ok(entry) => entry.as_ref(),
+            Err(_) => None,
+        },
+        Ok(entry) => entry.as_ref(),
+        Err(_) => None,
+    };
+    [
+        registration(
+            "Claude Code project config",
+            project,
+            Some("proofline agent install claude-code --scope project"),
+            &project_entry,
+        ),
+        registration(
+            "Claude Code user config",
+            user,
+            Some("proofline agent install claude-code --scope user"),
+            &user_entry,
+        ),
+        registration("Claude Code managed config", managed, None, &managed_entry),
+        mcp_policy(settings, entry),
+    ]
+    .map(Check::claude_only)
+}
+
+fn registration(
+    name: &'static str,
+    path: &Path,
+    install: Option<&str>,
+    entry: &anyhow::Result<Option<ClaudeEntry>>,
+) -> Check {
     let location = path.display();
-    let registered = match agent::claude_registration(path) {
+    let registered = match entry {
         Ok(Some(registered)) => registered,
         Ok(None) => {
             let detail = install.map_or_else(
@@ -140,7 +181,7 @@ fn registration(name: &'static str, path: &Path, install: Option<&str>) -> Check
     };
     let (registered, command) = match registered {
         ClaudeEntry::Missing => (false, None),
-        ClaudeEntry::Present { command } => (true, command),
+        ClaudeEntry::Present { command, .. } => (true, command.as_deref()),
     };
     let entry = if registered {
         "contains a Proofline entry"
@@ -157,7 +198,7 @@ fn registration(name: &'static str, path: &Path, install: Option<&str>) -> Check
         }) else {
             return Check::new(name, detail);
         };
-        let state = if Path::new(&command).exists() {
+        let state = if Path::new(command).exists() {
             "is not an executable file"
         } else {
             "does not exist"
@@ -195,10 +236,10 @@ fn registration(name: &'static str, path: &Path, install: Option<&str>) -> Check
     }
 }
 
-fn mcp_policy(path: &Path) -> Check {
+fn mcp_policy(path: &Path, entry: Option<&ClaudeEntry>) -> Check {
     const NAME: &str = "Claude Code managed MCP policy";
     let location = path.display();
-    match agent::claude_mcp_policy(path) {
+    match agent::claude_mcp_policy(path, entry) {
         agent::McpPolicy::Absent => Check::new(NAME, format!("{location} is absent")),
         agent::McpPolicy::Admits => {
             Check::new(NAME, format!("{location} admits the proofline server"))
@@ -206,11 +247,12 @@ fn mcp_policy(path: &Path) -> Check {
         agent::McpPolicy::Blocks(list) => Check::problem(
             NAME,
             format!("{location} excludes the proofline server through {list}"),
-            if list == "deniedMcpServers" {
-                "Ask your administrator to remove the rule naming proofline from deniedMcpServers in the managed settings."
-            } else {
-                "Ask your administrator to add {\"serverName\": \"proofline\"} to allowedMcpServers in the managed settings, or the registered proofline command when the list holds serverCommand rules."
-            },
+            agent::policy_fix(list),
+        ),
+        agent::McpPolicy::UnknownCommand => Check::problem(
+            NAME,
+            format!("Could not verify the Claude Code proofline command against {location}"),
+            "Check the proofline stdio entry and ask your administrator to compare its executable and ordered arguments with the serverCommand rules.",
         ),
         agent::McpPolicy::Unreadable(reason) => Check::problem(
             NAME,
@@ -327,26 +369,13 @@ pub(crate) async fn inspect(
                 |dir| dir.display().to_string(),
             ),
         ),
-        registration(
-            "Claude Code project config",
-            &project,
-            Some("proofline agent install claude-code --scope project"),
-        )
-        .claude_only(),
-        registration(
-            "Claude Code user config",
-            &user,
-            Some("proofline agent install claude-code --scope user"),
-        )
-        .claude_only(),
-        registration(
-            "Claude Code managed config",
-            agent::managed_mcp_path(),
-            None,
-        )
-        .claude_only(),
-        mcp_policy(agent::managed_settings_path()).claude_only(),
     ];
+    checks.extend(claude_checks(
+        &project,
+        &user,
+        agent::managed_mcp_path(),
+        agent::managed_settings_path(),
+    ));
     let read = |name: &str| std::env::var(name).ok();
     checks.push(proxy(["HTTPS_PROXY", "https_proxy"], &read));
     let clerk = read(crate::clerk_sign_in::ISSUER_VARIABLE)
@@ -660,7 +689,13 @@ mod tests {
     fn managed_without_entry(directory: &Path) -> Check {
         let managed = directory.join("managed-mcp.json");
         std::fs::write(&managed, br#"{"mcpServers":{"other":{"command":"other"}}}"#).unwrap();
-        registration("Claude Code managed config", &managed, None).claude_only()
+        registration(
+            "Claude Code managed config",
+            &managed,
+            None,
+            &agent::claude_registration(&managed),
+        )
+        .claude_only()
     }
 
     #[test]
@@ -692,15 +727,15 @@ mod tests {
     fn a_managed_policy_that_excludes_proofline_blocks_only_the_claude_checks() {
         let directory = tempfile::tempdir().unwrap();
         let settings = directory.path().join("managed-settings.json");
-        assert!(mcp_policy(&settings).detail.ends_with("is absent"));
-        assert!(mcp_policy(&settings).fix.is_none());
+        assert!(mcp_policy(&settings, None).detail.ends_with("is absent"));
+        assert!(mcp_policy(&settings, None).fix.is_none());
 
         std::fs::write(
             &settings,
             br#"{"allowedMcpServers":[{"serverName":"github"}]}"#,
         )
         .unwrap();
-        let checks = [mcp_policy(&settings).claude_only()];
+        let checks = [mcp_policy(&settings, None).claude_only()];
         assert!(checks[0].detail.contains("through allowedMcpServers"));
         let mut out = Vec::new();
         assert_eq!(
@@ -717,13 +752,133 @@ mod tests {
         assert!(sign_in.contains("CLI setup continues"), "{sign_in}");
 
         std::fs::write(&settings, b"[").unwrap();
-        assert!(mcp_policy(&settings).fix.is_some());
+        assert!(mcp_policy(&settings, None).fix.is_some());
         std::fs::write(
             &settings,
             br#"{"allowedMcpServers":[{"serverName":"proofline"}]}"#,
         )
         .unwrap();
-        assert!(mcp_policy(&settings).fix.is_none());
+        assert!(mcp_policy(&settings, None).fix.is_none());
+    }
+
+    #[test]
+    fn command_policy_uses_project_before_user_and_warns_only_for_claude() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join(".mcp.json");
+        let user = directory.path().join(".claude.json");
+        let managed = directory.path().join("managed-mcp.json");
+        let settings = directory.path().join("managed-settings.json");
+        let checks = || claude_checks(&project, &user, &managed, &settings);
+        let write_server = |path: &Path, server: serde_json::Value| {
+            let config = serde_json::json!({"mcpServers":{"proofline":server}});
+            std::fs::write(path, config.to_string()).unwrap();
+        };
+        std::fs::write(
+            &settings,
+            br#"{"allowedMcpServers":[{"serverCommand":["proofline","private-user","mcp"]}]}"#,
+        )
+        .unwrap();
+        write_server(
+            &user,
+            serde_json::json!({"command":"proofline","args":["private-user","mcp"]}),
+        );
+        assert!(checks()[3].detail.contains("admits"));
+        write_server(
+            &project,
+            serde_json::json!({"command":"proofline","args":["private-project","mcp"]}),
+        );
+        let reports = checks();
+        for (json, purpose, expected) in [
+            (false, CLAUDE, Verdict::Blocked),
+            (true, CLAUDE, Verdict::Blocked),
+            (false, Purpose::SignIn, Verdict::Done),
+        ] {
+            let mut out = Vec::new();
+            assert_eq!(report(&reports, json, purpose, &mut out).unwrap(), expected);
+            let output = String::from_utf8(out).unwrap();
+            assert!(!output.contains("private-"));
+            assert!(output.contains("managed-settings.json"));
+            assert!(output.contains("allowedMcpServers"));
+            assert!(output.contains("Ask your administrator"));
+            assert!(output.contains("ordered arguments"));
+            if json {
+                let body: serde_json::Value = serde_json::from_str(&output).unwrap();
+                assert!(
+                    body["checks"][3]["fix"]
+                        .as_str()
+                        .unwrap()
+                        .contains("serverCommand")
+                );
+            }
+            if matches!(purpose, Purpose::SignIn) {
+                assert!(output.contains("CLI setup continues"));
+            }
+        }
+        std::fs::write(&project, b"{").unwrap();
+        assert!(checks()[3].detail.contains("Could not verify"));
+        std::fs::write(&project, b"{}").unwrap();
+        assert!(checks()[3].detail.contains("admits"));
+        std::fs::write(&managed, b"{}").unwrap();
+        assert!(checks()[3].detail.contains("Could not verify"));
+    }
+
+    #[test]
+    fn unknown_command_never_passes_a_command_rule_or_overrides_a_name_deny() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = directory.path().join("managed-settings.json");
+        let user = directory.path().join(".claude.json");
+        std::fs::write(
+            &settings,
+            br#"{"deniedMcpServers":[{"serverCommand":["proofline"]}]}"#,
+        )
+        .unwrap();
+        assert!(
+            mcp_policy(&settings, None)
+                .detail
+                .contains("Could not verify")
+        );
+        for server in [
+            serde_json::json!({"type":"http","url":"https://example.test"}),
+            serde_json::json!({"command":"proofline","args":[1]}),
+            serde_json::json!({"command":"proofline","args":"mcp"}),
+            serde_json::json!({"command":"proofline","args":["${PRIVATE}"]}),
+        ] {
+            user_entry(directory.path(), &server);
+            let entry = agent::claude_registration(&user).unwrap();
+            let check = mcp_policy(&settings, entry.as_ref());
+            assert!(check.detail.contains("Could not verify"));
+            assert!(check.fix.unwrap().contains("administrator"));
+        }
+        user_entry(
+            directory.path(),
+            &serde_json::json!({"command":"proofline"}),
+        );
+        let entry = agent::claude_registration(&user).unwrap();
+        assert!(
+            mcp_policy(&settings, entry.as_ref())
+                .detail
+                .contains("through deniedMcpServers")
+        );
+        std::fs::write(
+            &settings,
+            br#"{"allowedMcpServers":[{"serverCommand":["${BIN}"]}]}"#,
+        )
+        .unwrap();
+        assert!(
+            mcp_policy(&settings, entry.as_ref())
+                .detail
+                .contains("Could not verify")
+        );
+        std::fs::write(
+            &settings,
+            br#"{"deniedMcpServers":[{"serverCommand":["proofline"]},{"serverName":"proofline"}]}"#,
+        )
+        .unwrap();
+        assert!(
+            mcp_policy(&settings, None)
+                .detail
+                .contains("through deniedMcpServers")
+        );
     }
 
     #[test]
@@ -935,6 +1090,7 @@ mod tests {
             "Claude Code user config",
             &user,
             Some("proofline agent install claude-code --scope user"),
+            &agent::claude_registration(&user),
         )
         .claude_only()
     }
@@ -983,7 +1139,12 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
-        let check = registration("Claude Code managed config", &managed, None);
+        let check = registration(
+            "Claude Code managed config",
+            &managed,
+            None,
+            &agent::claude_registration(&managed),
+        );
         assert!(
             check.detail.contains("/gone/proofline does not exist"),
             "{}",

@@ -948,7 +948,14 @@ fn policy(settings: &Value) -> McpPolicy {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("managed-settings.json");
     fs::write(&path, serde_json::to_vec(settings).unwrap()).unwrap();
-    claude_mcp_policy(&path)
+    let entry = super::config::claude_entry(
+        br#"{"mcpServers":{"proofline":{
+            "command":"/usr/local/bin/proofline",
+            "args":["--base-url","https://proofline.sh","mcp"]
+        }}}"#,
+    )
+    .unwrap();
+    claude_mcp_policy(&path, Some(&entry))
 }
 
 #[test]
@@ -984,6 +991,10 @@ fn managed_settings_lists_decide_whether_claude_code_starts_proofline() {
         ),
         (json!({"allowedMcpServers": [command]}), McpPolicy::Admits),
         (
+            json!({"allowedMcpServers": [{"serverCommand":["${BIN}"]}, command]}),
+            McpPolicy::Admits,
+        ),
+        (
             json!({"deniedMcpServers": [other], "model": "chosen"}),
             McpPolicy::Admits,
         ),
@@ -997,19 +1008,19 @@ fn managed_settings_lists_decide_whether_claude_code_starts_proofline() {
 fn an_absent_or_unreadable_policy_is_not_reported_as_admitting() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("managed-settings.json");
-    assert_eq!(claude_mcp_policy(&path), McpPolicy::Absent);
+    assert_eq!(claude_mcp_policy(&path, None), McpPolicy::Absent);
     for malformed in [
         format!("{{\"allowedMcpServers\": \"{PRIVATE}\"}}"),
         format!("{{\"env\": {{\"SECRET\": \"{PRIVATE}\"}}"),
     ] {
         fs::write(&path, malformed).unwrap();
-        let McpPolicy::Unreadable(reason) = claude_mcp_policy(&path) else {
+        let McpPolicy::Unreadable(reason) = claude_mcp_policy(&path, None) else {
             panic!("malformed policy was readable");
         };
         assert!(!reason.contains(PRIVATE), "{reason}");
     }
     assert!(matches!(
-        claude_mcp_policy(dir.path()),
+        claude_mcp_policy(dir.path(), None),
         McpPolicy::Unreadable(_)
     ));
 }
@@ -1103,6 +1114,7 @@ fn the_claude_entry_names_only_a_stdio_command() {
     let entry = |raw: &str| super::config::claude_entry(raw.as_bytes()).unwrap();
     let present = |command: Option<&str>| ClaudeEntry::Present {
         command: command.map(str::to_owned),
+        args: Some(Vec::new()),
     };
     assert_eq!(
         entry(r#"{"mcpServers":{"other":{"command":"/x"}}}"#),
@@ -1121,4 +1133,150 @@ fn the_claude_entry_names_only_a_stdio_command() {
         present(None)
     );
     assert_eq!(entry(r#"{"mcpServers":{"proofline":[]}}"#), present(None));
+}
+
+#[test]
+fn install_checks_the_retained_command_instead_of_the_executable_stem() {
+    let dir = TempDir::new().unwrap();
+    let user = dir.path().join(".claude.json");
+    let settings = dir.path().join("managed-settings.json");
+    let entry =
+        json!({"mcpServers":{"proofline":{"command":"/other/proofline","args":[PRIVATE,"mcp"]}}});
+    fs::write(&user, entry.to_string()).unwrap();
+    let rule = json!({"serverCommand":["/approved/proofline", PRIVATE, "mcp"]});
+    let policy = json!({"allowedMcpServers":[rule]}).to_string();
+    fs::write(&settings, &policy).unwrap();
+    let result = confirmed(dir.path(), Client::ClaudeCode);
+    assert!(matches!(result.result, Ok(Outcome::Existing)));
+    assert!(
+        result.diagnostics.contains("allowedMcpServers"),
+        "{}",
+        result.diagnostics
+    );
+    assert!(!result.diagnostics.contains(PRIVATE));
+    assert_eq!(fs::read_to_string(user).unwrap(), entry.to_string());
+    assert_eq!(fs::read_to_string(settings).unwrap(), policy);
+}
+
+#[test]
+fn command_rules_require_all_arguments_in_order_and_deny_wins() {
+    let dir = TempDir::new().unwrap();
+    let settings = dir.path().join("managed-settings.json");
+    let server = json!({
+        "type":"stdio", "command":"proofline",
+        "args":["--base-url","https://example.test","--ca-cert","corp root.pem","mcp"],
+        "env":{"PRIVATE":PRIVATE}
+    });
+    let config = json!({"mcpServers":{"proofline":server}});
+    let entry = super::config::claude_entry(&serde_json::to_vec(&config).unwrap()).unwrap();
+    let decide = |allowed: Value, denied: Value| {
+        let rules = json!({
+            "allowedMcpServers":[{"serverName":"proofline"},{"serverCommand":allowed}],
+            "deniedMcpServers":[{"serverCommand":denied}]
+        });
+        fs::write(&settings, rules.to_string()).unwrap();
+        claude_mcp_policy(&settings, Some(&entry))
+    };
+    let exact = json!([
+        "proofline",
+        "--base-url",
+        "https://example.test",
+        "--ca-cert",
+        "corp root.pem",
+        "mcp"
+    ]);
+    for other in [
+        json!(["proofline", "mcp"]),
+        json!(["proofline", "--base-url", "https://example.test", "mcp"]),
+        json!([
+            "proofline",
+            "--ca-cert",
+            "corp root.pem",
+            "--base-url",
+            "https://example.test",
+            "mcp"
+        ]),
+        json!([
+            "proofline",
+            "--base-url",
+            "https://other.test",
+            "--ca-cert",
+            "corp root.pem",
+            "mcp"
+        ]),
+        json!([
+            "proofline",
+            "--base-url",
+            "https://example.test",
+            "--ca-cert",
+            "corp root.pem",
+            "mcp",
+            "extra"
+        ]),
+    ] {
+        assert_eq!(
+            decide(other.clone(), json!(["other"])),
+            McpPolicy::Blocks("allowedMcpServers")
+        );
+        assert_eq!(decide(exact.clone(), other), McpPolicy::Admits);
+    }
+    assert_eq!(
+        decide(exact.clone(), exact),
+        McpPolicy::Blocks("deniedMcpServers")
+    );
+}
+
+#[test]
+fn install_compares_the_proposed_origin_and_ca_then_keeps_that_command() {
+    let dir = TempDir::new().unwrap();
+    let settings = dir.path().join("managed-settings.json");
+    let executable = std::env::current_exe().unwrap();
+    let ca = dir.path().join("corp root.pem");
+    let rule = json!({"serverCommand":[executable,"--base-url","https://proofline.sh","--ca-cert",ca,"mcp"]});
+    fs::write(&settings, json!({"deniedMcpServers":[rule]}).to_string()).unwrap();
+    let result = invoke_with(
+        dir.path(),
+        Client::ClaudeCode,
+        false,
+        &mut Cursor::new(b"yes\n"),
+        &Launch {
+            origin: &origin(),
+            ca_cert: ca.to_str(),
+        },
+        None,
+    );
+    assert!(matches!(result.result, Ok(Outcome::Installed)));
+    assert!(result.diagnostics.contains("deniedMcpServers"));
+    let replay = confirmed(dir.path(), Client::ClaudeCode);
+    assert!(matches!(replay.result, Ok(Outcome::Existing)));
+    assert!(replay.diagnostics.contains("deniedMcpServers"));
+    assert!(!replay.diagnostics.contains("corp root.pem"));
+    let codex = confirmed(dir.path(), Client::Codex);
+    assert!(matches!(codex.result, Ok(Outcome::Installed)));
+    assert!(!codex.diagnostics.contains("deniedMcpServers"));
+}
+
+#[test]
+fn install_checks_an_entry_added_during_confirmation() {
+    let dir = TempDir::new().unwrap();
+    let rule = json!({"serverCommand":["custom",PRIVATE]});
+    fs::write(
+        dir.path().join("managed-settings.json"),
+        json!({"deniedMcpServers":[rule]}).to_string(),
+    )
+    .unwrap();
+    let user = dir.path().join(".claude.json");
+    let config = json!({"mcpServers":{"proofline":{"command":"custom","args":[PRIVATE]}}});
+    let mut input = AtConfirmation::new(|| fs::write(&user, config.to_string()).unwrap());
+    let result = invoke(
+        dir.path(),
+        Client::ClaudeCode,
+        false,
+        &mut input,
+        &origin(),
+        None,
+    );
+    assert!(matches!(result.result, Ok(Outcome::Existing)));
+    assert!(result.diagnostics.contains("deniedMcpServers"));
+    assert!(!result.diagnostics.contains(PRIVATE));
 }

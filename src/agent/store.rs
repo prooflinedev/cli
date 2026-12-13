@@ -122,9 +122,8 @@ impl Snapshot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Saved {
-    Existing,
+    Existing(Option<config::ClaudeEntry>),
     Installed,
 }
 
@@ -213,11 +212,10 @@ impl Layout {
         launch: &config::Launch<'_>,
     ) -> Result<Saved, InstallError> {
         let after_prompt = self.read()?;
-        if matches!(
-            config::prepare(self.client, after_prompt.bytes(), launch)?,
-            config::Update::Existing
-        ) {
-            return Ok(Saved::Existing);
+        if let config::Update::Existing(entry) =
+            config::prepare(self.client, after_prompt.bytes(), launch)?
+        {
+            return Ok(Saved::Existing(entry));
         }
         self.writable(&after_prompt)?;
         if before.directories != after_prompt.directories || !before.same_file(&after_prompt) {
@@ -236,11 +234,10 @@ impl Layout {
         }
         let lease = self.acquire_lock()?;
         let current = self.read()?;
-        if matches!(
-            config::prepare(self.client, current.bytes(), launch)?,
-            config::Update::Existing
-        ) {
-            return Ok(Saved::Existing);
+        if let config::Update::Existing(entry) =
+            config::prepare(self.client, current.bytes(), launch)?
+        {
+            return Ok(Saved::Existing(entry));
         }
         self.writable(&current)?;
         if created.directories != current.directories || !before.same_file(&current) {
