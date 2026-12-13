@@ -4228,6 +4228,13 @@
             "description": "Whether fix generation is configured for this deployment and organization.\n Write authorization is checked again when a fix is requested.",
             "type": "boolean"
           },
+          "has_step_walkthrough": {
+            "description": "Whether this pull request review has a saved step walkthrough at its\n pinned head. The tab reads its contents separately.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "head_commit_sha": {
             "description": "The head commit this review is pinned to. For a patch review, the\n revision ID Proofline derives from its base commit and patch digest,\n which is not a commit. Absent when the review recorded none.",
             "type": [
