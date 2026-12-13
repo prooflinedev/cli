@@ -8,8 +8,11 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::Context as _;
+use hyper_util::client::proxy::matcher::Matcher;
 use serde::Serialize;
 
+use crate::agent::ClaudeEntry;
+use crate::origin::Origin;
 use crate::{Verdict, agent, text::one_line, tls};
 
 #[derive(Serialize)]
@@ -17,7 +20,7 @@ struct Check {
     name: &'static str,
     detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    fix: Option<&'static str>,
+    fix: Option<String>,
     /// Whether the check concerns only Claude Code's stdio server, so a
     /// problem in it leaves CLI sign-in working.
     #[serde(skip)]
@@ -25,10 +28,10 @@ struct Check {
 }
 
 /// Who runs the checks, which decides the problems that block.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Purpose {
+#[derive(Clone, Copy)]
+pub(crate) enum Purpose<'a> {
     /// `doctor --env`: every problem blocks Claude Code's stdio checks.
-    Claude,
+    Claude { origin: Option<&'a Origin> },
     /// `init` before sign-in: only problems that break the CLI's own
     /// connection block.
     SignIn,
@@ -44,11 +47,11 @@ impl Check {
         }
     }
 
-    fn problem(name: &'static str, detail: impl Into<String>, fix: &'static str) -> Self {
+    fn problem(name: &'static str, detail: impl Into<String>, fix: impl Into<String>) -> Self {
         Self {
             name,
             detail: detail.into(),
-            fix: Some(fix),
+            fix: Some(fix.into()),
             claude_only: false,
         }
     }
@@ -60,29 +63,21 @@ impl Check {
         }
     }
 
-    fn blocks(&self, purpose: Purpose) -> bool {
-        self.fix.is_some() && (purpose == Purpose::Claude || !self.claude_only)
+    fn blocks(&self, purpose: Purpose<'_>) -> bool {
+        self.fix.is_some() && (matches!(purpose, Purpose::Claude { .. }) || !self.claude_only)
     }
 }
 
+fn executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    if rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_err() {
+        return false;
+    }
+    path.is_file()
+}
+
 fn path_check(binary: &Path) -> Check {
-    let resolved = std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path).find_map(|dir| {
-            let path = dir.join(if cfg!(windows) {
-                "proofline.exe"
-            } else {
-                "proofline"
-            });
-            if !path.is_file() {
-                return None;
-            }
-            #[cfg(unix)]
-            if rustix::fs::access(&path, rustix::fs::Access::EXEC_OK).is_err() {
-                return None;
-            }
-            path.canonicalize().ok()
-        })
-    });
+    let resolved = crate::init::resolve(std::env::var_os("PATH").as_deref());
     let fix = "Put the running executable's directory first on PATH in the shell that starts Claude Code.";
     match resolved {
         Some(path) if path == binary => Check::new("PATH", path.display().to_string()),
@@ -136,6 +131,10 @@ fn registration(name: &'static str, path: &Path, install: Option<&str>) -> Check
     } else {
         "present"
     };
+    let (registered, command) = match registered {
+        ClaudeEntry::Missing => (false, None),
+        ClaudeEntry::Present { command } => (true, command),
+    };
     let entry = if registered {
         "contains a Proofline entry"
     } else {
@@ -143,7 +142,29 @@ fn registration(name: &'static str, path: &Path, install: Option<&str>) -> Check
     };
     let detail = format!("{location} is {access} and {entry}");
     if registered {
-        Check::new(name, detail)
+        // Claude Code launches an absolute command as is, and the installer
+        // keeps an existing entry, so a moved binary needs this repair.
+        let Some(command) = command.filter(|command| {
+            let command = Path::new(command);
+            command.is_absolute() && !executable(command)
+        }) else {
+            return Check::new(name, detail);
+        };
+        let state = if Path::new(&command).exists() {
+            "is not an executable file"
+        } else {
+            "does not exist"
+        };
+        let fix = match install {
+            None => "Ask your administrator to replace the proofline entry in the managed configuration with the one proofline agent install claude-code --print shows.".to_owned(),
+            Some(_) if readonly => "Ask the file owner to replace the proofline entry with the one proofline agent install claude-code --print shows.".to_owned(),
+            Some(cmd) => format!("Remove the proofline entry from {location}, then run {cmd}."),
+        };
+        Check::problem(
+            name,
+            format!("{detail}, whose command {command} {state}"),
+            fix,
+        )
     } else if let Some(cmd) = install {
         if readonly {
             Check::new(
@@ -192,30 +213,74 @@ fn mcp_policy(path: &Path) -> Check {
     }
 }
 
-fn proxy(name: &'static str) -> Check {
-    let lowercase = name.to_ascii_lowercase();
-    let setting = std::env::var(name)
-        .map(|value| (name, value))
-        .or_else(|_| std::env::var(&lowercase).map(|value| (lowercase.as_str(), value)));
-    let Ok((source, value)) = setting else {
+fn proxy_setting(
+    names: [&'static str; 2],
+    read: &impl Fn(&str) -> Option<String>,
+) -> Option<(&'static str, String)> {
+    names
+        .into_iter()
+        .find_map(|name| read(name).map(|value| (name, value)))
+}
+
+fn proxy(names: [&'static str; 2], read: &impl Fn(&str) -> Option<String>) -> Check {
+    let name = names[0];
+    let Some((source, value)) = proxy_setting(names, read) else {
         return Check::new(name, "unset");
     };
     if value.is_empty() {
         return Check::new(name, format!("{source} is empty"));
     }
-    if name == "HTTPS_PROXY" && reqwest::Proxy::https(value.as_str()).is_err() {
+    if reqwest::Proxy::all(value.as_str()).is_err() {
         return Check::problem(
             name,
             "invalid proxy URL",
-            "Set HTTPS_PROXY to the proxy URL supplied by your administrator.",
+            format!("Set {source} to the proxy URL supplied by your administrator."),
         );
     }
-    let detail = if name == "NO_PROXY" {
-        "Check that the bypass list includes only hosts that should connect directly."
-    } else {
-        "Start Claude Code from a shell that exports this proxy."
+    Check::new(
+        name,
+        format!("{source} is set. Start Claude Code from a shell that exports this proxy."),
+    )
+}
+
+fn no_proxy(read: &impl Fn(&str) -> Option<String>, origins: [Option<&Origin>; 2]) -> Check {
+    const NAME: &str = "NO_PROXY";
+    let Some((source, value)) = proxy_setting([NAME, "no_proxy"], read) else {
+        return Check::new(NAME, "unset");
     };
-    Check::new(name, format!("{source} is set. {detail}"))
+    if value.is_empty() {
+        return Check::new(NAME, format!("{source} is empty"));
+    }
+
+    let mut bypasses = Vec::new();
+    for origin in origins.into_iter().flatten() {
+        let destination = origin.join([]);
+        let Some((host, uri)) = destination
+            .host_str()
+            .zip(destination.as_str().parse().ok())
+        else {
+            continue;
+        };
+        for entry in value.split(',').map(str::trim) {
+            // Use the same matcher as reqwest. The placeholder makes a bypass
+            // observable without inspecting proxy credentials or making a request.
+            let matcher = Matcher::builder()
+                .all("http://proxy.invalid")
+                .no(entry)
+                .build();
+            if matcher.intercept(&uri).is_none() {
+                bypasses.push(format!(
+                    "{entry:?} matches {host} and bypasses any configured proxy"
+                ));
+            }
+        }
+    }
+    let detail = if bypasses.is_empty() {
+        "Check that the bypass list includes only hosts that should connect directly.".to_owned()
+    } else {
+        format!("Warning: {}.", bypasses.join(". "))
+    };
+    Check::new(NAME, format!("{source} is set. {detail}"))
 }
 
 fn ca_bundle(name: &'static str, value: Option<&OsStr>) -> Check {
@@ -238,7 +303,7 @@ fn ca_bundle(name: &'static str, value: Option<&OsStr>) -> Check {
 pub(crate) fn inspect(
     json: bool,
     explicit_ca: Option<&Path>,
-    purpose: Purpose,
+    purpose: Purpose<'_>,
     mut out: impl Write,
 ) -> anyhow::Result<Verdict> {
     let binary = std::env::current_exe()?.canonicalize()?;
@@ -274,9 +339,18 @@ pub(crate) fn inspect(
         )
         .claude_only(),
         mcp_policy(agent::managed_settings_path()).claude_only(),
-        proxy("HTTPS_PROXY"),
-        proxy("NO_PROXY"),
     ];
+    let read = |name: &str| std::env::var(name).ok();
+    checks.push(proxy(["HTTPS_PROXY", "https_proxy"], &read));
+    if let Purpose::Claude { origin } = purpose {
+        checks.push(proxy(["HTTP_PROXY", "http_proxy"], &read));
+        checks.push(proxy(["ALL_PROXY", "all_proxy"], &read));
+        let clerk = read(crate::clerk_sign_in::ISSUER_VARIABLE)
+            .and_then(|value| Origin::parse(value.trim()).ok());
+        checks.push(no_proxy(&read, [origin, clerk.as_ref()]));
+    } else {
+        checks.push(no_proxy(&read, [None, None]));
+    }
     for name in tls::CA_BUNDLE_VARIABLES {
         checks.push(ca_bundle(name, std::env::var_os(name).as_deref()));
     }
@@ -289,7 +363,7 @@ pub(crate) fn inspect(
 fn report(
     checks: &[Check],
     json: bool,
-    purpose: Purpose,
+    purpose: Purpose<'_>,
     mut out: impl Write,
 ) -> anyhow::Result<Verdict> {
     if json {
@@ -297,7 +371,7 @@ fn report(
     } else {
         for check in checks {
             writeln!(out, "{}: {}", check.name, one_line(&check.detail))?;
-            if let Some(fix) = check.fix {
+            if let Some(fix) = &check.fix {
                 writeln!(out, "  {fix}")?;
             }
         }
@@ -318,6 +392,93 @@ fn report(
 mod tests {
     use super::*;
 
+    const CLAUDE: Purpose<'static> = Purpose::Claude { origin: None };
+
+    #[test]
+    fn proxy_urls_are_checked_in_both_cases_without_disclosing_credentials() {
+        for names in [
+            ["HTTPS_PROXY", "https_proxy"],
+            ["HTTP_PROXY", "http_proxy"],
+            ["ALL_PROXY", "all_proxy"],
+        ] {
+            for source in names {
+                let check = proxy(names, &|name| {
+                    (name == source).then(|| "http://proxy-user:proxy-secret@proxy.invalid".into())
+                });
+                assert_eq!(check.name, names[0]);
+                assert!(check.detail.starts_with(&format!("{source} is set.")));
+                let checks = [check];
+                for json in [false, true] {
+                    let mut out = Vec::new();
+                    assert_eq!(
+                        report(&checks, json, CLAUDE, &mut out).unwrap(),
+                        Verdict::Done
+                    );
+                    let output = String::from_utf8(out).unwrap();
+                    for secret in ["proxy-user", "proxy-secret", "proxy.invalid"] {
+                        assert!(!output.contains(secret), "{output}");
+                    }
+                }
+
+                let check = proxy(names, &|name| {
+                    (name == source).then(|| "http://proxy-user:proxy-secret@[broken".into())
+                });
+                assert_eq!(check.detail, "invalid proxy URL");
+                assert_eq!(
+                    check.fix.as_deref(),
+                    Some(
+                        format!("Set {source} to the proxy URL supplied by your administrator.")
+                            .as_str()
+                    )
+                );
+                assert!(check.blocks(CLAUDE));
+            }
+        }
+    }
+
+    #[test]
+    fn no_proxy_reports_only_matching_entries_and_keeps_bypasses_advisory() {
+        let console = Origin::parse("https://team.console.invalid").unwrap();
+        let issuer = Origin::parse("https://[2001:db8::1]").unwrap();
+        let origins = [Some(&console), Some(&issuer)];
+        let diagnose =
+            |value: &str| no_proxy(&|name| (name == "NO_PROXY").then(|| value.into()), origins);
+
+        let check = diagnose("  .console.invalid , 2001:db8::/32, unrelated.invalid ");
+        assert!(
+            check
+                .detail
+                .contains("\".console.invalid\" matches team.console.invalid")
+        );
+        assert!(
+            check
+                .detail
+                .contains("\"2001:db8::/32\" matches [2001:db8::1]")
+        );
+        assert!(!check.detail.contains("unrelated.invalid"));
+        assert!(!check.blocks(CLAUDE));
+
+        let wildcard = diagnose("*");
+        assert!(
+            wildcard
+                .detail
+                .contains("\"*\" matches team.console.invalid")
+        );
+
+        let unrelated =
+            diagnose("amconsole.invalid, invalid.test, console.invalid.evil, console.invalid:444");
+        assert_eq!(
+            unrelated.detail,
+            "NO_PROXY is set. Check that the bypass list includes only hosts that should connect directly."
+        );
+
+        let empty = no_proxy(
+            &|name| Some(if name == "NO_PROXY" { "" } else { "*" }.into()),
+            origins,
+        );
+        assert_eq!(empty.detail, "NO_PROXY is empty");
+    }
+
     fn managed_without_entry(directory: &Path) -> Check {
         let managed = directory.join("managed-mcp.json");
         std::fs::write(&managed, br#"{"mcpServers":{"other":{"command":"other"}}}"#).unwrap();
@@ -332,7 +493,7 @@ mod tests {
 
         let mut out = Vec::new();
         assert_eq!(
-            report(&checks, false, Purpose::Claude, &mut out).unwrap(),
+            report(&checks, false, CLAUDE, &mut out).unwrap(),
             Verdict::Blocked
         );
         let claude = String::from_utf8(out).unwrap();
@@ -365,7 +526,7 @@ mod tests {
         assert!(checks[0].detail.contains("through allowedMcpServers"));
         let mut out = Vec::new();
         assert_eq!(
-            report(&checks, false, Purpose::Claude, &mut out).unwrap(),
+            report(&checks, false, CLAUDE, &mut out).unwrap(),
             Verdict::Blocked
         );
         let mut out = Vec::new();
@@ -405,5 +566,92 @@ mod tests {
                 .unwrap()
                 .contains("CLI setup continues")
         );
+    }
+
+    fn user_entry(directory: &Path, server: &serde_json::Value) -> Check {
+        let user = directory.join(".claude.json");
+        std::fs::write(
+            &user,
+            serde_json::json!({"mcpServers": {"proofline": server}}).to_string(),
+        )
+        .unwrap();
+        registration(
+            "Claude Code user config",
+            &user,
+            Some("proofline agent install claude-code --scope user"),
+        )
+        .claude_only()
+    }
+
+    #[test]
+    fn a_stale_absolute_command_blocks_only_the_claude_checks() {
+        let directory = tempfile::tempdir().unwrap();
+        let moved = directory.path().join("old/proofline");
+        let checks = [user_entry(
+            directory.path(),
+            &serde_json::json!({"type": "stdio", "command": moved}),
+        )];
+        let detail = &checks[0].detail;
+        assert!(
+            detail.contains(&format!("{} does not exist", moved.display())),
+            "{detail}"
+        );
+        let fix = checks[0].fix.as_deref().unwrap();
+        assert!(fix.starts_with("Remove the proofline entry from "), "{fix}");
+        assert!(
+            fix.ends_with("run proofline agent install claude-code --scope user."),
+            "{fix}"
+        );
+        assert_eq!(
+            report(&checks, false, CLAUDE, &mut Vec::new()).unwrap(),
+            Verdict::Blocked
+        );
+        assert_eq!(
+            report(&checks, false, Purpose::SignIn, &mut Vec::new()).unwrap(),
+            Verdict::Done
+        );
+
+        std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        std::fs::write(&moved, b"").unwrap();
+        let check = user_entry(directory.path(), &serde_json::json!({"command": moved}));
+        assert!(
+            check.detail.ends_with("is not an executable file"),
+            "{}",
+            check.detail
+        );
+
+        let managed = directory.path().join("managed-mcp.json");
+        std::fs::write(
+            &managed,
+            serde_json::json!({"mcpServers": {"proofline": {"command": "/gone/proofline"}}})
+                .to_string(),
+        )
+        .unwrap();
+        let check = registration("Claude Code managed config", &managed, None);
+        assert!(
+            check.detail.contains("/gone/proofline does not exist"),
+            "{}",
+            check.detail
+        );
+        assert!(check.fix.unwrap().starts_with("Ask your administrator"));
+    }
+
+    #[test]
+    fn working_path_based_and_remote_entries_pass() {
+        let directory = tempfile::tempdir().unwrap();
+        let running = std::env::current_exe().unwrap();
+        for server in [
+            serde_json::json!({"command": running}),
+            serde_json::json!({"command": "proofline"}),
+            serde_json::json!({"type": "http", "url": "https://mcp.example.invalid"}),
+        ] {
+            let check = user_entry(directory.path(), &server);
+            assert!(check.fix.is_none(), "{server}: {}", check.detail);
+            assert!(
+                check.detail.ends_with("contains a Proofline entry"),
+                "{}",
+                check.detail
+            );
+        }
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "proofline-cli"
-version = "0.41.3"
+version = "0.41.4"
 edition = "2024"
 rust-version = "1.95"
 description = "Proofline command-line client for the review API"
@@ -24,6 +24,7 @@ clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 flate2 = "1"
 getrandom = "0.4"
+hyper-util = { version = "0.1.12", features = ["client-proxy"] }
 sha2 = "0.10"
 tar = "0.4"
 keyring-core = "1"

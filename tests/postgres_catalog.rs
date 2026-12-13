@@ -325,6 +325,37 @@ async fn capture_redacts_the_password_and_refuses_anything_but_one_snapshot_obje
 }
 
 #[tokio::test]
+async fn capped_psql_stderr_omits_password_fragments() {
+    let directory = tempfile::tempdir().unwrap();
+    let prefix = "catalog-secret-start";
+    let suffix = "catalog-secret-end";
+    let password = format!("{prefix}{suffix}");
+    // Both the 16 KiB cap and a cut one password earlier land between the sentinels.
+    let padding = 16 * 1024 - password.len() - prefix.len();
+    let failing = fake_psql(
+        directory.path(),
+        &format!("printf '%{padding}s%s%s' '' \"$PGPASSWORD\" \"$PGPASSWORD\" >&2\nexit 2"),
+    );
+    let output = cli(
+        None,
+        &[("PGPASSWORD", &password)],
+        &[
+            "postgres-catalog",
+            "capture",
+            "--psql",
+            failing.to_str().unwrap(),
+        ],
+    )
+    .await;
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(stderr.contains("exit status: 2"));
+    assert!(!stderr.contains(prefix) && !stderr.contains(suffix));
+    assert!(stderr.contains("psql stderr omitted"));
+}
+
+#[tokio::test]
 async fn a_stalled_psql_is_stopped_at_the_deadline_and_nothing_is_written_or_uploaded() {
     let directory = tempfile::tempdir().unwrap();
     // Like psql waiting on an unreachable server: it neither prints nor exits.

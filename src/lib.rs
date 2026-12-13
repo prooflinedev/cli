@@ -1073,10 +1073,13 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
     if let Command::Doctor(args) = &cli.command
         && args.env
     {
+        let origin = Origin::parse(&cli.base_url).ok();
         return doctor::environment(
             args.json,
             cli.ca_cert.as_deref(),
-            doctor::Purpose::Claude,
+            doctor::Purpose::Claude {
+                origin: origin.as_ref(),
+            },
             std::io::stdout().lock(),
         );
     }
@@ -1133,7 +1136,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                 // commands need no --org.
                 let stored = token.is_none();
                 let (result, verdict, organization) =
-                    config::call(origin.clone(), token, cli.org, name, arguments).await?;
+                    config::setup_read(origin.clone(), token, cli.org, name, arguments).await?;
                 command.print_result(
                     &result,
                     verdict,
@@ -1157,9 +1160,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                 |slug| origin.join(["orgs", "github", slug, "settings", "installation"]),
             );
             writeln!(std::io::stdout().lock(), "{url}")?;
-            if !print {
-                webbrowser::open(url.as_str())?;
-            }
+            clerk_pkce::try_open_browser(url.as_str(), print);
             Ok(Verdict::Done)
         }
         Command::Rules(command) => {
@@ -1320,7 +1321,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             tools::session(&api, command).await
         }
-        Command::Agent(args) => agent::run(args, origin, cli.ca_cert)
+        Command::Agent(args) => agent::run(args, origin, cli.ca_cert, follow_ca)
             .await
             .map(|()| Verdict::Done),
         Command::Init(args) => init::run(Http::new(origin)?, token, cli.org, &args).await,
@@ -1439,7 +1440,18 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         }
         Command::Mcp => {
             let http = Http::new(origin)?;
-            let sign_in = credentials::mcp_token(http.origin(), token, cli.org).await?;
+            let program = init::program(
+                std::env::current_exe().ok().as_deref(),
+                std::env::var_os("PATH").as_deref(),
+            );
+            let sign_in = credentials::mcp_token(
+                http.origin(),
+                token,
+                cli.org,
+                &program,
+                follow_ca.as_deref(),
+            )
+            .await?;
             mcp::run(&http, sign_in).await?;
             Ok(Verdict::Done)
         }
@@ -1627,15 +1639,13 @@ async fn login(
     }
     let challenge = device::start(http, &args.scopes, args.organization.as_deref()).await?;
     let code = challenge.user_code.expose_secret();
-    let opened = !args.no_browser
-        && challenge
-            .verification_uri_complete
-            .as_ref()
-            .map_or(challenge.verification_uri.as_str(), |complete| {
-                complete.expose_secret()
-            })
-            .parse::<url::Url>()
-            .is_ok_and(|address| webbrowser::open(address.as_str()).is_ok());
+    let address = challenge
+        .verification_uri_complete
+        .as_ref()
+        .map_or(challenge.verification_uri.as_str(), |complete| {
+            complete.expose_secret()
+        });
+    let opened = clerk_pkce::try_open_browser(address, args.no_browser);
     for line in sign_in_lines(
         code,
         &challenge.verification_uri,

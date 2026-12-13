@@ -610,6 +610,42 @@ pub(crate) async fn mcp_credential(
     Ok(credential)
 }
 
+/// `setup status` and `setup candidates` read with the browser-delegated setup
+/// grant `init` stored, so the commands it prints need no MCP sign-in beside a
+/// Clerk API sign-in. Only an unexpired grant holding `setup:write` for `org`,
+/// or for its own organization when none is named, is selected; any other
+/// case, and an explicit token, resolves as [`mcp_credential`] does.
+pub(crate) async fn setup_read_credential(
+    origin: &Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+) -> anyhow::Result<Credential> {
+    if token.is_none()
+        && let Some(grant) = setup_grant(Stores::platform(), origin, org).await?
+    {
+        return Ok(grant);
+    }
+    mcp_credential(origin, token, org).await
+}
+
+async fn setup_grant(
+    stores: &Stores,
+    origin: &Origin,
+    org: Option<Uuid>,
+) -> Result<Option<Credential>, CredentialError> {
+    let found = read(stores, origin, Slot::Device, Read::Once).await?;
+    Ok(found
+        .filter(|(stored, _)| {
+            org.is_none_or(|org| org == stored.organization_id)
+                && !expired(stored, device::now())
+                && stored
+                    .scope
+                    .as_deref()
+                    .is_some_and(|scope| scope.split_whitespace().any(|held| held == "setup:write"))
+        })
+        .map(|(stored, source)| stored.into_credential(source).0))
+}
+
 /// The bridge's token and the message that answers its HTTP 401.
 pub(crate) struct McpSignIn {
     pub(crate) token: SecretString,
@@ -620,11 +656,16 @@ pub(crate) struct McpSignIn {
     pub(crate) clerk_expires_at: Option<u64>,
 }
 
-/// The stdio bridge passes an explicit token through without organization discovery.
+/// The stdio bridge passes an explicit token through without organization
+/// discovery. The renewal command starts with `program`, the shell word that
+/// runs this CLI, and names `ca_cert`, a root bundle the bridge was given on
+/// its command line, so the sign-in reaches Proofline through the same proxy.
 pub(crate) async fn mcp_token(
     origin: &Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
+    program: &str,
+    ca_cert: Option<&std::path::Path>,
 ) -> anyhow::Result<McpSignIn> {
     const RESTART: &str = "then restart the agent's MCP server";
     if let Some(token) = token {
@@ -641,7 +682,7 @@ pub(crate) async fn mcp_token(
     let (credential, from_clerk) = stored_mcp(Stores::platform(), origin, org).await?;
     // A Clerk MCP sign-in is renewed by its own command: a plain
     // `proofline login` would store an API sign-in, which the bridge does not use.
-    let prefix = crate::setup::command_prefix(Some(origin), None);
+    let prefix = crate::setup::program_prefix(program, Some(origin), None, ca_cert);
     let command = if from_clerk {
         format!("{prefix}login --mcp --org {}", credential.organization_id)
     } else {
@@ -1696,6 +1737,48 @@ mod resource_tests {
                 assert!(!path.exists());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_current_setup_grant_for_the_organization_serves_a_setup_read() {
+        const OTHER: Uuid = Uuid::from_u128(2);
+        let fixture = Fixture::new();
+        let stores = fixture.stores(Keychain::Unreachable);
+        let origin = origin("a.example");
+        let now = device::now();
+        assert!(setup_grant(&stores, &origin, None).await.unwrap().is_none());
+        for (scope, expires_at, org, selected) in [
+            ("reviews:read setup:write", now + 3600, None, true),
+            (
+                "reviews:read setup:write",
+                now + 3600,
+                Some(ORGANIZATION),
+                true,
+            ),
+            ("reviews:read setup:write", now + 3600, Some(OTHER), false),
+            ("reviews:read setup:write", now, Some(ORGANIZATION), false),
+            ("reviews:read setup:writer", now + 3600, None, false),
+        ] {
+            let grant = credential("setup-grant", scope, expires_at);
+            store_slot(&stores, &origin, Slot::Device, &grant)
+                .await
+                .unwrap();
+            let found = setup_grant(&stores, &origin, org).await.unwrap();
+            assert_eq!(
+                found.map(|found| found.token.expose_secret().to_owned()),
+                selected.then(|| "setup-grant".to_owned()),
+                "{scope} {org:?}"
+            );
+        }
+        // A Clerk record is never a setup grant.
+        let stores = Fixture::new().stores(Keychain::Unreachable);
+        let clerk = credential("api-token", "setup:write", now + 3600);
+        for resource in [Resource::Api, Resource::Mcp] {
+            store_slot(&stores, &origin, Slot::Clerk(resource), &clerk)
+                .await
+                .unwrap();
+        }
+        assert!(setup_grant(&stores, &origin, None).await.unwrap().is_none());
     }
 
     #[tokio::test]

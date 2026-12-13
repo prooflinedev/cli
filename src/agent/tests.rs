@@ -14,10 +14,10 @@ use clap::Parser as _;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::config::Launch;
+use super::config::{ClaudeEntry, Launch};
 use super::{
-    Client, InstallArgs, InstallEnvironment, InstallError, McpPolicy, Outcome, Scope,
-    ca_cert_argument, claude_mcp_policy, install,
+    Client, InstallArgs, InstallEnvironment, InstallError, McpPolicy, Outcome, Scope, SignIn,
+    ca_cert_argument, claude_mcp_policy, install, sign_in_hint,
 };
 use crate::origin::Origin;
 use crate::{Cli, Command as CliCommand};
@@ -72,6 +72,7 @@ fn invoke_with(
     let result = install(
         &InstallEnvironment {
             home,
+            printed_ca_cert: None,
             codex_home: codex_home.map(Path::as_os_str),
             claude_profile: None,
             managed: &home.join("managed-mcp.json"),
@@ -86,7 +87,7 @@ fn invoke_with(
             quiet: false,
         },
         launch,
-        &|| false,
+        &|| SignIn::Device,
         input,
         &mut output,
         &mut diagnostics,
@@ -1038,4 +1039,86 @@ fn install_warns_when_the_managed_policy_blocks_proofline_and_still_writes() {
     .unwrap();
     let result = confirmed(codex.path(), Client::Codex);
     assert!(!result.diagnostics.contains("deniedMcpServers"));
+}
+
+#[test]
+fn sign_in_hint_names_the_mcp_consent_on_clerk_and_device_login_elsewhere() {
+    let clerk = sign_in_hint(&origin(), None, SignIn::Clerk);
+    assert_eq!(
+        clerk,
+        "The coding agent uses this CLI's MCP sign-in to https://proofline.sh, and none is stored yet. \
+         Run `proofline login` to choose your organization and `proofline status` to read its ID, \
+         then `proofline login --mcp --org ORGANIZATION_ID` to let the coding agent use it. \
+         If you are an administrator setting up the organization, run `proofline init` first."
+    );
+    let device = sign_in_hint(&origin(), None, SignIn::Device);
+    assert_eq!(
+        device,
+        "The coding agent uses this CLI's sign-in to https://proofline.sh, and none is stored yet. \
+         Run `proofline login` for review access, or `proofline init` if you are an administrator \
+         setting up the organization."
+    );
+    assert_eq!(
+        sign_in_hint(&origin(), None, SignIn::Stored),
+        "The coding agent uses this CLI's sign-in to https://proofline.sh."
+    );
+}
+
+#[test]
+fn sign_in_hint_commands_keep_a_non_default_origin_and_the_explicit_bundle() {
+    let staging = Origin::parse("https://staging.proofline.example").unwrap();
+    let bundle = std::path::absolute("corp.pem").unwrap();
+    let prefix = crate::setup::program_prefix("proofline", Some(&staging), None, Some(&bundle));
+    assert!(
+        prefix.contains("--base-url https://staging.proofline.example"),
+        "{prefix}"
+    );
+    assert!(prefix.contains("--ca-cert"), "{prefix}");
+    for (sign_in, commands) in [
+        (
+            SignIn::Clerk,
+            [
+                "login",
+                "status",
+                "login --mcp --org ORGANIZATION_ID",
+                "init",
+            ]
+            .as_slice(),
+        ),
+        (SignIn::Device, ["login", "init"].as_slice()),
+    ] {
+        let hint = sign_in_hint(&staging, Some(&bundle), sign_in);
+        for command in commands {
+            assert!(
+                hint.contains(&format!("`{prefix}{command}`")),
+                "{command}: {hint}"
+            );
+        }
+        assert_eq!(hint.matches("--ca-cert").count(), commands.len(), "{hint}");
+    }
+}
+
+#[test]
+fn the_claude_entry_names_only_a_stdio_command() {
+    let entry = |raw: &str| super::config::claude_entry(raw.as_bytes()).unwrap();
+    let present = |command: Option<&str>| ClaudeEntry::Present {
+        command: command.map(str::to_owned),
+    };
+    assert_eq!(
+        entry(r#"{"mcpServers":{"other":{"command":"/x"}}}"#),
+        ClaudeEntry::Missing
+    );
+    assert_eq!(
+        entry(r#"{"mcpServers":{"proofline":{"command":"/opt/proofline"}}}"#),
+        present(Some("/opt/proofline"))
+    );
+    assert_eq!(
+        entry(r#"{"mcpServers":{"proofline":{"type":"stdio","command":"proofline"}}}"#),
+        present(Some("proofline"))
+    );
+    assert_eq!(
+        entry(r#"{"mcpServers":{"proofline":{"type":"http","url":"https://x","command":"/x"}}}"#),
+        present(None)
+    );
+    assert_eq!(entry(r#"{"mcpServers":{"proofline":[]}}"#), present(None));
 }

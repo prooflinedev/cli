@@ -20,11 +20,12 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::api::{ApiError, Http, McpHttpError};
-use crate::clerk_pkce::AuthorizationRefused;
+use crate::clerk_pkce::{AuthorizationRefused, try_open_browser};
 use crate::credentials::{self, Credential, CredentialError};
 use crate::device::{self, DeviceError};
 use crate::mcp::{self, McpError};
 use crate::origin::Origin;
+use crate::text::one_line;
 use crate::{
     LoginArgs, StorageRefused, Verdict, config, login, merged_scopes, progress, say, setup,
 };
@@ -223,8 +224,26 @@ async fn sign_in(
             }));
     }
     let stored = credentials::load(http.origin(), None, org).await.ok();
+    // Only `--organization` selects the target here, and a stored sign-in
+    // records an ID, so the server says which organization that ID is before
+    // any setup request carries the stored grant.
+    let named = match (&stored, org, args.organization.as_deref()) {
+        (Some(stored), None, Some(named)) if reusable(stored, device::now()) => {
+            let matches = mcp::github_login(http, stored)
+                .await
+                .is_ok_and(|login| names(named, login.as_deref()));
+            if !matches {
+                say(&format!(
+                    "The stored sign-in for organization {} is not confirmed as {named}. Signing in to {named}.",
+                    stored.organization_id
+                ));
+            }
+            matches
+        }
+        _ => true,
+    };
     let scopes = match stored {
-        Some(stored) if reusable(&stored, device::now()) => {
+        Some(stored) if named && reusable(&stored, device::now()) => {
             say(&format!(
                 "Using the stored sign-in for organization {}.",
                 stored.organization_id
@@ -249,6 +268,18 @@ fn reusable(stored: &Credential, now: u64) -> bool {
             .iter()
             .all(|scope| held.contains(scope))
     }) && stored.expires_at.is_none_or(|expires_at| expires_at > now)
+}
+
+/// Whether `named`, as `github/LOGIN`, is the GitHub organization whose
+/// current login the server reported. GitHub compares logins without case.
+fn names(named: &str, login: Option<&str>) -> bool {
+    named
+        .trim()
+        .split_once('/')
+        .zip(login)
+        .is_some_and(|((provider, named), login)| {
+            provider.eq_ignore_ascii_case("github") && named.eq_ignore_ascii_case(login)
+        })
 }
 
 /// The stored sign-in's scopes plus the setup scopes, so a new sign-in keeps
@@ -378,26 +409,16 @@ async fn wait_for_installation(
     }
 }
 
-/// The shell word that runs this CLI in the commands init prints: plain
-/// `proofline` when the first `proofline` on `PATH` is this executable, and
-/// otherwise this executable's quoted full path, so a copied command runs the
-/// binary that signed in rather than an older one or none.
-fn program(exe: Option<&Path>, path: Option<&OsStr>) -> String {
+/// The shell word that runs this CLI in the commands init and the MCP bridge
+/// print: plain `proofline` when the first `proofline` on `PATH` is this
+/// executable, and otherwise this executable's quoted full path, so a copied
+/// command runs the binary that signed in rather than an older one or none.
+pub(crate) fn program(exe: Option<&Path>, path: Option<&OsStr>) -> String {
     let Some(exe) = exe else {
         return "proofline".to_owned();
     };
-    let name = format!("proofline{}", std::env::consts::EXE_SUFFIX);
-    let first = path
-        .into_iter()
-        .flat_map(std::env::split_paths)
-        .map(|directory| directory.join(&name))
-        .find(|candidate| candidate.is_file());
-    let same = first.is_some_and(|first| {
-        match (std::fs::canonicalize(first), std::fs::canonicalize(exe)) {
-            (Ok(first), Ok(exe)) => first == exe,
-            _ => false,
-        }
-    });
+    let same =
+        resolve(path).is_some_and(|first| std::fs::canonicalize(exe).is_ok_and(|exe| first == exe));
     if same {
         return "proofline".to_owned();
     }
@@ -409,13 +430,36 @@ fn program(exe: Option<&Path>, path: Option<&OsStr>) -> String {
     }
 }
 
+/// The executable a shell runs for `proofline` with `path` as `PATH`: the
+/// first regular file of that name that this user may execute, with symbolic
+/// links resolved. `doctor --env` and the commands init prints share it, so
+/// they agree on whether `proofline` names the running binary.
+pub(crate) fn resolve(path: Option<&OsStr>) -> Option<PathBuf> {
+    let name = format!("proofline{}", std::env::consts::EXE_SUFFIX);
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .find_map(|directory| {
+            let candidate = directory.join(&name);
+            if !candidate.is_file() {
+                return None;
+            }
+            #[cfg(unix)]
+            if rustix::fs::access(&candidate, rustix::fs::Access::EXEC_OK).is_err() {
+                return None;
+            }
+            candidate.canonicalize().ok()
+        })
+}
+
 /// The setup ladder of an organization init stopped waiting for. Rung 0 is
 /// the sign-in, with the binary later commands must run. Rung 1 is the first
 /// pull request review: done when setup status records one, and otherwise
 /// the recorded attempt or the setup gaps and the commands that find a pull
 /// request and request its review, or the console's First review step when
 /// only a closed pull request qualifies. Rungs 2 to 4 are optional and name the
-/// commands that read their state, after the step that adds the org:read
+/// commands that read their state; Rung 4 also says whether cloud evidence is
+/// ready, pending or not started when setup status reports it ([`CloudEvidence`]),
+/// after the step that adds the org:read
 /// they all need when the credential lacks it. Setup status carries no organization name,
 /// so the ladder names the organization by its ID. Each command that reads the
 /// organization names it, a non-default origin and an explicit `ca_cert`, so a
@@ -533,6 +577,12 @@ fn ladder(
         ));
     }
     let repository = "OWNER/REPO";
+    let cloud_evidence = CloudEvidence::read(status);
+    let cloud_evidence_purpose = cloud_evidence.purpose();
+    let cloud_evidence_step = (
+        format!("Rung 4  {prefix}{}", cloud_evidence.command()),
+        cloud_evidence_purpose.as_str(),
+    );
     optional_steps.extend([
         (
             format!("{indented}config get --explain --repo {repository}"),
@@ -546,10 +596,7 @@ fn ladder(
             format!("Rung 3  {prefix}connections list"),
             "see whether Slack is connected. Connecting requires admission to the Slack private beta. https://proofline.sh/help/connect-slack/",
         ),
-        (
-            format!("Rung 4  {prefix}connections list"),
-            "see the cloud connections behind environment checks: https://proofline.sh/help/create-environment/",
-        ),
+        cloud_evidence_step,
     ]);
     let mut optional = commands(&optional_steps).into_iter();
     if let Some(heading) = org_read {
@@ -562,6 +609,66 @@ fn ladder(
         "`proofline setup guide` prints the pointer a coding agent follows from here.".to_owned(),
     );
     lines
+}
+
+/// Where Rung 4, cloud evidence, stands, from the setup status's
+/// `environment_evidence`: one entry per environment with its display name,
+/// whether it declares a cloud connection and whether Kian holds ready
+/// inventory for it. The rung reports evidence readiness only; it never says
+/// an environment was checked (invariant 8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CloudEvidence {
+    /// An older server sent no `environment_evidence`.
+    Unreported,
+    /// No environment declares a cloud connection.
+    NotStarted,
+    /// The named environment declares a connection, and no environment has
+    /// ready Kian evidence yet.
+    Pending(String),
+    /// Kian holds ready inventory for the named environment.
+    Done(String),
+}
+
+impl CloudEvidence {
+    fn read(status: &Value) -> Self {
+        let Some(environments) = status["environment_evidence"].as_array() else {
+            return Self::Unreported;
+        };
+        let name = |environment: &Value| {
+            one_line(environment["display_name"].as_str().unwrap_or_default())
+        };
+        if let Some(ready) = environments
+            .iter()
+            .find(|environment| environment["kian_evidence_ready"] == true)
+        {
+            return Self::Done(name(ready));
+        }
+        environments
+            .iter()
+            .find(|environment| environment["connected"] == true)
+            .map_or(Self::NotStarted, |connected| Self::Pending(name(connected)))
+    }
+
+    /// The command after `proofline` that takes the rung's next step.
+    const fn command(&self) -> &'static str {
+        match self {
+            Self::Pending(_) => "setup status",
+            Self::Unreported | Self::NotStarted | Self::Done(_) => "connections list",
+        }
+    }
+
+    fn purpose(&self) -> String {
+        match self {
+            Self::Unreported => "see the cloud connections behind environment checks: https://proofline.sh/help/create-environment/".to_owned(),
+            Self::NotStarted => "not started: no environment has a cloud connection. Connect one: https://proofline.sh/help/create-environment/".to_owned(),
+            Self::Pending(name) => format!(
+                "pending: {name} has a cloud connection and Kian's inventory of it is not ready yet. Read readiness again later"
+            ),
+            Self::Done(name) => format!(
+                "done: Kian holds ready inventory for {name}. See the cloud connections behind environment checks"
+            ),
+        }
+    }
 }
 
 /// The console's First review step for the organization, on the origin of
@@ -649,10 +756,7 @@ fn announce_install(install_url: Option<&str>, no_browser: bool) {
         );
         return;
     };
-    let opened = !no_browser
-        && address
-            .parse::<url::Url>()
-            .is_ok_and(|address| webbrowser::open(address.as_str()).is_ok());
+    let opened = try_open_browser(address, no_browser);
     say(if opened {
         "The organization has no GitHub App installation. Install it in the browser window that opened. If none did, open this address:"
     } else {
@@ -682,10 +786,7 @@ async fn setup_status(http: &Http, credential: &Credential) -> Result<Value, Sto
     let message = error
         .and_then(|error| error.get("message"))
         .and_then(Value::as_str)
-        .map_or_else(
-            || "setup status was refused".to_owned(),
-            crate::text::one_line,
-        );
+        .map_or_else(|| "setup status was refused".to_owned(), one_line);
     Err(
         match error
             .and_then(|error| error.get("code"))
@@ -719,7 +820,7 @@ fn installation(status: &Value) -> Installation {
             detail: blocker
                 .get("detail")
                 .and_then(Value::as_str)
-                .map(crate::text::one_line)
+                .map(one_line)
                 .filter(|detail| !detail.is_empty()),
             request_url: https(blocker.pointer("/action/external_url")),
         };
@@ -767,6 +868,7 @@ mod tests {
     use serde_json::json;
     use uuid::Uuid;
 
+    use super::names;
     use super::{
         DEFAULT_POLL, Installation, MAX_POLL, Stop, app_line, installation, ladder, poll_interval,
         program, reusable, setup_scopes, sign_in_stop,
@@ -844,6 +946,20 @@ mod tests {
     }
 
     const SETTINGS: &str = "https://github.com/organizations/acme/settings/installations/7";
+
+    #[test]
+    fn a_named_organization_matches_only_its_reported_github_login() {
+        assert!(names("github/Northstar", Some("northstar")));
+        assert!(names("GitHub/northstar", Some("Northstar")));
+        for (named, login) in [
+            ("github/Northstar", Some("northstar-labs")),
+            ("github/Northstar", None),
+            ("gitlab/northstar", Some("northstar")),
+            ("northstar", Some("northstar")),
+        ] {
+            assert!(!names(named, login), "{named} {login:?}");
+        }
+    }
 
     #[test]
     fn other_blockers_do_not_hold_an_installed_organization() {
@@ -984,6 +1100,70 @@ mod tests {
         }
         assert!(line(&lines, "Rung 3").ends_with("https://proofline.sh/help/connect-slack/"));
         assert!(line(&lines, &format!("{prefix}config get --explain")).contains("OWNER/REPO"));
+    }
+
+    #[test]
+    fn rung_four_reports_cloud_evidence_readiness_from_setup_status() {
+        let organization = Uuid::from_u128(42);
+        let prefix = format!("proofline --org {organization} ");
+        let rung_four = |evidence: Option<serde_json::Value>| {
+            let mut status = json!({"first_pull_request_review_complete": true,
+                "gaps": [], "blockers": []});
+            if let Some(evidence) = evidence {
+                status["environment_evidence"] = evidence;
+            }
+            line(&ladder_of(&status, organization), "Rung 4").to_owned()
+        };
+        let environment = |name: &str, connected: bool, ready: bool| {
+            json!({"environment_id": Uuid::from_u128(7), "display_name": name,
+                "connected": connected, "kian_evidence_ready": ready})
+        };
+
+        // An older server leaves the rung as it was.
+        let unreported = rung_four(None);
+        assert!(
+            unreported.starts_with(&format!("Rung 4  {prefix}connections list ")),
+            "{unreported}"
+        );
+        assert!(unreported.ends_with(
+            "see the cloud connections behind environment checks: https://proofline.sh/help/create-environment/"
+        ));
+
+        for evidence in [json!([]), json!([environment("Staging", false, false)])] {
+            let line = rung_four(Some(evidence));
+            assert!(
+                line.starts_with(&format!("Rung 4  {prefix}connections list ")),
+                "{line}"
+            );
+            assert!(line.contains("not started: no environment has a cloud connection."));
+            assert!(line.ends_with("https://proofline.sh/help/create-environment/"));
+        }
+
+        let pending = rung_four(Some(json!([
+            environment("Staging", false, false),
+            environment("Production\u{1b}[2J", true, false),
+        ])));
+        assert!(
+            pending.starts_with(&format!("Rung 4  {prefix}setup status ")),
+            "{pending}"
+        );
+        assert!(pending.contains("pending: Production"), "{pending}");
+        assert!(!pending.contains('\u{1b}'), "{pending}");
+
+        let done = rung_four(Some(json!([
+            environment("Staging", true, false),
+            environment("Production", true, true),
+        ])));
+        assert!(
+            done.starts_with(&format!("Rung 4  {prefix}connections list ")),
+            "{done}"
+        );
+        assert!(done.contains("done: Kian holds ready inventory for Production."));
+        // Readiness of evidence is never a claim that the environment was checked.
+        for line in [&unreported, &pending, &done] {
+            assert!(!line.contains("checked"), "{line}");
+            assert!(!line.contains("safe"), "{line}");
+        }
     }
 
     #[test]
@@ -1425,13 +1605,23 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn printed_commands_run_this_binary_when_path_finds_another_or_none() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let directory = tempfile::tempdir().unwrap();
+        let executable = |file: &Path, mode: u32| {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
         let exe = directory.path().join("bin dir").join("proofline");
-        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::write(&exe, "").unwrap();
+        executable(&exe, 0o755);
         let other = directory.path().join("other");
-        std::fs::create_dir_all(&other).unwrap();
-        std::fs::write(other.join("proofline"), "").unwrap();
+        executable(&other.join("proofline"), 0o755);
+        // A file the user may not execute is not the shell's `proofline`.
+        let plain = directory.path().join("plain");
+        executable(&plain.join("proofline"), 0o644);
+        let past_plain = std::env::join_paths([&plain, exe.parent().unwrap()]).unwrap();
+        assert_eq!(program(Some(&exe), Some(&past_plain)), "proofline");
 
         let on_path = std::env::join_paths([exe.parent().unwrap(), &other]).unwrap();
         assert_eq!(program(Some(&exe), Some(&on_path)), "proofline");
@@ -1440,10 +1630,10 @@ mod tests {
         assert_eq!(program(Some(&exe), Some(&shadowed)), quoted);
         assert_eq!(program(Some(&exe), None), quoted);
         assert_eq!(program(None, None), "proofline");
-        let plain = other.join("proofline");
+        let bare = other.join("proofline");
         assert_eq!(
-            program(Some(&plain), Some(OsStr::new(""))),
-            plain.display().to_string()
+            program(Some(&bare), Some(OsStr::new(""))),
+            bare.display().to_string()
         );
     }
 

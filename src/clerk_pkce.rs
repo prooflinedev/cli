@@ -35,8 +35,20 @@ fn has_container_marker() -> bool {
 /// A launcher can exit successfully in SSH or on a headless desktop while
 /// its browser has no route back to this process's loopback listener.
 pub(crate) fn browser_available() -> bool {
-    let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-    if [
+    if !has_local_browser_session(|name| {
+        std::env::var_os(name).is_some_and(|value| !value.is_empty())
+    }) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if has_container_marker() {
+        return false;
+    }
+    webbrowser::Browser::is_available()
+}
+
+fn has_local_browser_session(set: impl Fn(&str) -> bool) -> bool {
+    let remote = [
         "SSH_CONNECTION",
         "SSH_CLIENT",
         "SSH_TTY",
@@ -44,19 +56,21 @@ pub(crate) fn browser_available() -> bool {
         "KUBERNETES_SERVICE_HOST",
     ]
     .into_iter()
-    .any(set)
-    {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    if has_container_marker()
-        || !["DISPLAY", "WAYLAND_DISPLAY", "WSL_INTEROP"]
-            .into_iter()
-            .any(set)
-    {
-        return false;
-    }
-    webbrowser::Browser::is_available()
+    .any(&set);
+    !remote
+        && (!cfg!(target_os = "linux")
+            || ["DISPLAY", "WAYLAND_DISPLAY", "WSL_INTEROP"]
+                .into_iter()
+                .any(set))
+}
+
+/// Tries to open an address that the caller can also show for manual use.
+pub(crate) fn try_open_browser(address: &str, no_browser: bool) -> bool {
+    !no_browser
+        && browser_available()
+        && address
+            .parse::<Url>()
+            .is_ok_and(|url| webbrowser::open(url.as_str()).is_ok())
 }
 
 /// Trusted public application settings for one Clerk instance. Register

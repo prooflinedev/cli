@@ -18,6 +18,10 @@ fn command(binary: &Path, home: &Path) -> Command {
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
+        .env_remove("PROOFLINE_CLERK_DISCOVERY")
+        .env_remove("PROOFLINE_CLERK_ISSUER")
+        .env_remove("PROOFLINE_CLERK_CLIENT_ID")
+        .env_remove("PROOFLINE_CA_CERT")
         .env("PROOFLINE_NO_UPDATE_CHECK", "1")
         // Sign-ins come from the credential file under `home`, never the
         // keychain of the person running the tests.
@@ -305,11 +309,15 @@ fn setup_flags_skip_absent_agents_and_report_one_line() {
     }
 }
 
-/// Installs into a fresh home for `origin`, with a device sign-in stored in
-/// the credential file for the console `stored` names, and returns the install
-/// message.
+/// Installs into a fresh home for `origin`, with `environment` set and a device
+/// sign-in stored in the credential file for the console `stored` names, and
+/// returns the install message.
 #[cfg(all(unix, not(target_vendor = "apple")))]
-fn install_message(origin: Option<&str>, stored: Option<&str>) -> String {
+fn install_message(
+    origin: Option<&str>,
+    stored: Option<&str>,
+    environment: &[(&str, &str)],
+) -> String {
     use std::os::unix::fs::PermissionsExt as _;
 
     let root = TempDir::new().unwrap();
@@ -325,6 +333,7 @@ fn install_message(origin: Option<&str>, stored: Option<&str>) -> String {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
     }
     let mut install = command(Path::new(env!("CARGO_BIN_EXE_proofline")), home);
+    install.envs(environment.iter().copied());
     if let Some(origin) = origin {
         install.args(["--base-url", origin]);
     }
@@ -337,21 +346,88 @@ fn install_message(origin: Option<&str>, stored: Option<&str>) -> String {
     message
 }
 
+/// A console on a local port that answers every request with `status` and
+/// `body`, as `/auth/clerk/cli-config` would, and returns its origin.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn console(status: &'static str, body: &'static str) -> String {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&buffer[..read]),
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    origin
+}
+
+const CLERK_DEFAULT: &str =
+    r#"{"issuer":"https://clerk.proofline.example","client_id":"cli","default":true}"#;
+
 #[cfg(all(unix, not(target_vendor = "apple")))]
 #[test]
 fn without_a_sign_in_install_names_login_for_members_and_init_for_administrators() {
-    let message = install_message(None, None);
+    let legacy = console("404 Not Found", "{}");
+    let message = install_message(Some(&legacy), None, &[]);
+    let proofline = format!("proofline --base-url {legacy} ");
     assert!(
-        message.contains(
-            "Run `proofline login` for review access, or `proofline init` if you are an administrator setting up the organization."
-        ),
+        message.contains(&format!(
+            "Run `{proofline}login` for review access, or `{proofline}init` if you are an administrator setting up the organization."
+        )),
+        "{message}"
+    );
+    assert!(!message.contains("--mcp"), "{message}");
+
+    // A deployment that publishes Clerk settings without making Clerk its
+    // default still signs in with the device sign-in.
+    let optional = console(
+        "200 OK",
+        r#"{"issuer":"https://clerk.proofline.example","client_id":"cli","default":false}"#,
+    );
+    let message = install_message(Some(&optional), None, &[]);
+    assert!(message.contains("for review access"), "{message}");
+    assert!(!message.contains("--mcp"), "{message}");
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[test]
+fn without_a_sign_in_on_clerk_install_names_the_mcp_consent_for_the_chosen_organization() {
+    let clerk = console("200 OK", CLERK_DEFAULT);
+    let message = install_message(Some(&clerk), None, &[]);
+    let proofline = format!("proofline --base-url {clerk} ");
+    assert!(
+        message.contains(&format!(
+            "Run `{proofline}login` to choose your organization and `{proofline}status` to read its ID, then `{proofline}login --mcp --org ORGANIZATION_ID` to let the coding agent use it. If you are an administrator setting up the organization, run `{proofline}init` first."
+        )),
         "{message}"
     );
 
-    let message = install_message(Some("https://staging.proofline.example"), None);
+    // Explicit Clerk settings choose Clerk without asking the deployment, and
+    // the default console needs no --base-url.
+    let message = install_message(
+        None,
+        None,
+        &[
+            ("PROOFLINE_CLERK_ISSUER", "https://clerk.proofline.example"),
+            ("PROOFLINE_CLERK_CLIENT_ID", "cli"),
+        ],
+    );
     assert!(
         message.contains(
-            "Run `proofline --base-url https://staging.proofline.example login` for review access, or `proofline --base-url https://staging.proofline.example init` if you are an administrator"
+            "Run `proofline login` to choose your organization and `proofline status` to read its ID, then `proofline login --mcp --org ORGANIZATION_ID`"
         ),
         "{message}"
     );
@@ -362,7 +438,7 @@ fn without_a_sign_in_install_names_login_for_members_and_init_for_administrators
 fn with_a_stored_sign_in_install_names_no_sign_in_command() {
     for origin in [None, Some("https://staging.proofline.example")] {
         let console = origin.unwrap_or("https://proofline.sh");
-        let message = install_message(origin, Some(console));
+        let message = install_message(origin, Some(console), &[]);
         assert!(
             message.contains(&format!(
                 "The coding agent uses this CLI's sign-in to {console}.\n"
@@ -374,9 +450,7 @@ fn with_a_stored_sign_in_install_names_no_sign_in_command() {
     }
 
     // A sign-in to another console is not the agent's.
-    let message = install_message(
-        Some("https://staging.proofline.example"),
-        Some("https://proofline.sh"),
-    );
+    let legacy = console("404 Not Found", "{}");
+    let message = install_message(Some(&legacy), Some("https://proofline.sh"), &[]);
     assert!(message.contains("none is stored yet"), "{message}");
 }

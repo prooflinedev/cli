@@ -9,6 +9,24 @@ use tokio::task::JoinHandle;
 
 use super::*;
 
+#[test]
+fn ssh_disallows_an_automatic_browser_even_with_a_forwarded_display() {
+    assert!(!has_local_browser_session(|name| name == "SSH_CONNECTION"));
+    assert!(!has_local_browser_session(|name| matches!(
+        name,
+        "SSH_CONNECTION" | "DISPLAY"
+    )));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_requires_a_display_or_wsl_integration() {
+    assert!(!has_local_browser_session(|_| false));
+    for session in ["DISPLAY", "WAYLAND_DISPLAY", "WSL_INTEROP"] {
+        assert!(has_local_browser_session(|name| name == session));
+    }
+}
+
 const TEST_CODE: &str = "some code+with&escaping";
 const RESOURCE: &str = "https://api.example.test/v2";
 const SCOPES: &str = "reviews:read findings:read";

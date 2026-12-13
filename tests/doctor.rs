@@ -1158,6 +1158,9 @@ fn environment_preflight_runs_offline_with_broken_trust_and_redacts_proxy_settin
         .current_dir(directory.path())
         .env("CLAUDE_CONFIG_DIR", &profile)
         .env("HTTPS_PROXY", "http://user:proxy-canary@example.invalid")
+        .env("ALL_PROXY", "http://all-proxy.invalid")
+        .env_remove("HTTP_PROXY")
+        .env("http_proxy", "http://http-proxy.invalid")
         .env("NO_PROXY", "intranet-canary.invalid")
         .env("REQUESTS_CA_BUNDLE", &missing)
         .env("PATH", directory.path())
@@ -1179,6 +1182,10 @@ fn environment_preflight_runs_offline_with_broken_trust_and_redacts_proxy_settin
     assert!(detail("PATH").contains(env!("CARGO_BIN_EXE_proofline")));
     assert!(detail("Claude Code project config").contains("has no Proofline entry"));
     assert!(detail("Claude Code user config").contains("contains a Proofline entry"));
+    assert!(detail("HTTPS_PROXY").starts_with("HTTPS_PROXY is set."));
+    assert!(detail("ALL_PROXY").starts_with("ALL_PROXY is set."));
+    assert!(detail("HTTP_PROXY").starts_with("http_proxy is set."));
+    assert!(detail("NO_PROXY").contains("includes only hosts that should connect directly"));
     assert!(!output.status.success());
     for name in [
         "PATH",
@@ -1195,6 +1202,40 @@ fn environment_preflight_runs_offline_with_broken_trust_and_redacts_proxy_settin
     }
     assert!(report.contains("work-profile") && report.contains("missing.pem"));
     assert!(!report.contains("proxy-canary") && !report.contains("intranet-canary"));
+}
+
+#[test]
+fn environment_preflight_names_bypasses_of_the_selected_console_and_clerk_issuer() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+        .current_dir(directory.path())
+        .env("HOME", directory.path())
+        .env_remove("NO_PROXY")
+        .env(
+            "no_proxy",
+            "unrelated.invalid, .CONSOLE.invalid, clerk.invalid, proofline.sh",
+        )
+        .env("PROOFLINE_BASE_URL", "https://different-console.invalid")
+        .env("PROOFLINE_CLERK_ISSUER", "https://id.clerk.invalid")
+        .env("PROOFLINE_CLERK_CLIENT_ID", "test-client")
+        .args([
+            "--base-url",
+            "https://team.console.invalid:444",
+            "doctor",
+            "--env",
+        ])
+        .output()
+        .unwrap();
+    let report = text(&output.stdout);
+    assert!(
+        report.contains("\".CONSOLE.invalid\" matches team.console.invalid"),
+        "{report}"
+    );
+    assert!(
+        report.contains("\"clerk.invalid\" matches id.clerk.invalid"),
+        "{report}"
+    );
+    assert!(!report.contains("unrelated.invalid") && !report.contains("proofline.sh"));
 }
 
 /// Init lets CLI setup continue past this; the standalone check still refuses
@@ -1222,4 +1263,47 @@ fn environment_preflight_refuses_unreadable_claude_configuration_alone() {
     assert!(report.contains("Claude Code project config: "), "{report}");
     assert!(report.contains("mcpServers object"), "{report}");
     assert!(!report.contains("CLI setup continues"), "{report}");
+}
+
+/// The installer keeps an existing entry, so only doctor can point at a
+/// registration whose absolute binary moved away.
+#[test]
+fn environment_preflight_names_a_stale_absolute_claude_command() {
+    let directory = tempfile::tempdir().unwrap();
+    let binary = std::fs::canonicalize(env!("CARGO_BIN_EXE_proofline")).unwrap();
+    let moved = directory.path().join("old-install/proofline");
+    let run = |command: &Path| {
+        std::fs::write(
+            directory.path().join(".claude.json"),
+            json!({"mcpServers": {"proofline": {"type": "stdio", "command": command}}}).to_string(),
+        )
+        .unwrap();
+        let output = std::process::Command::new(&binary)
+            .current_dir(directory.path())
+            .env("HOME", directory.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("REQUESTS_CA_BUNDLE")
+            .env_remove("NODE_EXTRA_CA_CERTS")
+            .env("PATH", binary.parent().unwrap())
+            .args(["doctor", "--env"])
+            .output()
+            .unwrap();
+        (output.status.code(), text(&output.stdout))
+    };
+    let (code, report) = run(&moved);
+    assert_eq!(code, Some(1), "{report}");
+    assert!(
+        report.contains(&format!("{} does not exist", moved.display())),
+        "{report}"
+    );
+    assert!(
+        report.contains("then run proofline agent install claude-code --scope user."),
+        "{report}"
+    );
+    let (code, report) = run(&binary);
+    assert_eq!(code, Some(0), "{report}");
+    assert!(!report.contains("does not exist"), "{report}");
 }

@@ -1327,8 +1327,6 @@ pub(crate) fn config_explain(document: &serde_json::Value) -> anyhow::Result<Vec
 struct EnterpriseConfiguration {
     revision: String,
     overrides: serde_json::Map<String, serde_json::Value>,
-    #[serde(default)]
-    explain: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// `proofline config get --enterprise` at a terminal: the revision, then one
@@ -1339,7 +1337,9 @@ pub(crate) fn config_enterprise(
     style: Style,
 ) -> anyhow::Result<Vec<String>> {
     let config: EnterpriseConfiguration = parse(document, "enterprise configuration")?;
-    let explain = config.explain.unwrap_or_default();
+    let explain = document["explain"].as_object().ok_or_else(|| {
+        anyhow::anyhow!("the service's enterprise configuration read has no `explain` object")
+    })?;
     let locked = |key: &str| {
         explain
             .get(key)
@@ -5269,8 +5269,8 @@ fn capitalized(text: &str) -> String {
     })
 }
 
-/// How a problem clears: the configuration command for its catalog
-/// operation, the link the server recorded, or who must act.
+/// Show how the problem clears using its settings preview, catalog operation,
+/// recorded link, or the actor responsible.
 fn summary_repair(problem: &serde_json::Value, prefix: &str) -> Option<String> {
     let repair = &problem["repair"];
     if let Some(operation) = served_text(&repair["operation"]) {
@@ -5289,6 +5289,9 @@ fn summary_repair(problem: &serde_json::Value, prefix: &str) -> Option<String> {
         return Some(format!(
             "run `{prefix}config describe {operation}{parameters}`"
         ));
+    }
+    if let Some(preview) = summary_settings_repair(repair, prefix) {
+        return Some(preview);
     }
     let link = served_text(&problem["console_url"])
         .or_else(|| served_text(&problem["help_url"]))
@@ -5311,6 +5314,27 @@ fn summary_repair(problem: &serde_json::Value, prefix: &str) -> Option<String> {
     Some(who.to_owned())
 }
 
+fn summary_settings_repair(repair: &serde_json::Value, prefix: &str) -> Option<String> {
+    if repair["tool"] != "plan_config"
+        || repair["method"] != "PATCH"
+        || repair["scope"] != "ORGANIZATION"
+    {
+        return None;
+    }
+    let keys = repair["keys"]
+        .as_array()?
+        .iter()
+        .map(served_text)
+        .collect::<Option<Vec<_>>>()?;
+    if keys.is_empty() {
+        return None;
+    }
+    let keys = keys.join("`, `");
+    Some(format!(
+        "Choose values for `{keys}` in the organization settings. Put them under `set` in `change.yaml`, then preview with `{prefix}config plan --method patch --file change.yaml`."
+    ))
+}
+
 #[cfg(test)]
 mod config_summary_tests {
     use serde_json::{Value, json};
@@ -5319,6 +5343,7 @@ mod config_summary_tests {
 
     const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
     const ENVIRONMENT: &str = "0190f3a0-0000-7000-8000-0000000000e1";
+    const REPOSITORY: &str = "0190f3a0-0000-7000-8000-0000000000a1";
     const CHANGE: &str = "0190f3a0-0000-7000-8000-0000000000c1";
 
     fn result(target: Value, configuration: Value, problems: Value) -> Value {
@@ -5456,15 +5481,25 @@ mod config_summary_tests {
     #[test]
     fn repair_and_apply_commands_keep_the_selected_service_and_organization() {
         let document = result(
-            json!({"kind": "ORGANIZATION"}),
-            json!({"pending_changes": {"sensitive": [], "ordinary": [
-                {"change_id": CHANGE, "operation": "repository.review_settings.update"},
-            ]}}),
-            json!([{
-                "kind": "ENVIRONMENT_SETUP",
-                "reason": "The environment is not ready.",
-                "repair": {"operation": "environment.update", "parameters": {"env_id": ENVIRONMENT}},
-            }]),
+            json!({"kind": "REPOSITORY", "repository_id": REPOSITORY}),
+            json!({
+                "repository": {"full_name": {"untrusted_text": "acme/web"}},
+                "pending_changes": {"sensitive": [], "ordinary": [
+                    {"change_id": CHANGE, "operation": "repository.review_settings.update"},
+                ]},
+            }),
+            json!([
+                {"kind": "UNREVIEWED_PULL_REQUESTS", "reason": "TRIGGER_DISABLED",
+                 "cleared_by": "CONFIG",
+                 "repair": {"tool": "plan_config", "method": "PATCH", "scope": "ORGANIZATION",
+                            "keys": ["review_trigger_mode"]}},
+                {"kind": "UNREVIEWED_PULL_REQUESTS", "reason": "REPOSITORY_DISABLED",
+                 "cleared_by": "OPERATION",
+                 "repair": {"operation": "repository.update", "sensitivity": "sensitive",
+                            "parameters": {"repo_id": REPOSITORY}}},
+                {"kind": "GATE_REQUIREMENT_SETUP", "cleared_by": "CONSOLE", "repair": null,
+                 "console_url": "https://proofline.sh/gates"},
+            ]),
         );
         let default = crate::origin::Origin::parse(crate::origin::DEFAULT_ORIGIN).unwrap();
         let development = crate::origin::Origin::parse("https://dev.proofline.example").unwrap();
@@ -5490,8 +5525,12 @@ mod config_summary_tests {
             let lines = config_summary(&document, &prefix, Style::default()).unwrap();
             for line in [
                 format!(
-                    "  The environment is not ready.  run `{expected_prefix} config describe environment.update --param env_id={ENVIRONMENT}`"
+                    "  Unreviewed pull requests: trigger disabled  Choose values for `review_trigger_mode` in the organization settings. Put them under `set` in `change.yaml`, then preview with `{expected_prefix} config plan --method patch --file change.yaml`."
                 ),
+                format!(
+                    "  Unreviewed pull requests: repository disabled  run `{expected_prefix} config describe repository.update --param repo_id={REPOSITORY}`"
+                ),
+                "  Gate requirement setup  open https://proofline.sh/gates".to_owned(),
                 format!(
                     "  repository.review_settings.update  apply with `{expected_prefix} config apply {CHANGE}`"
                 ),

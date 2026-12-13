@@ -362,6 +362,18 @@ impl Tool {
     }
 }
 
+/// Prints a `config get --explain` document, which a successful read must
+/// carry as an `explain` object: an empty object explains no settings. The
+/// check comes before the output choice so a script never takes an
+/// unexplained reply as the explained read it asked for.
+fn read_explained(document: &Value, json: bool) -> anyhow::Result<Verdict> {
+    anyhow::ensure!(
+        document.get("explain").is_some_and(Value::is_object),
+        "the service's configuration read has no `explain` object"
+    );
+    tools::read(document, json, render::config_explain)
+}
+
 pub(crate) async fn run(
     origin: Origin,
     token: Option<SecretString>,
@@ -395,7 +407,7 @@ pub(crate) async fn run(
                 Err(refusal) => return refusal.print(json),
             };
             if explain {
-                return tools::read(&document, json, render::config_explain);
+                return read_explained(&document, json);
             }
             print_view(&document, json, || {
                 render::config_enterprise(&document, style)
@@ -413,7 +425,7 @@ pub(crate) async fn run(
                 Ok(document) => document,
                 Err(refusal) => return refusal.print(json),
             };
-            return tools::read(&document, json, render::config_explain);
+            return read_explained(&document, json);
         }
         Command::Tool(Tool::Operations {
             area,
@@ -2256,7 +2268,31 @@ pub(crate) async fn call(
     let credential = credentials::mcp_credential(&origin, token, org)
         .await
         .map_err(|error| crate::sign_in_for(error, "configuration", LOGIN))?;
-    let value = match mcp::call(&Http::new(origin)?, &credential, name, arguments).await {
+    call_as(origin, &credential, name, arguments).await
+}
+
+/// [`call`] for `setup status` and `setup candidates`, which read with the
+/// stored setup grant `init` used when it is current for `org`.
+pub(crate) async fn setup_read(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    name: &'static str,
+    arguments: Value,
+) -> anyhow::Result<(Value, Verdict, Uuid)> {
+    let credential = credentials::setup_read_credential(&origin, token, org)
+        .await
+        .map_err(|error| crate::sign_in_for(error, "configuration", LOGIN))?;
+    call_as(origin, &credential, name, arguments).await
+}
+
+async fn call_as(
+    origin: Origin,
+    credential: &credentials::Credential,
+    name: &'static str,
+    arguments: Value,
+) -> anyhow::Result<(Value, Verdict, Uuid)> {
+    let value = match mcp::call(&Http::new(origin)?, credential, name, arguments).await {
         // MCP admission refuses a sign-in without `reviews:read` before any
         // tool runs, so no tool refusal names the missing scope.
         Err(error @ mcp::McpError::Http(McpHttpError::Http(401 | 403))) => {

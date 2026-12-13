@@ -18392,6 +18392,16 @@
             },
             "description": "urn:proofline:api:v2:invalid_request. A query parameter does not parse."
           },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:not_authorized. The token lacks the `org:read` scope, or, with code `organization_wide_access_required`, a credential limited to some repositories asked for the organization's settings without `repository_id`."
+          },
           "404": {
             "content": {
               "application/problem+json": {
@@ -18874,6 +18884,26 @@
               }
             },
             "description": "The registry every layer and client shares. It is the same for every organization."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:not_authorized. The token lacks the `org:read` scope."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:not_found. No configuration at this path is visible to this caller."
           },
           "default": {
             "content": {

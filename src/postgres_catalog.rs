@@ -251,13 +251,15 @@ async fn capture(args: &PsqlArgs) -> anyhow::Result<Vec<u8>> {
         );
     };
     let (status, output) = captured?;
-    let mut stderr = stderr.await.context("could not read psql's error output")?;
+    let stderr = stderr.await.context("could not read psql's error output")?;
     if !status.success() {
-        let password = std::env::var("PGPASSWORD").unwrap_or_default();
-        // A cut at the cap could leave the start of the password unmatched.
         if stderr.len() >= MAX_STDERR_BYTES {
-            stderr.truncate(MAX_STDERR_BYTES.saturating_sub(password.len()));
+            bail!(
+                "psql could not capture the catalog ({status}): \
+                 psql stderr omitted because it reached the {MAX_STDERR_BYTES}-byte limit"
+            );
         }
+        let password = std::env::var("PGPASSWORD").unwrap_or_default();
         bail!(
             "psql could not capture the catalog ({status}):\n{}",
             redact(&stderr, &password).trim_end()

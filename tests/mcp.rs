@@ -324,33 +324,7 @@ impl Bridge {
     /// sign-in in the credential file under `home`: the device slot, or with
     /// `clerk` the Clerk MCP slot and a Clerk configuration.
     fn stored(origin: &str, home: &std::path::Path, scope: Option<&str>, clerk: bool) -> Self {
-        let directory = home.join("proofline");
-        std::fs::create_dir_all(&directory).unwrap();
-        let key = if clerk {
-            format!("{origin}#clerk-mcp")
-        } else {
-            origin.to_owned()
-        };
-        let record = json!({"token": TOKEN, "organization_id": ORG, "scope": scope});
-        let file = directory.join("credentials.json");
-        std::fs::write(&file, json!({ key: record }).to_string()).unwrap();
-        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
-        command
-            .env_clear()
-            .env("XDG_CONFIG_HOME", home)
-            .env(
-                "DBUS_SESSION_BUS_ADDRESS",
-                "unix:path=/proofline-test-unavailable-bus",
-            )
-            .env("PROOFLINE_NO_UPDATE_CHECK", "1");
-        if clerk {
-            command
-                .env("PROOFLINE_CLERK_CLIENT_ID", "public-cli")
-                .env("PROOFLINE_CLERK_ISSUER", "https://clerk.example");
-        }
-        Self::run(command, origin)
+        Self::run(stored_command(home, origin, scope, clerk), origin)
     }
 
     fn spawn(origin: &str, organization: Option<&str>, deadline: Option<Duration>) -> Self {
@@ -455,6 +429,51 @@ impl Bridge {
             diagnostic,
         }
     }
+}
+
+/// The command [`Bridge::stored`] runs, before its base URL and `mcp`, so a
+/// test can add options such as `--ca-cert` or variables.
+fn stored_command(
+    home: &std::path::Path,
+    origin: &str,
+    scope: Option<&str>,
+    clerk: bool,
+) -> Command {
+    let directory = home.join("proofline");
+    std::fs::create_dir_all(&directory).unwrap();
+    let key = if clerk {
+        format!("{origin}#clerk-mcp")
+    } else {
+        origin.to_owned()
+    };
+    let record = json!({"token": TOKEN, "organization_id": ORG, "scope": scope});
+    let file = directory.join("credentials.json");
+    std::fs::write(&file, json!({ key: record }).to_string()).unwrap();
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .env_clear()
+        .env("XDG_CONFIG_HOME", home)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/proofline-test-unavailable-bus",
+        )
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1");
+    if clerk {
+        command
+            .env("PROOFLINE_CLERK_CLIENT_ID", "public-cli")
+            .env("PROOFLINE_CLERK_ISSUER", "https://clerk.example");
+    }
+    command
+}
+
+/// The word a printed command runs this CLI by: the tests clear `PATH`, so
+/// the bridge names its own full path.
+fn program() -> String {
+    std::fs::canonicalize(env!("CARGO_BIN_EXE_proofline"))
+        .unwrap()
+        .display()
+        .to_string()
 }
 
 fn assert_private(bytes: &[u8]) {
@@ -848,11 +867,12 @@ async fn a_request_timeout_keeps_the_stdio_session_open() {
 
 #[tokio::test]
 async fn a_refused_stored_sign_in_names_its_renewal_at_initialize_and_on_a_later_call() {
+    let program = program();
     let device = format!(
-        "Proofline refused the sign-in for {{origin}} with HTTP 401 because it expired or was revoked; run `proofline --base-url {{origin}} login --org {ORG} --scope reviews:read --scope reviews:request`, then restart the agent's MCP server"
+        "Proofline refused the sign-in for {{origin}} with HTTP 401 because it expired or was revoked; run `{program} --base-url {{origin}} login --org {ORG} --scope reviews:read --scope reviews:request`, then restart the agent's MCP server"
     );
     let clerk = format!(
-        "Proofline refused the sign-in for {{origin}} with HTTP 401 because it expired or was revoked; run `proofline --base-url {{origin}} login --mcp --org {ORG}`, then restart the agent's MCP server"
+        "Proofline refused the sign-in for {{origin}} with HTTP 401 because it expired or was revoked; run `{program} --base-url {{origin}} login --mcp --org {ORG}`, then restart the agent's MCP server"
     );
     for (clerk_slot, expected) in [(false, device), (true, clerk)] {
         for later in [false, true] {
@@ -879,12 +899,12 @@ async fn a_refused_stored_sign_in_names_its_renewal_at_initialize_and_on_a_later
             assert_eq!(response["error"]["data"]["http_status"], 401);
             let command = if clerk_slot {
                 format!(
-                    "proofline --base-url {} login --mcp --org {ORG}",
+                    "{program} --base-url {} login --mcp --org {ORG}",
                     fixture.origin
                 )
             } else {
                 format!(
-                    "proofline --base-url {} login --org {ORG} --scope reviews:read --scope reviews:request",
+                    "{program} --base-url {} login --org {ORG} --scope reviews:read --scope reviews:request",
                     fixture.origin
                 )
             };
@@ -911,6 +931,95 @@ async fn a_refused_stored_sign_in_names_its_renewal_at_initialize_and_on_a_later
     }
 }
 
+/// A bridge started behind a corporate proxy with `--ca-cert` names the same
+/// bundle in its renewal command, so the sign-in reaches Proofline the way the
+/// bridge did. A bundle `PROOFLINE_CA_CERT` already selects stays in the
+/// environment the command inherits, and an environment token has no command.
+#[tokio::test]
+async fn a_refused_sign_in_renewal_keeps_the_bridges_explicit_ca_bundle() {
+    let home = tempfile::tempdir().unwrap();
+    let directory = home.path().join("corp certs");
+    std::fs::create_dir_all(&directory).unwrap();
+    let bundle = directory.join("it's root.pem");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        &bundle,
+    )
+    .unwrap();
+    let bundle = std::fs::canonicalize(bundle).unwrap();
+    let quoted = format!("'{}'", bundle.display().to_string().replace('\'', r"'\''"));
+    let program = program();
+    // (Clerk slot, --ca-cert given, PROOFLINE_CA_CERT set, expected suffix)
+    for (clerk, given, inherited, ca) in [
+        (false, true, false, format!(" --ca-cert {quoted}")),
+        (true, true, false, format!(" --ca-cert {quoted}")),
+        (false, false, true, String::new()),
+        (true, true, true, String::new()),
+    ] {
+        let mut fixture = Fixture::start().await;
+        let mut command = stored_command(
+            home.path(),
+            &fixture.origin,
+            Some("reviews:read reviews:request"),
+            clerk,
+        );
+        if given {
+            command.arg("--ca-cert").arg(&bundle);
+        }
+        if inherited {
+            command.env("PROOFLINE_CA_CERT", &bundle);
+        }
+        let mut bridge = Bridge::run(command, &fixture.origin);
+        let message = initialize(json!(1));
+        bridge.send(&message).await;
+        fixture
+            .request()
+            .await
+            .respond(Reply::bytes(401, REFUSAL_CANARY.as_bytes().to_vec()));
+        let response = bridge.response().await;
+        let login = if clerk {
+            format!("login --mcp --org {ORG}")
+        } else {
+            format!("login --org {ORG} --scope reviews:read --scope reviews:request")
+        };
+        let expected = format!("{program} --base-url {}{ca} {login}", fixture.origin);
+        assert_eq!(
+            response["error"]["data"]["action"],
+            json!({"type":"reauthenticate", "command":expected, "restart_mcp":true}),
+            "clerk {clerk}, given {given}, inherited {inherited}"
+        );
+        let text = response["error"]["message"].as_str().unwrap();
+        assert!(text.contains(&format!("run `{expected}`")), "{text}");
+        assert!(!text.contains("BEGIN CERTIFICATE"), "{text}");
+        assert_failure(&bridge.finish(false).await);
+        fixture.finish().await;
+    }
+
+    let mut fixture = Fixture::start().await;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .env_clear()
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env("PROOFLINE_ORGANIZATION_ID", ORG)
+        .arg("--ca-cert")
+        .arg(&bundle);
+    let mut bridge = Bridge::run(command, &fixture.origin);
+    let message = initialize(json!(1));
+    bridge.send(&message).await;
+    fixture
+        .request()
+        .await
+        .respond(Reply::bytes(401, REFUSAL_CANARY.as_bytes().to_vec()));
+    let response = bridge.response().await;
+    assert_eq!(
+        response["error"]["data"]["action"],
+        json!({"type":"replace_environment_token", "variable":"PROOFLINE_TOKEN", "restart_mcp":true})
+    );
+    assert_eq!(response["error"]["message"], ENVIRONMENT_RENEWAL);
+    assert_failure(&bridge.finish(false).await);
+    fixture.finish().await;
+}
+
 #[tokio::test]
 async fn a_refused_request_cannot_adopt_another_organizations_stored_sign_in() {
     let mut fixture = Fixture::start().await;
@@ -929,7 +1038,8 @@ async fn a_refused_request_cannot_adopt_another_organizations_stored_sign_in() {
     assert_eq!(
         response["error"]["data"]["action"]["command"],
         format!(
-            "proofline --base-url {} login --mcp --org {ORG}",
+            "{} --base-url {} login --mcp --org {ORG}",
+            program(),
             fixture.origin
         )
     );

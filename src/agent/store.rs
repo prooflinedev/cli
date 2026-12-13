@@ -469,9 +469,11 @@ impl Layout {
     }
 }
 
-pub(super) fn claude_registration(target: &Path) -> Result<Option<bool>, InstallError> {
+pub(super) fn claude_registration(
+    target: &Path,
+) -> Result<Option<config::ClaudeEntry>, InstallError> {
     read_file(target)?
-        .map(|file| config::claude_registered(&file.bytes))
+        .map(|file| config::claude_entry(&file.bytes))
         .transpose()
 }
 

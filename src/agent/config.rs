@@ -159,9 +159,33 @@ fn json_servers(
     Ok((document, position, servers))
 }
 
-pub(super) fn claude_registered(bytes: &[u8]) -> Result<bool, InstallError> {
+/// Claude Code's `proofline` server entry in one configuration file.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeEntry {
+    Missing,
+    /// `command` is the executable a stdio entry launches, and `None` for a
+    /// remote entry or one without a string command.
+    Present {
+        command: Option<String>,
+    },
+}
+
+pub(super) fn claude_entry(bytes: &[u8]) -> Result<ClaudeEntry, InstallError> {
     let (_, _, servers) = json_servers(Client::ClaudeCode, Some(bytes))?;
-    Ok(servers.has_proofline())
+    let Some((_, raw)) = servers.0.iter().find(|(key, _)| key == "proofline") else {
+        return Ok(ClaudeEntry::Missing);
+    };
+    // The raw value already parsed as JSON, so only a non-object yields no command.
+    let server: Value = serde_json::from_str(raw.get()).unwrap_or(Value::Null);
+    let stdio = server
+        .get("type")
+        .is_none_or(|kind| kind.as_str() == Some("stdio"));
+    let command = server
+        .get("command")
+        .and_then(Value::as_str)
+        .filter(|_| stdio)
+        .map(str::to_owned);
+    Ok(ClaudeEntry::Present { command })
 }
 
 fn json(

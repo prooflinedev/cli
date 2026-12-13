@@ -3422,6 +3422,44 @@ async fn setup_handoff_uses_customer_routes_without_a_token() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn setup_prints_the_address_when_headless_or_the_browser_fails() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempfile::tempdir().unwrap();
+    let browser = home.path().join("lynx");
+    std::fs::write(&browser, "#!/bin/sh\n: > opened-address\nexit 1\n").unwrap();
+    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    for headless in [true, false] {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command
+            .args(["--base-url", "https://proofline.example", "setup"])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "")
+            .env("XDG_DATA_DIRS", home.path())
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .env("PROOFLINE_TEST_CONTAINER_ROOT", home.path())
+            .env("BROWSER", &browser)
+            .current_dir(home.path());
+        if headless {
+            command.env("SSH_CONNECTION", "remote");
+        } else {
+            command.env("DISPLAY", ":1");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.stdout, b"https://proofline.example/orgs\n");
+        assert!(
+            output.status.success(),
+            "headless={headless}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(home.path().join("opened-address").exists(), !headless);
+    }
+}
+
 #[tokio::test]
 async fn fix_commands_preserve_context_and_never_retry_verification() {
     let calls = Arc::new(Mutex::new(Vec::<Value>::new()));

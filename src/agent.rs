@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Subcommand, ValueEnum};
 
 use crate::origin::Origin;
+pub(crate) use config::ClaudeEntry;
 
 #[derive(Debug, Args)]
 pub(crate) struct AgentArgs {
@@ -327,24 +328,63 @@ pub(crate) fn claude_user_path(home: &Path, profile: Option<&Path>) -> io::Resul
     )
 }
 
-pub(crate) fn claude_registration(path: &Path) -> anyhow::Result<Option<bool>> {
+/// The `proofline` entry in a Claude Code configuration, or `None` when the
+/// file is absent.
+pub(crate) fn claude_registration(path: &Path) -> anyhow::Result<Option<ClaudeEntry>> {
     Ok(store::claude_registration(path)?)
 }
 
 struct InstallEnvironment<'a> {
     home: &'a Path,
+    /// The root bundle a printed sign-in command names with `--ca-cert`.
+    printed_ca_cert: Option<&'a Path>,
     codex_home: Option<&'a OsStr>,
     claude_profile: Option<&'a Path>,
     managed: &'a Path,
     managed_settings: &'a Path,
 }
 
+/// The sign-in the coding agent's server would use, as the install message
+/// names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignIn {
+    /// The MCP bridge already has a sign-in for the origin.
+    Stored,
+    /// None, and the deployment signs in through Clerk, whose MCP bridge
+    /// needs its own consent beyond an API sign-in.
+    Clerk,
+    /// None, and the deployment uses its device sign-in, or could not say.
+    Device,
+}
+
+/// How long the install waits for the deployment to say whether it signs in
+/// through Clerk before naming the device sign-in.
+const SIGN_IN_PROBE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether a new sign-in to `origin` goes through Clerk, as `login` decides.
+/// The answer only chooses which commands to name, so a refusal or an
+/// unreachable deployment counts as no.
+async fn signs_in_through_clerk(origin: &Origin) -> bool {
+    let Ok(config) = crate::clerk_sign_in::Config::from_environment() else {
+        return false;
+    };
+    let Ok(http) = crate::api::Http::new(origin.clone()) else {
+        return false;
+    };
+    matches!(
+        tokio::time::timeout(SIGN_IN_PROBE, config.for_sign_in(&http)).await,
+        Ok(Ok(Some(_)))
+    )
+}
+
 /// `ca_cert` is the bundle `--ca-cert` or `PROOFLINE_CA_CERT` selected, which
-/// the registered server names as an absolute path.
+/// the registered server names as an absolute path. `printed_ca_cert` is the
+/// one a printed sign-in command repeats, given only on the command line.
 pub(crate) async fn run(
     args: AgentArgs,
     origin: Origin,
     ca_cert: Option<PathBuf>,
+    printed_ca_cert: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     tokio::task::spawn_blocking(move || {
         let AgentCommand::Install(args) = args.command;
@@ -356,16 +396,24 @@ pub(crate) async fn run(
         let stdout = io::stdout();
         let stderr = io::stderr();
         let runtime = tokio::runtime::Handle::current();
-        let signed_in = || {
+        let sign_in = || {
             // The hint only chooses which sign-in to name, so an unreadable
             // store names the commands rather than failing the saved install.
-            runtime
+            if runtime
                 .block_on(crate::credentials::has_mcp_sign_in(&origin))
                 .unwrap_or(false)
+            {
+                SignIn::Stored
+            } else if runtime.block_on(signs_in_through_clerk(&origin)) {
+                SignIn::Clerk
+            } else {
+                SignIn::Device
+            }
         };
         install(
             &InstallEnvironment {
                 home: &home,
+                printed_ca_cert: printed_ca_cert.as_deref(),
                 codex_home: codex_home.as_deref(),
                 claude_profile: claude_profile.as_deref(),
                 managed: managed_mcp_path(),
@@ -376,7 +424,7 @@ pub(crate) async fn run(
                 origin: &origin,
                 ca_cert: ca_cert.as_deref(),
             },
-            &signed_in,
+            &sign_in,
             &mut stdin.lock(),
             &mut stdout.lock(),
             &mut stderr.lock(),
@@ -401,7 +449,7 @@ fn install(
     environment: &InstallEnvironment<'_>,
     args: &InstallArgs,
     launch: &config::Launch<'_>,
-    signed_in: &dyn Fn() -> bool,
+    sign_in: &dyn Fn() -> SignIn,
     input: &mut impl BufRead,
     output: &mut impl Write,
     diagnostics: &mut impl Write,
@@ -444,7 +492,7 @@ fn install(
     {
         if matches!(
             store::claude_registration(environment.managed),
-            Ok(Some(true))
+            Ok(Some(ClaudeEntry::Present { .. }))
         ) {
             existing(environment.managed, diagnostics)?;
             return Ok(Outcome::Existing);
@@ -519,23 +567,31 @@ fn install(
         }
         store::Saved::Installed => {
             let target = layout.target().display();
-            if signed_in() {
-                writeln!(
-                    diagnostics,
-                    "Added Proofline to {target}. The coding agent uses this CLI's sign-in to {origin}."
-                )
-            } else {
-                // `init` asks for the administrator's setup scopes and replaces
-                // a sign-in without them, so a member signs in with `login`.
-                let proofline = crate::setup::command_prefix(Some(origin), None);
-                writeln!(
-                    diagnostics,
-                    "Added Proofline to {target}. The coding agent uses this CLI's sign-in to {origin}, and none is stored yet. Run `{proofline}login` for review access, or `{proofline}init` if you are an administrator setting up the organization."
-                )
-            }
-            .map_err(|error| InstallError::console("report the saved configuration", error))?;
+            let sign_in = sign_in_hint(origin, environment.printed_ca_cert, sign_in());
+            writeln!(diagnostics, "Added Proofline to {target}. {sign_in}")
+                .map_err(|error| InstallError::console("report the saved configuration", error))?;
             Ok(Outcome::Installed)
         }
+    }
+}
+
+/// The sentence after a new registration that says which sign-in the coding
+/// agent uses, and when none is stored, which commands add it. Each command
+/// keeps a non-default origin and the explicit root bundle.
+fn sign_in_hint(origin: &Origin, ca_cert: Option<&Path>, sign_in: SignIn) -> String {
+    let proofline = crate::setup::program_prefix("proofline", Some(origin), None, ca_cert);
+    // `init` asks for the administrator's setup scopes and replaces a sign-in
+    // without them, so a member signs in with `login`.
+    match sign_in {
+        SignIn::Stored => format!("The coding agent uses this CLI's sign-in to {origin}."),
+        SignIn::Device => format!(
+            "The coding agent uses this CLI's sign-in to {origin}, and none is stored yet. Run `{proofline}login` for review access, or `{proofline}init` if you are an administrator setting up the organization."
+        ),
+        // The MCP bridge refuses an API sign-in on Clerk, and `login --mcp`
+        // needs the organization that `login` chooses and `status` prints.
+        SignIn::Clerk => format!(
+            "The coding agent uses this CLI's MCP sign-in to {origin}, and none is stored yet. Run `{proofline}login` to choose your organization and `{proofline}status` to read its ID, then `{proofline}login --mcp --org ORGANIZATION_ID` to let the coding agent use it. If you are an administrator setting up the organization, run `{proofline}init` first."
+        ),
     }
 }
 

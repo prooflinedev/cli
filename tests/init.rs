@@ -595,6 +595,51 @@ async fn a_missing_installation_prints_its_link_and_continues_once_recorded() {
     assert_eq!(calls.lock().unwrap().len(), 3);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn headless_init_prints_its_sign_in_and_install_addresses() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let challenges = Arc::new(Mutex::new(Vec::new()));
+    let (origin, calls) = serve_with(
+        device_routes(ORG, &challenges),
+        vec![not_installed(), installed()],
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let browser = home.path().join("lynx");
+    std::fs::write(
+        &browser,
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" >> opened-addresses\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    isolate(&mut command, home.path());
+    command
+        .args(["--base-url", &origin, "init"])
+        .env("BROWSER", &browser)
+        .env("SSH_CONNECTION", "remote")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WSL_INTEROP");
+
+    let output = run_init(command).await;
+    let shown = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{shown}");
+    ladder(&output);
+    assert!(shown.lines().any(|line| line == APPROVAL), "{shown}");
+    assert!(shown.lines().any(|line| line == INSTALL), "{shown}");
+    assert_eq!(challenges.lock().unwrap().len(), 1);
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    let launched = home.path().join("opened-addresses");
+    assert!(
+        !launched.exists(),
+        "{:?}",
+        std::fs::read_to_string(launched)
+    );
+}
+
 #[tokio::test]
 async fn an_installation_not_recorded_in_time_exits_two_without_the_brief() {
     let (origin, _) = serve(vec![not_installed()]).await;
@@ -806,6 +851,82 @@ async fn an_explicit_ca_bundle_reaches_every_copied_command() {
     );
 }
 
+/// Init's ladder and `doctor --env` resolve `proofline` on PATH the same way:
+/// the first entry the user may execute, with symbolic links followed, so a
+/// non-executable file cannot shadow the running binary in either.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_ladder_and_doctor_agree_on_the_proofline_path_runs() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let binary = Path::new(env!("CARGO_BIN_EXE_proofline"));
+    let bins = tempfile::tempdir().unwrap();
+    let entry = |directory: &str, mode: Option<u32>| {
+        let directory = bins.path().join(directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("proofline");
+        match mode {
+            Some(mode) => {
+                std::fs::write(&file, "#!/bin/sh\nexit 0\n").unwrap();
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            None => std::os::unix::fs::symlink(binary, &file).unwrap(),
+        }
+        directory
+    };
+    let plain = entry("plain", Some(0o644));
+    let alternate = entry("alternate", Some(0o755));
+    let linked = entry("linked", None);
+    let running = binary.parent().unwrap().to_path_buf();
+    let this = "Rung 0  Sign-in: done.\n".to_owned();
+    let other = format!(
+        "Rung 0  Sign-in: done. `proofline` on PATH is not this CLI; run later commands as {}.\n",
+        program()
+    );
+    for (path, rung) in [
+        (Some(vec![plain.clone(), running.clone()]), &this),
+        (Some(vec![plain.clone(), linked.clone()]), &this),
+        (
+            Some(vec![plain.clone(), alternate.clone(), running]),
+            &other,
+        ),
+        (None, &other),
+    ] {
+        let path = path.map(|directories| std::env::join_paths(directories).unwrap());
+        let (origin, _) = serve(vec![installed()]).await;
+        let home = tempfile::tempdir().unwrap();
+        let mut init = init_command(&origin, home.path());
+        let mut doctor = tokio::process::Command::new(binary);
+        doctor.args(["doctor", "--env", "--json"]);
+        isolate(&mut doctor, home.path());
+        for command in [&mut init, &mut doctor] {
+            match &path {
+                Some(path) => command.env("PATH", path),
+                None => command.env_remove("PATH"),
+            };
+        }
+        init.args(["--org", ORG]).env("PROOFLINE_TOKEN", TOKEN);
+        let output = run_init(init).await;
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let ladder = ladder(&output);
+        assert!(ladder.contains(rung.as_str()), "{path:?}: {ladder}");
+
+        let report: Value = serde_json::from_slice(&run_init(doctor).await.stdout).unwrap();
+        let check = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "PATH")
+            .unwrap();
+        if rung == &this {
+            assert_eq!(check["detail"], program(), "{path:?}");
+            assert!(check.get("fix").is_none(), "{path:?}: {check}");
+        } else {
+            assert!(check["fix"].is_string(), "{path:?}: {check}");
+        }
+    }
+}
+
 /// Runs a fresh init by its absolute path with `path` as PATH and the
 /// working directory's `.mcp.json` set to `project_config` when given, and
 /// returns its output after one device sign-in for setup.
@@ -999,6 +1120,16 @@ fn device_routes(approved_org: &'static str, challenges: &Arc<Mutex<Vec<Value>>>
 
 #[cfg(target_os = "linux")]
 fn store_sign_in(home: &Path, origin: &str, org: &str) -> (std::path::PathBuf, String) {
+    store_sign_in_with(home, origin, org, SETUP_SCOPES)
+}
+
+#[cfg(target_os = "linux")]
+fn store_sign_in_with(
+    home: &Path,
+    origin: &str,
+    org: &str,
+    scope: &str,
+) -> (std::path::PathBuf, String) {
     use std::os::unix::fs::PermissionsExt as _;
 
     let directory = home.join("proofline");
@@ -1006,7 +1137,7 @@ fn store_sign_in(home: &Path, origin: &str, org: &str) -> (std::path::PathBuf, S
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
     let file = directory.join("credentials.json");
     let stored = json!({(origin): {
-        "token": "fixture-stored", "organization_id": org, "scope": SETUP_SCOPES,
+        "token": "fixture-stored", "organization_id": org, "scope": scope,
         "expires_at": proofline_cli::device::now() + 3600
     }})
     .to_string();
@@ -1035,6 +1166,188 @@ async fn scoped_init_refuses_another_organization_before_status_or_storage() {
     assert_eq!(challenges[0]["organization"], "github/Northstar");
     assert!(status_calls.lock().unwrap().is_empty());
     assert_eq!(std::fs::read_to_string(file).unwrap(), stored);
+}
+
+/// `--organization` alone names the target, and the stored grant is for
+/// another organization or one the server does not confirm: the stored token
+/// reads only its own organization listing, and setup starts after the named
+/// sign-in.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_named_organization_signs_in_again_when_the_stored_grant_is_not_confirmed_as_it() {
+    const OTHER: &str = "0190f3a0-0000-7000-8000-000000000002";
+    for listed in [
+        json!([{"organization_id": OTHER, "github_login": "acme"}]),
+        json!([{"organization_id": OTHER, "github_login": null}]),
+        json!([{"organization_id": ORG, "github_login": "northstar"}]),
+    ] {
+        let challenges = Arc::new(Mutex::new(Vec::new()));
+        let (origin, calls) = serve_with(
+            device_routes(ORG, &challenges),
+            vec![with_data(json!({"organizations": listed})), installed()],
+        )
+        .await;
+        let home = tempfile::tempdir().unwrap();
+        let scope = format!("{SETUP_SCOPES} scans:request");
+        store_sign_in_with(home.path(), &origin, OTHER, &scope);
+        let mut command = init_command(&origin, home.path());
+        command.args(["--organization", "github/Northstar"]);
+        let output = run_init(command).await;
+        let stderr = stderr(&output);
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "The stored sign-in for organization {OTHER} is not confirmed as github/Northstar."
+            )),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("Signed in to Proofline organization {ORG}.")),
+            "{stderr}"
+        );
+        let challenges = challenges.lock().unwrap();
+        assert_eq!(challenges.len(), 1);
+        assert_eq!(challenges[0]["organization"], "github/Northstar");
+        let requested: Vec<&str> = challenges[0]["scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|scope| scope.as_str().unwrap())
+            .collect();
+        for scope in scope.split_whitespace() {
+            assert!(requested.contains(&scope), "{requested:?} lacks {scope}");
+        }
+        let calls = calls.lock().unwrap();
+        let [lookup, status] = calls.as_slice() else {
+            panic!("expected an organization lookup and one setup status read");
+        };
+        assert_eq!(
+            lookup.params,
+            json!({"name": "list_organizations", "arguments": {}})
+        );
+        assert_eq!(lookup.authorization, "Bearer fixture-stored");
+        assert_eq!(
+            status.params,
+            json!({"name": "get_setup_status", "arguments": {"organization_id": ORG}})
+        );
+        assert_eq!(status.authorization, format!("Bearer {RENEWED}"));
+    }
+}
+
+/// The server confirms the stored grant's organization as the named one, so
+/// init reuses the grant without a sign-in.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_named_organization_reuses_the_stored_grant_the_server_confirms() {
+    const OTHER: &str = "0190f3a0-0000-7000-8000-000000000002";
+    let challenges = Arc::new(Mutex::new(Vec::new()));
+    let listed = with_data(json!({"organizations": [
+        {"organization_id": OTHER, "github_login": "acme"},
+        {"organization_id": ORG, "github_login": "northstar"},
+    ]}));
+    let (origin, calls) =
+        serve_with(device_routes(OTHER, &challenges), vec![listed, installed()]).await;
+    let home = tempfile::tempdir().unwrap();
+    let (file, stored) = store_sign_in(home.path(), &origin, ORG);
+    let mut command = init_command(&origin, home.path());
+    command.args(["--organization", "github/Northstar"]);
+    let output = run_init(command).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(challenges.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), stored);
+    let calls = calls.lock().unwrap();
+    let [lookup, status] = calls.as_slice() else {
+        panic!("expected an organization lookup and one setup status read");
+    };
+    assert_eq!(lookup.params["name"], "list_organizations");
+    assert_eq!(
+        status.params,
+        json!({"name": "get_setup_status", "arguments": {"organization_id": ORG}})
+    );
+    assert_eq!(status.authorization, "Bearer fixture-stored");
+}
+
+/// A Clerk API sign-in on the same machine must not send the commands `init`
+/// prints to a second MCP consent: they read with the setup grant it used.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_printed_setup_reads_keep_the_setup_grant_beside_a_clerk_api_sign_in() {
+    let (origin, calls) = serve(vec![installed()]).await;
+    let home = tempfile::tempdir().unwrap();
+    let (file, _) = store_sign_in(home.path(), &origin, ORG);
+    let mut records: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    records[format!("{origin}#clerk-api")] = json!({
+        "token": "fixture-clerk-api", "organization_id": ORG, "scope": null,
+        "expires_at": proofline_cli::device::now() + 3600
+    });
+    let stored = records.to_string();
+    std::fs::write(&file, &stored).unwrap();
+
+    let output = run_init(init_command(&origin, home.path())).await;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let ladder = ladder(&output);
+    let prefix = format!("proofline --base-url {origin} --org {ORG} ");
+    assert!(
+        ladder.contains(&format!("{prefix}setup status ")),
+        "{ladder}"
+    );
+
+    for read in ["setup status", "setup candidates"] {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command.args(format!("{prefix}{read}").split_whitespace().skip(1));
+        isolate(&mut command, home.path());
+        let output = run_init(command).await;
+        assert_eq!(output.status.code(), Some(0), "{read}: {}", stderr(&output));
+        assert!(!stderr(&output).contains("login"), "{}", stderr(&output));
+    }
+    assert_eq!(std::fs::read_to_string(file).unwrap(), stored);
+    let calls = calls.lock().unwrap();
+    let tools: Vec<_> = calls
+        .iter()
+        .map(|call| call.params["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tools,
+        [
+            "get_setup_status",
+            "get_setup_status",
+            "list_setup_candidates"
+        ]
+    );
+    for call in calls.iter() {
+        assert_eq!(call.authorization, "Bearer fixture-stored");
+        assert_eq!(call.params["arguments"]["organization_id"], ORG);
+    }
+}
+
+/// `--org` or `PROOFLINE_TOKEN` already selects the organization, so a rerun
+/// that also names it resumes with that selection and no lookup.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_explicit_selector_resumes_without_confirming_the_named_organization() {
+    for token in [None, Some(TOKEN)] {
+        let challenges = Arc::new(Mutex::new(Vec::new()));
+        let (origin, calls) = serve_with(device_routes(ORG, &challenges), vec![installed()]).await;
+        let home = tempfile::tempdir().unwrap();
+        store_sign_in(home.path(), &origin, ORG);
+        let mut command = init_command(&origin, home.path());
+        command.args(["--org", ORG, "--organization", "github/Northstar"]);
+        if let Some(token) = token {
+            command.env("PROOFLINE_TOKEN", token);
+        }
+        let output = run_init(command).await;
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert!(challenges.lock().unwrap().is_empty());
+        let calls = calls.lock().unwrap();
+        let [status] = calls.as_slice() else {
+            panic!("expected only a setup status read");
+        };
+        assert_eq!(status.params["name"], "get_setup_status");
+        assert_eq!(
+            status.authorization,
+            format!("Bearer {}", token.unwrap_or("fixture-stored"))
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

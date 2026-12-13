@@ -1475,7 +1475,7 @@ dependencies = [
 
 [[package]]
 name = "proofline-cli"
-version = "0.41.3"
+version = "0.41.4"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
@@ -1486,6 +1486,7 @@ dependencies = [
  "dbus-secret-service-keyring-store",
  "flate2",
  "getrandom 0.4.3",
+ "hyper-util",
  "jsonschema",
  "keyring-core",
  "reqwest",
