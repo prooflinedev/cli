@@ -45,7 +45,8 @@ impl Console {
 }
 
 /// A completed pull-request review with one open finding. `head` is what the
-/// server reports for it; `None` leaves the field out, as a patch review does.
+/// server reports for it; `None` leaves the field out, as when the review
+/// recorded none.
 fn detail(head: Option<&str>) -> Value {
     let mut document = json!({
         "id": REVIEW,
@@ -238,6 +239,28 @@ async fn a_review_id_with_another_or_no_head_is_refused_in_every_format() {
             assert_refused(&output, COMMIT_A, returned);
         }
         assert_eq!(console.reads(), vec![Console::detail_path(); 3]);
+    }
+}
+
+#[tokio::test]
+async fn a_patch_reviews_revision_id_is_not_a_head_commit() {
+    // The server derives a patch review's head from its base and patch digest,
+    // so no commit has that ID even when the caller passes the same one.
+    let mut patch = detail(Some(COMMIT_A));
+    patch["kind"] = json!("PATCH");
+    patch["pull_request_number"] = Value::Null;
+    let (origin, _) = serve(COMMIT_A, patch).await;
+    for format in [None, Some("--json"), Some("--sarif")] {
+        let mut args = vec!["--review", REVIEW, "--head", COMMIT_A];
+        args.extend(format);
+        let output = outside_a_checkout(&origin, &args).await;
+        assert_refused(&output, COMMIT_A, &format!("patch:{COMMIT_A}"));
+    }
+    // The review ID alone still reads it.
+    for format in [None, Some("--json")] {
+        let mut args = vec!["--review", REVIEW];
+        args.extend(format);
+        assert_printed(&outside_a_checkout(&origin, &args).await);
     }
 }
 

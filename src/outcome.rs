@@ -47,15 +47,21 @@ pub(crate) struct WrongHead {
 
 /// Confirms `detail` is of the `requested` head commit. A hexadecimal SHA
 /// names the same commit in either letter case, so case is not compared. A
-/// review that records no head is not of any requested head.
+/// review that records no head is not of any requested head, and neither is a
+/// patch review: its head is a revision ID, not a commit, so it is returned
+/// with the `patch:` prefix the review list gives it.
 pub(crate) fn same_head(detail: &ReviewDetail, requested: &str) -> Result<(), WrongHead> {
-    match detail.head_commit_sha.as_deref() {
-        Some(head) if head.eq_ignore_ascii_case(requested) => Ok(()),
-        returned => Err(WrongHead {
-            requested: requested.to_owned(),
-            returned: returned.map_or_else(|| "none".to_owned(), crate::text::one_line),
-        }),
-    }
+    let patch = detail.kind == "PATCH";
+    let returned = match detail.head_commit_sha.as_deref() {
+        Some(head) if !patch && head.eq_ignore_ascii_case(requested) => return Ok(()),
+        Some(head) if patch => format!("patch:{}", crate::text::one_line(head)),
+        Some(head) => crate::text::one_line(head),
+        None => "none".to_owned(),
+    };
+    Err(WrongHead {
+        requested: requested.to_owned(),
+        returned,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,6 +420,28 @@ mod tests {
                 "proofline asked for the review of {sha}, but the server returned head commit none"
             )
         );
+    }
+
+    #[test]
+    fn same_head_refuses_a_patch_reviews_revision_id() {
+        let revision = "0123456789abcdef0123456789abcdef01234567";
+        let mut detail = review("COMPLETED", Vec::new(), 0);
+        detail.kind = "PATCH".to_owned();
+        detail.head_commit_sha = Some(revision.to_owned());
+        let refused = same_head(&detail, revision).unwrap_err();
+        assert_eq!(refused.requested, revision);
+        assert_eq!(refused.returned, format!("patch:{revision}"));
+
+        detail.head_commit_sha = None;
+        let refused = same_head(&detail, revision).unwrap_err();
+        assert_eq!(refused.returned, "none");
+
+        // Every other kind is pinned to a commit.
+        detail.head_commit_sha = Some(revision.to_owned());
+        for kind in ["PULL_REQUEST", "COMMIT", "FILES", "REVISION_SCAN"] {
+            detail.kind = kind.to_owned();
+            assert!(same_head(&detail, revision).is_ok(), "{kind}");
+        }
     }
 
     fn finding(severity: &str, lifecycle_state: &str) -> Finding {
