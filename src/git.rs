@@ -655,8 +655,9 @@ impl Snapshot {
 
     /// Preview refuses a configuration that would let `git add` run an
     /// external clean or process filter. The returned driver names are also
-    /// overridden at the staging boundary, so an attribute or configuration
-    /// change between this check and `git add` cannot execute them.
+    /// overridden at the staging boundary, so a changed attribute cannot run a
+    /// driver discovered here. A driver configured concurrently after this
+    /// inspection is outside the guard set; preview assumes stable Git config.
     async fn check_preview_filters(
         &self,
         root: &Path,
@@ -762,9 +763,11 @@ impl Snapshot {
         Ok(drivers)
     }
 
-    /// Runs a snapshot command with the configured external filters forced to
-    /// fail closed. This is the execution-boundary backstop for changes made
-    /// between attribute inspection and staging.
+    /// Runs a snapshot command with the discovered external filters forced to
+    /// fail closed. This is the execution-boundary backstop for attribute or
+    /// configuration changes to those drivers after inspection. A driver first
+    /// configured after inspection is not covered; preview assumes stable Git
+    /// configuration.
     async fn run_with_filter_guards(
         &self,
         root: &Path,
