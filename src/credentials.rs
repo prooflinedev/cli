@@ -596,7 +596,7 @@ pub(crate) async fn mcp_credential(
         return Ok(load(origin, token, org).await?);
     }
     let stores = Stores::platform();
-    let (credential, from_clerk) = stored_mcp(stores, origin, org).await?;
+    let (credential, from_clerk) = stored_mcp(stores, origin, org, "proofline ").await?;
     if from_clerk && expired_at(credential.expires_at, device::now()) {
         return Ok(load_slot(
             stores,
@@ -679,10 +679,10 @@ pub(crate) async fn mcp_token(
             clerk_expires_at: None,
         });
     }
-    let (credential, from_clerk) = stored_mcp(Stores::platform(), origin, org).await?;
     // A Clerk MCP sign-in is renewed by its own command: a plain
     // `proofline login` would store an API sign-in, which the bridge does not use.
     let prefix = crate::setup::program_prefix(program, Some(origin), None, ca_cert);
+    let (credential, from_clerk) = stored_mcp(Stores::platform(), origin, org, &prefix).await?;
     let command = if from_clerk {
         format!("{prefix}login --mcp --org {}", credential.organization_id)
     } else {
@@ -773,13 +773,17 @@ async fn has_mcp_sign_in_at(stores: &Stores, origin: &Origin) -> Result<bool, Cr
         .is_some())
 }
 
-/// The stored MCP sign-in, and whether it is the Clerk record.
+/// The stored MCP sign-in, and whether it is the Clerk record. A refusal
+/// names `login --mcp` after `prefix`, the words that reach this deployment,
+/// for the requested organization or a placeholder, never the stored one.
 async fn stored_mcp(
     stores: &Stores,
     origin: &Origin,
     org: Option<Uuid>,
+    prefix: &str,
 ) -> anyhow::Result<(Credential, bool)> {
-    let command = "proofline login --mcp --org ORGANIZATION_ID";
+    let target = org.map_or_else(|| "ORGANIZATION_ID".to_owned(), |org| org.to_string());
+    let command = format!("{prefix}login --mcp --org {target}");
     if let Some((stored, source)) =
         read(stores, origin, Slot::Clerk(Resource::Mcp), Read::Once).await?
     {
@@ -2042,7 +2046,7 @@ mod resource_tests {
         let mut selected = (None, None);
         for _ in 0..2 {
             let api = api_in(stores, origin, None, None).await;
-            let mcp = stored_mcp(stores, origin, None).await;
+            let mcp = stored_mcp(stores, origin, None, "proofline ").await;
             selected = (
                 api.ok().map(|api| token(api.credential)),
                 mcp.ok().map(|(credential, _)| token(credential)),

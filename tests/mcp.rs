@@ -1020,6 +1020,72 @@ async fn a_refused_sign_in_renewal_keeps_the_bridges_explicit_ca_bundle() {
     fixture.finish().await;
 }
 
+/// A bridge that cannot start on its stored sign-in, because only a Clerk API
+/// sign-in or another organization's MCP sign-in is stored, names the MCP
+/// login through the same executable, deployment and CA bundle, for the
+/// requested organization or a placeholder, and sends nothing to Proofline.
+#[tokio::test]
+async fn a_startup_refusal_names_the_mcp_login_for_the_bridges_deployment() {
+    let home = tempfile::tempdir().unwrap();
+    let directory = home.path().join("corp certs");
+    std::fs::create_dir_all(&directory).unwrap();
+    let bundle = directory.join("root bundle.pem");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        &bundle,
+    )
+    .unwrap();
+    let bundle = std::fs::canonicalize(bundle).unwrap();
+    let program = program();
+    let fixture = Fixture::start().await;
+    let deployments = [
+        (
+            fixture.origin.clone(),
+            Some(&bundle),
+            format!(
+                "{program} --base-url {} --ca-cert '{}' ",
+                fixture.origin,
+                bundle.display()
+            ),
+        ),
+        (
+            "https://proofline.sh".to_owned(),
+            None,
+            format!("{program} "),
+        ),
+    ];
+    for (origin, ca, prefix) in deployments {
+        // (stored slot and organization, requested organization, named organization)
+        for (slot, stored_org, requested, named) in [
+            ("clerk-api", ORG, None, "ORGANIZATION_ID"),
+            ("clerk-api", ORG, Some(ORG), ORG),
+            ("clerk-mcp", OTHER_ORG, Some(ORG), ORG),
+        ] {
+            let mut command = stored_command(home.path(), &origin, None, true);
+            let record = json!({"token": TOKEN, "organization_id": stored_org, "scope": null});
+            std::fs::write(
+                home.path().join("proofline/credentials.json"),
+                json!({ format!("{origin}#{slot}"): record }).to_string(),
+            )
+            .unwrap();
+            if let Some(ca) = ca {
+                command.arg("--ca-cert").arg(ca);
+            }
+            if let Some(requested) = requested {
+                command.env("PROOFLINE_ORGANIZATION_ID", requested);
+            }
+            let finished = Bridge::run(command, &origin).finish(false).await;
+            assert_failure(&finished);
+            let error = String::from_utf8_lossy(&finished.diagnostic);
+            let expected = format!("{prefix}login --mcp --org {named}");
+            assert!(error.contains(&format!("run `{expected}`")), "{error}");
+            assert!(!error.contains(&format!("--org {OTHER_ORG}`")), "{error}");
+            assert!(!error.contains(TOKEN), "{error}");
+        }
+    }
+    assert!(fixture.finish().await.is_empty());
+}
+
 #[tokio::test]
 async fn a_refused_request_cannot_adopt_another_organizations_stored_sign_in() {
     let mut fixture = Fixture::start().await;
