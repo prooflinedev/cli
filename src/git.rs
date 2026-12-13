@@ -58,6 +58,10 @@ pub enum GitError {
         "the preview would run the external Git filter configured for {0:?}; stage the intended files and use --staged, or run the normal review knowingly"
     )]
     ExternalFilter(String),
+    #[error(
+        "the repository configures an external Git filter driver named {0:?}, which Git reports the same way as an absent attribute; stage the intended files and use --staged"
+    )]
+    AmbiguousFilter(String),
     #[error("could not read the effective Git attributes; no preview was prepared")]
     InvalidAttributes,
     #[error("could not represent the Git object directory {0:?} in the preview environment")]
@@ -434,7 +438,7 @@ pub(crate) enum SnapshotPolicy {
 /// original store as a read-only alternate. The temporary directory lives as
 /// long as every Git subprocess that reads or writes the snapshot.
 struct Snapshot {
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
     index: PathBuf,
     objects: PathBuf,
     hooks: PathBuf,
@@ -475,18 +479,19 @@ impl Snapshot {
         let inherited = std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES");
         let alternates = alternate_list(&original_objects, inherited.as_deref())?;
         let snapshot = Self {
-            _directory: directory,
+            directory,
             index,
             objects,
             hooks,
             alternates,
             policy,
         };
-        if copy_index(root, &snapshot.index, policy).await? {
+        if let Some(original_index) = copy_index(root, &snapshot.index, policy).await? {
             // A split index's shared file belongs to the original Git
-            // directory. Expand the copy so every later write stays scratch-side.
+            // directory. Expand the copy inside a scratch Git directory so Git
+            // never reads or rewrites the checkout's shared index.
             snapshot
-                .run(root, &["update-index", "--no-split-index"])
+                .expand_split_index(root, &original_index, policy)
                 .await?;
         }
         Ok(snapshot)
@@ -539,6 +544,75 @@ impl Snapshot {
         Ok(String::from_utf8_lossy(&output).trim().to_owned())
     }
 
+    async fn expand_split_index(
+        &self,
+        root: &Path,
+        original_index: &Path,
+        policy: SnapshotPolicy,
+    ) -> Result<(), GitError> {
+        let git_dir = path_in_with_policy(
+            root,
+            &["rev-parse", "--path-format=absolute", "--git-dir"],
+            policy,
+        )
+        .await?;
+        let scratch_git_dir = self.directory.path().join("git");
+        tokio::fs::create_dir_all(scratch_git_dir.join("refs/heads"))
+            .await
+            .map_err(|error| {
+                GitError::Unavailable(format!(
+                    "could not create the scratch Git directory: {error}"
+                ))
+            })?;
+        tokio::fs::write(
+            scratch_git_dir.join("HEAD"),
+            "ref: refs/heads/proofline-preview\n",
+        )
+        .await
+        .map_err(|error| {
+            GitError::Unavailable(format!(
+                "could not prepare the scratch Git directory: {error}"
+            ))
+        })?;
+        let object_format = self
+            .line(root, &["rev-parse", "--show-object-format"])
+            .await?;
+        let config = if object_format == "sha256" {
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectFormat = sha256\n"
+        } else if object_format == "sha1" {
+            ""
+        } else {
+            return Err(GitError::Unavailable(
+                "Git reported an unsupported object format".to_owned(),
+            ));
+        };
+        tokio::fs::write(scratch_git_dir.join("config"), config)
+            .await
+            .map_err(|error| {
+                GitError::Unavailable(format!(
+                    "could not prepare the scratch Git directory: {error}"
+                ))
+            })?;
+        copy_shared_indexes(original_index, &git_dir, &scratch_git_dir).await?;
+        let mut command = self.command(root);
+        command
+            .env_remove("GIT_COMMON_DIR")
+            .env("GIT_DIR", &scratch_git_dir)
+            .env("GIT_WORK_TREE", root)
+            .args(["update-index", "--no-split-index"]);
+        let output = command
+            .output()
+            .await
+            .map_err(|error| GitError::Unavailable(error.to_string()))?;
+        if !output.status.success() {
+            return Err(GitError::Failed {
+                command: "update-index --no-split-index".to_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     async fn run_with_stdin(
         &self,
         root: &Path,
@@ -580,16 +654,22 @@ impl Snapshot {
     }
 
     /// Preview refuses a configuration that would let `git add` run an
-    /// external clean or process filter. Nothing here invokes one: the
-    /// candidate list comes from the index and the untracked scan, and the
-    /// attributes are read by Git itself.
+    /// external clean or process filter. The returned driver names are also
+    /// overridden at the staging boundary, so an attribute or configuration
+    /// change between this check and `git add` cannot execute them.
     async fn check_preview_filters(
         &self,
         root: &Path,
         selection: LocalSelection,
-    ) -> Result<(), GitError> {
+    ) -> Result<Vec<String>, GitError> {
         if self.policy != SnapshotPolicy::Preview || selection == LocalSelection::Staged {
-            return Ok(());
+            return Ok(Vec::new());
+        }
+        let drivers = self.filter_drivers(root).await?;
+        for marker in ["unspecified", "unset", "set"] {
+            if drivers.iter().any(|driver| driver == marker) {
+                return Err(GitError::AmbiguousFilter(marker.to_owned()));
+            }
         }
         let mut candidates = self.run(root, &["ls-files", "-z", "--cached"]).await?;
         if selection == LocalSelection::IncludeUntracked {
@@ -599,33 +679,120 @@ impl Snapshot {
                     .await?,
             );
         }
-        if candidates.is_empty() {
-            return Ok(());
-        }
-        let output = self
-            .run_with_stdin(
-                root,
-                &["check-attr", "-z", "--stdin", "filter"],
-                &candidates,
-            )
-            .await?;
-        let mut fields = output.split(|byte| *byte == 0);
-        while let Some(path) = fields.next() {
-            if path.is_empty() {
-                break;
+        if !candidates.is_empty() {
+            let output = self
+                .run_with_stdin(
+                    root,
+                    &["check-attr", "-z", "--stdin", "filter"],
+                    &candidates,
+                )
+                .await?;
+            let mut fields = output.split(|byte| *byte == 0);
+            while let Some(path) = fields.next() {
+                if path.is_empty() {
+                    break;
+                }
+                let attribute = fields.next().ok_or(GitError::InvalidAttributes)?;
+                let value = fields.next().ok_or(GitError::InvalidAttributes)?;
+                if attribute != b"filter" {
+                    return Err(GitError::InvalidAttributes);
+                }
+                if matches!(value, b"unspecified" | b"unset" | b"set") {
+                    // A configured driver with this literal name was refused
+                    // above; otherwise Git cannot run an external filter here.
+                    continue;
+                }
+                if drivers.iter().any(|driver| driver.as_bytes() == value) {
+                    return Err(GitError::ExternalFilter(
+                        String::from_utf8_lossy(path).into_owned(),
+                    ));
+                }
             }
-            let attribute = fields.next().ok_or(GitError::InvalidAttributes)?;
-            let value = fields.next().ok_or(GitError::InvalidAttributes)?;
-            if attribute != b"filter" {
+        }
+        let mut guards = drivers;
+        guards.extend(["unspecified", "unset", "set"].map(str::to_owned));
+        guards.sort();
+        guards.dedup();
+        Ok(guards)
+    }
+
+    /// External clean and process filter names configured in this checkout.
+    async fn filter_drivers(&self, root: &Path) -> Result<Vec<String>, GitError> {
+        let output = self
+            .command(root)
+            .args([
+                "config",
+                "--name-only",
+                "-z",
+                "--get-regexp",
+                r"^filter\..*\.(clean|process)$",
+            ])
+            .output()
+            .await
+            .map_err(|error| GitError::Unavailable(error.to_string()))?;
+        match output.status.code() {
+            Some(0) => {}
+            Some(1) => return Ok(Vec::new()),
+            _ => {
+                return Err(GitError::Failed {
+                    command: "config --get-regexp filter".to_owned(),
+                    stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+                });
+            }
+        }
+        let mut drivers = Vec::new();
+        for key in output.stdout.split(|byte| *byte == 0) {
+            let Some(key) = key.strip_prefix(b"filter.") else {
+                continue;
+            };
+            let Some(name) = key
+                .strip_suffix(b".clean")
+                .or_else(|| key.strip_suffix(b".process"))
+            else {
+                continue;
+            };
+            let name = String::from_utf8(name.to_vec()).map_err(|_| GitError::InvalidAttributes)?;
+            if name.contains(['\0', '\n', '\r', '=']) {
                 return Err(GitError::InvalidAttributes);
             }
-            if value != b"unspecified" && value != b"unset" {
-                return Err(GitError::ExternalFilter(
-                    String::from_utf8_lossy(path).into_owned(),
-                ));
-            }
+            drivers.push(name);
         }
-        Ok(())
+        drivers.sort();
+        drivers.dedup();
+        Ok(drivers)
+    }
+
+    /// Runs a snapshot command with the configured external filters forced to
+    /// fail closed. This is the execution-boundary backstop for changes made
+    /// between attribute inspection and staging.
+    async fn run_with_filter_guards(
+        &self,
+        root: &Path,
+        args: &[&str],
+        guards: &[String],
+    ) -> Result<Vec<u8>, GitError> {
+        let mut command = self.command(root);
+        for name in guards {
+            command
+                .arg("-c")
+                .arg(format!("filter.{name}.required=true"))
+                .arg("-c")
+                .arg(format!("filter.{name}.clean=false"))
+                .arg("-c")
+                .arg(format!("filter.{name}.process=false"));
+        }
+        let output = command
+            .args(args)
+            .output()
+            .await
+            .map_err(|error| GitError::Unavailable(error.to_string()))?;
+        if !output.status.success() {
+            return Err(GitError::Failed {
+                command: args.join(" "),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+        Ok(output.stdout)
     }
 }
 
@@ -657,9 +824,13 @@ pub(crate) async fn local_changes_with_policy(
         LocalSelection::IncludeUntracked => Some("--all"),
     };
     if let Some(add) = add {
-        snapshot.check_preview_filters(&root, selection).await?;
+        let guards = snapshot.check_preview_filters(&root, selection).await?;
         snapshot
-            .run(&root, &["-c", "advice.addEmbeddedRepo=false", "add", add])
+            .run_with_filter_guards(
+                &root,
+                &["-c", "advice.addEmbeddedRepo=false", "add", add],
+                &guards,
+            )
             .await?;
     }
     if let Some(path) = path {
@@ -670,7 +841,11 @@ pub(crate) async fn local_changes_with_policy(
 
 /// Copies the repository's index to `index`. A repository with nothing
 /// staged yet has no index, which leaves `index` absent too.
-async fn copy_index(root: &Path, index: &Path, policy: SnapshotPolicy) -> Result<bool, GitError> {
+async fn copy_index(
+    root: &Path,
+    index: &Path,
+    policy: SnapshotPolicy,
+) -> Result<Option<PathBuf>, GitError> {
     let current = path_in_with_policy(
         root,
         &["rev-parse", "--path-format=absolute", "--git-path", "index"],
@@ -678,12 +853,69 @@ async fn copy_index(root: &Path, index: &Path, policy: SnapshotPolicy) -> Result
     )
     .await?;
     match tokio::fs::copy(&current, index).await {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(_) => Ok(Some(current)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(GitError::Unavailable(format!(
             "could not copy the index: {error}"
         ))),
     }
+}
+
+/// Copies shared-index files into the scratch Git directory. They are small
+/// metadata files, not the object database. Without this copy Git would read
+/// or rewrite the checkout's shared index while expanding a split index.
+async fn copy_shared_indexes(
+    original_index: &Path,
+    git_dir: &Path,
+    target: &Path,
+) -> Result<(), GitError> {
+    let mut sources = Vec::new();
+    if let Some(parent) = original_index.parent() {
+        sources.push(parent.to_path_buf());
+    }
+    sources.push(git_dir.to_path_buf());
+    for source in sources {
+        let mut entries = match tokio::fs::read_dir(&source).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(GitError::Unavailable(format!(
+                    "could not read the shared index directory: {error}"
+                )));
+            }
+        };
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|error| GitError::Unavailable(error.to_string()))?
+        {
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("sharedindex.")
+            {
+                continue;
+            }
+            let metadata = match tokio::fs::metadata(entry.path()).await {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(GitError::Unavailable(format!(
+                        "could not read a shared index: {error}"
+                    )));
+                }
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            tokio::fs::copy(entry.path(), target.join(entry.file_name()))
+                .await
+                .map_err(|error| {
+                    GitError::Unavailable(format!("could not copy a shared index: {error}"))
+                })?;
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a `--path` that is not one literal file: a malformed segment, a
@@ -1069,6 +1301,78 @@ mod tests {
             );
         }
         assert!(path_output(b"\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn sha256_split_indexes_keep_the_repository_object_format() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        run(dir, &["init", "-q", "--object-format=sha256", "-b", "main"]);
+        run(dir, &["config", "user.email", "dev@example.com"]);
+        run(dir, &["config", "user.name", "dev"]);
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        run(dir, &["add", "a.txt"]);
+        run(dir, &["commit", "-qm", "base"]);
+        let base = run(dir, &["rev-parse", "HEAD"]).trim().to_owned();
+        run(dir, &["update-ref", "refs/remotes/origin/main", &base]);
+        run(
+            dir,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        run(dir, &["update-index", "--split-index"]);
+        std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+        let changes = local_changes(dir, "origin", LocalSelection::Tracked, None)
+            .await
+            .unwrap();
+        assert!(changes.patch.contains("+changed"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staging_guards_fail_closed_even_when_attribute_inspection_is_bypassed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for kind in ["clean", "process"] {
+            let repo = tempfile::tempdir().unwrap();
+            let dir = repo.path();
+            let sentinel = dir.join(format!("{kind}-ran"));
+            let script = dir.join(format!("{kind}.sh"));
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\ncat >/dev/null\ntouch '{}'\nexit 1\n",
+                    sentinel.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            run(dir, &["init", "-q", "-b", "main"]);
+            run(dir, &["config", "user.email", "dev@example.com"]);
+            run(dir, &["config", "user.name", "dev"]);
+            std::fs::write(dir.join(".gitattributes"), "*.txt filter=guard\n").unwrap();
+            std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+            run(dir, &["add", "a.txt"]);
+            run(dir, &["commit", "-qm", "base"]);
+            run(
+                dir,
+                &[
+                    "config",
+                    &format!("filter.guard.{kind}"),
+                    script.to_str().unwrap(),
+                ],
+            );
+            std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+            let snapshot = Snapshot::new(dir, SnapshotPolicy::Preview).await.unwrap();
+            let output = snapshot
+                .run_with_filter_guards(dir, &["add", "-u"], &["guard".to_owned()])
+                .await;
+            assert!(output.is_err(), "{kind} guard did not fail");
+            assert!(!sentinel.exists(), "{kind} filter executed");
+        }
     }
 
     #[cfg(unix)]

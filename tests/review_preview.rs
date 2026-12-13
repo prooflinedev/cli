@@ -209,6 +209,19 @@ fn shared_indexes(root: &Path) -> Vec<(String, Vec<u8>)> {
     shared
 }
 
+fn shared_index_metadata(root: &Path) -> Vec<(String, std::time::SystemTime, u64)> {
+    let mut shared = Vec::new();
+    for entry in std::fs::read_dir(root.join(".git")).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("sharedindex.") {
+            let metadata = entry.metadata().unwrap();
+            shared.push((name, metadata.modified().unwrap(), metadata.len()));
+        }
+    }
+    shared.sort();
+    shared
+}
+
 fn manifest(output: &Output) -> Value {
     assert!(
         output.status.success() || output.status.code() == Some(1),
@@ -462,6 +475,53 @@ async fn every_disallowed_preview_combination_is_refused_before_network_or_updat
 
 #[cfg(unix)]
 #[tokio::test]
+async fn literal_filter_driver_names_cannot_bypass_the_preview_refusal() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for name in ["unspecified", "unset", "set"] {
+        for kind in ["clean", "process"] {
+            let checkout = Checkout::new(&[("a.txt", "base\n")]).await;
+            let sentinel = checkout.temporary.path().join(format!("{name}-{kind}-ran"));
+            let filter = checkout.temporary.path().join(format!("{name}-{kind}.sh"));
+            tokio::fs::write(
+                &filter,
+                format!(
+                    "#!/bin/sh\ncat >/dev/null\ntouch '{}'\nexit 1\n",
+                    sentinel.display()
+                ),
+            )
+            .await
+            .unwrap();
+            tokio::fs::set_permissions(&filter, std::fs::Permissions::from_mode(0o755))
+                .await
+                .unwrap();
+            checkout
+                .git(&[
+                    "config",
+                    &format!("filter.{name}.{kind}"),
+                    filter.to_str().unwrap(),
+                ])
+                .await;
+            checkout
+                .write(".gitattributes", &format!("*.txt filter={name}\n"))
+                .await;
+            checkout.write("a.txt", "changed\n").await;
+
+            let output = checkout.preview(&["review", "--preview", "--json"]).await;
+            assert_eq!(output.status.code(), Some(1), "{name}/{kind}");
+            assert!(output.stdout.is_empty(), "{name}/{kind} emitted a manifest");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("filter driver named"),
+                "{name}/{kind}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(!sentinel.exists(), "{name}/{kind} executed the filter");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_preview_refuses_external_filters_without_running_them_and_staged_stays_usable() {
     let checkout = Checkout::new(&[("a.txt", "base\n")]).await;
     let sentinel = checkout.root().join("filter-ran");
@@ -521,12 +581,15 @@ async fn split_indexes_worktrees_and_escaped_paths_keep_the_original_stores_unto
     let checkout = Checkout::new(&[("a.txt", "base\n")]).await;
     checkout.git(&["update-index", "--split-index"]).await;
     let shared = shared_indexes(&checkout.root());
+    let metadata = shared_index_metadata(&checkout.root());
     let index = checkout.index().await;
     checkout.write("a.txt", "split\n").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
     let output = checkout.preview(&["review", "--preview", "--json"]).await;
     assert!(output.status.success());
     assert_eq!(checkout.index().await, index);
     assert_eq!(shared_indexes(&checkout.root()), shared);
+    assert_eq!(shared_index_metadata(&checkout.root()), metadata);
 
     let worktree = checkout.temporary.path().join("linked");
     checkout
@@ -539,16 +602,29 @@ async fn split_indexes_worktrees_and_escaped_paths_keep_the_original_stores_unto
             "linked",
         ])
         .await;
-    let worktree_checkout = Checkout {
-        temporary: tempfile::tempdir().unwrap(),
-        base: checkout.base.clone(),
-    };
-    drop(worktree_checkout);
     tokio::fs::write(worktree.join("a.txt"), "linked\n")
         .await
         .unwrap();
+    let worktree_index = checkout
+        .string(&[
+            "-C",
+            worktree.to_str().unwrap(),
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "index",
+        ])
+        .await;
+    let index = tokio::fs::read(&worktree_index).await.unwrap();
     let blob = checkout
-        .string(&["hash-object", "--no-filters", "--", "a.txt"])
+        .string(&[
+            "-C",
+            worktree.to_str().unwrap(),
+            "hash-object",
+            "--no-filters",
+            "--",
+            "a.txt",
+        ])
         .await;
     assert!(!checkout.has_object(&blob).await);
     let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
@@ -566,6 +642,7 @@ async fn split_indexes_worktrees_and_escaped_paths_keep_the_original_stores_unto
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(!checkout.has_object(&blob).await);
+    assert_eq!(tokio::fs::read(worktree_index).await.unwrap(), index);
 
     checkout.write("space name \u{202e}.txt", "unicode\n").await;
     let escaped = checkout
