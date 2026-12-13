@@ -1402,6 +1402,74 @@ struct OperationSummary {
     agent_access: String,
 }
 
+/// Show the stored scopes and value schema for each setting in registry order.
+pub(crate) fn config_schema(
+    document: &serde_json::Value,
+    style: Style,
+) -> anyhow::Result<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    struct Setting {
+        key: String,
+        scopes: Vec<String>,
+        schema: serde_json::Value,
+    }
+
+    let settings: Vec<Setting> = parse(&document["settings"], "configuration schema settings")?;
+    let rows: Vec<_> = settings
+        .iter()
+        .map(|setting| {
+            let mut bounds = schema_bounds(&setting.schema);
+            if let Some(items) = setting.schema.get("items") {
+                bounds.extend(
+                    schema_bounds(items)
+                        .into_iter()
+                        .map(|bound| format!("each {bound}")),
+                );
+            }
+            vec![
+                one_line(&setting.key),
+                one_line(&setting.scopes.join(", ")),
+                schema_type(&setting.schema),
+                if bounds.is_empty() {
+                    "-".to_owned()
+                } else {
+                    bounds.join(", ")
+                },
+            ]
+        })
+        .collect();
+    let mut lines = columns(&["KEY", "SCOPE", "TYPE", "BOUNDS"], &rows);
+    let header = style.paint(Sgr::Bold, &lines[0]).to_string();
+    lines[0] = header;
+    Ok(lines)
+}
+
+fn schema_bounds(schema: &serde_json::Value) -> Vec<String> {
+    let mut bounds = Vec::new();
+    for (low, high, unit) in [
+        ("minimum", "maximum", ""),
+        ("minLength", "maxLength", " characters"),
+        ("minItems", "maxItems", " items"),
+    ] {
+        let number = |name: &str| schema[name].as_number();
+        match (number(low), number(high)) {
+            (Some(min), Some(max)) => bounds.push(format!("{min}–{max}{unit}")),
+            (Some(min), None) => bounds.push(format!("≥{min}{unit}")),
+            (None, Some(max)) => bounds.push(format!("≤{max}{unit}")),
+            (None, None) => {}
+        }
+    }
+    if let Some(choices) = schema["enum"].as_array() {
+        bounds.extend(
+            choices
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(one_line),
+        );
+    }
+    bounds
+}
+
 /// `proofline config operations`: one row per operation as the catalog
 /// reports it. `filters` are the query pairs the command sent, which an
 /// empty result names.
@@ -1671,8 +1739,9 @@ struct Proposal {
 
 /// `proofline config propose`: the change, whether it applies directly or
 /// waits for an administrator, and the command that goes on. That command
-/// starts with `prefix`, from [`crate::setup::command_prefix`], so it reaches
-/// the service and organization the proposal went to.
+/// starts with `prefix`, from [`crate::setup::program_prefix`], so it reaches
+/// the service and organization the proposal went to and trusts the root
+/// bundle given with `--ca-cert`.
 pub(crate) fn config_proposal(
     document: &serde_json::Value,
     prefix: &str,
@@ -4807,6 +4876,30 @@ mod table_tests {
     }
 
     #[test]
+    fn config_schema_shows_the_registry_limits_and_choices() {
+        let document = serde_json::json!({"settings": [
+            {"key": "sample_percent", "scopes": ["organization", "repository"],
+             "schema": {"type": "integer", "minimum": 0, "maximum": 100}},
+            {"key": "labels", "scopes": ["repository"],
+             "schema": {"type": "array", "maxItems": 8, "items": {"type": "string", "minLength": 1, "maxLength": 64}}},
+            {"key": "depth", "scopes": ["organization"],
+             "schema": {"type": "string", "enum": ["QUICK", "DEEP"]}},
+            {"key": "proof", "scopes": ["organization"], "schema": {"$ref": "#/$defs/codeModel"}}
+        ]});
+        let lines = config_schema(&document, Style::default()).unwrap();
+        assert_eq!(
+            lines,
+            [
+                "KEY             SCOPE                     TYPE       BOUNDS",
+                "sample_percent  organization, repository  integer    0–100",
+                "labels          repository                array      ≤8 items, each 1–64 characters",
+                "depth           organization              string     QUICK, DEEP",
+                "proof           organization              codeModel  -",
+            ]
+        );
+    }
+
+    #[test]
     fn config_operations_lists_one_row_per_operation() {
         assert_eq!(
             config_operations(&operation_list(), &[], Style::default()).unwrap(),
@@ -5103,8 +5196,9 @@ fn served_word(value: &serde_json::Value) -> Option<String> {
 /// `proofline config get` at a terminal: the target it read, its
 /// environments, each problem with its repair, and the pending changes.
 /// Repair and apply commands start with `prefix`, from
-/// [`crate::setup::command_prefix`], so they reach the service and
-/// organization of the read. The JSON document stays one `--json` away.
+/// [`crate::setup::program_prefix`], so they reach the service and
+/// organization of the read and trust the root bundle given with
+/// `--ca-cert`. The JSON document stays one `--json` away.
 pub(crate) fn config_summary(
     document: &serde_json::Value,
     prefix: &str,
@@ -5537,6 +5631,74 @@ mod config_summary_tests {
             ] {
                 assert!(lines.contains(&line), "{line} not in {lines:?}");
             }
+        }
+    }
+
+    /// The copied commands of a summary, between backticks.
+    fn repairs(lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .filter_map(|line| Some(line.split_once('`')?.1.rsplit_once('`')?.0.to_owned()))
+            .collect()
+    }
+
+    /// A root bundle given only with `--ca-cert` reaches each copied repair
+    /// and apply command as one shell word, after the service and
+    /// organization. One `PROOFLINE_CA_CERT` already selects stays in the
+    /// environment, which the copy reads again.
+    #[test]
+    fn repair_and_apply_commands_carry_an_explicit_ca_bundle() {
+        let document = result(
+            json!({"kind": "ORGANIZATION"}),
+            json!({"pending_changes": {"sensitive": [], "ordinary": [
+                {"change_id": CHANGE, "operation": "repository.review_settings.update"},
+            ]}}),
+            json!([{
+                "kind": "ENVIRONMENT_SETUP",
+                "reason": "The environment is not ready.",
+                "repair": {"operation": "environment.update", "parameters": {"env_id": ENVIRONMENT}},
+            }]),
+        );
+        let development = crate::origin::Origin::parse("https://dev.proofline.example").unwrap();
+        let org = uuid::Uuid::parse_str(ORG).unwrap();
+        let bundle = std::env::temp_dir()
+            .join("corp certs")
+            .join("it's root.pem");
+        let word = if cfg!(windows) {
+            format!("\"{}\"", bundle.display())
+        } else {
+            format!("'{}'", bundle.display().to_string().replace('\'', r"'\''"))
+        };
+        let given = std::ffi::OsStr::new(bundle.as_os_str());
+        for (environment, expected_prefix) in [
+            (
+                None,
+                format!(
+                    "proofline --base-url https://dev.proofline.example --org {ORG} --ca-cert {word}"
+                ),
+            ),
+            (
+                Some(given),
+                format!("proofline --base-url https://dev.proofline.example --org {ORG}"),
+            ),
+        ] {
+            let ca_cert = crate::setup::explicit_ca_cert(Some(&bundle), environment);
+            let prefix = crate::setup::program_prefix(
+                "proofline",
+                Some(&development),
+                Some(org),
+                ca_cert.as_deref(),
+            );
+            let lines = config_summary(&document, &prefix, Style::default()).unwrap();
+            assert_eq!(
+                repairs(&lines),
+                [
+                    format!(
+                        "{expected_prefix} config describe environment.update --param env_id={ENVIRONMENT}"
+                    ),
+                    format!("{expected_prefix} config apply {CHANGE}"),
+                ]
+            );
         }
     }
 

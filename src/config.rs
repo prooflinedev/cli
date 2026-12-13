@@ -167,6 +167,26 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Remove overrides from the selected organization or repository so each
+    /// key inherits its value again. The server refuses an unknown,
+    /// file-owned or locked key.
+    Unset {
+        /// The settings registry keys to stop overriding.
+        #[arg(required = true, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        keys: Vec<String>,
+        /// Remove the overrides of this repository in the selected organization.
+        #[arg(long, value_name = "REPOSITORY_ID")]
+        repo: Option<Uuid>,
+        /// The unquoted revision from the reviewed plan.
+        #[arg(long, value_parser = reviewed_revision)]
+        revision: String,
+        /// A UUID to reuse when resending this exact request.
+        #[arg(long, value_name = "UUID")]
+        idempotency_key: Uuid,
+        /// Print JSON instead of the terminal summary.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// How the input changes the selected configuration document.
@@ -238,9 +258,22 @@ pub(crate) enum Tool {
         /// value: a layer, its revision and author, or a file, commit and line.
         #[arg(long, conflicts_with_all = ["environment", "gcp_installer", "namespaces"])]
         explain: bool,
+        /// With `--explain`, explain only these settings, such as
+        /// `review.depth`; a key the read does not explain fails.
+        #[arg(value_name = "KEY", requires = "explain")]
+        keys: Vec<String>,
         /// Print the JSON document instead of the summary, the enterprise
         /// view or the `--explain` table. Output that is not a terminal and a
         /// `--gcp-installer` read are always JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List setting keys, scopes, types and bounds. Omit keys to list all settings.
+    Schema {
+        /// Select one or more exact setting names.
+        #[arg(value_name = "KEY")]
+        keys: Vec<String>,
+        /// Print the JSON schema document. Piped output is always JSON.
         #[arg(long)]
         json: bool,
     },
@@ -355,6 +388,7 @@ impl Tool {
                 }
                 Ok(("get_configuration", arguments))
             }
+            Self::Schema { .. } => bail!("`config schema` reads through API v2, not MCP"),
             Self::Operations { .. } => bail!("`config operations` reads through API v2, not MCP"),
             Self::Describe { .. } => bail!("`config describe` reads through API v2, not MCP"),
             Self::Propose { .. } => bail!("`config propose` writes through API v2, not MCP"),
@@ -365,19 +399,49 @@ impl Tool {
 /// Prints a `config get --explain` document, which a successful read must
 /// carry as an `explain` object: an empty object explains no settings. The
 /// check comes before the output choice so a script never takes an
-/// unexplained reply as the explained read it asked for.
-fn read_explained(document: &Value, json: bool) -> anyhow::Result<Verdict> {
-    anyhow::ensure!(
-        document.get("explain").is_some_and(Value::is_object),
-        "the service's configuration read has no `explain` object"
-    );
-    tools::read(document, json, render::config_explain)
+/// unexplained reply as the explained read it asked for. Named `keys` keep
+/// only those settings in both the table and the JSON document.
+fn read_explained(mut document: Value, keys: &[String], json: bool) -> anyhow::Result<Verdict> {
+    let explain = document
+        .get_mut("explain")
+        .and_then(Value::as_object_mut)
+        .context("the service's configuration read has no `explain` object")?;
+    only_named(explain, keys)?;
+    tools::read(&document, json, render::config_explain)
+}
+
+/// Keeps the named settings of an `explain` object in the order the service
+/// sent them, or all of them when none is named. A key the read does not
+/// explain fails, naming it, so a mistyped key never reads as silence.
+fn only_named(explain: &mut serde_json::Map<String, Value>, keys: &[String]) -> anyhow::Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut unknown: Vec<&str> = Vec::new();
+    for key in keys {
+        if !explain.contains_key(key) && !unknown.contains(&key.as_str()) {
+            unknown.push(key);
+        }
+    }
+    if !unknown.is_empty() {
+        bail!(
+            "this configuration read has no setting {}; run `config get --explain` to list the keys",
+            unknown
+                .iter()
+                .map(|key| format!("`{key}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    explain.retain(|key, _| keys.contains(key));
+    Ok(())
 }
 
 pub(crate) async fn run(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
+    ca_cert: Option<&std::path::Path>,
     command: Command,
     style: Style,
 ) -> anyhow::Result<Verdict> {
@@ -385,6 +449,7 @@ pub(crate) async fn run(
         Command::Tool(Tool::Get {
             enterprise: Some(enterprise),
             explain,
+            keys,
             json,
             ..
         }) => {
@@ -407,7 +472,7 @@ pub(crate) async fn run(
                 Err(refusal) => return refusal.print(json),
             };
             if explain {
-                return read_explained(&document, json);
+                return read_explained(document, &keys, json);
             }
             print_view(&document, json, || {
                 render::config_enterprise(&document, style)
@@ -416,6 +481,7 @@ pub(crate) async fn run(
         }
         Command::Tool(Tool::Get {
             explain: true,
+            keys,
             repo,
             json,
             ..
@@ -425,7 +491,34 @@ pub(crate) async fn run(
                 Ok(document) => document,
                 Err(refusal) => return refusal.print(json),
             };
-            return read_explained(&document, json);
+            return read_explained(document, &keys, json);
+        }
+        Command::Tool(Tool::Schema { keys, json }) => {
+            let mut document = organization_document(
+                origin,
+                token,
+                org,
+                "config schema",
+                "organization",
+                &[],
+                &[],
+                None,
+            )
+            .await?;
+            if !keys.is_empty() {
+                let settings = document
+                    .get_mut("settings")
+                    .and_then(Value::as_array_mut)
+                    .context("the service's configuration schema has no settings list")?;
+                let mut missing: std::collections::BTreeSet<_> =
+                    keys.iter().map(String::as_str).collect();
+                settings
+                    .retain(|entry| entry["key"].as_str().is_some_and(|key| missing.remove(key)));
+                if let Some(key) = missing.first() {
+                    bail!("unknown configuration key `{}`", crate::text::one_line(key));
+                }
+            }
+            return readable(&document, json, || render::config_schema(&document, style));
         }
         Command::Tool(Tool::Operations {
             area,
@@ -515,7 +608,7 @@ pub(crate) async fn run(
             }
             // Every invocation is a new proposal.
             change.insert("request_id".to_owned(), json!(Uuid::now_v7()));
-            let prefix = crate::setup::command_prefix(Some(&origin), org);
+            let prefix = crate::setup::program_prefix("proofline", Some(&origin), org, ca_cert);
             let answer = organization_answer(
                 origin,
                 token,
@@ -608,6 +701,27 @@ pub(crate) async fn run(
             )
             .await;
         }
+        Command::Unset {
+            keys,
+            repo,
+            revision,
+            idempotency_key,
+            json,
+        } => {
+            return write_configuration(
+                origin,
+                token,
+                org,
+                "config unset",
+                repo,
+                PlanMethod::Patch,
+                json!({ "unset": keys }),
+                &revision,
+                idempotency_key,
+                json,
+            )
+            .await;
+        }
         // An installer read is a script to save, so it stays JSON.
         Command::Tool(
             command @ Tool::Get {
@@ -690,7 +804,7 @@ pub(crate) async fn run(
         }
     };
     let (name, arguments) = command.request().await?;
-    let prefix = crate::setup::command_prefix(Some(&origin), org);
+    let prefix = crate::setup::program_prefix("proofline", Some(&origin), org, ca_cert);
     let (result, verdict, _) = call(origin, token, org, name, arguments).await?;
     // A refusal keeps its JSON document on stdout.
     if summarize && result.get("isError").and_then(Value::as_bool) != Some(true) {
@@ -757,7 +871,13 @@ async fn write_configuration(
         "organization"
     };
     let parameter = repo.as_deref().map(|id| ("repo_id", id));
-    let binding = binding_for_shape(command, target, Some(method.write_shape()))?;
+    // `config unset` sends the same PATCH that `config set` is bound to.
+    let operation = if command == "config unset" {
+        "config set"
+    } else {
+        command
+    };
+    let binding = binding_for_shape(operation, target, Some(method.write_shape()))?;
     let request = JsonRequest::Conditional(ConditionalWrite {
         method: &binding.method,
         body: input,
@@ -796,25 +916,41 @@ async fn write_configuration(
             Ok(Verdict::Done)
         }
         Err(error) => {
-            if let Some(ConfigurationProblem::ApprovalRequired {
-                approval_id,
-                approval_url,
-                approval_categories,
-            }) = error.configuration()
-            {
-                let pending = json!({
-                    "type": error.problem_type(),
-                    "approval_id": approval_id,
-                    "approval_url": approval_url,
-                    "approval_categories": approval_categories,
-                });
-                print_view(&pending, json, || {
-                    Ok(vec![
-                        format!("Approval required for {}", approval_categories.join(", ")),
-                        format!("Approve in the browser at {approval_url}"),
-                    ])
-                })?;
-                return Ok(Verdict::NotComplete);
+            match error.configuration() {
+                Some(ConfigurationProblem::ApprovalRequired {
+                    approval_id,
+                    approval_url,
+                    approval_categories,
+                }) => {
+                    let pending = json!({
+                        "type": error.problem_type(),
+                        "approval_id": approval_id,
+                        "approval_url": approval_url,
+                        "approval_categories": approval_categories,
+                    });
+                    print_view(&pending, json, || {
+                        Ok(vec![
+                            format!("Approval required for {}", approval_categories.join(", ")),
+                            format!("Approve in the browser at {approval_url}"),
+                        ])
+                    })?;
+                    return Ok(Verdict::NotComplete);
+                }
+                Some(ConfigurationProblem::KeyOwnedByFile { key, owner }) if json => {
+                    tools::json(&json!({
+                        "type": error.problem_type(),
+                        "key": key,
+                        "owner": {"path": owner.path, "commit_sha": owner.commit_sha, "line": owner.line},
+                    }))?;
+                }
+                Some(ConfigurationProblem::KeyLocked { key, owner }) if json => {
+                    tools::json(&json!({
+                        "type": error.problem_type(),
+                        "key": key,
+                        "owner": {"layer": owner.layer, "resource_id": owner.resource_id},
+                    }))?;
+                }
+                _ => {}
             }
             Err(configuration_write_refusal(
                 error,
@@ -1603,7 +1739,7 @@ async fn organization_answer(
     let config_scopes: &[&str] = match command {
         "config describe" => &["org:read", "org:configure"],
         "config plan" | "config propose" => &["org:configure"],
-        "config get" | "config operations" => &["org:read"],
+        "config get" | "config operations" | "config schema" => &["org:read"],
         _ => &[],
     };
     let (scope, login) = match (command, &body) {
@@ -1642,15 +1778,10 @@ async fn organization_answer(
                 &origin,
                 environment_token,
                 |error| {
-                    let read_login =
-                        (command == "config get").then(|| scope_login(&origin, config_scopes));
-                    organization_refusal(
-                        error,
-                        &what,
-                        target,
-                        scope,
-                        read_login.as_deref().unwrap_or(login),
-                    )
+                    if command != "config get" {
+                        return organization_refusal(error, &what, target, scope, login);
+                    }
+                    explain_refusal(error, &what, target, &origin, environment_token, scope)
                 },
             ),
             None => organization_refusal(*problem.error, &what, target, scope, login),
@@ -1723,6 +1854,43 @@ fn configuration_refusal(
         (format!("{what} needs the {requirement}"), recovery)
     };
     crate::hinted(refused(error, what), diagnostic, hint)
+}
+
+/// Word an explained read's refusal for the credential that sent it. Login
+/// refuses while `PROOFLINE_TOKEN` is set, so a 401 tells an environment token
+/// to replace or unset it first. A typed `sso_required` 403 gets the single
+/// sign-on recovery `doctor` gives.
+fn explain_refusal(
+    error: ApiError,
+    what: &str,
+    target: &str,
+    origin: &Origin,
+    environment_token: bool,
+    scope: &str,
+) -> anyhow::Error {
+    let login = scope_login(origin, &[scope]);
+    match (error.status(), error.code()) {
+        (Some(401), _) => {
+            let hint = if environment_token {
+                format!(
+                    "replace `PROOFLINE_TOKEN` with a valid token that has the {scope} scope, or unset it and run `{login}`"
+                )
+            } else {
+                format!("run `{login}`")
+            };
+            crate::hinted(
+                refused(error, what),
+                format!("{what} needs a valid sign-in with the {scope} scope"),
+                hint,
+            )
+        }
+        (Some(403), Some("sso_required")) => crate::hinted(
+            refused(error, what),
+            format!("{what} needs single sign-on"),
+            "complete single sign-on in the Proofline console, then retry",
+        ),
+        _ => organization_refusal(error, what, target, scope, &login),
+    }
 }
 
 /// The cause of an HTTP 401 or 403 refusal on an organization endpoint,
@@ -2479,6 +2647,65 @@ mod tests {
         ] {
             assert!(parse(refused).is_err(), "{refused:?}");
         }
+    }
+
+    #[test]
+    fn explain_takes_keys_anywhere_and_keys_require_it() {
+        let parse = |args: &[&str]| Config::try_parse_from([&["config", "get"], args].concat());
+        let keys = |args: &[&str]| match parse(args).unwrap().command {
+            super::Tool::Get {
+                explain,
+                keys,
+                json,
+                ..
+            } => (explain, keys, json),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(keys(&["--explain"]), (true, vec![], false));
+        let named = (
+            true,
+            vec!["review.depth".to_owned(), "proof".to_owned()],
+            true,
+        );
+        assert_eq!(
+            keys(&["--explain", "review.depth", "proof", "--json"]),
+            named
+        );
+        assert_eq!(
+            keys(&["review.depth", "--json", "proof", "--explain"]),
+            named
+        );
+        assert!(parse(&["review.depth"]).is_err());
+    }
+
+    #[test]
+    fn named_keys_keep_their_settings_and_an_unknown_key_is_named() {
+        let mut document = json!({"explain": {
+            "proof": {"value": "anthropic", "source": {"kind": "defaults"}},
+            "review.depth": {
+                "value": "deep",
+                "source": {"kind": "document", "layer": "organization", "revision": "9"},
+                "file_owner": {"kind": "file", "path": ".proofline.yaml", "line": 2, "commit_sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"}
+            },
+            "review.language": {"value": "en", "source": {"kind": "defaults"}}
+        }});
+        let explain = document["explain"].as_object_mut().unwrap();
+        let error = super::only_named(
+            &mut explain.clone(),
+            &["proof".to_owned(), "nope".to_owned(), "nope".to_owned()],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("no setting `nope`;"), "{error}");
+        super::only_named(&mut explain.clone(), &[]).unwrap();
+        super::only_named(explain, &["review.depth".to_owned()]).unwrap();
+        let lines = crate::render::config_explain(&document).unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].starts_with("review.depth"), "{lines:?}");
+        assert!(
+            lines[1].ends_with("organization revision 9 (edit .proofline.yaml:2 at 4b825dc642cb)"),
+            "{lines:?}"
+        );
     }
 
     #[test]

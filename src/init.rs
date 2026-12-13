@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use crate::api::{ApiError, Http, McpHttpError};
 use crate::clerk_pkce::{AuthorizationRefused, try_open_browser};
+use crate::connections::{self, Slack};
 use crate::credentials::{self, Credential, CredentialError};
 use crate::device::{self, DeviceError};
 use crate::mcp::{self, McpError};
@@ -137,6 +138,7 @@ pub(crate) async fn run(
                 args.ca_cert.as_deref(),
                 std::env::var_os("PROOFLINE_CA_CERT").as_deref(),
             );
+            let slack = slack_state(&http, &credential).await;
             let mut stdout = std::io::stdout().lock();
             let lines = ladder(
                 &status,
@@ -145,6 +147,7 @@ pub(crate) async fn run(
                 http.origin(),
                 ca_cert.as_deref(),
                 &credential,
+                slack,
             );
             for line in lines {
                 writeln!(stdout, "{line}")?;
@@ -303,12 +306,15 @@ async fn device_sign_in(
         args.ca_cert.as_deref(),
         crate::doctor::Purpose::SignIn,
         std::io::stderr().lock(),
-    )? == Verdict::Blocked
+    )
+    .await?
+        == Verdict::Blocked
     {
         return Ok(Err(Stop::Preflight));
     }
     let login_args = LoginArgs {
         mcp: false,
+        port: None,
         scopes,
         add_scopes: Vec::new(),
         scoped: true,
@@ -472,6 +478,7 @@ fn ladder(
     origin: &Origin,
     ca_cert: Option<&Path>,
     credential: &Credential,
+    slack: Option<Slack>,
 ) -> Vec<String> {
     let organization = credential.organization_id;
     let prefix = setup::program_prefix(program, Some(origin), Some(organization), ca_cert);
@@ -555,10 +562,7 @@ fn ladder(
     lines.push("Optional, when the person asks for one:".to_owned());
     let mut optional_steps = Vec::new();
     let indented = format!("        {prefix}");
-    let has_org_read = credential
-        .scope
-        .as_deref()
-        .is_some_and(|scope| scope.split_whitespace().any(|scope| scope == "org:read"));
+    let has_org_read = has_org_read(credential);
     // Each optional rung reads the organization with org:read, so the step
     // that adds it comes before any of them and holds when Rung 2 is skipped.
     let org_read = if has_org_read {
@@ -593,8 +597,13 @@ fn ladder(
             "run in that repository's checkout to validate the local draft (requires current write access)",
         ),
         (
-            format!("Rung 3  {prefix}connections list"),
-            "see whether Slack is connected. Connecting requires admission to the Slack private beta. https://proofline.sh/help/connect-slack/",
+            format!("Rung 3  {prefix}connections list --kind messages"),
+            match slack {
+                None => "see whether Slack is connected. Connecting requires admission to the Slack private beta. https://proofline.sh/help/connect-slack/",
+                Some(Slack::Connected) => "Slack: connected. See the workspace",
+                Some(Slack::NeedsAttention) => "Slack: needs attention. See the reason",
+                Some(Slack::NotConnected) => "Slack: not connected. Connecting requires admission to the Slack private beta. https://proofline.sh/help/connect-slack/",
+            },
         ),
         cloud_evidence_step,
     ]);
@@ -609,6 +618,32 @@ fn ladder(
         "`proofline setup guide` prints the pointer a coding agent follows from here.".to_owned(),
     );
     lines
+}
+
+fn has_org_read(credential: &Credential) -> bool {
+    credential
+        .scope
+        .as_deref()
+        .is_some_and(|scope| scope.split_whitespace().any(|scope| scope == "org:read"))
+}
+
+/// Whether Slack is connected, from the read `connections list` makes. None
+/// when the sign-in lacks org:read or the read fails: Rung 3 then names the
+/// command without a state.
+async fn slack_state(http: &Http, credential: &Credential) -> Option<Slack> {
+    if !has_org_read(credential) {
+        return None;
+    }
+    let token =
+        (credential.source == credentials::Source::Environment).then(|| credential.token.clone());
+    connections::list_document(
+        http.origin().clone(),
+        token,
+        Some(credential.organization_id),
+    )
+    .await
+    .ok()
+    .map(|document| Slack::read(&document))
 }
 
 /// Where Rung 4, cloud evidence, stands, from the setup status's
@@ -653,7 +688,7 @@ impl CloudEvidence {
     const fn command(&self) -> &'static str {
         match self {
             Self::Pending(_) => "setup status",
-            Self::Unreported | Self::NotStarted | Self::Done(_) => "connections list",
+            Self::Unreported | Self::NotStarted | Self::Done(_) => "connections list --kind clouds",
         }
     }
 
@@ -870,8 +905,8 @@ mod tests {
 
     use super::names;
     use super::{
-        DEFAULT_POLL, Installation, MAX_POLL, Stop, app_line, installation, ladder, poll_interval,
-        program, reusable, setup_scopes, sign_in_stop,
+        DEFAULT_POLL, Installation, MAX_POLL, Slack, Stop, app_line, installation, ladder,
+        poll_interval, program, reusable, setup_scopes, sign_in_stop,
     };
     use crate::StorageRefused;
     use crate::api::ApiError;
@@ -1031,7 +1066,15 @@ mod tests {
             organization_id: organization,
             ..stored(&crate::config::SETUP_SCOPES.join(" "), None)
         };
-        ladder(status, true, "proofline", &default(), None, &credential)
+        ladder(
+            status,
+            true,
+            "proofline",
+            &default(),
+            None,
+            &credential,
+            None,
+        )
     }
 
     /// The line that starts with `start`, trimmed, or a panic naming the ladder.
@@ -1052,6 +1095,7 @@ mod tests {
             &default(),
             None,
             &stored("setup:write", None),
+            None,
         );
         assert_eq!(lines[1], app_line(false));
         for line in &lines {
@@ -1090,8 +1134,11 @@ mod tests {
         assert_eq!(line(&lines, "Rung 2"), "Rung 2  Repository YAML");
         line(&lines, &format!("{prefix}doctor --repo OWNER/REPO "));
         for (rung, command) in [
-            ("Rung 3", format!("{prefix}connections list ")),
-            ("Rung 4", format!("{prefix}connections list ")),
+            (
+                "Rung 3",
+                format!("{prefix}connections list --kind messages "),
+            ),
+            ("Rung 4", format!("{prefix}connections list --kind clouds ")),
         ] {
             assert!(
                 line(&lines, rung).starts_with(&format!("{rung}  {command}")),
@@ -1100,6 +1147,53 @@ mod tests {
         }
         assert!(line(&lines, "Rung 3").ends_with("https://proofline.sh/help/connect-slack/"));
         assert!(line(&lines, &format!("{prefix}config get --explain")).contains("OWNER/REPO"));
+    }
+
+    #[test]
+    fn rung_three_reports_slack_from_the_connection_list_read() {
+        let organization = Uuid::from_u128(42);
+        let prefix = format!("proofline --org {organization} ");
+        let credential = Credential {
+            organization_id: organization,
+            ..stored(&crate::config::SETUP_SCOPES.join(" "), None)
+        };
+        let status = json!({"first_pull_request_review_complete": true,
+            "gaps": [], "blockers": []});
+        let rung_three = |slack| {
+            let lines = ladder(
+                &status,
+                true,
+                "proofline",
+                &default(),
+                None,
+                &credential,
+                slack,
+            );
+            line(&lines, "Rung 3").to_owned()
+        };
+        for (slack, purpose) in [
+            (None, "see whether Slack is connected."),
+            (Some(Slack::Connected), "Slack: connected."),
+            (Some(Slack::NeedsAttention), "Slack: needs attention."),
+            (Some(Slack::NotConnected), "Slack: not connected."),
+        ] {
+            let line = rung_three(slack);
+            assert!(
+                line.starts_with(&format!(
+                    "Rung 3  {prefix}connections list --kind messages "
+                )),
+                "{line}"
+            );
+            assert!(line.contains(purpose), "{line}");
+        }
+        assert!(
+            !rung_three(Some(Slack::Connected)).contains("connect-slack"),
+            "a connected workspace needs no connection guide"
+        );
+        assert!(
+            rung_three(Some(Slack::NotConnected))
+                .ends_with("https://proofline.sh/help/connect-slack/")
+        );
     }
 
     #[test]
@@ -1122,7 +1216,7 @@ mod tests {
         // An older server leaves the rung as it was.
         let unreported = rung_four(None);
         assert!(
-            unreported.starts_with(&format!("Rung 4  {prefix}connections list ")),
+            unreported.starts_with(&format!("Rung 4  {prefix}connections list --kind clouds ")),
             "{unreported}"
         );
         assert!(unreported.ends_with(
@@ -1132,7 +1226,7 @@ mod tests {
         for evidence in [json!([]), json!([environment("Staging", false, false)])] {
             let line = rung_four(Some(evidence));
             assert!(
-                line.starts_with(&format!("Rung 4  {prefix}connections list ")),
+                line.starts_with(&format!("Rung 4  {prefix}connections list --kind clouds ")),
                 "{line}"
             );
             assert!(line.contains("not started: no environment has a cloud connection."));
@@ -1155,7 +1249,7 @@ mod tests {
             environment("Production", true, true),
         ])));
         assert!(
-            done.starts_with(&format!("Rung 4  {prefix}connections list ")),
+            done.starts_with(&format!("Rung 4  {prefix}connections list --kind clouds ")),
             "{done}"
         );
         assert!(done.contains("done: Kian holds ready inventory for Production."));
@@ -1173,7 +1267,15 @@ mod tests {
         let status = json!({"first_pull_request_review_complete": true, "blockers": []});
         let setup = crate::config::SETUP_SCOPES.join(" ");
         let optional = |credential: &Credential| {
-            let lines = ladder(&status, true, "proofline", &default(), None, credential);
+            let lines = ladder(
+                &status,
+                true,
+                "proofline",
+                &default(),
+                None,
+                credential,
+                None,
+            );
             let start = lines
                 .iter()
                 .position(|line| line == "Optional, when the person asks for one:")
@@ -1220,7 +1322,9 @@ mod tests {
         });
         assert_eq!(lines[0], "  Rung 2  Repository YAML");
         assert!(lines.iter().all(|line| !line.contains("org:read")));
-        assert!(line(&lines, "Rung 3").starts_with(&format!("Rung 3  {prefix}connections list ")));
+        assert!(line(&lines, "Rung 3").starts_with(&format!(
+            "Rung 3  {prefix}connections list --kind messages "
+        )));
 
         // PROOFLINE_TOKEN outranks a stored sign-in, so the step names both
         // ways to reach org:read.
@@ -1456,6 +1560,7 @@ mod tests {
             &origin,
             None,
             &credential,
+            None,
         );
         assert!(
             lines[3].ends_with("run later commands as /opt/bin/proofline."),
@@ -1482,6 +1587,7 @@ mod tests {
             &loopback,
             None,
             &credential,
+            None,
         );
         line(
             &lines,
@@ -1510,6 +1616,7 @@ mod tests {
             &origin,
             Some(bundle),
             &credential,
+            None,
         );
         let prefix = format!(
             "/opt/bin/proofline --base-url https://proofline.example:8443 --org {organization} --ca-cert '/etc/corp certs/it'\\''s root.pem' "
@@ -1550,6 +1657,7 @@ mod tests {
             &origin,
             None,
             &credential,
+            None,
         );
         assert!(without.iter().all(|line| !line.contains("--ca-cert")));
         assert_eq!(

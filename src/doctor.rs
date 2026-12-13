@@ -32,15 +32,24 @@ const NOT_REGULAR: &str = "configuration entry must be a regular file";
 const TOO_LARGE: &str = "configuration exceeds the 64 KiB file limit";
 
 #[derive(Debug, clap::Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent command-line flag"
+)]
 pub(crate) struct DoctorArgs {
     #[command(flatten)]
     pub repository: RepositoryArgs,
     /// Print the diagnostics as one JSON object.
     #[arg(long)]
     pub json: bool,
-    /// Inspect local CLI, Claude Code, proxy and CA configuration.
+    /// Inspect CLI, Claude Code, proxy and CA configuration, then connect to
+    /// Proofline and the Clerk issuer through it.
     #[arg(long, conflicts_with_all = ["status", "repo"])]
     pub env: bool,
+    /// With --env, skip the TLS requests to the Proofline origin and the
+    /// Clerk issuer, so every check runs locally.
+    #[arg(long, requires = "env")]
+    pub offline: bool,
     /// List the organization's setup gaps instead of checking the checkout.
     #[arg(long, conflicts_with = "repo")]
     pub status: bool,

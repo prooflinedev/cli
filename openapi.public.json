@@ -18777,6 +18777,16 @@
             },
             "description": "urn:proofline:api:v2:not_found. No configuration at this target is visible to this caller."
           },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The repository's configuration could not be verified at a pinned commit. Retry after the default-branch capture is verified."
+          },
           "default": {
             "content": {
               "application/problem+json": {
@@ -21534,6 +21544,16 @@
               }
             },
             "description": "urn:proofline:api:v2:not_found. No configuration at this target is visible to this caller."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The repository's configuration could not be verified at a pinned commit. Retry after the default-branch capture is verified."
           },
           "default": {
             "content": {

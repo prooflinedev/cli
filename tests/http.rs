@@ -3115,6 +3115,95 @@ fn reviews_page() -> Value {
     })
 }
 
+#[tokio::test]
+async fn reviews_resolves_a_full_repository_name_and_reads_the_bounded_page() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    let app = Router::new().fallback(move |request: axum::extract::Request| {
+        let seen = Arc::clone(&seen);
+        async move {
+            assert_eq!(request.method(), axum::http::Method::GET);
+            assert_eq!(request.headers()[header::AUTHORIZATION], format!("Bearer {TOKEN}"));
+            let uri = request.uri().to_string().trim_end_matches('?').to_owned();
+            seen.lock().unwrap().push(uri.clone());
+            if uri == format!("/api/v1/organizations/{ORG}/review-repository-source?full_name=Acme%2FWeb.Service") {
+                return Json(json!({"repository_id": REPOSITORY})).into_response();
+            }
+            if uri.starts_with(&format!("/v2/orgs/{ORG}/repos/{REPOSITORY}/reviews")) {
+                return Json(reviews_page()).into_response();
+            }
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({"type": "urn:proofline:api:v2:not_found", "title": "Not Found",
+                    "status": 404, "detail": "repository not found"})),
+            )
+                .into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let resolve = format!(
+        "/api/v1/organizations/{ORG}/review-repository-source?full_name=Acme%2FWeb.Service"
+    );
+    let reviews = format!("/v2/orgs/{ORG}/repos/{REPOSITORY}/reviews");
+    let head = "c".repeat(40);
+    for (filters, path) in [
+        (vec![], reviews.clone()),
+        (
+            vec!["--pr", "7", "--head-sha", &head],
+            format!("{reviews}?pull_request_number=7&head_sha={head}"),
+        ),
+    ] {
+        let mut args = vec!["reviews", "--repo", "Acme/Web.Service"];
+        args.extend(filters);
+        let output = cli(&origin, &args).await;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            reviews_page()
+        );
+        assert_eq!(
+            std::mem::take(&mut *requests.lock().unwrap()),
+            [resolve.clone(), path]
+        );
+    }
+
+    let missing = cli(&origin, &["reviews", "--repo", "acme/missing"]).await;
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("repository not found"));
+    assert_eq!(
+        std::mem::take(&mut *requests.lock().unwrap()),
+        [format!(
+            "/api/v1/organizations/{ORG}/review-repository-source?full_name=acme%2Fmissing"
+        )]
+    );
+
+    let conflict = cli(
+        &origin,
+        &[
+            "reviews",
+            "--repo",
+            "Acme/Web.Service",
+            "--repository-id",
+            REPOSITORY,
+        ],
+    )
+    .await;
+    assert_eq!(conflict.status.code(), Some(1), "{conflict:?}");
+    let error = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        error.contains("cannot be used with")
+            && error.contains("--repo")
+            && error.contains("--repository-id"),
+        "{error}"
+    );
+    assert!(requests.lock().unwrap().is_empty());
+    server.abort();
+}
+
 /// The continuation that page one of a pull request's history prints reads
 /// page two through the same command, scoped to the named repository when
 /// another owner's repository has the same name, without reading page one

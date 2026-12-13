@@ -812,6 +812,35 @@
         "token_scope": "org:configure"
       }
     ],
+    "config schema": [
+      {
+        "method": "GET",
+        "operation_id": "get_configuration_schema",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/config/schema",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
     "config set": [
       {
         "method": "PATCH",
@@ -1970,6 +1999,72 @@
       }
     ],
     "reviews": [
+      {
+        "method": "GET",
+        "operation_id": "find_repository_reviews",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "Only reviews of this full commit SHA. A branch name is refused.",
+            "in": "query",
+            "name": "head_sha",
+            "schema": {
+              "description": "Only reviews of this full commit SHA. A branch name is refused.",
+              "pattern": "^[0-9a-fA-F]{40}$",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only runs of this pull request.",
+            "in": "query",
+            "name": "pull_request_number",
+            "schema": {
+              "description": "Only runs of this pull request.",
+              "format": "int64",
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/repos/{repo_id}/reviews",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "repository",
+        "token_scope": "reviews:read"
+      }
+    ],
+    "reviews --repo": [
       {
         "method": "GET",
         "operation_id": "find_repository_reviews",

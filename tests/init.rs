@@ -275,6 +275,7 @@ async fn an_installed_organization_gets_the_brief_and_exit_zero() {
         "`apply_config`",
         "`proofline config apply --file change.yaml --revision REVISION --idempotency-key UUID`",
         "`list_operations` | `proofline config operations`",
+        "`proofline config schema KEY --json`",
         "`describe_operation` | `proofline config describe OPERATION --param NAME=VALUE`",
     ] {
         assert!(GUIDE.contains(tool), "{tool}");
@@ -897,7 +898,7 @@ async fn the_ladder_and_doctor_agree_on_the_proofline_path_runs() {
         let home = tempfile::tempdir().unwrap();
         let mut init = init_command(&origin, home.path());
         let mut doctor = tokio::process::Command::new(binary);
-        doctor.args(["doctor", "--env", "--json"]);
+        doctor.args(["doctor", "--env", "--offline", "--json"]);
         isolate(&mut doctor, home.path());
         for command in [&mut init, &mut doctor] {
             match &path {

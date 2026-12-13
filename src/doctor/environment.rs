@@ -1,11 +1,14 @@
-//! Offline diagnostics for Claude Code's Proofline stdio server. `doctor
-//! --env` refuses any problem; `init` runs the same checks before sign-in and
-//! stops only on the trust and proxy problems that would break the CLI's own
-//! sign-in, since PATH and Claude MCP registration matter only to Claude Code.
+//! Diagnostics for Claude Code's Proofline stdio server. `doctor --env`
+//! refuses any problem and, unless `--offline`, makes one TLS request each to
+//! the Proofline origin and the Clerk issuer with the client sign-in uses;
+//! `init` runs the local checks before sign-in and stops only on the trust and
+//! proxy problems that would break the CLI's own sign-in, since PATH and
+//! Claude MCP registration matter only to Claude Code.
 
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use hyper_util::client::proxy::matcher::Matcher;
@@ -31,7 +34,11 @@ struct Check {
 #[derive(Clone, Copy)]
 pub(crate) enum Purpose<'a> {
     /// `doctor --env`: every problem blocks Claude Code's stdio checks.
-    Claude { origin: Option<&'a Origin> },
+    /// `probe` is false under `--offline`.
+    Claude {
+        origin: Option<&'a Origin>,
+        probe: bool,
+    },
     /// `init` before sign-in: only problems that break the CLI's own
     /// connection block.
     SignIn,
@@ -300,7 +307,7 @@ fn ca_bundle(name: &'static str, value: Option<&OsStr>) -> Check {
     )
 }
 
-pub(crate) fn inspect(
+pub(crate) async fn inspect(
     json: bool,
     explicit_ca: Option<&Path>,
     purpose: Purpose<'_>,
@@ -342,22 +349,190 @@ pub(crate) fn inspect(
     ];
     let read = |name: &str| std::env::var(name).ok();
     checks.push(proxy(["HTTPS_PROXY", "https_proxy"], &read));
-    if let Purpose::Claude { origin } = purpose {
+    let clerk = read(crate::clerk_sign_in::ISSUER_VARIABLE)
+        .and_then(|value| Origin::parse(value.trim()).ok());
+    if let Purpose::Claude { origin, .. } = purpose {
         checks.push(proxy(["HTTP_PROXY", "http_proxy"], &read));
         checks.push(proxy(["ALL_PROXY", "all_proxy"], &read));
-        let clerk = read(crate::clerk_sign_in::ISSUER_VARIABLE)
-            .and_then(|value| Origin::parse(value.trim()).ok());
         checks.push(no_proxy(&read, [origin, clerk.as_ref()]));
     } else {
         checks.push(no_proxy(&read, [None, None]));
     }
-    for name in tls::CA_BUNDLE_VARIABLES {
-        checks.push(ca_bundle(name, std::env::var_os(name).as_deref()));
+    let mut ca_settings = Vec::new();
+    let mut ca_problem = false;
+    for (name, value) in tls::CA_BUNDLE_VARIABLES
+        .into_iter()
+        .map(|name| (name, std::env::var_os(name)))
+        .chain(explicit_ca.map(|path| ("--ca-cert", Some(path.as_os_str().to_owned()))))
+    {
+        let check = ca_bundle(name, value.as_deref());
+        ca_problem |= check.fix.is_some();
+        if value.is_some_and(|value| !value.is_empty()) {
+            ca_settings.push(name);
+        }
+        checks.push(check);
     }
-    if let Some(path) = explicit_ca {
-        checks.push(ca_bundle("--ca-cert", Some(path.as_os_str())));
+    if let Purpose::Claude { origin, probe } = purpose {
+        let skipped = if !probe {
+            Some("not probed (--offline)")
+        } else if ca_problem {
+            Some("not probed until the CA settings above are fixed")
+        } else if origin.is_none() {
+            Some("not probed: --base-url is not a valid origin")
+        } else {
+            None
+        };
+        if let Some(reason) = skipped {
+            checks.push(Check::new(ORIGIN_CHECK, reason));
+            checks.push(Check::new(ISSUER_CHECK, reason));
+        } else if let Some(origin) = origin {
+            // Every configured file parsed above, so this adds the same roots
+            // sign-in trusts.
+            tls::trust(explicit_ca)?;
+            let client = probe_client()?;
+            checks.extend(reachability(&client, origin, clerk, &ca_settings).await);
+        }
     }
     report(&checks, json, purpose, &mut out)
+}
+
+const ORIGIN_CHECK: &str = "Proofline origin";
+const ISSUER_CHECK: &str = "Clerk issuer";
+/// Bounds each probe, connection and TLS handshake included.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The client sign-in builds, with its roots and environment proxy settings,
+/// but a short timeout.
+fn probe_client() -> anyhow::Result<reqwest::Client> {
+    crate::api::client_builder()
+        .user_agent(crate::api::USER_AGENT)
+        .timeout(PROBE_TIMEOUT)
+        .connect_timeout(PROBE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .context("could not build the HTTPS client")
+}
+
+enum Reach {
+    Answered(reqwest::Response),
+    Untrusted(String),
+    Unreachable(String),
+}
+
+async fn reach(client: &reqwest::Client, url: reqwest::Url) -> Reach {
+    match client.get(url).send().await {
+        Ok(response) => Reach::Answered(response),
+        Err(error) => classify(&error),
+    }
+}
+
+/// Separates a certificate the client's roots reject from every other
+/// failure. Messages come from the innermost error, never the proxy URL.
+fn classify(error: &reqwest::Error) -> Reach {
+    if error.is_timeout() {
+        return Reach::Unreachable(format!("no answer within {} s", PROBE_TIMEOUT.as_secs()));
+    }
+    let mut innermost: &dyn std::error::Error = error;
+    let mut next: Option<&dyn std::error::Error> = Some(error);
+    while let Some(current) = next {
+        match current.downcast_ref::<rustls::Error>() {
+            Some(tls @ rustls::Error::InvalidCertificate(_)) => {
+                return Reach::Untrusted(tls.to_string());
+            }
+            Some(tls) => return Reach::Unreachable(tls.to_string()),
+            None => {}
+        }
+        innermost = current;
+        // An I/O error's `source` skips the error it wraps.
+        next = current
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            .map_or_else(|| current.source(), |inner| Some(inner));
+    }
+    Reach::Unreachable(innermost.to_string())
+}
+
+fn reach_check(name: &'static str, origin: &Origin, reach: &Reach, ca_settings: &[&str]) -> Check {
+    match reach {
+        Reach::Answered(response) => {
+            // A localhost origin may use plain HTTP.
+            let tls = if origin.join([]).scheme() == "https" {
+                " over verified TLS"
+            } else {
+                ""
+            };
+            Check::new(
+                name,
+                format!(
+                    "{origin} is reachable{tls} (HTTP {})",
+                    response.status().as_u16()
+                ),
+            )
+        }
+        Reach::Untrusted(reason) => {
+            let fix = if ca_settings.is_empty() {
+                "A TLS-inspecting proxy may be re-signing the connection. Export SSL_CERT_FILE with the path of a PEM file holding your corporate root CA, or pass --ca-cert FILE, then rerun proofline doctor --env.".to_owned()
+            } else {
+                format!(
+                    "Add the corporate root CA that signs this connection to the PEM file named by {}, then rerun proofline doctor --env.",
+                    ca_settings.join(" or ")
+                )
+            };
+            Check::problem(
+                name,
+                format!("TLS verification failed for {origin}: {reason}"),
+                fix,
+            )
+        }
+        Reach::Unreachable(reason) => Check::problem(
+            name,
+            format!("{origin} is unreachable: {reason}"),
+            "Check that HTTPS_PROXY names a proxy this machine can reach, or that the network allows a direct connection, then rerun proofline doctor --env.",
+        ),
+    }
+}
+
+/// Probes the origin through `/auth/clerk/cli-config`, whose answer names
+/// the issuer a sign-in or renewal uses when `PROOFLINE_CLERK_ISSUER` does
+/// not, then probes that issuer.
+async fn reachability(
+    client: &reqwest::Client,
+    origin: &Origin,
+    explicit_issuer: Option<Origin>,
+    ca_settings: &[&str],
+) -> [Check; 2] {
+    #[derive(serde::Deserialize)]
+    struct Published {
+        issuer: String,
+    }
+
+    let reached = reach(client, origin.join(["auth", "clerk", "cli-config"])).await;
+    let origin_check = reach_check(ORIGIN_CHECK, origin, &reached, ca_settings);
+    let issuer = match (explicit_issuer, reached) {
+        (Some(issuer), _) => Ok(issuer),
+        (None, Reach::Answered(response)) => match response.status() {
+            reqwest::StatusCode::OK => response
+                .json::<Published>()
+                .await
+                .ok()
+                .and_then(|published| Origin::parse(&published.issuer).ok())
+                .ok_or("not probed: the Proofline origin published no valid issuer"),
+            reqwest::StatusCode::NOT_FOUND => {
+                Err("not probed: the Proofline origin publishes no Clerk sign-in")
+            }
+            _ => Err("not probed: the Proofline origin did not publish its Clerk settings"),
+        },
+        (None, _) => Err("not probed until the Proofline origin is reachable"),
+    };
+    let issuer_check = match issuer {
+        Ok(issuer) => {
+            let reached = reach(client, issuer.join([])).await;
+            reach_check(ISSUER_CHECK, &issuer, &reached, ca_settings)
+        }
+        Err(reason) => Check::new(ISSUER_CHECK, reason),
+    };
+    [origin_check, issuer_check]
 }
 
 fn report(
@@ -392,7 +567,10 @@ fn report(
 mod tests {
     use super::*;
 
-    const CLAUDE: Purpose<'static> = Purpose::Claude { origin: None };
+    const CLAUDE: Purpose<'static> = Purpose::Claude {
+        origin: None,
+        probe: false,
+    };
 
     #[test]
     fn proxy_urls_are_checked_in_both_cases_without_disclosing_credentials() {
@@ -566,6 +744,184 @@ mod tests {
                 .unwrap()
                 .contains("CLI setup continues")
         );
+    }
+
+    const PROBE_CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/probe-ca.pem");
+
+    /// Serves HTTPS on 127.0.0.1 with a certificate from the test CA and
+    /// answers every request with `status` and `body`.
+    fn tls_server(status: &'static str, body: String) -> Origin {
+        use rustls::pki_types::pem::PemObject as _;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use std::io::Read as _;
+
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        let chain = CertificateDer::pem_file_iter(format!("{fixtures}/probe-server.pem"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_file(format!("{fixtures}/probe-server-key.pem")).unwrap();
+        let config = std::sync::Arc::new(
+            #[expect(deprecated, reason = "the CLI's client uses the same ring provider")]
+            rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for tcp in listener.incoming().flatten() {
+                let connection = rustls::ServerConnection::new(config.clone()).unwrap();
+                let mut stream = rustls::StreamOwned::new(connection, tcp);
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => request.extend_from_slice(&buffer[..read]),
+                    }
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.flush();
+            }
+        });
+        Origin::parse(&format!("https://127.0.0.1:{port}")).unwrap()
+    }
+
+    /// An origin on a local port nothing listens on.
+    fn closed_port() -> Origin {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        Origin::parse(&format!("https://127.0.0.1:{port}")).unwrap()
+    }
+
+    fn client(trust_test_ca: bool) -> reqwest::Client {
+        let builder = crate::api::client_builder()
+            .no_proxy()
+            .timeout(PROBE_TIMEOUT);
+        let builder = if trust_test_ca {
+            builder.tls_certs_merge(tls::read(PROBE_CA.as_ref()).unwrap())
+        } else {
+            builder
+        };
+        builder.build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_probe_reaches_a_trusted_origin_and_the_issuer_it_publishes() {
+        let issuer = closed_port();
+        let origin = tls_server(
+            "200 OK",
+            serde_json::json!({"issuer": issuer.to_string(), "client_id": "test", "default": true})
+                .to_string(),
+        );
+        let [reached, unreachable] = reachability(&client(true), &origin, None, &[]).await;
+        assert!(reached.fix.is_none(), "{}", reached.detail);
+        assert!(
+            reached
+                .detail
+                .ends_with("is reachable over verified TLS (HTTP 200)"),
+            "{}",
+            reached.detail
+        );
+        assert_eq!(unreachable.name, ISSUER_CHECK);
+        assert!(
+            unreachable
+                .detail
+                .starts_with(&format!("{issuer} is unreachable: ")),
+            "{}",
+            unreachable.detail
+        );
+        assert!(unreachable.blocks(CLAUDE));
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_certificate_names_the_ca_setting_to_add() {
+        let origin = tls_server("404 Not Found", String::new());
+        let [untrusted, issuer] = reachability(&client(false), &origin, None, &[]).await;
+        assert!(
+            untrusted
+                .detail
+                .starts_with(&format!("TLS verification failed for {origin}: ")),
+            "{}",
+            untrusted.detail
+        );
+        assert!(untrusted.fix.as_deref().unwrap().contains("SSL_CERT_FILE"));
+        assert!(untrusted.blocks(CLAUDE));
+        assert_eq!(
+            issuer.detail,
+            "not probed until the Proofline origin is reachable"
+        );
+
+        // An explicit issuer is probed even when the origin is not trusted,
+        // and the fix names the CA settings already in use.
+        let [_, untrusted] = reachability(
+            &client(false),
+            &origin,
+            Some(origin.clone()),
+            &["--ca-cert"],
+        )
+        .await;
+        assert!(
+            untrusted.detail.starts_with("TLS verification failed"),
+            "{}",
+            untrusted.detail
+        );
+        assert!(
+            untrusted
+                .fix
+                .as_deref()
+                .unwrap()
+                .contains("the PEM file named by --ca-cert"),
+            "{:?}",
+            untrusted.fix
+        );
+
+        // A deployment without Clerk publishes nothing to probe.
+        let [reached, issuer] = reachability(&client(true), &origin, None, &[]).await;
+        assert!(reached.fix.is_none(), "{}", reached.detail);
+        assert_eq!(
+            issuer.detail,
+            "not probed: the Proofline origin publishes no Clerk sign-in"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_skips_both_probes() {
+        let origin = closed_port();
+        let mut out = Vec::new();
+        let verdict = inspect(
+            true,
+            None,
+            Purpose::Claude {
+                origin: Some(&origin),
+                probe: false,
+            },
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        for name in [ORIGIN_CHECK, ISSUER_CHECK] {
+            let check = body["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|check| check["name"] == name)
+                .unwrap();
+            assert_eq!(check["detail"], "not probed (--offline)");
+        }
+        let _ = verdict;
     }
 
     fn user_entry(directory: &Path, server: &serde_json::Value) -> Check {

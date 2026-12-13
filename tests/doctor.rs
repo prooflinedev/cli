@@ -1164,7 +1164,7 @@ fn environment_preflight_runs_offline_with_broken_trust_and_redacts_proxy_settin
         .env("NO_PROXY", "intranet-canary.invalid")
         .env("REQUESTS_CA_BUNDLE", &missing)
         .env("PATH", directory.path())
-        .args(["doctor", "--env", "--json"])
+        .args(["doctor", "--env", "--offline", "--json"])
         .output()
         .unwrap();
     let report = String::from_utf8(output.stdout).unwrap();
@@ -1223,6 +1223,7 @@ fn environment_preflight_names_bypasses_of_the_selected_console_and_clerk_issuer
             "https://team.console.invalid:444",
             "doctor",
             "--env",
+            "--offline",
         ])
         .output()
         .unwrap();
@@ -1255,7 +1256,7 @@ fn environment_preflight_refuses_unreadable_claude_configuration_alone() {
         .env_remove("REQUESTS_CA_BUNDLE")
         .env_remove("NODE_EXTRA_CA_CERTS")
         .env("PATH", binary.parent().unwrap())
-        .args(["doctor", "--env"])
+        .args(["doctor", "--env", "--offline"])
         .output()
         .unwrap();
     let report = text(&output.stdout);
@@ -1288,7 +1289,7 @@ fn environment_preflight_names_a_stale_absolute_claude_command() {
             .env_remove("REQUESTS_CA_BUNDLE")
             .env_remove("NODE_EXTRA_CA_CERTS")
             .env("PATH", binary.parent().unwrap())
-            .args(["doctor", "--env"])
+            .args(["doctor", "--env", "--offline"])
             .output()
             .unwrap();
         (output.status.code(), text(&output.stdout))

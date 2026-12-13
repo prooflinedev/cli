@@ -30,7 +30,90 @@ pub(crate) enum Command {
         /// Print the service's JSON document instead of the table.
         #[arg(long)]
         json: bool,
+        /// List only this group's connections. `--json` keeps the document's
+        /// shape with only that group's items.
+        #[arg(long, value_enum)]
+        kind: Option<Kind>,
     },
+}
+
+/// A group of connections, as the service's list names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Kind {
+    Code,
+    /// Slack and other message workspaces.
+    Messages,
+    /// AWS, Google Cloud and Azure.
+    Clouds,
+    Errors,
+    Tickets,
+}
+
+impl Kind {
+    pub(crate) const fn wire(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Messages => "messages",
+            Self::Clouds => "clouds",
+            Self::Errors => "errors",
+            Self::Tickets => "tickets",
+        }
+    }
+}
+
+/// Keep only `kind`'s items in a connection list document; every other
+/// field stays as the service sent it.
+fn retain_kind(document: &mut Value, kind: Kind) {
+    if let Some(items) = document.get_mut("items").and_then(Value::as_array_mut) {
+        items.retain(|item| item["group"] == kind.wire());
+    }
+}
+
+/// Whether Slack is connected, from a connection list document. A workspace
+/// the service lists in any other state, or none, is not connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Slack {
+    Connected,
+    NeedsAttention,
+    NotConnected,
+}
+
+impl Slack {
+    pub(crate) fn read(document: &Value) -> Self {
+        let states: Vec<&str> = document["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["group"] == Kind::Messages.wire() && item["provider"] == "SLACK")
+            .filter_map(|item| item["state"].as_str())
+            .collect();
+        if states.contains(&"connected") {
+            Self::Connected
+        } else if states.contains(&"needs_attention") {
+            Self::NeedsAttention
+        } else {
+            Self::NotConnected
+        }
+    }
+}
+
+/// The organization's connection list document, as `connections list` reads it.
+pub(crate) async fn list_document(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+) -> anyhow::Result<Value> {
+    config::organization_document(
+        origin,
+        token,
+        org,
+        "connections list",
+        "organization",
+        &[],
+        &[],
+        None,
+    )
+    .await
 }
 
 #[derive(Debug, Args)]
@@ -199,18 +282,11 @@ pub(crate) async fn run(
     command: Command,
     style: Style,
 ) -> anyhow::Result<Verdict> {
-    let Command::List { json } = command;
-    let document = config::organization_document(
-        origin,
-        token,
-        org,
-        "connections list",
-        "organization",
-        &[],
-        &[],
-        None,
-    )
-    .await?;
+    let Command::List { json, kind } = command;
+    let mut document = list_document(origin, token, org).await?;
+    if let Some(kind) = kind {
+        retain_kind(&mut document, kind);
+    }
     if json {
         return tools::json(&document);
     }
@@ -517,6 +593,44 @@ fn result(document: Value) -> anyhow::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn listed() -> Value {
+        json!({"items": [
+            {"group": "code", "provider": "GITHUB", "state": "connected"},
+            {"group": "messages", "provider": "SLACK", "state": "not_connected"},
+            {"group": "clouds", "provider": "AWS", "state": "connected", "connection_id": Uuid::nil()},
+        ], "next_cursor": null})
+    }
+
+    #[test]
+    fn a_kind_keeps_only_its_group_and_the_document_shape() {
+        let mut document = listed();
+        retain_kind(&mut document, Kind::Clouds);
+        assert_eq!(
+            document,
+            json!({"items": [
+                {"group": "clouds", "provider": "AWS", "state": "connected", "connection_id": Uuid::nil()},
+            ], "next_cursor": null})
+        );
+        let mut document = listed();
+        retain_kind(&mut document, Kind::Tickets);
+        assert_eq!(document["items"], json!([]));
+        assert!(document.get("next_cursor").is_some());
+    }
+
+    #[test]
+    fn slack_is_connected_only_when_the_list_says_so() {
+        assert_eq!(Slack::read(&listed()), Slack::NotConnected);
+        let mut document = listed();
+        document["items"][1]["state"] = json!("connected");
+        assert_eq!(Slack::read(&document), Slack::Connected);
+        document["items"][1]["state"] = json!("needs_attention");
+        assert_eq!(Slack::read(&document), Slack::NeedsAttention);
+        // A Slack row outside the messages group, or none, is not Slack.
+        document["items"][1]["group"] = json!("code");
+        assert_eq!(Slack::read(&document), Slack::NotConnected);
+        assert_eq!(Slack::read(&json!({"items": []})), Slack::NotConnected);
+    }
 
     fn row(provider: &str, state: &str, account: Option<&str>, reason: Option<&str>) -> Row {
         Row {

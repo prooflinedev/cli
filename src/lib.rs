@@ -466,9 +466,13 @@ enum Command {
     /// Request a whole-repository review at one ref or commit, within a credit
     /// budget.
     ///
-    /// Whole-repository reviews are in private beta. An organization
-    /// administrator asks for access on the Private beta page of the
-    /// organization's settings in the Proofline console.
+    /// Whole-repository reviews are part of the Scheduled scans private beta.
+    /// An organization administrator can request access in Settings →
+    /// Organization → Private beta in the Proofline console.
+    ///
+    /// GitHub resolves a ref once and the review records the exact commit.
+    /// You can also give the full commit SHA. Proofline reads the repository's
+    /// files at that commit. File analysis is currently unavailable.
     Scan(scan::ScanArgs),
     /// List the recorded runs of a pull request.
     History(tools::HistoryArgs),
@@ -703,6 +707,9 @@ struct LoginArgs {
     /// Sign in separately for the shared MCP resource (Clerk browser sign-in).
     #[arg(long, conflicts_with_all = ["scopes", "no_browser"])]
     mcp: bool,
+    /// Use this loopback port for the MCP browser callback (default: an available port).
+    #[arg(long, requires = "mcp", value_parser = clap::value_parser!(u16).range(1..))]
+    port: Option<u16>,
     /// Review API scope to ask for; repeat for several. Replaces the stored
     /// sign-in's scopes. The approval page can narrow them.
     #[arg(long = "scope", value_name = "SCOPE", default_values_t = DEFAULT_SCOPES.map(str::to_owned))]
@@ -1079,9 +1086,11 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             cli.ca_cert.as_deref(),
             doctor::Purpose::Claude {
                 origin: origin.as_ref(),
+                probe: !args.offline,
             },
             std::io::stdout().lock(),
-        );
+        )
+        .await;
     }
     if let Err(error) = tls::trust(cli.ca_cert.as_deref()) {
         if matches!(cli.command, Command::Init(_)) {
@@ -1184,7 +1193,15 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             notifications::follows(origin, token, cli.org, command, color.stdout()).await
         }
         Command::Config(command) => {
-            config::run(origin, token, cli.org, command, color.stdout()).await
+            config::run(
+                origin,
+                token,
+                cli.org,
+                follow_ca.as_deref(),
+                command,
+                color.stdout(),
+            )
+            .await
         }
         Command::Secret(secret::Command::Set(args)) => {
             let value = secret::value(&args)?;
@@ -1263,10 +1280,14 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         }
         Command::Reviews { list: args, .. } => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
+            let repository = match args.repo.as_deref() {
+                Some(name) => Some(api.review_repository_by_name(name).await?),
+                None => args.repository_id,
+            };
             // One repository without a search or cursor is the bounded
             // lookup the setup chat's `find_reviews` makes; a search or a
             // cursor pages the listing.
-            let found = match args.repository_id {
+            let found = match repository {
                 Some(repository) if args.search.is_none() && args.cursor.is_none() => {
                     api.find_repository_reviews(repository, args.pr, args.head_sha.as_deref())
                         .await?
@@ -1870,7 +1891,7 @@ async fn clerk_login(
     }
     let (signed, resource) = if args.mcp {
         (
-            clerk_sign_in::sign_in_mcp(http.origin(), clerk, say).await?,
+            clerk_sign_in::sign_in_mcp(http.origin(), clerk, args.port, say).await?,
             Resource::Mcp,
         )
     } else {

@@ -333,8 +333,16 @@ pub(crate) struct ListArgs {
     /// Only this repository's reviews: alone, its 20 newest and `truncated`
     /// when more exist; with `--search` or `--cursor`, a page. An unfiltered
     /// page lists the IDs under `filters.repositories`.
-    #[arg(long)]
+    #[arg(long, group = "review_repository")]
     pub repository_id: Option<Uuid>,
+    /// Only this repository's 20 newest reviews, by full repository path.
+    #[arg(
+        long,
+        value_name = "OWNER/NAME",
+        group = "review_repository",
+        conflicts_with_all = ["repository_id", "search", "cursor"]
+    )]
+    pub repo: Option<String>,
     /// Search text, as the console's Reviews search takes it. A full head
     /// commit SHA returns the latest run at that commit.
     ///
@@ -349,13 +357,13 @@ pub(crate) struct ListArgs {
     /// JSON. Keep the same repository and search filters.
     #[arg(long)]
     pub cursor: Option<String>,
-    /// Only runs of this pull request in `--repository-id`: at most the 20
+    /// Only runs of this pull request in the selected repository: at most the 20
     /// newest, each with its console link, and `truncated` when more match.
-    #[arg(long, requires = "repository_id", conflicts_with_all = ["search", "cursor"])]
+    #[arg(long, requires = "review_repository", conflicts_with_all = ["search", "cursor"])]
     pub pr: Option<u64>,
-    /// Only reviews of this full commit SHA in `--repository-id`, bounded as
+    /// Only reviews of this full commit SHA in the selected repository, bounded as
     /// `--pr` is.
-    #[arg(long, requires = "repository_id", conflicts_with_all = ["search", "cursor"])]
+    #[arg(long, requires = "review_repository", conflicts_with_all = ["search", "cursor"])]
     pub head_sha: Option<String>,
     /// Print the JSON document instead of the table. Output that is not a
     /// terminal is always JSON.

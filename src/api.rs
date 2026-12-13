@@ -1083,6 +1083,13 @@ impl Api {
         serde_json::from_value(raw).map_err(|error| self.http.protocol(error.to_string()))
     }
 
+    /// Resolve a current repository link by full name inside the token's grant.
+    pub(crate) async fn review_repository_by_name(&self, name: &str) -> Result<Uuid, ApiError> {
+        let mut url = self.url(&["review-repository-source"]);
+        url.query_pairs_mut().append_pair("full_name", name);
+        self.repository_address(url).await
+    }
+
     /// Resolve a clone URL within this token's organization and repository scope.
     pub(crate) async fn resolve_source(
         &self,
@@ -1090,10 +1097,6 @@ impl Api {
         remote: &crate::git::RemoteRepository,
         read: RepositoryRead,
     ) -> Result<(String, Uuid), ApiError> {
-        #[derive(Deserialize)]
-        struct Address {
-            repository_id: Uuid,
-        }
         let mut url = if read == RepositoryRead::Scan {
             self.url(&["scan-repository-source"])
         } else {
@@ -1106,9 +1109,18 @@ impl Api {
         if read == RepositoryRead::History {
             url.query_pairs_mut().append_pair("history", "true");
         }
+        let repository_id = self.repository_address(url).await?;
+        Ok((remote.full_name.clone(), repository_id))
+    }
+
+    async fn repository_address(&self, url: Url) -> Result<Uuid, ApiError> {
+        #[derive(Deserialize)]
+        struct Address {
+            repository_id: Uuid,
+        }
         let reply = self.read(url, "application/json").await?;
         let address: Address = self.decode(&reply.body)?;
-        Ok((remote.full_name.clone(), address.repository_id))
+        Ok(address.repository_id)
     }
 
     /// The same repositories for a token that may request scans, which need

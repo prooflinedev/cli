@@ -47,7 +47,7 @@ them, never from memory or an earlier session:
 | A pull request review | `request_review` | `proofline review --repo OWNER/REPO --pr 123 --no-wait --json` |
 | A review's status and findings | `get_review` | `proofline findings --review REVIEW_ID --json` |
 
-Check command `--help` or the hosted tool schema for arguments. The Settings schema at `GET /v2/orgs/{org_id}/config/schema` lists keys and writable scopes.
+Check command `--help` or the hosted tool schema for arguments. Run `proofline config schema` to list settings or `proofline config schema KEY --json` to check a setting’s bounds and writable scopes.
 
 - For an explained MCP read, pass `explain: true` to `get_config`. Omit the repository for organization settings. For one repository, use `--repo REPOSITORY_ID` or MCP `repository_id` throughout.
 - Show the diff and get agreement before applying any change. If your grant allows only a preview, hand off the plan.

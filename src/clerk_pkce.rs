@@ -73,8 +73,18 @@ pub(crate) fn try_open_browser(address: &str, no_browser: bool) -> bool {
             .is_ok_and(|url| webbrowser::open(url.as_str()).is_ok())
 }
 
+/// A terminal browser may block its launcher until the window closes. The
+/// callback and timeout can finish while this thread is still waiting.
+pub(crate) async fn open_browser(url: Url) -> io::Result<()> {
+    let (opened, result) = oneshot::channel();
+    std::thread::Builder::new().spawn(move || {
+        let _ = opened.send(webbrowser::open(url.as_str()));
+    })?;
+    result.await.map_err(io::Error::other)?
+}
+
 /// Trusted public application settings for one Clerk instance. Register
-/// `http://127.0.0.1/callback` with Clerk; the OS chooses the port per sign-in.
+/// `http://127.0.0.1/callback` with Clerk; the port can vary per sign-in.
 #[derive(Debug)]
 pub struct PublicClient {
     pub client_id: String,
@@ -123,23 +133,16 @@ impl PublicClient {
         scopes: &[String],
         timeout: Duration,
     ) -> Result<SignIn> {
-        self.authorize_with(scopes, timeout, |url| async move {
-            // A terminal browser can keep its launcher blocked until its window
-            // closes. Let the callback or timeout finish independently of it.
-            let (opened, result) = oneshot::channel();
-            std::thread::Builder::new().spawn(move || {
-                let _ = opened.send(webbrowser::open(url.as_str()));
-            })?;
-            result.await.map_err(io::Error::other)?
-        })
-        .await
+        self.authorize_with(scopes, timeout, 0, |url, _| open_browser(url))
+            .await
     }
 
-    async fn authorize_with<F>(
+    pub(crate) async fn authorize_with<F>(
         &self,
         scopes: &[String],
         timeout: Duration,
-        open: impl FnOnce(Url) -> F,
+        port: u16,
+        open: impl FnOnce(Url, u16) -> F,
     ) -> Result<SignIn>
     where
         F: Future<Output = io::Result<()>>,
@@ -148,7 +151,7 @@ impl PublicClient {
             scopes,
             timeout,
             open,
-            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)),
+            TcpListener::bind((Ipv4Addr::LOCALHOST, port)),
         )
         .await
     }
@@ -157,7 +160,7 @@ impl PublicClient {
         &self,
         scopes: &[String],
         timeout: Duration,
-        open: impl FnOnce(Url) -> F,
+        open: impl FnOnce(Url, u16) -> F,
         listener: impl Future<Output = io::Result<L>>,
     ) -> Result<SignIn>
     where
@@ -176,7 +179,7 @@ impl PublicClient {
             );
         }
         let listener = listener.await?;
-        let address = listener.local_addr()?.to_string();
+        let address = listener.local_addr()?;
         let redirect = format!("http://{address}{CALLBACK_PATH}");
         let state = random_value()?;
         let verifier = SecretString::from(random_value()?);
@@ -197,11 +200,11 @@ impl PublicClient {
         }
 
         let code = tokio::time::timeout(timeout, async {
-            let callback = receive_code(listener, address, state);
+            let callback = receive_code(listener, address.to_string(), state);
             tokio::pin!(callback);
             tokio::select! {
                 code = &mut callback => code,
-                opened = open(url) => {
+                opened = open(url, address.port()) => {
                     opened.map_err(|_| BrowserUnavailable)?;
                     callback.await
                 }
