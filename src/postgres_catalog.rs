@@ -360,42 +360,52 @@ fn redact(stderr: &[u8], password: &str) -> String {
     terminal_safe(&text)
 }
 
-/// [`redact`] for error output cut off mid-write. Whole occurrences of
-/// `password` are replaced first, left to right. The cut can then leave the
-/// start of one more copy at the end, which no whole match covers, so that
-/// trailing start is removed. The match is on bytes, so a cut inside a
-/// multibyte character of the password is also found.
+/// [`redact`] for error output cut off mid-write. Every byte of a whole copy
+/// of `password` is hidden, also when copies overlap, and so is the start of
+/// a copy that the cut ends. Each run of hidden bytes that holds a whole copy
+/// becomes one `[redacted]`. A run that is only the cut start is removed. The
+/// match is on bytes, so a cut inside a multibyte character is also found.
 fn redact_cut_off(stderr: &[u8], password: &str) -> String {
     let password = password.as_bytes();
     if password.is_empty() {
         return redact(stderr, "");
     }
-    let mut redacted = Vec::with_capacity(stderr.len());
-    let mut rest = stderr;
-    while let Some(at) = rest
-        .windows(password.len())
-        .position(|window| window == password)
-    {
-        let (before, after) = rest.split_at(at);
-        redacted.extend_from_slice(before);
-        redacted.extend_from_slice(b"[redacted]");
-        rest = after.get(password.len()..).unwrap_or_default();
+    let mut whole = vec![false; stderr.len()];
+    for (start, window) in stderr.windows(password.len()).enumerate() {
+        if window == password {
+            for byte in whole.iter_mut().skip(start).take(password.len()) {
+                *byte = true;
+            }
+        }
     }
-    redacted.extend_from_slice(without_cut_password(rest, password));
-    terminal_safe(&String::from_utf8_lossy(&redacted))
-}
-
-/// `stderr` without a trailing start of `password`, the longest one first.
-fn without_cut_password<'a>(stderr: &'a [u8], password: &[u8]) -> &'a [u8] {
-    (1..password.len())
+    // The longest start of `password` that ends the output.
+    let cut = (1..password.len())
         .rev()
         .find(|&end| {
             password
                 .get(..end)
                 .is_some_and(|start| stderr.ends_with(start))
         })
-        .and_then(|end| stderr.get(..stderr.len().saturating_sub(end)))
-        .unwrap_or(stderr)
+        .unwrap_or(0);
+    let cut_from = stderr.len().saturating_sub(cut);
+    let mut redacted = Vec::with_capacity(stderr.len());
+    // `Some` inside a run of hidden bytes: whether the run holds a whole copy.
+    let mut hidden: Option<bool> = None;
+    for (index, (&byte, &in_whole)) in stderr.iter().zip(&whole).enumerate() {
+        if in_whole || index >= cut_from {
+            hidden = Some(hidden.unwrap_or(false) || in_whole);
+            continue;
+        }
+        if hidden == Some(true) {
+            redacted.extend_from_slice(b"[redacted]");
+        }
+        hidden = None;
+        redacted.push(byte);
+    }
+    if hidden == Some(true) {
+        redacted.extend_from_slice(b"[redacted]");
+    }
+    terminal_safe(&String::from_utf8_lossy(&redacted))
 }
 
 /// The snapshot document from psql's output: one JSON object line with
@@ -529,7 +539,7 @@ mod tests {
     }
 
     #[test]
-    fn cut_off_output_loses_only_a_trailing_start_of_the_password() {
+    fn cut_off_output_hides_every_whole_or_cut_copy_of_the_password() {
         // A write cut partway through the password: its start is removed.
         assert_eq!(
             redact_cut_off(b"FATAL: retrying with hunt", "hunter2"),
@@ -558,7 +568,18 @@ mod tests {
         );
         assert_eq!(
             redact_cut_off(b"FATAL: abcabcabcabc", "abcabc"),
-            "FATAL: [redacted][redacted]"
+            "FATAL: [redacted]"
+        );
+        // A cut copy that overlaps the last whole copy.
+        assert_eq!(
+            redact_cut_off(b"FATAL: abcabc", "abca"),
+            "FATAL: [redacted]"
+        );
+        // Overlapping whole copies inside the output, and separate copies.
+        assert_eq!(redact_cut_off(b"x ababa y", "aba"), "x [redacted] y");
+        assert_eq!(
+            redact_cut_off(b"hunter2 and hunter2 end", "hunter2"),
+            "[redacted] and [redacted] end"
         );
         // A cut inside a multibyte character of the password.
         assert_eq!(redact_cut_off(b"FATAL: p\xC3", "p\u{e4}ss"), "FATAL: ");
