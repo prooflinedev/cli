@@ -1308,3 +1308,119 @@ fn environment_preflight_names_a_stale_absolute_claude_command() {
     assert_eq!(code, Some(0), "{report}");
     assert!(!report.contains("does not exist"), "{report}");
 }
+
+#[cfg(unix)]
+#[test]
+fn claude_repairs_keep_the_running_binary_service_and_trust() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let profile = root.join("custom profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let user = profile.join(".claude.json");
+    let stale = json!({"mcpServers":{"proofline":{"command":root.join("gone")}}}).to_string();
+    std::fs::write(&user, &stale).unwrap();
+    let shadow = root.join("proofline");
+    std::fs::write(&shadow, "#!/bin/sh\nexit 99\n").unwrap();
+    std::fs::set_permissions(&shadow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bundle = "team's root.pem";
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        root.join(bundle),
+    )
+    .unwrap();
+    let binary = Path::new(env!("CARGO_BIN_EXE_proofline"))
+        .canonicalize()
+        .unwrap();
+    let origin = "https://private.example:8443";
+    let run = |service: &str, json: bool| {
+        let mut cmd = Command::new(&binary);
+        cmd.current_dir(&root)
+            .env("HOME", &root)
+            .env("PATH", &root)
+            .env("CLAUDE_CONFIG_DIR", &profile)
+            .env("HTTPS_PROXY", "http://user:proxy-canary@example.invalid")
+            .env("PROOFLINE_TOKEN", "token-canary")
+            .args([
+                "--base-url",
+                service,
+                "--ca-cert",
+                bundle,
+                "doctor",
+                "--env",
+                "--offline",
+            ]);
+        if json {
+            cmd.arg("--json");
+        }
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let report = text(&output.stdout);
+        for secret in ["proxy-canary", "token-canary", "BEGIN CERTIFICATE"] {
+            assert!(!report.contains(secret), "{report}");
+        }
+        report
+    };
+    let report = run(origin, false);
+    let diagnostics: Value = serde_json::from_str(&run(origin, true)).unwrap();
+    for (name, field, scope) in [
+        ("Claude Code project config", "detail", "project"),
+        ("Claude Code user config", "fix", "user"),
+    ] {
+        let check = diagnostics["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap();
+        let advice = check[field].as_str().unwrap();
+        assert!(report.contains(advice), "{report}");
+        let command = advice
+            .rsplit_once("run ")
+            .unwrap()
+            .1
+            .strip_suffix('.')
+            .unwrap();
+        if scope == "user" {
+            std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o400)).unwrap();
+            let preview = run(origin, false);
+            let install = command.strip_suffix(" --scope user").unwrap();
+            assert!(
+                preview.contains(&format!(
+                    "file owner to replace the proofline entry with the one {install} --print"
+                )),
+                "{preview}"
+            );
+            assert!(!preview.contains("Remove the proofline entry"), "{preview}");
+        }
+        let args = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(r#"set -- {command}; printf '%s\0' "$@""#))
+            .output()
+            .unwrap();
+        assert!(args.status.success());
+        let words = String::from_utf8(args.stdout).unwrap();
+        assert_eq!(
+            words.split_terminator('\0').collect::<Vec<_>>(),
+            [
+                binary.to_str().unwrap(),
+                "--base-url",
+                origin,
+                "--ca-cert",
+                root.join(bundle).to_str().unwrap(),
+                "agent",
+                "install",
+                "claude-code",
+                "--scope",
+                scope
+            ]
+        );
+    }
+    let invalid = run("https://user:proxy-canary@private.example", false);
+    assert!(!invalid.contains("agent install"), "{invalid}");
+    assert!(invalid.contains("--base-url"), "{invalid}");
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), stale);
+    assert!(!root.join(".mcp.json").exists());
+}

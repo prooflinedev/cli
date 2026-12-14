@@ -2374,6 +2374,16 @@
           "explain": {
             "description": "With `explain=true`: each setting's effective value and its source. A\n source names a layer, revision and author, or a file, commit and line.\n `lock_owner` is present when a layer locks the key, and `file_owner`\n when the repository's pinned file owns it; each has the shape of a\n source, and may differ from the source the value comes from.\n `member_sources` maps JSON Pointers relative to the setting, in\n lexicographic order, to the source of each member whose source differs\n from its nearest enclosing value; a member it omits has the nearest\n reported source, starting with the setting's `source`.\n A setting whose members are recorded one by one lists every recorded\n member, even when its source equals the setting's: each\n `document_pins` and `scheduled_reviews` entry, and each declared\n `outside_environment_paths` prefix.\n An inherited task model names the immediate fallback task in `inherited_from`.\n Recorded document provenance includes `author_display_name` (falling\n back to the author's login) and the RFC 3339 `written_at` timestamp.\n `redacted` is present and `true` when the setting is protected and its\n whole value is masked as `[redacted]`; such an entry has no\n `member_sources`. Other entries omit `redacted`."
           },
+          "ignored": {
+            "description": "With `explain=true`, settings ignored in the pinned repository file.\n Empty for an organization or a commit with no file.",
+            "items": {
+              "$ref": "#/components/schemas/IgnoredFileSetting"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "model_key_status": {
             "anyOf": [
               {
@@ -5229,6 +5239,13 @@
       "EffectiveConfiguration": {
         "description": "One target's effective settings with the layer that supplied each.",
         "properties": {
+          "ignored": {
+            "description": "Settings ignored in the pinned repository file. Empty for an\n organization or a commit with no file. Older servers omit this field.",
+            "items": {
+              "$ref": "#/components/schemas/IgnoredFileSetting"
+            },
+            "type": "array"
+          },
           "registry_revision": {
             "description": "The registry revision of the schema these settings follow.",
             "type": "string"
@@ -7164,6 +7181,46 @@
           "BROWSER_CONFIRMATION_REQUIRED"
         ],
         "type": "string"
+      },
+      "IgnoredFileSetting": {
+        "description": "A setting the resolver ignored in the pinned repository file.",
+        "properties": {
+          "commit_sha": {
+            "description": "Commit at which Proofline read the file.",
+            "type": "string"
+          },
+          "key": {
+            "description": "Canonical setting key.",
+            "type": "string"
+          },
+          "line": {
+            "description": "One-based line of the setting, or null when the capture lacks its line.",
+            "format": "uint",
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "locked_by": {
+            "description": "For a locked key, the public source of the lock."
+          },
+          "path": {
+            "description": "Repository-relative configuration file path.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Rejection code, such as `locked`, `file_cannot_own` or `missing_file_line`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "reason",
+          "path",
+          "commit_sha"
+        ],
+        "type": "object"
       },
       "IncompleteCause": {
         "description": "Why an assessment of the review ended incomplete, as the assessment\n recorded it (`incompleteness_kind`), or `UNKNOWN` when none did.",
@@ -10602,6 +10659,7 @@
       "RepositoryFileValidation": {
         "properties": {
           "notices": {
+            "description": "Nonblocking notices include the key, line and locking layer for each\n submitted setting that an organization or enterprise lock overrides.",
             "items": {
               "$ref": "#/components/schemas/RepositoryFileDiagnostic"
             },
@@ -10629,6 +10687,7 @@
             "type": "array"
           },
           "notices": {
+            "description": "Nonblocking notices include the key, line and locking layer for each\n submitted setting that an organization or enterprise lock overrides.",
             "items": {
               "$ref": "#/components/schemas/RepositoryFileDiagnostic"
             },
@@ -17980,12 +18039,12 @@
         "operationId": "get_config",
         "parameters": [
           {
-            "description": "Also return the source of each effective value.",
+            "description": "Also return each effective value’s source and the ignored file settings.",
             "in": "query",
             "name": "explain",
             "schema": {
               "default": false,
-              "description": "Also return the source of each effective value.",
+              "description": "Also return each effective value’s source and the ignored file settings.",
               "type": "boolean"
             },
             "style": "form"
@@ -21067,12 +21126,12 @@
             "style": "simple"
           },
           {
-            "description": "Also return the source of each effective value.",
+            "description": "Also return each effective value’s source and the ignored file settings.",
             "in": "query",
             "name": "explain",
             "schema": {
               "default": false,
-              "description": "Also return the source of each effective value.",
+              "description": "Also return each effective value’s source and the ignored file settings.",
               "type": "boolean"
             },
             "style": "form"

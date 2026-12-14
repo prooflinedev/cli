@@ -130,10 +130,7 @@ pub(crate) async fn run(
     Ok(match outcome {
         Ok((state @ (Installation::Recorded | Installation::Unconfirmed), status, credential)) => {
             let installed = state == Installation::Recorded;
-            let program = program(
-                std::env::current_exe().ok().as_deref(),
-                std::env::var_os("PATH").as_deref(),
-            );
+            let program = current_program();
             let ca_cert = setup::explicit_ca_cert(
                 args.ca_cert.as_deref(),
                 std::env::var_os("PROOFLINE_CA_CERT").as_deref(),
@@ -307,6 +304,7 @@ async fn device_sign_in(
     if crate::doctor::environment(
         false,
         args.ca_cert.as_deref(),
+        Some(http.origin()),
         crate::doctor::Purpose::SignIn,
         std::io::stderr().lock(),
     )
@@ -418,7 +416,14 @@ async fn wait_for_installation(
     }
 }
 
-/// The shell word that runs this CLI in the commands init and the MCP bridge
+pub(crate) fn current_program() -> String {
+    program(
+        std::env::current_exe().ok().as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+/// The shell word that runs this CLI in the commands setup and the MCP bridge
 /// print: plain `proofline` when the first `proofline` on `PATH` is this
 /// executable, and otherwise this executable's quoted full path, so a copied
 /// command runs the binary that signed in rather than an older one or none.

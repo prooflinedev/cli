@@ -95,7 +95,13 @@ nothing; unlock it and run logout again.
 
 On a terminal, `proofline status` prints the console, the organization (with
 its name when the sign-in recorded one), where the token comes from, what it
-can do, when it expires and whether the server accepts it. A sign-in that may
+can do, when it expires and whether the server accepts it. A sign-in with
+`scans:request` can request whole-repository reviews, and at a terminal both `proofline login`
+and `proofline status` add that starting one also requires the organization's
+admission to the Scheduled scans private beta. A sign-in that holds
+`scans:request` without `reviews:read` is checked against the repository-name
+lookup that scope opens, so `server:` reports only that the server accepted the
+token for that lookup, not that the organization is admitted. A sign-in that may
 hold the browser-delegated setup grants also shows whether they are active, and
 the setup gaps under a `Setup status:` heading, after any first-review or import status that `proofline setup status` prints. When standard output is a pipe or
 file, it prints the same facts as lowercase `key: value` lines for scripts:
@@ -118,11 +124,13 @@ A token that works in one organization needs no
 
 ### MCP agent registration
 
-To register MCP without a prompt, run `proofline agent install CLIENT --yes`. Supported clients include `claude-code` (or `claude`), `cursor`, `codex`, `gemini`, and `kiro`. Without `--yes`, the command previews the entry and asks for confirmation, while `--print` previews without writing. With `--yes`, `--quiet` skips the preview and prints one line naming the configuration file. `--if-present` skips agents without an existing profile. Existing Proofline entries remain unchanged. New entries use this executable's absolute path and store no credentials. When no sign-in for the agent is stored, the confirmation names the commands that add one. Where the console signs people in through Clerk, run `proofline login` to choose your organization, `proofline status` to read its ID and `proofline login --mcp --org ORGANIZATION_ID` for the agent's separate MCP sign-in; an administrator runs `proofline init` first. Elsewhere, run `proofline login`, or `proofline init` as an administrator. Each command keeps a non-default `--base-url` and a `--ca-cert` given on the command line, and the install waits up to five seconds for the console to say which sign-in it uses before naming the device sign-in. When you pass `--ca-cert FILE` or set `PROOFLINE_CA_CERT`, the entry, installed or printed, adds `--ca-cert` with that file's absolute path, because Claude Code, Codex and the other agents start the server without your shell's environment and it must still trust your corporate proxy's root. The `--setup` installer registers agents with the `PROOFLINE_CA_CERT` it runs under. An existing entry keeps its arguments, so to add the bundle to one, remove the `proofline` entry and run the install again.
+To register MCP without a prompt, run `proofline agent install CLIENT --yes`. Supported clients include `claude-code` (or `claude`), `cursor`, `codex`, `gemini`, and `kiro`. Without `--yes`, the command previews the entry and asks for confirmation, while `--print` previews without writing. With `--yes`, `--quiet` skips the preview and prints one line naming the configuration file. `--if-present` skips agents without an existing profile. Existing Proofline entries remain unchanged. New entries use this executable's absolute path and store no credentials. When no sign-in for the agent is stored, the confirmation names the commands that add one. Where the console signs people in through Clerk, run `proofline login` to choose your organization, `proofline status` to read its ID and `proofline login --mcp --org ORGANIZATION_ID` for the agent's separate MCP sign-in; an administrator runs `proofline init` first. Elsewhere, run `proofline login`, or `proofline init` as an administrator. The installer waits up to five seconds for the console to say which sign-in it uses before naming the device sign-in. When you pass `--ca-cert FILE` or set `PROOFLINE_CA_CERT`, the entry, installed or printed, adds `--ca-cert` with that file's absolute path, because Claude Code, Codex and the other agents start the server without your shell's environment and it must still trust your corporate proxy's root. The `--setup` installer registers agents with the `PROOFLINE_CA_CERT` it runs under. An existing entry keeps its arguments, so to add the bundle to one, remove the `proofline` entry and run the install again.
 
 For Claude Code, the default `--scope user` writes to `~/.claude.json` or to `.claude.json` in the directory selected by `CLAUDE_CONFIG_DIR`. To register Proofline for a project, run `proofline agent install claude-code --scope project` from the directory where you start Claude Code. The installer writes `.mcp.json` there. If your organization deploys `managed-mcp.json`, the installer prints the missing entry for your administrator to add. The installer checks the entry it keeps or proposes against Claude Code's `managed-settings.json`. A policy warning leaves installation and CLI sign-in available. Only your administrator can change the managed policy.
 
 Run `proofline doctor --env` from the same directory and shell to check which executable is on `PATH`, the user, project and managed MCP files, the managed MCP server policy, the proxy settings and the CA bundles. It then makes one HTTPS request each to the Proofline origin and the Clerk issuer through those proxy and CA settings, and reports a host as reachable, failing TLS verification (with the CA setting to add your corporate root to) or unreachable. Add `--offline` to keep every check local. Add `--json` for machine-readable diagnostics.
+
+The Claude Code repair commands from `doctor --env` and `init` and the sign-in commands from the installer keep your non-default `--base-url` and the absolute path of an explicit `--ca-cert`. If `PATH` points to a different CLI or cannot find one, the commands use the running executable’s full path. Run them in the same shell and directory to keep your Claude profile and project. If the service address is invalid, correct `--base-url` and run the check again.
 
 The policy check reads `managed-settings.json` beside `managed-mcp.json`. For user and project registrations, doctor and init check the project's `proofline` entry first and use the user entry if the project has none. A matching `deniedMcpServers` rule blocks the server even when `allowedMcpServers` allows it. A name-only allowlist must include `proofline`. If the allowlist contains a `serverCommand` rule, the stdio executable and every argument must match one listed command exactly, including the order of `--base-url`, `--ca-cert` when present, and `mcp`. A different path to a binary with the same name fails that comparison.
 
@@ -166,7 +174,7 @@ If the table ends with `More: --cursor CURSOR` or the JSON has a `next_cursor` v
 proofline reviews --repository-id UUID --search type:scan --cursor CURSOR
 ```
 
-You can read retained reviews you have access to even if your organization is outside the **Scheduled scans** private beta. Starting a new whole-repository review requires admission to that beta.
+You can read retained reviews you have access to even if your organization is outside the Scheduled scans private beta. Starting a new whole-repository review requires admission to that beta.
 
 `proofline reviews candidates` lists the open pull requests a first review can run on, at most 20, each with its repository, number, title and head SHA. Add `--search TEXT` to narrow them. It requires `reviews:read`.
 
@@ -207,7 +215,7 @@ Outside a `workflow_run` event, name the deploy with `--github-environment`, `--
 
 ## Whole-repository reviews
 
-Whole-repository reviews are part of the Scheduled scans private beta. An organization administrator can request access in **Settings → Organization → Private beta** in the Proofline console. Until the organization is admitted, the server refuses the request and the command prints these instructions.
+Whole-repository reviews are part of the Scheduled scans private beta. An organization administrator can request access in **Settings → Organization → Private beta** in the Proofline console. Until the organization is admitted, the server refuses the request and the command prints these instructions. The `scans:request` scope only permits the request, so a sign-in or `proofline status` that lists it does not show that the organization is admitted.
 
 Proofline cannot analyze a whole-repository review's files yet. An accepted review reads the repository's files at its commit but analyzes none of them, so a whole-repository review of a repository with files ends `FAILED` or `INCOMPLETE` with no findings, and the command exits 2. That empty finding list says nothing about the code.
 
@@ -221,7 +229,11 @@ The CLI prints the request ID before it sends anything and never repeats the req
 
 ## Fix verification and agent sessions
 
-Fixes (`fix context`, `fix verify`, `fix status`, `fix-prompt`, and vendor `session` commands) are in private beta (`beta-fixes`). An organization administrator can request access in Settings → Organization → Private beta in the Proofline console. Until the organization is admitted, the server refuses those requests and the CLI prints that guidance and exits 1.
+Finding and fix re-checks, including `--list`, are in the Fixes private beta (`beta-fixes`).
+The same beta covers `fix context`, `fix verify`, `fix status`, `fix-prompt` and vendor `session` commands.
+An organization administrator can request access in Settings → Organization → Private beta in the
+Proofline console. Until the organization is admitted, the server refuses those requests and the CLI
+prints that guidance and exits 1. Every organization can re-check evidence in the console.
 
 Use `proofline recheck finding FINDING_ID --commit FULL_PUSHED_SHA`
 or `proofline recheck fix FIX_APPLICATION_ID` to request a re-check and see its recorded result.
@@ -232,7 +244,7 @@ requested and the console link of the record that decides it: a finding re-check
 settled fix re-check's investigation. A pending fix re-check has no link yet. `--list` prints one
 row per re-check, newest first. Add `--json`, or pipe the output, to get the JSON document instead.
 When the server finds no finding or fix with that ID that the token can read, the command says it
-found no such finding or fix to re-check and exits 1. Evidence is re-checked from the console.
+found no such finding or fix to re-check and exits 1.
 
 `review` and `findings` print each finding’s ID in text output for use with `fix context`, `fix-prompt`, and `review --verify`. At a terminal, a finding that cites review rules also prints one `rule:` line per cited rule key, ending `(blocks merge)` when any cited revision of that key fails the Proofline check.
 
@@ -295,6 +307,7 @@ proofline init
 proofline config get
 proofline config get --environment ENVIRONMENT_ID
 proofline config get --repo owner/name
+proofline config get --repo group/subgroup/name
 proofline config get [--repo REPOSITORY_ID] --explain
 proofline config get --repo owner/name --explain
 proofline config get --repo owner/name --explain review_depth strictness
@@ -332,7 +345,12 @@ At a terminal, `config get --explain` prints a table and `config approval` print
 
 With `--json` or when output goes to a pipe or file, these commands print the JSON document. If `plan` or `propose` receives an HTTP problem, it prints the problem document on stdout, reports the error on stderr and exits 1.
 
-`get` without `--explain` or `--enterprise` and `apply CHANGE_ID` call the hosted MCP tools. The other commands call API v2. That MCP read takes `--repo owner/name` only: it refuses a repository ID before any request, so read an ID with `get --repo REPOSITORY_ID --explain`.
+`get` without `--explain` or `--enterprise` and `apply CHANGE_ID` call the hosted MCP tools. The other commands call API v2. The two repository reads take different selectors and scopes:
+
+- The plain read, `get --repo PATH`, calls the hosted `get_configuration` tool and needs `setup:write`. It takes the full repository path, including any subgroups, as in `owner/name` or `group/subgroup/name`. It refuses a repository ID before any request and tells you to add `--explain`.
+- The explained read, `get --repo PATH --explain` or `get --repo REPOSITORY_ID --explain`, calls API v2 and needs `org:read`. It takes the same full path or the repository's Proofline UUID. Read by path, it also needs live access to that repository.
+
+To read by ID, run `proofline config get --repo REPOSITORY_ID --explain`. A path is syntax only: the CLI accepts any depth, and whether a repository exists at that path depends on the providers your organization has connected.
 
 `get --gcp-installer` reads the organization and generates that GKE connection's installer script for the namespaces you approved; give each with `--namespace`. It cannot be combined with `--environment` or `--repo`.
 
@@ -342,7 +360,7 @@ Run `proofline config schema` to list every setting or `proofline config schema 
 
 `operations --agent-access` lists only the operations an agent applies (`apply`), an administrator approves in the browser (`approval`), or a person makes in the console (`console_only`); it combines with `--area` and `--subject`. In a terminal, `operations` prints a table with each operation's name, area, subject, sensitivity and agent access, or one line that names the filters when nothing matches. `describe` prints the operation's name and summary, its revision and current value when the response carries them, or the server's reason when it gives no current value, and each input field with its type and whether it is required. Add `--json`, or read the output in a pipe or script, for the API document.
 
-`get` needs `setup:write` and `apply` needs `org:configure`. `schema`, `operations` and `describe` need `org:read`, and `describe` shows the current value and revision only with `org:configure`. `propose` needs `org:configure` with no repository restriction. `setup:write` and `org:configure` end when the approving browser session ends. `proofline status` reports whether they are active or ended.
+`get` without `--explain` needs `setup:write`, `get --explain` needs `org:read`, and `apply` needs `org:configure`. `schema`, `operations` and `describe` need `org:read`, and `describe` shows the current value and revision only with `org:configure`. `propose` needs `org:configure` with no repository restriction. `setup:write` and `org:configure` end when the approving browser session ends. `proofline status` reports whether they are active or ended.
 
 For `get --explain`, `approval`, `operations`, `describe`, `plan`, `propose`, `set` and `apply --file` against an organization or repository, a missing-scope refusal names the scopes to request. If you use a stored sign-in, run the suggested `proofline login --add-scope` command. It keeps any non-default `--base-url` and repeats `--add-scope` when it needs both scopes for `describe`. If you use `PROOFLINE_TOKEN`, replace it with a token that has the named scopes or unset it before running the suggested login command.
 
@@ -350,7 +368,7 @@ When a hosted `setup` or `config` tool reports that the browser sign-in has ende
 
 The change file is a JSON object with `operation`, `parameters` and `input`, plus optional `expected_revision` from `describe` and `cited_files`. Each citation names a `repository_id`, full `commit_sha` and repository-relative `path`. Omit `input` for an operation without a body. `propose` adds a fresh `request_id` on each invocation. Use `--json` to read the diff and change ID together. A sensitive proposal also includes its browser approval link. An optional top-level `organization_id` must be a UUID matching the selected organization; a conflicting or invalid value is refused before any request. A file that repeats a member name within one object, at any depth, is also refused before any request, with the member and its line. The file stays unchanged. Proposing applies nothing and exits successfully when the server records it. After an uncertain response, check the pending changes before proposing again. At a terminal, `proofline config get` prints them under **Pending changes**. With `--json`, it prints the whole tool result, and the list sits at `structuredContent.data.configuration.pending_changes`, with `sensitive` and `ordinary` arrays. The list holds up to 20 of the newest sensitive changes still waiting for approval that you may see, with their approval links, and up to 20 ordinary proposals that `apply` can still apply, by change ID. A change missing from the list may still have been recorded. If you have an API v2 configuration approval ID, check it with [`config approval`](#approval-status) before proposing again. Otherwise check the proposal's browser approval link if you have it, or check the console's approval list.
 
-`get --explain` reads organization configuration over API v2 instead of MCP. Add `--repo REPOSITORY_ID` or `--repo owner/name` to read one repository through the same API. The repository ID is the stable Proofline UUID that `describe` takes as `repo_id`; it survives a rename. Reuse the combined sign-in above. For read-only use, sign in with `proofline login --add-scope org:read`, or set `PROOFLINE_TOKEN` together with `--org` or `PROOFLINE_ORGANIZATION_ID`: with a token and no organization the command refuses before any request. It sends one request, prints the settings [as a table on a terminal](#reviews-history-and-reruns) or the API document as JSON, and never retries or falls back to MCP. A refusal keeps its diagnostic on stderr and exits nonzero. With `--json` or when stdout goes to a pipe or file, the CLI prints the API problem document on stdout if the server returned one. A repository name selects one match within the credential's repository grant. An unknown, ambiguous or unreadable name returns `not_found`.
+`get --explain` reads organization configuration over API v2 instead of MCP. Add `--repo REPOSITORY_ID` or a full path such as `--repo group/subgroup/name` to read one repository through the same API. The repository ID is the stable Proofline UUID that `describe` takes as `repo_id`; it survives a rename. Reuse the combined sign-in above. For read-only use, sign in with `proofline login --add-scope org:read`, or set `PROOFLINE_TOKEN` together with `--org` or `PROOFLINE_ORGANIZATION_ID`: with a token and no organization the command refuses before any request. It sends one request, prints the settings [as a table on a terminal](#reviews-history-and-reruns) or the API document as JSON, and never retries or falls back to MCP. A refusal keeps its diagnostic on stderr and exits nonzero. With `--json` or when stdout goes to a pipe or file, the CLI prints the API problem document on stdout if the server returned one. A repository name selects one match within the credential's repository grant. An unknown, ambiguous or unreadable name returns `not_found`.
 
 `get --enterprise` reads one enterprise's configuration with the public API v2 operation `read_enterprise_config` instead of MCP. Enterprise configuration requires the Enterprise IAM private beta (`beta-enterprise-iam`); an organization administrator can request access in Settings → Organization → Private beta in the Proofline console. At a terminal, it prints the enterprise's revision and one row per setting the enterprise saves or locks, with the key, its value and whether organizations inherit it locked; it reads with `explain=true` because only that form names locks. If the response lacks an `explain` object, the command reports the error and exits nonzero before printing the table. An empty `explain` object is valid. An enterprise that sets nothing prints one line saying so, and the view ends by naming `--explain` and `--json`. With `--json`, or when stdout is not a terminal, it prints the API document as JSON from the plain read: the settings saved in the enterprise document (`overrides`), the enterprise settings after those overrides apply to Proofline defaults (`effective`) and the body `revision`. With `--explain`, the document adds each value with its source and the owner of any lock, and a terminal shows it as the `--explain` table. It reads with an enterprise read grant, a `ple_` secret that an enterprise administrator issues in the console: open the enterprise from **Enterprises** in the account menu, choose **Script access**, and use the **API grants** section. **Read only** access is enough for `get --enterprise`; `plan --enterprise` needs **Read and preview changes**. [Issue an enterprise API grant](https://proofline.sh/help/issue-an-enterprise-read-grant) walks through both. Set the secret as `PROOFLINE_TOKEN`. A stored sign-in belongs to one organization and cannot read an enterprise. The command takes no organization, repository or environment: `--org`, `PROOFLINE_ORGANIZATION_ID`, `--repo`, `--environment` and `--gcp-installer` are refused before any request. It sends one request and never retries it. A refusal, such as an enterprise the grant does not cover, an expired or revoked grant, or an unavailable service, reports the server's problem type on stderr and exits nonzero. With `--json` or when stdout goes to a pipe or file, the CLI also prints the API problem document on stdout, with or without `--explain`.
 

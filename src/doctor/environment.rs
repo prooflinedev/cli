@@ -32,13 +32,10 @@ struct Check {
 
 /// Who runs the checks, which decides the problems that block.
 #[derive(Clone, Copy)]
-pub(crate) enum Purpose<'a> {
+pub(crate) enum Purpose {
     /// `doctor --env`: every problem blocks Claude Code's stdio checks.
     /// `probe` is false under `--offline`.
-    Claude {
-        origin: Option<&'a Origin>,
-        probe: bool,
-    },
+    Claude { probe: bool },
     /// `init` before sign-in: only problems that break the CLI's own
     /// connection block.
     SignIn,
@@ -70,7 +67,7 @@ impl Check {
         }
     }
 
-    fn blocks(&self, purpose: Purpose<'_>) -> bool {
+    fn blocks(&self, purpose: Purpose) -> bool {
         self.fix.is_some() && (matches!(purpose, Purpose::Claude { .. }) || !self.claude_only)
     }
 }
@@ -108,7 +105,13 @@ fn path_check(binary: &Path) -> Check {
     }
 }
 
-fn claude_checks(project: &Path, user: &Path, managed: &Path, settings: &Path) -> [Check; 4] {
+fn claude_checks(
+    project: &Path,
+    user: &Path,
+    managed: &Path,
+    settings: &Path,
+    install: Option<&str>,
+) -> [Check; 4] {
     let project_entry = agent::claude_registration(project);
     let user_entry = agent::claude_registration(user);
     let managed_entry = agent::claude_registration(managed);
@@ -129,16 +132,24 @@ fn claude_checks(project: &Path, user: &Path, managed: &Path, settings: &Path) -
         registration(
             "Claude Code project config",
             project,
-            Some("proofline agent install claude-code --scope project"),
+            Some("project"),
+            install,
             &project_entry,
         ),
         registration(
             "Claude Code user config",
             user,
-            Some("proofline agent install claude-code --scope user"),
+            Some("user"),
+            install,
             &user_entry,
         ),
-        registration("Claude Code managed config", managed, None, &managed_entry),
+        registration(
+            "Claude Code managed config",
+            managed,
+            None,
+            install,
+            &managed_entry,
+        ),
         mcp_policy(settings, entry),
     ]
     .map(Check::claude_only)
@@ -147,17 +158,40 @@ fn claude_checks(project: &Path, user: &Path, managed: &Path, settings: &Path) -
 fn registration(
     name: &'static str,
     path: &Path,
+    scope: Option<&str>,
     install: Option<&str>,
     entry: &anyhow::Result<Option<ClaudeEntry>>,
 ) -> Check {
     let location = path.display();
+    let advice = |readonly: bool, stale: bool| {
+        let Some(cmd) = install else {
+            return "Correct --base-url and rerun the check before installing.".to_owned();
+        };
+        match scope {
+            None if stale => format!(
+                "Ask your administrator to replace the proofline entry in the managed configuration with the one {cmd} --print shows."
+            ),
+            None => format!(
+                "Run {cmd} --print and ask your administrator to add the entry to the managed configuration."
+            ),
+            Some(_) if readonly && stale => format!(
+                "Ask the file owner to replace the proofline entry with the one {cmd} --print shows."
+            ),
+            Some(_) if readonly => format!("Run {cmd} --print for the file owner."),
+            Some(scope) if stale => format!(
+                "Remove the proofline entry from {location}, then run {cmd} --scope {scope}."
+            ),
+            Some(scope) => format!("To install in this scope, run {cmd} --scope {scope}."),
+        }
+    };
     let registered = match entry {
         Ok(Some(registered)) => registered,
         Ok(None) => {
-            let detail = install.map_or_else(
-                || format!("{location} is absent"),
-                |cmd| format!("{location} is absent. To install in this scope, run {cmd}."),
-            );
+            let detail = if scope.is_some() {
+                format!("{location} is absent. {}", advice(false, false))
+            } else {
+                format!("{location} is absent")
+            };
             return Check::new(name, detail);
         }
         Err(error) => {
@@ -168,7 +202,7 @@ fn registration(
             );
         }
     };
-    let managed = install.is_none();
+    let managed = scope.is_none();
     let readonly = path
         .metadata()
         .is_ok_and(|meta| meta.permissions().readonly());
@@ -203,36 +237,15 @@ fn registration(
         } else {
             "does not exist"
         };
-        let fix = match install {
-            None => "Ask your administrator to replace the proofline entry in the managed configuration with the one proofline agent install claude-code --print shows.".to_owned(),
-            Some(_) if readonly => "Ask the file owner to replace the proofline entry with the one proofline agent install claude-code --print shows.".to_owned(),
-            Some(cmd) => format!("Remove the proofline entry from {location}, then run {cmd}."),
-        };
         Check::problem(
             name,
             format!("{detail}, whose command {command} {state}"),
-            fix,
+            advice(readonly, true),
         )
-    } else if let Some(cmd) = install {
-        if readonly {
-            Check::new(
-                name,
-                format!(
-                    "{detail}. Run proofline agent install claude-code --print for the file owner."
-                ),
-            )
-        } else {
-            Check::new(
-                name,
-                format!("{detail}. To install in this scope, run {cmd}."),
-            )
-        }
+    } else if managed {
+        Check::problem(name, detail, advice(readonly, false))
     } else {
-        Check::problem(
-            name,
-            detail,
-            "Run proofline agent install claude-code --print and ask your administrator to add the entry to the managed configuration.",
-        )
+        Check::new(name, format!("{detail}. {}", advice(readonly, false)))
     }
 }
 
@@ -352,7 +365,8 @@ fn ca_bundle(name: &'static str, value: Option<&OsStr>) -> Check {
 pub(crate) async fn inspect(
     json: bool,
     explicit_ca: Option<&Path>,
-    purpose: Purpose<'_>,
+    origin: Option<&Origin>,
+    purpose: Purpose,
     mut out: impl Write,
 ) -> anyhow::Result<Verdict> {
     let binary = std::env::current_exe()?.canonicalize()?;
@@ -370,17 +384,27 @@ pub(crate) async fn inspect(
             ),
         ),
     ];
+    let install = origin.map(|origin| {
+        let program = crate::init::program(Some(&binary), std::env::var_os("PATH").as_deref());
+        let bundle = crate::setup::explicit_ca_cert(
+            explicit_ca,
+            std::env::var_os("PROOFLINE_CA_CERT").as_deref(),
+        );
+        let prefix = crate::setup::program_prefix(&program, Some(origin), None, bundle.as_deref());
+        format!("{prefix}agent install claude-code")
+    });
     checks.extend(claude_checks(
         &project,
         &user,
         agent::managed_mcp_path(),
         agent::managed_settings_path(),
+        install.as_deref(),
     ));
     let read = |name: &str| std::env::var(name).ok();
     checks.push(proxy(["HTTPS_PROXY", "https_proxy"], &read));
     let clerk = read(crate::clerk_sign_in::ISSUER_VARIABLE)
         .and_then(|value| Origin::parse(value.trim()).ok());
-    if let Purpose::Claude { origin, .. } = purpose {
+    if let Purpose::Claude { .. } = purpose {
         checks.push(proxy(["HTTP_PROXY", "http_proxy"], &read));
         checks.push(proxy(["ALL_PROXY", "all_proxy"], &read));
         checks.push(no_proxy(&read, [origin, clerk.as_ref()]));
@@ -401,7 +425,7 @@ pub(crate) async fn inspect(
         }
         checks.push(check);
     }
-    if let Purpose::Claude { origin, probe } = purpose {
+    if let Purpose::Claude { probe } = purpose {
         let skipped = if !probe {
             Some("not probed (--offline)")
         } else if ca_problem {
@@ -567,7 +591,7 @@ async fn reachability(
 fn report(
     checks: &[Check],
     json: bool,
-    purpose: Purpose<'_>,
+    purpose: Purpose,
     mut out: impl Write,
 ) -> anyhow::Result<Verdict> {
     if json {
@@ -596,10 +620,8 @@ fn report(
 mod tests {
     use super::*;
 
-    const CLAUDE: Purpose<'static> = Purpose::Claude {
-        origin: None,
-        probe: false,
-    };
+    const INSTALL: &str = "/opt/proofline --base-url https://private.example --ca-cert 'team root.pem' agent install claude-code";
+    const CLAUDE: Purpose = Purpose::Claude { probe: false };
 
     #[test]
     fn proxy_urls_are_checked_in_both_cases_without_disclosing_credentials() {
@@ -693,6 +715,7 @@ mod tests {
             "Claude Code managed config",
             &managed,
             None,
+            Some(INSTALL),
             &agent::claude_registration(&managed),
         )
         .claude_only()
@@ -711,6 +734,7 @@ mod tests {
         );
         let claude = String::from_utf8(out).unwrap();
         assert!(claude.contains("ask your administrator"), "{claude}");
+        assert!(claude.contains(&format!("{INSTALL} --print")));
         assert!(!claude.contains("CLI setup continues"), "{claude}");
 
         let mut out = Vec::new();
@@ -768,7 +792,7 @@ mod tests {
         let user = directory.path().join(".claude.json");
         let managed = directory.path().join("managed-mcp.json");
         let settings = directory.path().join("managed-settings.json");
-        let checks = || claude_checks(&project, &user, &managed, &settings);
+        let checks = || claude_checks(&project, &user, &managed, &settings, Some(INSTALL));
         let write_server = |path: &Path, server: serde_json::Value| {
             let config = serde_json::json!({"mcpServers":{"proofline":server}});
             std::fs::write(path, config.to_string()).unwrap();
@@ -1085,10 +1109,8 @@ mod tests {
         let verdict = inspect(
             true,
             None,
-            Purpose::Claude {
-                origin: Some(&origin),
-                probe: false,
-            },
+            Some(&origin),
+            Purpose::Claude { probe: false },
             &mut out,
         )
         .await
@@ -1116,7 +1138,8 @@ mod tests {
         registration(
             "Claude Code user config",
             &user,
-            Some("proofline agent install claude-code --scope user"),
+            Some("user"),
+            Some("proofline agent install claude-code"),
             &agent::claude_registration(&user),
         )
         .claude_only()
@@ -1170,6 +1193,7 @@ mod tests {
             "Claude Code managed config",
             &managed,
             None,
+            Some(INSTALL),
             &agent::claude_registration(&managed),
         );
         assert!(
@@ -1177,7 +1201,9 @@ mod tests {
             "{}",
             check.detail
         );
-        assert!(check.fix.unwrap().starts_with("Ask your administrator"));
+        let fix = check.fix.unwrap();
+        assert!(fix.starts_with("Ask your administrator"));
+        assert!(fix.contains(&format!("{INSTALL} --print")));
     }
 
     #[test]

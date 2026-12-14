@@ -221,6 +221,17 @@ fn stderr(output: &Output) -> String {
 }
 
 #[tokio::test]
+async fn setup_guide_prints_the_same_brief_without_sign_in() {
+    let home = tempfile::tempdir().unwrap();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    isolate(&mut command, home.path());
+    command.args(["--base-url", "http://127.0.0.1:1", "setup", "guide"]);
+    let output = run_init(command).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(output.stdout, GUIDE.as_bytes());
+}
+
+#[tokio::test]
 async fn an_installed_organization_gets_the_brief_and_exit_zero() {
     let (origin, calls) = serve(vec![installed()]).await;
     let output = init(&origin, &[]).await;
@@ -268,6 +279,7 @@ async fn an_installed_organization_gets_the_brief_and_exit_zero() {
     assert!(ladder.contains("use the repository and pull request number from the list"));
     // The pointer names each hosted tool beside its command and restates no
     // setting, schema or exit-code rule of its own.
+    let printed = String::from_utf8_lossy(&output.stdout);
     for tool in [
         "`get_setup_status` | `proofline setup status --json`",
         "`get_config` | `proofline config get --explain`",
@@ -275,10 +287,15 @@ async fn an_installed_organization_gets_the_brief_and_exit_zero() {
         "`apply_config`",
         "`proofline config apply --file change.yaml --revision REVISION --idempotency-key UUID`",
         "`list_operations` | `proofline config operations`",
+        "`get_config_schema` | `proofline config schema`",
         "`proofline config schema KEY --json`",
+        "`list_config_overrides` | `proofline config overrides [KEY]`",
+        "`next_cursor` as `cursor`",
+        "even after an empty page",
+        "until `next_cursor` is `null`",
         "`describe_operation` | `proofline config describe OPERATION --param NAME=VALUE`",
     ] {
-        assert!(GUIDE.contains(tool), "{tool}");
+        assert!(printed.contains(tool), "{tool}");
     }
     assert!(GUIDE.lines().count() < 60);
     assert!(!stderr(&output).contains(INSTALL));
@@ -940,6 +957,13 @@ async fn absolute_path_init(path: Option<&str>, project_config: Option<&[u8]>) -
     let home = tempfile::tempdir().unwrap();
     let mut command = init_command(&origin, home.path());
     command.args(["--org", ORG]).env("PATH", "");
+    let bundle = home.path().join("root.pem");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        &bundle,
+    )
+    .unwrap();
+    command.args(["--ca-cert", "root.pem"]);
     if let Some(script) = path {
         let bin = home.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -955,6 +979,16 @@ async fn absolute_path_init(path: Option<&str>, project_config: Option<&[u8]>) -
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(challenges.lock().unwrap().len(), 1, "one setup sign-in");
     assert_eq!(calls.lock().unwrap().len(), 1, "one setup status read");
+    if project_config.is_none() {
+        for scope in ["user", "project"] {
+            let repair = format!(
+                "{} --base-url {origin} --ca-cert {} agent install claude-code --scope {scope}",
+                program(),
+                bundle.display()
+            );
+            assert!(stderr(&output).contains(&repair), "{}", stderr(&output));
+        }
+    }
     // Init registers no MCP server on its way through.
     assert_eq!(
         std::fs::read(home.path().join(".mcp.json")).ok().as_deref(),

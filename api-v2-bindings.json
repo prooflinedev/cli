@@ -447,12 +447,12 @@
         "operation_id": "get_config",
         "parameters": [
           {
-            "description": "Also return the source of each effective value.",
+            "description": "Also return each effective value\u2019s source and the ignored file settings.",
             "in": "query",
             "name": "explain",
             "schema": {
               "default": false,
-              "description": "Also return the source of each effective value.",
+              "description": "Also return each effective value\u2019s source and the ignored file settings.",
               "type": "boolean"
             },
             "style": "form"
@@ -495,12 +495,12 @@
             "style": "simple"
           },
           {
-            "description": "Also return the source of each effective value.",
+            "description": "Also return each effective value\u2019s source and the ignored file settings.",
             "in": "query",
             "name": "explain",
             "schema": {
               "default": false,
-              "description": "Also return the source of each effective value.",
+              "description": "Also return each effective value\u2019s source and the ignored file settings.",
               "type": "boolean"
             },
             "style": "form"

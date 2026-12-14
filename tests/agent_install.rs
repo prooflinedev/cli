@@ -333,6 +333,10 @@ fn install_message(
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
     }
     let mut install = command(Path::new(env!("CARGO_BIN_EXE_proofline")), home);
+    install.env(
+        "PATH",
+        prepend_path(Path::new(env!("CARGO_BIN_EXE_proofline")).parent().unwrap()),
+    );
     install.envs(environment.iter().copied());
     if let Some(origin) = origin {
         install.args(["--base-url", origin]);
@@ -453,4 +457,71 @@ fn with_a_stored_sign_in_install_names_no_sign_in_command() {
     let legacy = console("404 Not Found", "{}");
     let message = install_message(Some(&legacy), Some("https://proofline.sh"), &[]);
     assert!(message.contains("none is stored yet"), "{message}");
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[test]
+fn sign_in_commands_keep_the_installed_executable_and_trust_when_shadowed() {
+    let binary = Path::new(env!("CARGO_BIN_EXE_proofline"))
+        .canonicalize()
+        .unwrap();
+    for (origin, commands) in [
+        (console("404 Not Found", "{}"), &["login", "init"][..]),
+        (
+            console("200 OK", CLERK_DEFAULT),
+            &[
+                "login",
+                "status",
+                "login --mcp --org ORGANIZATION_ID",
+                "init",
+            ][..],
+        ),
+    ] {
+        let home = TempDir::new().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let bundle = "team's root.pem";
+        fs::copy(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+            root.join(bundle),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/bin/false", root.join("proofline")).unwrap();
+        let output = command(&binary, &root)
+            .current_dir(&root)
+            .env("PATH", prepend_path(&root))
+            .args([
+                "--base-url",
+                &origin,
+                "--ca-cert",
+                bundle,
+                "agent",
+                "install",
+                "claude-code",
+                "--yes",
+            ])
+            .output()
+            .unwrap();
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{message}");
+        let prefix = format!(
+            r"{} --base-url {origin} --ca-cert '{}/team'\''s root.pem'",
+            binary.display(),
+            root.display()
+        );
+        for subcommand in commands {
+            assert!(
+                message.contains(&format!("`{prefix} {subcommand}`")),
+                "{message}"
+            );
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn prepend_path(directory: &Path) -> std::ffi::OsString {
+    std::env::join_paths(
+        std::iter::once(directory.to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap()
 }

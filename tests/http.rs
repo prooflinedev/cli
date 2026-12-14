@@ -4430,7 +4430,7 @@ async fn status_keeps_review_and_scan_only_sign_ins_out_of_setup() {
         ("reviews:read", "reviews", "reviews", "reviews"),
         (
             "scans:request",
-            "whole-repository reviews",
+            "the repository-name lookup",
             "scans",
             "scan-repository-names",
         ),

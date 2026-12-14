@@ -576,7 +576,12 @@ fn install(
         }
         store::Saved::Installed => {
             let target = layout.target().display();
-            let sign_in = sign_in_hint(origin, environment.printed_ca_cert, sign_in());
+            let sign_in = sign_in_hint(
+                &crate::init::current_program(),
+                origin,
+                environment.printed_ca_cert,
+                sign_in(),
+            );
             writeln!(diagnostics, "Added Proofline to {target}. {sign_in}")
                 .map_err(|error| InstallError::console("report the saved configuration", error))?;
             Ok(Outcome::Installed)
@@ -586,9 +591,9 @@ fn install(
 
 /// The sentence after a new registration that says which sign-in the coding
 /// agent uses, and when none is stored, which commands add it. Each command
-/// keeps a non-default origin and the explicit root bundle.
-fn sign_in_hint(origin: &Origin, ca_cert: Option<&Path>, sign_in: SignIn) -> String {
-    let proofline = crate::setup::program_prefix("proofline", Some(origin), None, ca_cert);
+/// keeps this executable, a non-default origin and the explicit root bundle.
+fn sign_in_hint(program: &str, origin: &Origin, ca_cert: Option<&Path>, sign_in: SignIn) -> String {
+    let proofline = crate::setup::program_prefix(program, Some(origin), None, ca_cert);
     // `init` asks for the administrator's setup scopes and replaces a sign-in
     // without them, so a member signs in with `login`.
     match sign_in {

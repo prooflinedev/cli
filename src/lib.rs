@@ -461,7 +461,11 @@ enum Command {
     Rerun(tools::RerunArgs),
     /// Check a finding or a fix pull request again, or list its re-checks.
     ///
-    /// Evidence is re-checked from the console, not with this command.
+    /// Finding and fix re-checks, including `--list`, are in the Fixes private
+    /// beta (`beta-fixes`). An organization administrator can request access
+    /// in Settings → Organization → Private beta in the Proofline console.
+    ///
+    /// Every organization can re-check evidence in the console.
     Recheck(tools::RecheckArgs),
     /// Request a whole-repository review at one ref or commit, within a credit
     /// budget.
@@ -1086,8 +1090,8 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         return doctor::environment(
             args.json,
             cli.ca_cert.as_deref(),
+            origin.as_ref(),
             doctor::Purpose::Claude {
-                origin: origin.as_ref(),
                 probe: !args.offline,
             },
             std::io::stdout().lock(),
@@ -1714,7 +1718,14 @@ fn signed_in_line(origin: &Origin, credential: &Credential, terminal: bool) -> S
     let access = credential
         .scope
         .as_deref()
-        .map(|scope| format!(" It can use {}.", access_summary(scope)))
+        .map(|scope| {
+            let admission = if requests_scans(scope) {
+                format!(" Starting a whole-repository review {SCAN_ADMISSION}.")
+            } else {
+                String::new()
+            };
+            format!(" It can use {}.{admission}", access_summary(scope))
+        })
         .unwrap_or_default();
     format!("Signed in to {origin} for organization {organization}.{access}")
 }
@@ -1748,7 +1759,16 @@ fn clerk_signed_in_line(
     }
 }
 
-const WHOLE_REPOSITORY_REVIEWS: &str = "whole-repository reviews";
+/// `scans:request` permits asking for a whole-repository review; the server
+/// starts one only for an organization admitted to the Scheduled scans private
+/// beta, which no token scope shows.
+fn requests_scans(scope: &str) -> bool {
+    scope
+        .split_whitespace()
+        .any(|scope| scope == "scans:request")
+}
+
+const SCAN_ADMISSION: &str = "also requires Scheduled scans private beta admission";
 
 /// What a space-separated scope list lets a token do, in a person's words.
 /// `status --json` keeps the exact scopes.
@@ -1757,7 +1777,7 @@ fn access_summary(scope: &str) -> String {
         ("reviews:read", "reviews"),
         ("findings:read", "findings"),
         ("reviews:request", "review requests"),
-        ("scans:request", WHOLE_REPOSITORY_REVIEWS),
+        ("scans:request", "whole-repository review requests"),
         ("guidance:read", "guidance"),
         ("setup:write", "setup"),
         ("org:read", "organization settings"),
@@ -2101,7 +2121,9 @@ struct StatusCredential {
 
 #[derive(serde::Serialize)]
 struct StatusServer {
-    /// JSON probe value: `reviews`, or `scans` for a sign-in narrowed to whole-repository reviews.
+    /// JSON probe value: `reviews`, or `scans` for a sign-in narrowed to
+    /// whole-repository review requests, whose probe reads only the
+    /// repository-name lookup.
     probe: &'static str,
     /// Whether the console answered at all.
     reachable: bool,
@@ -2113,7 +2135,7 @@ struct StatusServer {
 impl StatusServer {
     fn probe_label(&self) -> &'static str {
         if self.probe == "scans" {
-            WHOLE_REPOSITORY_REVIEWS
+            "the repository-name lookup"
         } else {
             self.probe
         }
@@ -2313,7 +2335,17 @@ fn status_lines(report: &StatusReport) -> Vec<String> {
         report.credential.source,
         report.credential.kind,
     ) {
-        (Some(scopes), ..) => access_summary(&scopes.join(" ")),
+        (Some(scopes), ..) => {
+            let scopes = scopes.join(" ");
+            if requests_scans(&scopes) {
+                format!(
+                    "{}; starting a whole-repository review {SCAN_ADMISSION}",
+                    access_summary(&scopes)
+                )
+            } else {
+                access_summary(&scopes)
+            }
+        }
         (None, "environment", _) => "whatever PROOFLINE_TOKEN grants".to_owned(),
         (None, ..) => "your full account access".to_owned(),
     };
@@ -4876,7 +4908,14 @@ mod tests {
             ),
             "reviews, findings, review requests, guidance, setup and organization changes"
         );
-        assert_eq!(access_summary("scans:request"), "whole-repository reviews");
+        assert_eq!(
+            access_summary("scans:request"),
+            "whole-repository review requests"
+        );
+        assert_eq!(
+            access_summary("reviews:read findings:read scans:request"),
+            "reviews, findings and whole-repository review requests"
+        );
         assert_eq!(
             access_summary("reviews:read future:thing"),
             "reviews and future:thing"
@@ -5009,10 +5048,31 @@ mod tests {
         scan.server.probe = "scans";
         scan.setup = None;
         let lines = status_lines(&scan);
-        assert_eq!(lines[3], "Access:        whole-repository reviews");
+        assert_eq!(
+            lines[3],
+            "Access:        whole-repository review requests; starting a whole-repository review also requires Scheduled scans private beta admission"
+        );
+        // The scans probe establishes only the repository-name lookup.
         assert_eq!(
             lines[5],
-            "Server:        accepted the token for whole-repository reviews"
+            "Server:        accepted the token for the repository-name lookup"
+        );
+        assert_eq!(
+            piped_status_lines(&scan).last().unwrap(),
+            "server: accepted the token for the repository-name lookup"
+        );
+
+        // A mixed sign-in probes reviews but still names the admission.
+        scan.scopes = Some(vec!["reviews:read".to_owned(), "scans:request".to_owned()]);
+        scan.server.probe = "reviews";
+        let lines = status_lines(&scan);
+        assert_eq!(
+            lines[3],
+            "Access:        reviews and whole-repository review requests; starting a whole-repository review also requires Scheduled scans private beta admission"
+        );
+        assert_eq!(lines[5], "Server:        accepted the token for reviews");
+        assert!(
+            piped_status_lines(&scan).contains(&"scopes: reviews:read scans:request".to_owned())
         );
     }
 
@@ -5039,9 +5099,17 @@ mod tests {
             "Signed in to https://a.example for organization 00000000-0000-0000-0000-000000000001 with reviews:read findings:read guidance:read reviews:request setup:write org:configure."
         );
         credential.scope = Some("scans:request".to_owned());
-        assert!(
-            signed_in_line(&origin, &credential, true)
-                .ends_with("It can use whole-repository reviews.")
+        assert!(signed_in_line(&origin, &credential, true).ends_with(
+            "It can use whole-repository review requests. Starting a whole-repository review also requires Scheduled scans private beta admission."
+        ));
+        credential.scope = Some("reviews:read scans:request".to_owned());
+        assert!(signed_in_line(&origin, &credential, true).ends_with(
+            "It can use reviews and whole-repository review requests. Starting a whole-repository review also requires Scheduled scans private beta admission."
+        ));
+        // Redirected standard error keeps the exact mixed scopes.
+        assert_eq!(
+            signed_in_line(&origin, &credential, false),
+            "Signed in to https://a.example for organization 00000000-0000-0000-0000-000000000001 with reviews:read scans:request."
         );
         let [first, second] = signed_out_lines(&origin);
         assert_eq!(first, "Not signed in to https://a.example.");

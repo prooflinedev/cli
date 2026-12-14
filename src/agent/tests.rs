@@ -1054,7 +1054,7 @@ fn install_warns_when_the_managed_policy_blocks_proofline_and_still_writes() {
 
 #[test]
 fn sign_in_hint_names_the_mcp_consent_on_clerk_and_device_login_elsewhere() {
-    let clerk = sign_in_hint(&origin(), None, SignIn::Clerk);
+    let clerk = sign_in_hint("proofline", &origin(), None, SignIn::Clerk);
     assert_eq!(
         clerk,
         "The coding agent uses this CLI's MCP sign-in to https://proofline.sh, and none is stored yet. \
@@ -1062,7 +1062,7 @@ fn sign_in_hint_names_the_mcp_consent_on_clerk_and_device_login_elsewhere() {
          then `proofline login --mcp --org ORGANIZATION_ID` to let the coding agent use it. \
          If you are an administrator setting up the organization, run `proofline init` first."
     );
-    let device = sign_in_hint(&origin(), None, SignIn::Device);
+    let device = sign_in_hint("proofline", &origin(), None, SignIn::Device);
     assert_eq!(
         device,
         "The coding agent uses this CLI's sign-in to https://proofline.sh, and none is stored yet. \
@@ -1070,7 +1070,7 @@ fn sign_in_hint_names_the_mcp_consent_on_clerk_and_device_login_elsewhere() {
          setting up the organization."
     );
     assert_eq!(
-        sign_in_hint(&origin(), None, SignIn::Stored),
+        sign_in_hint("proofline", &origin(), None, SignIn::Stored),
         "The coding agent uses this CLI's sign-in to https://proofline.sh."
     );
 }
@@ -1098,7 +1098,7 @@ fn sign_in_hint_commands_keep_a_non_default_origin_and_the_explicit_bundle() {
         ),
         (SignIn::Device, ["login", "init"].as_slice()),
     ] {
-        let hint = sign_in_hint(&staging, Some(&bundle), sign_in);
+        let hint = sign_in_hint("proofline", &staging, Some(&bundle), sign_in);
         for command in commands {
             assert!(
                 hint.contains(&format!("`{prefix}{command}`")),

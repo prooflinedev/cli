@@ -1,6 +1,6 @@
 # Proofline setup brief
 
-Brief version 7
+Brief version 8
 
 `proofline init` prints the setup ladder for one organization. Climb it one
 rung at a time and stop when the person has what they asked for.
@@ -28,13 +28,14 @@ rung at a time and stop when the person has what they asked for.
 - **Rungs 3 and 4.** Follow the ladder for Slack or cloud evidence only when
   the person asks for it.
 
-Proofline's answers are the current rules. Read state and valid changes from
-them, never from memory or an earlier session:
+Ask Proofline for current state and valid changes on each run. Check `--help` or the hosted tool schema for arguments.
 
 | Need | Hosted tool | Command |
 | --- | --- | --- |
 | Setup gaps, blockers and first-review state | `get_setup_status` | `proofline setup status --json` |
 | Repositories a setup answer may name | `list_setup_candidates` | `proofline setup candidates` |
+| Full Settings schema (`org:read`) | `get_config_schema` | `proofline config schema` |
+| Repository overrides by setting (`org:read`) | `list_config_overrides` | `proofline config overrides [KEY]` |
 | Effective Settings values, sources and owners (`org:read`) | `get_config` | `proofline config get --explain` |
 | Preview a Settings document (`org:configure`) | `plan_config` | `proofline config plan --file change.yaml` |
 | Setup resources, problems and repairs | `get_configuration` | `proofline config get` |
@@ -45,8 +46,9 @@ them, never from memory or an earlier session:
 | A pull request review | `request_review` | `proofline review --repo OWNER/REPO --pr 123 --no-wait --json` |
 | A review's status and findings | `get_review` | `proofline findings --review REVIEW_ID --json` |
 
-Check command `--help` or the hosted tool schema for arguments. Run `proofline config schema` to list settings or `proofline config schema KEY --json` to check a setting’s bounds and writable scopes.
-
+- `get_config_schema` takes no arguments. The CLI can also filter the schema by key. Run `proofline config schema KEY --json` to check one setting’s bounds and writable scopes.
+- For `list_config_overrides`, omit `key` for counts of visible repositories overriding each setting. Pass `key` to list those repositories and their sources for one setting.
+- The CLI fetches all override pages automatically. In MCP, pass `next_cursor` as `cursor` for the same organization and key, even after an empty page, until `next_cursor` is `null`. Add counts across pages.
 - For an explained MCP read, pass `explain: true` to `get_config`. Omit the repository for organization settings. For one repository, use `--repo REPOSITORY_ID` or MCP `repository_id` throughout.
 - Show the diff and get agreement before applying any change. If your grant allows only a preview, hand off the plan.
 - With `org:configure`, apply the same Settings target, method and input using the unquoted plan revision and a new UUID. Run `proofline config apply --file change.yaml --revision REVISION --idempotency-key UUID`, or call hosted `apply_config` with `base_revision` and `request_id`. Reuse the UUID for an exact retry. If the revision is stale, review a new plan.
