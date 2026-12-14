@@ -10,6 +10,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
@@ -19,6 +20,7 @@ use reqwest::header;
 use secrecy::ExposeSecret as _;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::api::{ApiError, Http};
@@ -198,6 +200,8 @@ async fn write_snapshot(path: &Path, snapshot: &[u8]) -> anyhow::Result<()> {
 /// Runs the projection through `psql` and returns the snapshot document's
 /// bytes as psql printed them, without the line ending. psql that has not
 /// finished by the deadline, such as one still waiting to connect, is stopped.
+/// The same deadline bounds the wait for psql's error output, which a process
+/// psql leaves running can hold open after psql exits.
 async fn capture(args: &PsqlArgs) -> anyhow::Result<Vec<u8>> {
     let psql = &args.psql;
     let mut command = tokio::process::Command::new(psql);
@@ -236,13 +240,14 @@ async fn capture(args: &PsqlArgs) -> anyhow::Result<Vec<u8>> {
     else {
         bail!("psql started without its standard streams");
     };
-    let stderr = tokio::spawn(read_capped(stderr, MAX_STDERR_BYTES));
-    let deadline = Duration::from_secs(args.timeout);
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let mut reader = tokio::spawn(read_capped(stderr, MAX_STDERR_BYTES, Arc::clone(&kept)));
+    let deadline = Instant::now() + Duration::from_secs(args.timeout);
     let script = script(args.expect_database.is_some());
     let Ok(captured) =
-        tokio::time::timeout(deadline, run(&mut child, stdin, stdout, &script)).await
+        tokio::time::timeout_at(deadline, run(&mut child, stdin, stdout, &script)).await
     else {
-        stderr.abort();
+        reader.abort();
         child.kill().await.context("could not stop psql")?;
         bail!(
             "psql did not finish the catalog capture within {} seconds and was stopped; \
@@ -251,8 +256,24 @@ async fn capture(args: &PsqlArgs) -> anyhow::Result<Vec<u8>> {
         );
     };
     let (status, output) = captured?;
-    let stderr = stderr.await.context("could not read psql's error output")?;
-    if !status.success() {
+    if status.success() {
+        // The snapshot is complete and psql's error output is not needed. A
+        // process psql left running, such as an SSH tunnel a wrapper started,
+        // can hold that output open for as long as it lives, so the reader is
+        // left to drain it in the background rather than awaited.
+        drop(reader);
+    } else {
+        // The error output ends when every process holding it closes it, which
+        // a process psql left running may never do: wait only until the
+        // deadline, and report what was read by then.
+        let complete = if let Ok(joined) = tokio::time::timeout_at(deadline, &mut reader).await {
+            joined.context("could not read psql's error output")?;
+            true
+        } else {
+            reader.abort();
+            false
+        };
+        let stderr = std::mem::take(&mut *kept.lock().unwrap_or_else(PoisonError::into_inner));
         if stderr.len() >= MAX_STDERR_BYTES {
             bail!(
                 "psql could not capture the catalog ({status}): \
@@ -260,9 +281,22 @@ async fn capture(args: &PsqlArgs) -> anyhow::Result<Vec<u8>> {
             );
         }
         let password = std::env::var("PGPASSWORD").unwrap_or_default();
+        if complete {
+            bail!(
+                "psql could not capture the catalog ({status}):\n{}",
+                redact(&stderr, &password).trim_end()
+            );
+        }
         bail!(
-            "psql could not capture the catalog ({status}):\n{}",
-            redact(&stderr, &password).trim_end()
+            "psql could not capture the catalog ({status}):\n{}\n\
+             psql's error output is cut off: a process psql started still held it open \
+             at the {}-second deadline",
+            redact(
+                without_cut_password(&stderr, password.as_bytes()),
+                &password
+            )
+            .trim_end(),
+            args.timeout
         );
     }
     if args.expect_database.is_some() && output == b"database_name_mismatch\n" {
@@ -306,16 +340,16 @@ async fn run(
     Ok((status, output))
 }
 
-/// Reads all of `stream` and keeps its first `cap` bytes, so a writer is
-/// never blocked by a full pipe.
-async fn read_capped(mut stream: impl AsyncRead + Unpin, cap: usize) -> Vec<u8> {
-    let mut kept = Vec::new();
+/// Reads all of `stream` and keeps its first `cap` bytes in `kept`, so a
+/// writer is never blocked by a full pipe. `kept` holds what was read so far
+/// even if the read is abandoned before the stream ends.
+async fn read_capped(mut stream: impl AsyncRead + Unpin, cap: usize, kept: Arc<Mutex<Vec<u8>>>) {
     let mut buffer = [0_u8; 8192];
     while let Ok(read @ 1..) = stream.read(&mut buffer).await {
+        let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
         let room = cap.saturating_sub(kept.len()).min(read);
         kept.extend_from_slice(buffer.get(..room).unwrap_or_default());
     }
-    kept
 }
 
 /// psql's error output, safe for a terminal, with every occurrence of a
@@ -328,6 +362,23 @@ fn redact(stderr: &[u8], password: &str) -> String {
         text.replace(password, "[redacted]")
     };
     terminal_safe(&text)
+}
+
+/// `stderr` without a trailing start of `password`: output cut off mid-write
+/// can end partway through the password, where redaction cannot recognise it.
+fn without_cut_password<'a>(stderr: &'a [u8], password: &[u8]) -> &'a [u8] {
+    if stderr.ends_with(password) {
+        return stderr;
+    }
+    (1..password.len())
+        .rev()
+        .find(|&end| {
+            password
+                .get(..end)
+                .is_some_and(|start| stderr.ends_with(start))
+        })
+        .and_then(|end| stderr.get(..stderr.len().saturating_sub(end)))
+        .unwrap_or(stderr)
 }
 
 /// The snapshot document from psql's output: one JSON object line with
@@ -422,7 +473,7 @@ async fn upload(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_SNAPSHOT_BYTES, redact, script, validate};
+    use super::{MAX_SNAPSHOT_BYTES, redact, script, validate, without_cut_password};
 
     #[test]
     fn script_runs_the_projection_in_one_read_only_transaction() {
@@ -458,6 +509,34 @@ mod tests {
             "FATAL: password \"[redacted]\" for [redacted]\u{FFFD}[2J"
         );
         assert_eq!(redact(b"no password", ""), "no password");
+    }
+
+    #[test]
+    fn cut_off_output_loses_only_a_trailing_start_of_the_password() {
+        let password = b"hunter2";
+        // A write cut partway through the password: its start is dropped.
+        assert_eq!(
+            without_cut_password(b"FATAL: retrying with hunt", password),
+            b"FATAL: retrying with "
+        );
+        assert_eq!(without_cut_password(b"FATAL: h", password), b"FATAL: ");
+        // A whole password is left for redaction, and other output is kept.
+        assert_eq!(
+            without_cut_password(b"FATAL: hunter2", password),
+            b"FATAL: hunter2"
+        );
+        assert_eq!(
+            without_cut_password(b"FATAL: hunter2\n", password),
+            b"FATAL: hunter2\n"
+        );
+        assert_eq!(without_cut_password(b"FATAL: x", b""), b"FATAL: x");
+        assert_eq!(
+            redact(
+                without_cut_password(b"hunter2 then hunte", password),
+                "hunter2"
+            ),
+            "[redacted] then "
+        );
     }
 
     #[test]
