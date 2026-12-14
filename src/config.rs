@@ -266,8 +266,8 @@ pub(crate) enum Tool {
         /// value: a layer, its revision and author, or a file, commit and line.
         #[arg(long, conflicts_with_all = ["environment", "gcp_installer", "namespaces"])]
         explain: bool,
-        /// With `--explain`, explain only these settings, such as
-        /// `review.depth`; a key the read does not explain fails.
+        /// Limit `--explain` to the named settings, for example
+        /// `--explain review_depth strictness`. An unknown key fails the command.
         #[arg(value_name = "KEY", requires = "explain")]
         keys: Vec<String>,
         /// Print the JSON document instead of the summary, the enterprise
@@ -2792,44 +2792,48 @@ mod tests {
         assert_eq!(keys(&["--explain"]), (true, vec![], false));
         let named = (
             true,
-            vec!["review.depth".to_owned(), "proof".to_owned()],
+            vec!["review_depth".to_owned(), "strictness".to_owned()],
             true,
         );
         assert_eq!(
-            keys(&["--explain", "review.depth", "proof", "--json"]),
+            keys(&["--explain", "review_depth", "strictness", "--json"]),
             named
         );
         assert_eq!(
-            keys(&["review.depth", "--json", "proof", "--explain"]),
+            keys(&["review_depth", "--json", "strictness", "--explain"]),
             named
         );
-        assert!(parse(&["review.depth"]).is_err());
+        assert!(parse(&["review_depth"]).is_err());
     }
 
     #[test]
     fn named_keys_keep_their_settings_and_an_unknown_key_is_named() {
         let mut document = json!({"explain": {
             "proof": {"value": "anthropic", "source": {"kind": "defaults"}},
-            "review.depth": {
-                "value": "deep",
+            "strictness": {
+                "value": "HIGH",
                 "source": {"kind": "document", "layer": "organization", "revision": "9"},
                 "file_owner": {"kind": "file", "path": ".proofline.yaml", "line": 2, "commit_sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"}
             },
-            "review.language": {"value": "en", "source": {"kind": "defaults"}}
+            "review_depth": {"value": "NORMAL", "source": {"kind": "defaults"}}
         }});
         let explain = document["explain"].as_object_mut().unwrap();
         let error = super::only_named(
             &mut explain.clone(),
-            &["proof".to_owned(), "nope".to_owned(), "nope".to_owned()],
+            &[
+                "proof".to_owned(),
+                "review_dpth".to_owned(),
+                "review_dpth".to_owned(),
+            ],
         )
         .unwrap_err()
         .to_string();
-        assert!(error.contains("no setting `nope`;"), "{error}");
+        assert!(error.contains("no setting `review_dpth`;"), "{error}");
         super::only_named(&mut explain.clone(), &[]).unwrap();
-        super::only_named(explain, &["review.depth".to_owned()]).unwrap();
+        super::only_named(explain, &["strictness".to_owned()]).unwrap();
         let lines = crate::render::config_explain(&document).unwrap();
         assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[1].starts_with("review.depth"), "{lines:?}");
+        assert!(lines[1].starts_with("strictness"), "{lines:?}");
         assert!(
             lines[1].ends_with("organization revision 9 (edit .proofline.yaml:2 at 4b825dc642cb)"),
             "{lines:?}"

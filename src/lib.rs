@@ -436,14 +436,14 @@ enum Command {
     Plan(knowledge::PlanCommand),
     /// Open browser onboarding, or read setup and its instructions from a shell.
     ///
-    /// Without a subcommand, opens the GitHub App installation in a browser;
-    /// cloud trust requires browser sign-in.
+    /// Without a subcommand, opens organization setup in a browser.
+    /// Cloud trust requires browser sign-in.
     #[command(args_conflicts_with_subcommands = true)]
     Setup {
         /// Print the address instead of opening a browser.
         #[arg(long)]
         print: bool,
-        /// GitHub organization slug; omit to open the authorized organization selector.
+        /// GitHub organization slug. Use --org with an organization ID for any provider.
         #[arg(long)]
         organization: Option<String>,
         #[command(subcommand)]
@@ -520,14 +520,15 @@ enum Command {
     UpdateCheck,
     /// Configure a coding agent to use the existing local MCP bridge.
     Agent(agent::AgentArgs),
-    /// Sign in, wait for the GitHub App installation and print the setup ladder
+    /// Sign in, check the source connection and print the setup ladder
     ///
     /// Uses `PROOFLINE_TOKEN` when set, then a stored sign-in that holds
     /// `setup:write`, and otherwise signs in through the browser with the
-    /// setup scopes. When the organization has no GitHub App installation, it
+    /// setup scopes. For GitLab, it reports group and project selection.
+    /// When a GitHub organization needs the GitHub App, it
     /// prints the install address and waits for setup status to record one.
     /// It then prints the setup ladder: Rung 0 the sign-in, Rung 1 the first
-    /// pull request review, and the optional Rungs 2 to 4 for
+    /// pull or merge request review, and the optional Rungs 2 to 4 for
     /// `.proofline.yaml`, Slack and cloud evidence. Its commands run this
     /// binary by full path when `proofline` on `PATH` is another one. When
     /// standard output is not a terminal or `--brief` is set, the
@@ -535,7 +536,7 @@ enum Command {
     /// Progress goes to standard error.
     ///
     /// Exit codes:
-    ///   0  signed in, the GitHub App is installed, and the ladder is printed
+    ///   0  signed in and the ladder is printed
     ///   2  the GitHub App installation was not recorded within `--timeout`
     ///   3  sign-in was refused, expired, cannot be kept on this host, or the
     ///      token was refused for setup
@@ -737,7 +738,8 @@ struct RepositoryArgs {
     /// Connected repository name or clone URL. Defaults to the checkout's remote.
     #[arg(long, value_name = "NAME_OR_URL")]
     repo: Option<String>,
-    /// Source provider. Defaults to GitLab on gitlab.com and GitHub on other hosts.
+    /// Source provider. Hosts starting with `gitlab.` default to GitLab.
+    /// Other hosts default to GitHub. Set gitlab for a custom GitLab hostname.
     #[arg(long, env = "PROOFLINE_SOURCE_PROVIDER")]
     source_provider: Option<SourceProvider>,
     /// Git remote that names the repository.
@@ -762,11 +764,11 @@ impl SourceProvider {
     }
 
     /// The provider of a remote on `host`: the one `--source-provider`
-    /// chose, else GitLab on gitlab.com and GitHub on any other host.
+    /// chose, else the default for the normalized remote hostname.
     fn for_host(chosen: Option<Self>, host: &str) -> Self {
         match (chosen, host) {
             (Some(provider), _) => provider,
-            (None, "gitlab.com") => Self::Gitlab,
+            (None, host) if host.starts_with("gitlab.") => Self::Gitlab,
             (None, _) => Self::Github,
         }
     }
@@ -820,7 +822,7 @@ enum RepositorySelector {
 
 impl RepositorySelector {
     /// The provider whose nouns the command's messages use. A bare name
-    /// takes GitHub, as a remote on any host but gitlab.com does.
+    /// defaults to GitHub.
     const fn provider(&self) -> SourceProvider {
         match self {
             Self::Name(_) => SourceProvider::Github,
@@ -1164,10 +1166,13 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             organization,
             command: None,
         } => {
-            let url = organization.as_deref().map_or_else(
-                || origin.join(["orgs"]),
-                |slug| origin.join(["orgs", "github", slug, "settings", "installation"]),
-            );
+            let url = match (organization.as_deref(), cli.org) {
+                (Some(slug), _) => {
+                    origin.join(["orgs", "github", slug, "settings", "installation"])
+                }
+                (None, Some(id)) => origin.join(["orgs", "by-id", &id.to_string(), "setup"]),
+                (None, None) => origin.join(["orgs"]),
+            };
             writeln!(std::io::stdout().lock(), "{url}")?;
             clerk_pkce::try_open_browser(url.as_str(), print);
             Ok(Verdict::Done)
@@ -3692,6 +3697,50 @@ mod tests {
                 SourceProvider::for_host(Some(SourceProvider::Git), "git.example.com"),
             ),
         ]
+    }
+
+    #[tokio::test]
+    async fn gitlab_remotes_keep_their_host_and_project_path() {
+        for (url, host, chosen, provider) in [
+            (
+                "git@gitlab.com:team/sub/api.git",
+                "gitlab.com",
+                None,
+                "gitlab",
+            ),
+            (
+                "https://gitlab.example.test/team/sub/api.git",
+                "gitlab.example.test",
+                None,
+                "gitlab",
+            ),
+            (
+                "ssh://git@code.example.test/team/sub/api.git",
+                "code.example.test",
+                Some(SourceProvider::Gitlab),
+                "gitlab",
+            ),
+            (
+                "https://gitlab.example.test/team/sub/api.git",
+                "gitlab.example.test",
+                Some(SourceProvider::Github),
+                "github",
+            ),
+        ] {
+            let selector = repository_selector(&RepositoryArgs {
+                repo: Some(url.to_owned()),
+                source_provider: chosen,
+                remote: "origin".to_owned(),
+            })
+            .await
+            .unwrap();
+            let RepositorySelector::Remote(source, remote) = selector else {
+                panic!("expected a remote")
+            };
+            assert_eq!(source.as_str(), provider);
+            assert_eq!(remote.host, host);
+            assert_eq!(remote.full_name, "team/sub/api");
+        }
     }
 
     #[test]

@@ -12,12 +12,10 @@ rung at a time and stop when the person has what they asked for.
   Code's Proofline MCP server, so `init` reports its fix and continues. Once
   signed in, run later commands with the program and options the ladder prints
   to keep the same binary, service and organization.
-- **Rung 1, first review.** Setup is done when the ladder says
-  `Rung 1  First review: done.` Otherwise follow the Rung 1 lines: they show a
-  running or stopped review, or the setup gaps and the commands that find an
-  eligible pull request and request its review. Ask for the person's agreement
-  before requesting a review with the current setup sign-in. The request uses
-  normal review usage.
+- **Rung 1, first review.** Stop when the ladder says `Rung 1  First review: done.`
+  Otherwise follow its instructions. On GitLab, check the selected projects
+  and follow the merge request status. Ask for the person's agreement before
+  requesting a review with the setup sign-in. It uses normal review usage.
 - **Rungs 2 to 4 need `org:read`.** When the ladder prints a sign-in command
   above Rung 2, run it before whichever optional rung the person picks.
 - **Rung 2, repository YAML.** Start only when the person asks. The ladder's

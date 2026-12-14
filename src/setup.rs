@@ -25,6 +25,8 @@ use crate::{
 /// The versioned pointer both coding-agent plugins read from this CLI release.
 pub(crate) const GUIDE: &str = include_str!("setup_guide.md");
 const STATUS_TOOL: &str = "get_setup_status";
+const GITLAB_NEXT: &str =
+    "Open or update a merge request in a selected GitLab project with code reviews enabled.";
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
@@ -246,6 +248,9 @@ pub(crate) fn status_command_lines(
         return Ok(None);
     };
     let mut review = first_review_lines(status, prefix, layout);
+    if let Some(connection) = gitlab_connection(status) {
+        review.insert(0, connection.to_owned());
+    }
     if review.is_empty() {
         return Ok(Some(lines));
     }
@@ -262,6 +267,19 @@ pub(crate) fn status_command_lines(
     Ok(Some(review))
 }
 
+/// Only a recorded GitLab status identifies a GitLab organization. Older
+/// servers omit it, as do organizations on other providers.
+pub(crate) fn gitlab_connection(status: &Value) -> Option<&'static str> {
+    Some(match status["gitlab_connection"].as_str()? {
+        "CONNECTED" => "GitLab group connected. Projects selected.",
+        "NO_PROJECTS" => "Select projects in your connected GitLab group.",
+        "DISCONNECTED" => {
+            "Connect your GitLab group and select projects in Settings → Connections."
+        }
+        _ => "GitLab connection status unknown.",
+    })
+}
+
 /// The first pull request review the status records, in the setup prompt's
 /// order: recorded completion, a running review or retry, then the latest
 /// review that failed or ended incomplete with the command that opens it.
@@ -270,8 +288,14 @@ pub(crate) fn status_command_lines(
 /// in the way and reviews do not run on deployments only. A server that omits
 /// the policy gets no promise. Empty when none applies.
 pub(crate) fn first_review_lines(status: &Value, prefix: &str, layout: Layout) -> Vec<String> {
+    let gitlab = gitlab_connection(status).is_some();
+    let change = if gitlab {
+        "merge request"
+    } else {
+        "pull request"
+    };
     if status["first_pull_request_review_complete"] == true {
-        return vec!["First pull request review complete.".to_owned()];
+        return vec![format!("First {change} review complete.")];
     }
     let running = status
         .get("blockers")
@@ -280,10 +304,9 @@ pub(crate) fn first_review_lines(status: &Value, prefix: &str, layout: Layout) -
         .flatten()
         .find(|blocker| blocker["code"] == "FIRST_REVIEW_RUNNING");
     if let Some(running) = running {
-        let detail = running["detail"].as_str().map_or_else(
-            || "Proofline is reviewing a pull request.".to_owned(),
-            one_line,
-        );
+        let detail = running["detail"]
+            .as_str()
+            .map_or_else(|| format!("Proofline is reviewing a {change}."), one_line);
         let wait = "Read setup status again once the review finishes.";
         return match layout {
             Layout::Lines => vec![format!("First review  {detail}  {wait}")],
@@ -294,21 +317,6 @@ pub(crate) fn first_review_lines(status: &Value, prefix: &str, layout: Layout) -
             ],
         };
     }
-    let stopped = &status["stopped_first_review"];
-    let (Some(review), Some(outcome)) = (
-        stopped["review_id"]
-            .as_str()
-            .and_then(|id| Uuid::parse_str(id).ok()),
-        stopped["outcome"].as_str(),
-    ) else {
-        return Vec::new();
-    };
-    let mut sentence = match outcome {
-        "FAILED" => "Proofline could not finish reviewing the first pull request.",
-        "INCOMPLETE" => "Proofline reviewed the first pull request but could not finish.",
-        _ => return Vec::new(),
-    }
-    .to_owned();
     let gaps_remain = status
         .get("gaps")
         .and_then(Value::as_array)
@@ -324,11 +332,37 @@ pub(crate) fn first_review_lines(status: &Value, prefix: &str, layout: Layout) -
                 Some("GITHUB_IMPORT_RUNNING" | "GITHUB_IMPORT_FAILED")
             )
         });
-    if status["code_review"] == "ON"
+    let automatic = status["code_review"] == "ON"
         && !gaps_remain
         && !importing
-        && status["deployments_only_reviews"] != true
-    {
+        && status["deployments_only_reviews"] != true;
+    let gitlab_ready = status["gitlab_connection"] == "CONNECTED" && automatic;
+    let stopped = &status["stopped_first_review"];
+    let (Some(review), Some(outcome)) = (
+        stopped["review_id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok()),
+        stopped["outcome"].as_str(),
+    ) else {
+        if gitlab_ready {
+            return vec![GITLAB_NEXT.to_owned()];
+        }
+        if status["gitlab_connection"] == "CONNECTED" && !gaps_remain {
+            return vec![
+                "Check automatic merge request reviews in Settings → Review policy.".to_owned(),
+            ];
+        }
+        return Vec::new();
+    };
+    let mut sentence = match outcome {
+        "FAILED" => format!("Proofline could not finish reviewing the first {change}."),
+        "INCOMPLETE" => format!("Proofline reviewed the first {change} but could not finish."),
+        _ => return Vec::new(),
+    };
+    if gitlab_ready {
+        sentence.push(' ');
+        sentence.push_str(GITLAB_NEXT);
+    } else if !gitlab && automatic {
         sentence
             .push_str(" It reviews the next pull request in a repository the GitHub App can read.");
     }
@@ -572,6 +606,27 @@ mod tests {
     use crate::Cli;
 
     const ORG: Uuid = Uuid::from_u128(1);
+
+    #[test]
+    fn gitlab_readiness_requires_a_connection_and_review_policy() {
+        let mut status =
+            json!({"gaps":[],"blockers":[],"code_review":"ON","gitlab_connection":"DISCONNECTED"});
+        let lines = |status: &serde_json::Value| {
+            status_command_lines(status, "proofline ", Layout::Lines)
+                .unwrap()
+                .unwrap()
+                .join(" ")
+        };
+        assert!(lines(&status).contains("Connect your GitLab group"));
+        assert!(!lines(&status).contains("Open or update"));
+        status["gitlab_connection"] = json!("CONNECTED");
+        assert!(lines(&status).contains("merge request"));
+        assert!(!lines(&status).contains("GitHub"));
+        status["deployments_only_reviews"] = json!(true);
+        assert!(!lines(&status).contains("Open or update"));
+        status["first_pull_request_review_complete"] = json!(true);
+        assert!(lines(&status).contains("First merge request review complete."));
+    }
 
     #[test]
     fn a_terminal_puts_the_stopped_first_review_in_a_block_above_the_gaps() {

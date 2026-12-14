@@ -569,7 +569,7 @@ mod tests {
             FileValidation::Refused(serde_json::json!({
                 "status": 422,
                 "errors": [
-                    {"key": "review.depth", "line": 3, "reason": "unknown variant `deepest`"},
+                    {"key": "strictness", "line": 3, "reason": "must be LOW, DEFAULT or HIGH"},
                     {"key": "", "reason": "the file is not a mapping"},
                 ],
                 "notices": [{"key": "legacy", "line": 9, "reason": "does nothing"}],
@@ -585,7 +585,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                ".proofline.yaml:3: review.depth: unknown variant `deepest`",
+                ".proofline.yaml:3: strictness: must be LOW, DEFAULT or HIGH",
                 ".proofline.yaml: the file is not a mapping",
             ]
         );

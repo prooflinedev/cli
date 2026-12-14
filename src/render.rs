@@ -4377,13 +4377,13 @@ mod table_tests {
             "overrides": {},
             "effective": {},
             "explain": {
-                "review.depth": {
+                "strictness": {
                     "source": {"kind": "file", "path": ".proofline.yaml", "commit_sha": SHA, "line": 3},
                     "lock_owner": {"kind": "document", "layer": "enterprise", "resource_id": "e", "revision": 4},
-                    "value": "deep"
+                    "value": "HIGH"
                 },
-                "review.language": {"source": {"kind": "defaults", "revision": "schema-v1", "author": "Proofline"}, "value": "en"},
-                "review.paths": {"source": {"kind": "document", "layer": "organization", "revision": 9}, "value": ["src", "lib"]}
+                "review_depth": {"source": {"kind": "defaults", "revision": "schema-v1", "author": "Proofline"}, "value": "NORMAL"},
+                "paths_include": {"source": {"kind": "document", "layer": "organization", "revision": 9}, "value": ["src", "lib"]}
             }
         });
         // The resolver's inherited case: the organization supplies the value
@@ -4408,10 +4408,10 @@ mod table_tests {
         assert_eq!(
             config_explain(&document).unwrap(),
             [
-                "SETTING          VALUE          SOURCE",
-                "review.depth     deep           .proofline.yaml:3 at 4b825dc642cb (locked by enterprise revision 4)",
-                "review.language  en             default",
-                "review.paths     [\"src\",\"lib\"]  organization revision 9",
+                "SETTING        VALUE          SOURCE",
+                "strictness     HIGH           .proofline.yaml:3 at 4b825dc642cb (locked by enterprise revision 4)",
+                "review_depth   NORMAL         default",
+                "paths_include  [\"src\",\"lib\"]  organization revision 9",
                 "",
                 "Defaults: revision schema-v1 by Proofline",
             ]
@@ -4515,12 +4515,12 @@ mod table_tests {
     fn explained_settings_name_who_saved_a_document_and_when() {
         let document = json!({"explain": {
             // Enriched: the display name wins over the login.
-            "review.depth": {
+            "review_depth": {
                 "source": {"kind": "document", "layer": "organization", "resource_id": "o", "revision": 9,
                            "author": "ada", "author_display_name": "Ada\nLovelace", "written_at": "2026-12-08T10:00:00Z"},
                 "lock_owner": {"kind": "document", "layer": "enterprise", "resource_id": "e", "revision": 4,
                                "author": "grace", "written_at": "2026-12-01T09:30:00Z"},
-                "value": "deep"
+                "value": "DEEP"
             },
             // An older entry records the author alone.
             "review.language": {
@@ -4538,7 +4538,7 @@ mod table_tests {
             config_explain(&document).unwrap(),
             [
                 "SETTING          VALUE    SOURCE",
-                "review.depth     deep     organization revision 9 by Ada Lovelace at 2026-12-08T10:00:00Z (locked by enterprise revision 4 by grace at 2026-12-01T09:30:00Z)",
+                "review_depth     DEEP     organization revision 9 by Ada Lovelace at 2026-12-08T10:00:00Z (locked by enterprise revision 4 by grace at 2026-12-01T09:30:00Z)",
                 "review.language  {\"x\":1}  repository revision 2 by linus",
                 "  /x                      enterprise revision 3 at 2026-11-30T08:00:00Z",
                 "review.paths     src      organization revision 7",
@@ -4703,11 +4703,11 @@ mod table_tests {
         let defaults = json!({"kind": "defaults", "revision": "schema-v1", "author": "Proofline"});
         let document = enterprise_configuration(json!({
             "revision": "rev\u{1b}[31m7",
-            "overrides": {"strictness": "HIGH", "review.depth": {"files": 3}},
-            "effective": {"strictness": "HIGH", "review.depth": {"files": 3}, "review_drafts": false, "language": "en"},
+            "overrides": {"strictness": "HIGH", "proof": {"files": 3}},
+            "effective": {"strictness": "HIGH", "proof": {"files": 3}, "review_drafts": false, "language": "en"},
             "explain": {
                 "strictness": {"value": "HIGH", "source": owner},
-                "review.depth": {"value": {"files": 3}, "source": owner, "lock_owner": owner},
+                "proof": {"value": {"files": 3}, "source": owner, "lock_owner": owner},
                 "review_drafts": {"value": false, "source": defaults, "lock_owner": owner},
                 "language": {"value": "en", "source": defaults}
             }
@@ -4717,7 +4717,7 @@ mod table_tests {
             [
                 "Revision rev\u{FFFD}[31m7",
                 "SETTING        VALUE        LOCKED",
-                "review.depth   {\"files\":3}  yes",
+                "proof          {\"files\":3}  yes",
                 "review_drafts  false        yes",
                 "strictness     HIGH         no",
                 "Run with --explain for each setting's source, or --json for the document.",

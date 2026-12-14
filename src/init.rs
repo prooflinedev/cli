@@ -1,7 +1,7 @@
 //! `proofline init`: the one command the console's setup prompt runs. It
 //! climbs the setup ladder as far as it can without the person: Rung 0 signs
-//! in from this binary, and Rung 1 waits for the organization's GitHub App
-//! installation and reports the first pull request review. It then prints
+//! in from this binary, and Rung 1 checks the source connection and reports
+//! the first pull or merge request review. It then prints
 //! the ladder, with the optional Rungs 2 to 4 (`.proofline.yaml`, Slack and
 //! cloud evidence) as commands the person runs only when they want them. It
 //! reads installation and review state only through `get_setup_status`. An
@@ -156,7 +156,10 @@ pub(crate) async fn run(
             // pointer after the ladder; a person at a terminal needs neither.
             if args.brief || !stdout.is_terminal() {
                 say(&organization_receipt(credential.organization_id));
-                say(&format!("{} The setup brief follows.", app_line(installed)));
+                say(&format!(
+                    "{} The setup brief follows.",
+                    setup::gitlab_connection(&status).unwrap_or_else(|| app_line(installed))
+                ));
                 write!(stdout, "\n{}", setup::GUIDE)?;
             }
             Verdict::Done
@@ -484,7 +487,9 @@ fn ladder(
     let prefix = setup::program_prefix(program, Some(origin), Some(organization), ca_cert);
     let mut lines = vec![
         organization_receipt(organization),
-        app_line(installed).to_owned(),
+        setup::gitlab_connection(status)
+            .unwrap_or_else(|| app_line(installed))
+            .to_owned(),
         String::new(),
     ];
     lines.push(if program == "proofline" {
@@ -528,7 +533,9 @@ fn ladder(
                 })
             });
             let mut steps = Vec::new();
-            let ready = !needs_repository_access && !import_unfinished;
+            let ready = setup::gitlab_connection(status).is_none()
+                && !needs_repository_access
+                && !import_unfinished;
             if let (true, Some(page)) = (ready, browser_page) {
                 // The browser previews the closed pull request and confirms
                 // the review with the person's session; the terminal never
@@ -1084,6 +1091,17 @@ mod tests {
             .map(|line| line.trim_start())
             .find(|line| line.starts_with(start))
             .unwrap_or_else(|| panic!("no line starts with {start:?}: {lines:#?}"))
+    }
+
+    #[test]
+    fn gitlab_ladder_follows_merge_requests_without_an_app_or_pull_request_picker() {
+        let status = json!({"gitlab_connection":"CONNECTED", "gaps":[], "code_review":"ON"});
+        let text = ladder_of(&status, Uuid::now_v7()).join(" ");
+        assert!(text.contains("merge request"), "{text}");
+        assert!(
+            !text.contains("GitHub") && !text.contains("reviews candidates"),
+            "{text}"
+        );
     }
 
     #[test]

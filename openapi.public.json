@@ -7947,6 +7947,14 @@
           "configured": {
             "type": "boolean"
           },
+          "provider_rejected_at": {
+            "description": "When the newest code assessment that used the active organization key\n ended because the provider refused it (`PROVIDER_UNUSABLE`), and no\n later assessment with that key completed. A replaced key has a new\n identity, so its status starts without one.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "source": {
             "$ref": "#/components/schemas/ModelKeyStatusSource"
           }

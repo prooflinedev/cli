@@ -810,11 +810,11 @@ async fn v2_configuration_problems_keep_their_type_and_recovery_members() {
         (
             v2(
                 "key_owned_by_file",
-                json!({ "key": "review.depth", "owner": {
+                json!({ "key": "review_depth", "owner": {
                     "path": ".proofline.yaml\u{1b}[2J", "commit_sha": "0a1b", "line": 7 } }),
             ),
             ConfigurationProblem::KeyOwnedByFile {
-                key: "review.depth".to_owned(),
+                key: "review_depth".to_owned(),
                 owner: FileOwner {
                     path: ".proofline.yaml\u{FFFD}[2J".to_owned(),
                     commit_sha: "0a1b".to_owned(),
@@ -825,11 +825,11 @@ async fn v2_configuration_problems_keep_their_type_and_recovery_members() {
         (
             v2(
                 "key_locked",
-                json!({ "key": "review.depth", "owner": {
+                json!({ "key": "review_depth", "owner": {
                     "layer": "enterprise", "resource_id": "ent_1" } }),
             ),
             ConfigurationProblem::KeyLocked {
-                key: "review.depth".to_owned(),
+                key: "review_depth".to_owned(),
                 owner: LockOwner {
                     layer: "enterprise".to_owned(),
                     resource_id: "ent_1".to_owned(),
@@ -895,7 +895,7 @@ async fn legacy_unknown_and_malformed_problems_stay_plain_http_errors() {
 
     let unknown = refused_with(
         StatusCode::CONFLICT,
-        v2("request_id_conflict", json!({ "key": "review.depth" })),
+        v2("request_id_conflict", json!({ "key": "review_depth" })),
     )
     .await;
     assert_eq!(unknown.status(), Some(409));
@@ -909,7 +909,7 @@ async fn legacy_unknown_and_malformed_problems_stay_plain_http_errors() {
         v2("approval_required", json!({ "approval_id": "apr_1" })),
         v2(
             "key_locked",
-            json!({ "key": "review.depth", "owner": "enterprise" }),
+            json!({ "key": "review_depth", "owner": "enterprise" }),
         ),
         v2("invalid_configuration", json!({ "errors": "many" })),
     ] {
@@ -3498,6 +3498,18 @@ async fn native_knowledge_negotiates_and_reports_a_tool_refusal() {
 
 #[tokio::test]
 async fn setup_handoff_uses_customer_routes_without_a_token() {
+    let org = "00000000-0000-4000-8000-000000000123";
+    let scoped = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+        .env_remove("PROOFLINE_TOKEN")
+        .args(["--org", org, "setup", "--print"])
+        .output()
+        .await
+        .unwrap();
+    assert!(scoped.status.success());
+    assert_eq!(
+        String::from_utf8(scoped.stdout).unwrap().trim(),
+        format!("https://proofline.sh/orgs/by-id/{org}/setup")
+    );
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
         .env_remove("PROOFLINE_TOKEN")
         .args(["setup", "--print", "--organization", "example-org"])

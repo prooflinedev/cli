@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
 const TOKEN: &str = "pld_secretsecretsecret";
 const REPOSITORY: &str = "0190f3a0-0000-7000-8000-000000000022";
-const YAML: &str = "version: 2\nreview:\n  depth: deepest\n";
+const YAML: &str = "version: 3\nexclude_generated: true\nstrictness: STRICT\n";
 
 type Reply = Arc<dyn Fn() -> Response + Send + Sync>;
 
@@ -141,8 +141,8 @@ fn text(bytes: &[u8]) -> String {
 /// The route's 422 for an invalid file.
 fn invalid() -> Reply {
     refused(json!([
-        {"key": "review.depth", "line": 3, "reason": "unknown variant `deepest`"},
-        {"key": "review.mode", "line": null, "reason": "an organization rule locks this key"},
+        {"key": "strictness", "line": 3, "reason": "must be LOW, DEFAULT or HIGH"},
+        {"key": "exclude_generated", "line": null, "reason": "an organization rule locks this key"},
     ]))
 }
 
@@ -177,8 +177,8 @@ async fn doctor_prints_each_invalid_key_and_exits_nonzero() {
     assert_eq!(*fake.bodies.lock().unwrap(), [json!({"yaml": YAML})]);
     assert_eq!(
         text(&output.stdout),
-        ".proofline.yaml:3: review.depth: unknown variant `deepest`\n\
-         .proofline.yaml: review.mode: an organization rule locks this key\n",
+        ".proofline.yaml:3: strictness: must be LOW, DEFAULT or HIGH\n\
+         .proofline.yaml: exclude_generated: an organization rule locks this key\n",
         "{}",
         text(&output.stderr)
     );
@@ -186,8 +186,8 @@ async fn doctor_prints_each_invalid_key_and_exits_nonzero() {
     assert_eq!(styled.status.code(), Some(1));
     assert_eq!(
         text(&styled.stdout),
-        "\u{1b}[1;31m.proofline.yaml:3:\u{1b}[0m review.depth: unknown variant `deepest`\n\
-         \u{1b}[1;31m.proofline.yaml:\u{1b}[0m review.mode: an organization rule locks this key\n"
+        "\u{1b}[1;31m.proofline.yaml:3:\u{1b}[0m strictness: must be LOW, DEFAULT or HIGH\n\
+         \u{1b}[1;31m.proofline.yaml:\u{1b}[0m exclude_generated: an organization rule locks this key\n"
     );
 }
 
@@ -203,8 +203,8 @@ async fn doctor_json_lists_the_same_diagnostics() {
             "file": ".proofline.yaml",
             "status": "INVALID",
             "errors": [
-                {"file": ".proofline.yaml", "line": 3, "key": "review.depth", "message": "unknown variant `deepest`"},
-                {"file": ".proofline.yaml", "line": null, "key": "review.mode", "message": "an organization rule locks this key"},
+                {"file": ".proofline.yaml", "line": 3, "key": "strictness", "message": "must be LOW, DEFAULT or HIGH"},
+                {"file": ".proofline.yaml", "line": null, "key": "exclude_generated", "message": "an organization rule locks this key"},
             ],
             "notices": [],
         })
