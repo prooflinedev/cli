@@ -1213,17 +1213,16 @@ async fn store_renewed(
         .await;
     match changed {
         Ok(SlotChange::Written) => Ok(Some(Source::Keychain)),
-        // The keychain has no record for this sign-in, so the renewal started
-        // from the file: the file holds the record, and it is written there
-        // under the same unchanged-record rule.
-        Ok(SlotChange::Missing) => fallback::write_if_unchanged(
+        // The keychain has no record for this sign-in: where the platform has
+        // a credential file, the record lives there and the renewal goes there
+        // under the same unchanged-record rule. Where it has none, there is
+        // nothing to write and the renewal serves this request only.
+        Ok(SlotChange::Missing) => fallback::write_without_a_keychain_record(
             stores,
             &slot.key(origin),
             before,
             next.clone(),
-            "the keychain holds no record for this sign-in".to_owned(),
-        )
-        .map(|written| written.then_some(Source::File)),
+        ),
         Ok(SlotChange::Differs) => Ok(None),
         Err(KeychainFailure::Unreachable(detail)) => {
             fallback::write_if_unchanged(stores, &slot.key(origin), before, next.clone(), detail)
@@ -1356,7 +1355,7 @@ async fn remove_slots(
 /// keychain's failure, if any, so a platform without the file reports it.
 #[cfg(unix)]
 mod fallback {
-    use super::{CredentialError, Stored, Stores};
+    use super::{CredentialError, Source, Stored, Stores};
 
     /// With a working keychain, a host with no configuration directory simply
     /// has no file.
@@ -1387,6 +1386,24 @@ mod fallback {
         (stores.file)()
             .and_then(|file| file.write(key, stored))
             .map_err(|error| unusable(&keychain, &error))
+    }
+
+    /// Keeps a renewal the keychain has no record for in the credential file,
+    /// which is the store the sign-in came from.
+    pub(super) fn write_without_a_keychain_record(
+        stores: &Stores,
+        key: &str,
+        before: &Stored,
+        next: Stored,
+    ) -> Result<Option<Source>, CredentialError> {
+        write_if_unchanged(
+            stores,
+            key,
+            before,
+            next,
+            "the keychain holds no record for this sign-in".to_owned(),
+        )
+        .map(|written| written.then_some(Source::File))
     }
 
     /// Writes only when the file still holds `before`, so a renewal cannot
@@ -1425,7 +1442,7 @@ mod fallback {
 /// failure stands.
 #[cfg(not(unix))]
 mod fallback {
-    use super::{CredentialError, Stored, Stores};
+    use super::{CredentialError, Source, Stored, Stores};
 
     pub(super) fn read(
         _stores: &Stores,
@@ -1456,6 +1473,18 @@ mod fallback {
         keychain: String,
     ) -> Result<bool, CredentialError> {
         Err(CredentialError::Keychain(keychain))
+    }
+
+    /// Windows keeps every sign-in in the Credential Manager, so a slot that
+    /// another process removed has no file to fall back to. The renewal still
+    /// serves the request that made it.
+    pub(super) fn write_without_a_keychain_record(
+        _stores: &Stores,
+        _key: &str,
+        _before: &Stored,
+        _next: Stored,
+    ) -> Result<Option<Source>, CredentialError> {
+        Ok(None)
     }
 
     pub(super) fn remove(
