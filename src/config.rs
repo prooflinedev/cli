@@ -2816,7 +2816,11 @@ mod tests {
                 "file_owner": {"kind": "file", "path": ".proofline.yaml", "line": 2, "commit_sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"}
             },
             "review_depth": {"value": "NORMAL", "source": {"kind": "defaults"}}
-        }});
+        }, "ignored": [
+            {"key": "review_depth", "reason": "file_cannot_own", "path": ".proofline.yaml", "commit_sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "line": 3},
+            {"key": "strictness", "reason": "locked", "path": ".proofline.yaml", "commit_sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "line": 2}
+        ]});
+        let ignored = document["ignored"].clone();
         let explain = document["explain"].as_object_mut().unwrap();
         let error = super::only_named(
             &mut explain.clone(),
@@ -2831,13 +2835,20 @@ mod tests {
         assert!(error.contains("no setting `review_dpth`;"), "{error}");
         super::only_named(&mut explain.clone(), &[]).unwrap();
         super::only_named(explain, &["strictness".to_owned()]).unwrap();
+        // The table keeps only the named key's ignored line; the document
+        // keeps the service's list whole.
         let lines = crate::render::config_explain(&document).unwrap();
-        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines.len(), 3, "{lines:?}");
         assert!(lines[1].starts_with("strictness"), "{lines:?}");
         assert!(
             lines[1].ends_with("organization revision 9 (edit .proofline.yaml:2 at 4b825dc642cb)"),
             "{lines:?}"
         );
+        assert!(
+            lines[2].ends_with(".proofline.yaml:2 at 4b825dc642cb: locked"),
+            "{lines:?}"
+        );
+        assert_eq!(document["ignored"], ignored);
     }
 
     #[test]

@@ -1230,6 +1230,30 @@ fn setting_source(source: &serde_json::Value, defaults: &[String]) -> String {
     }
 }
 
+/// One `ignored` record of `config get --explain`: the pinned file location
+/// in the source format, then the reason in words. An unknown reason code
+/// prints as sent.
+fn ignored_setting(
+    entry: &serde_json::Value,
+    setting_source: &impl Fn(&serde_json::Value) -> String,
+) -> String {
+    let mut file = serde_json::json!({"kind": "file"});
+    for field in ["path", "line", "commit_sha"] {
+        file[field] = entry[field].clone();
+    }
+    let reason = match entry["reason"].as_str() {
+        Some("locked") if entry["locked_by"].is_object() => {
+            format!("locked by {}", setting_source(&entry["locked_by"]))
+        }
+        Some("locked") => "locked".to_owned(),
+        Some("file_cannot_own") => "the file cannot set this key".to_owned(),
+        Some("missing_file_line") => "line not recorded".to_owned(),
+        Some(code) => one_line(code),
+        None => "-".to_owned(),
+    };
+    format!("{}: {reason}", setting_source(&file))
+}
+
 pub(crate) fn config_overrides(groups: &[crate::config::OverrideGroup]) -> Vec<String> {
     if groups.is_empty() {
         return vec!["No repository overrides found.".to_owned()];
@@ -1269,7 +1293,14 @@ pub(crate) fn config_overrides(groups: &[crate::config::OverrideGroup]) -> Vec<S
 /// value the service withheld reads `Redacted`, as in the console. When the
 /// read reports that the effective proof provider has no organization key, a
 /// last line says `API key: Not configured`, and `API key: Unknown` when the
-/// status cannot be read; a configured or deployment-managed key adds nothing.
+/// status cannot be read. When the provider refused the last review with a
+/// configured key, the line says so with the time the service returned. Any
+/// other configured or deployment-managed key adds nothing.
+/// A key the pinned repository file sets but the resolver ignored adds an
+/// indented `ignored` row under its setting with the file line, its commit and
+/// why: the lock and its owner, a key the file cannot set, or a line the
+/// capture did not record. The row follows its setting, so a filtered read
+/// shows only the named keys' records; `--json` keeps the `ignored` list whole.
 /// Rows that cite the Proofline defaults read `default`, and a `Defaults:`
 /// line after the table names the registry revision and author they record,
 /// once however many rows cite it. Several provenances are numbered.
@@ -1296,6 +1327,9 @@ pub(crate) fn config_explain(document: &serde_json::Value) -> anyhow::Result<Vec
         }
     }
     let setting_source = |source: &serde_json::Value| setting_source(source, &defaults);
+    let ignored = document["ignored"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
     let rows: Vec<Vec<String>> = settings
         .iter()
         .flat_map(|(key, setting)| {
@@ -1319,15 +1353,24 @@ pub(crate) fn config_explain(document: &serde_json::Value) -> anyhow::Result<Vec
                 source = format!("{source} (edit {})", setting_source(file));
             }
             let members = setting["member_sources"].as_object().into_iter().flatten();
-            std::iter::once(vec![one_line(key), clip(&value, 60), source]).chain(members.map(
-                |(pointer, member)| {
+            let ignored_here = ignored
+                .iter()
+                .filter(|entry| entry["key"].as_str() == Some(key.as_str()));
+            std::iter::once(vec![one_line(key), clip(&value, 60), source])
+                .chain(members.map(|(pointer, member)| {
                     vec![
                         format!("  {}", one_line(pointer)),
                         String::new(),
                         setting_source(member),
                     ]
-                },
-            ))
+                }))
+                .chain(ignored_here.map(|entry| {
+                    vec![
+                        "  ignored".to_owned(),
+                        String::new(),
+                        ignored_setting(entry, &setting_source),
+                    ]
+                }))
         })
         .collect();
     let mut lines = columns(&["SETTING", "VALUE", "SOURCE"], &rows);
@@ -1344,7 +1387,17 @@ pub(crate) fn config_explain(document: &serde_json::Value) -> anyhow::Result<Vec
     let key = &document["model_key_status"];
     if key.is_object() && key["source"] != "deployment" {
         match key["configured"].as_bool() {
-            Some(true) => {}
+            Some(true) => {
+                if let Some(at) = key["provider_rejected_at"].as_str() {
+                    lines.extend([
+                        String::new(),
+                        format!(
+                            "API key: Configured; the provider refused the last review with this key at {}",
+                            one_line(at)
+                        ),
+                    ]);
+                }
+            }
             Some(false) => lines.extend(["".to_owned(), "API key: Not configured".to_owned()]),
             None => lines.extend(["".to_owned(), "API key: Unknown".to_owned()]),
         }
@@ -4547,6 +4600,57 @@ mod table_tests {
     }
 
     #[test]
+    fn explained_settings_name_the_ignored_file_lines() {
+        let lock =
+            json!({"kind": "document", "layer": "enterprise", "resource_id": "e", "revision": 4});
+        let organization = json!({"kind": "document", "layer": "organization", "revision": 9});
+        let ignored = |path: &str| {
+            json!([
+                {"key": "exclude_generated", "reason": "locked", "path": path, "commit_sha": SHA, "line": 4, "locked_by": lock},
+                {"key": "labels_include", "reason": "missing_file_line", "path": path, "commit_sha": SHA, "line": null},
+                {"key": "review_drafts", "reason": "file_cannot_own", "path": path, "commit_sha": SHA, "line": 5}
+            ])
+        };
+        let document = |ignored: Option<serde_json::Value>| {
+            let mut document = json!({"explain": {
+                "exclude_generated": {"source": lock, "lock_owner": lock, "value": true},
+                "labels_include": {"source": organization, "value": ["bug"]},
+                "review_drafts": {"source": organization, "value": false},
+                "slack_webhook": {"source": organization, "value": "[redacted]", "redacted": true}
+            }});
+            if let Some(ignored) = ignored {
+                document["ignored"] = ignored;
+            }
+            document
+        };
+        // An older reply without `ignored` and an empty list add nothing.
+        let quiet = config_explain(&document(None)).unwrap();
+        assert_eq!(quiet.len(), 5, "{quiet:?}");
+        assert_eq!(config_explain(&document(Some(json!([])))).unwrap(), quiet);
+        assert_eq!(
+            config_explain(&document(Some(ignored(".proofline.yaml")))).unwrap(),
+            [
+                "SETTING            VALUE     SOURCE",
+                "exclude_generated  true      enterprise revision 4 (locked by enterprise revision 4)",
+                "  ignored                    .proofline.yaml:4 at 4b825dc642cb: locked by enterprise revision 4",
+                "labels_include     [\"bug\"]   organization revision 9",
+                "  ignored                    .proofline.yaml at 4b825dc642cb: line not recorded",
+                "review_drafts      false     organization revision 9",
+                "  ignored                    .proofline.yaml:5 at 4b825dc642cb: the file cannot set this key",
+                "slack_webhook      Redacted  organization revision 9",
+            ]
+        );
+        // File text is untrusted: a path cannot start a line or carry escapes.
+        let hostile =
+            config_explain(&document(Some(ignored(".proofline.yaml\n\u{1b}[31mok")))).unwrap();
+        assert_eq!(hostile.len(), 8, "{hostile:?}");
+        assert!(
+            hostile.iter().all(|line| !line.contains('\u{1b}')),
+            "{hostile:?}"
+        );
+    }
+
+    #[test]
     fn explained_settings_mark_a_withheld_value_and_a_missing_model_key() {
         let source = json!({"kind": "document", "layer": "organization", "revision": 9});
         let document = |status: serde_json::Value| {
@@ -4578,7 +4682,19 @@ mod table_tests {
             config_explain(&document(invalid)).unwrap(),
             with("API key: Unknown")
         );
-        // A configured, deployment-managed or unreported key adds no line.
+        let refused = json!({
+            "configured": true,
+            "source": "organization_credentials",
+            "provider_rejected_at": "2026-12-10T09:30:00Z"
+        });
+        assert_eq!(
+            config_explain(&document(refused)).unwrap(),
+            with(
+                "API key: Configured; the provider refused the last review with this key at 2026-12-10T09:30:00Z"
+            )
+        );
+        // A configured key the service no longer reports refused, a
+        // deployment-managed key or an unreported status adds no line.
         for status in [
             json!({"configured": true, "source": "organization_credentials"}),
             json!({"configured": false, "source": "deployment"}),

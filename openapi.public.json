@@ -3546,7 +3546,7 @@
             ]
           },
           "reason_codes": {
-            "description": "Public causes of an `INCOMPLETE` code assessment: `OUT_OF_CREDITS`\n when credits refused its model, `MODEL_ANSWER_WITHHELD` when the\n credential mask withheld its model's answer after the source was read,\n `SPEND_LIMIT_REACHED` when a monthly spend limit refused it,\n `GITHUB_REFUSED` when GitHub refused its read of the repository, and\n `MODEL_<cause>` when its model binding did not resolve. Absent\n otherwise; other recorded details stay private.",
+            "description": "Public causes of an `INCOMPLETE` code assessment: `OUT_OF_CREDITS`\n when credits refused its model, `MODEL_ANSWER_WITHHELD` when the\n credential mask withheld its model's answer after the source was read,\n `SPEND_LIMIT_REACHED` when a monthly spend limit refused it,\n `GITHUB_REFUSED` when GitHub refused its read of the repository,\n `PROVIDER_UNUSABLE` when the model provider rejected the organization's\n configured API key, and `MODEL_<cause>` when its model binding did not\n resolve. Absent otherwise; other recorded details stay private.",
             "items": {
               "type": "string"
             },
@@ -16700,6 +16700,75 @@
           }
         ],
         "summary": "Read enterprise configuration",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/enterprises/{enterprise}/config/schema": {
+      "get": {
+        "description": "Returns each setting's default, layers and JSON Schema and the schema of each layer's document. The registry is the same for all enterprises and organizations. An enterprise administrator's session or an enterprise read grant for this enterprise can call it.",
+        "operationId": "get_enterprise_configuration_schema",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "enterprise",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationSchema"
+                }
+              }
+            },
+            "description": "The registry every layer and client shares. It is the same for every organization."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:invalid_request. The enterprise reference is malformed."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "urn:proofline:api:v2:not_found. No enterprise configuration is visible to this caller."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read the settings registry for an enterprise",
         "x-proofline-token-scope": "org:read"
       }
     },
