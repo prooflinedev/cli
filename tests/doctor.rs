@@ -1579,3 +1579,206 @@ async fn environment_preflight_refuses_half_a_clerk_pair_without_another_issuer(
     // Each run read the origin's answer once.
     assert_eq!(published.load(Ordering::Relaxed), 2);
 }
+
+/// Discovery allows HTTP 404 only when Clerk is optional. Required 404, 5xx
+/// responses, malformed JSON and invalid settings (including an empty client
+/// ID) fail the issuer check in text and JSON without echoing response data or
+/// probing an issuer, while valid discovery and explicit pairs still succeed.
+#[tokio::test]
+async fn environment_preflight_fails_on_unusable_published_clerk_settings_and_allows_optional_404()
+{
+    let issuer_hits = Arc::new(AtomicUsize::new(0));
+    let counted_issuer = Arc::clone(&issuer_hits);
+    let issuer_app = Router::new().route(
+        "/",
+        get(move || {
+            counted_issuer.fetch_add(1, Ordering::Relaxed);
+            async { StatusCode::OK }
+        }),
+    );
+    let issuer_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer_origin = format!("http://{}", issuer_listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(issuer_listener, issuer_app).await.unwrap() });
+
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let counted_origin = Arc::clone(&origin_hits);
+    let reply: Arc<Mutex<(StatusCode, String)>> =
+        Arc::new(Mutex::new((StatusCode::NOT_FOUND, String::new())));
+    let current_reply = Arc::clone(&reply);
+    let origin_app = Router::new().route(
+        "/auth/clerk/cli-config",
+        get(move || {
+            counted_origin.fetch_add(1, Ordering::Relaxed);
+            let (status, body) = current_reply.lock().unwrap().clone();
+            async move { (status, body) }
+        }),
+    );
+    let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", origin_listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(origin_listener, origin_app).await.unwrap() });
+
+    let directory = tempfile::tempdir().unwrap();
+    let binary = std::fs::canonicalize(env!("CARGO_BIN_EXE_proofline")).unwrap();
+    let run = |discovery: bool, json_mode: bool, extra_env: &[(&str, &str)]| {
+        let mut command = environment_doctor(directory.path(), &origin);
+        command.env("PATH", binary.parent().unwrap());
+        if discovery {
+            command.env("PROOFLINE_CLERK_DISCOVERY", "1");
+        }
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
+        if json_mode {
+            command.arg("--json");
+        }
+        async move { command.output().await.unwrap() }
+    };
+
+    // Optional 404 succeeds without probing an issuer.
+    *reply.lock().unwrap() = (StatusCode::NOT_FOUND, "not-found-canary".to_owned());
+    for json_mode in [false, true] {
+        let output = run(false, json_mode, &[]).await;
+        let stdout = text(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(
+            stdout.contains("not probed: the Proofline origin publishes no Clerk sign-in"),
+            "{stdout}"
+        );
+        if json_mode {
+            let body: Value = serde_json::from_str(&stdout).unwrap();
+            let issuer = body["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["name"] == "Clerk issuer")
+                .unwrap();
+            assert!(issuer.get("fix").is_none(), "{stdout}");
+        }
+        assert!(!stdout.contains("canary"), "{stdout}");
+    }
+
+    // Required 404 fails with an actionable fix in text and JSON.
+    for json_mode in [false, true] {
+        let output = run(true, json_mode, &[]).await;
+        let stdout = text(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "{stdout}");
+        assert!(
+            stdout.contains(
+                "not probed: the Proofline origin publishes no Clerk sign-in, which PROOFLINE_CLERK_DISCOVERY=1 requires"
+            ),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("unset PROOFLINE_CLERK_DISCOVERY"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("canary"), "{stdout}");
+    }
+    assert_eq!(origin_hits.load(Ordering::Relaxed), 4);
+    assert_eq!(issuer_hits.load(Ordering::Relaxed), 0);
+
+    // 5xx, malformed JSON and empty client ID fail in both optional and
+    // required discovery without echoing response data or probing any issuer.
+    let failing_cases = [
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            r#"{"error":"upstream-secret-canary"}"#.to_owned(),
+            "not probed: the Proofline origin returned HTTP 503 for /auth/clerk/cli-config",
+        ),
+        (
+            StatusCode::OK,
+            "{malformed-secret-canary".to_owned(),
+            "not probed: the Proofline origin published no valid Clerk settings",
+        ),
+        (
+            StatusCode::OK,
+            json!({
+                "issuer": issuer_origin,
+                "client_id": "   ",
+                "extra": "payload-secret-canary"
+            })
+            .to_string(),
+            "not probed: the Proofline origin published no valid Clerk settings",
+        ),
+    ];
+    let mut expected_origin_hits = 4;
+    for (status, body, expected_detail) in failing_cases {
+        *reply.lock().unwrap() = (status, body);
+        for discovery in [false, true] {
+            for json_mode in [false, true] {
+                let output = run(discovery, json_mode, &[]).await;
+                expected_origin_hits += 1;
+                let stdout = text(&output.stdout);
+                let stderr = text(&output.stderr);
+                assert_eq!(
+                    output.status.code(),
+                    Some(1),
+                    "{status} discovery={discovery} json={json_mode}: {stdout}"
+                );
+                assert!(stdout.contains(expected_detail), "{stdout}");
+                assert!(!stdout.contains("PROOFLINE_CLERK_DISCOVERY"), "{stdout}");
+                if json_mode {
+                    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+                    let issuer = parsed["checks"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|row| row["name"] == "Clerk issuer")
+                        .unwrap();
+                    assert_eq!(issuer["detail"], expected_detail);
+                    assert!(issuer["fix"].as_str().is_some_and(|fix| !fix.is_empty()));
+                } else {
+                    assert!(
+                        stdout.contains(&format!("Clerk issuer: {expected_detail}\n  ")),
+                        "{stdout}"
+                    );
+                }
+                assert!(!stdout.contains("canary") && !stderr.contains("canary"));
+            }
+        }
+    }
+    assert_eq!(origin_hits.load(Ordering::Relaxed), expected_origin_hits);
+    assert_eq!(issuer_hits.load(Ordering::Relaxed), 0);
+
+    // Valid discovery probes the published issuer and passes.
+    *reply.lock().unwrap() = (
+        StatusCode::OK,
+        json!({"issuer": issuer_origin, "client_id": "cli", "default": true}).to_string(),
+    );
+    let output = run(false, true, &[]).await;
+    expected_origin_hits += 1;
+    let stdout = text(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(
+        check_detail(&stdout, "Clerk issuer").contains("is reachable (HTTP 200)"),
+        "{stdout}"
+    );
+    assert_eq!(origin_hits.load(Ordering::Relaxed), expected_origin_hits);
+    assert_eq!(issuer_hits.load(Ordering::Relaxed), 1);
+
+    // A valid explicit pair still probes the explicit issuer even when the
+    // origin returns a 5xx on `/auth/clerk/cli-config`.
+    *reply.lock().unwrap() = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "origin-error-canary".to_owned(),
+    );
+    let output = run(
+        false,
+        true,
+        &[
+            ("PROOFLINE_CLERK_ISSUER", &issuer_origin),
+            ("PROOFLINE_CLERK_CLIENT_ID", "explicit-client-canary"),
+        ],
+    )
+    .await;
+    expected_origin_hits += 1;
+    let stdout = text(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(
+        check_detail(&stdout, "Clerk issuer").contains("is reachable (HTTP 200)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("canary"), "{stdout}");
+    assert_eq!(origin_hits.load(Ordering::Relaxed), expected_origin_hits);
+    assert_eq!(issuer_hits.load(Ordering::Relaxed), 2);
+}

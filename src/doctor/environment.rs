@@ -620,12 +620,23 @@ async fn reachability(
     }
 }
 
-/// The issuer the origin's answer publishes, read as sign-in reads it. A
-/// deployment without one fails the check only when discovery is required.
+/// The issuer the origin's answer publishes, read as sign-in reads it.
+/// Only HTTP 404 is allowed without `PROOFLINE_CLERK_DISCOVERY=1`; any other
+/// non-success status or an unreadable or invalid settings payload fails
+/// sign-in and therefore fails this check.
 async fn published(reached: Reach, required: bool) -> Result<Origin, Check> {
     use crate::clerk_sign_in::DISCOVERY_VARIABLE;
-    let unavailable = |reason: &str| {
-        if required {
+    let Reach::Answered(response) = reached else {
+        // The origin check above already fails.
+        return Err(Check::new(
+            ISSUER_CHECK,
+            "not probed until the Proofline origin is reachable",
+        ));
+    };
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        let reason = "the Proofline origin publishes no Clerk sign-in";
+        return Err(if required {
             Check::problem(
                 ISSUER_CHECK,
                 format!("not probed: {reason}, which {DISCOVERY_VARIABLE}=1 requires"),
@@ -635,29 +646,32 @@ async fn published(reached: Reach, required: bool) -> Result<Origin, Check> {
             )
         } else {
             Check::new(ISSUER_CHECK, format!("not probed: {reason}"))
-        }
-    };
-    let Reach::Answered(response) = reached else {
-        // The origin check above already fails.
-        return Err(Check::new(
+        });
+    }
+    if !status.is_success() {
+        return Err(Check::problem(
             ISSUER_CHECK,
-            "not probed until the Proofline origin is reachable",
+            format!(
+                "not probed: the Proofline origin returned HTTP {} for /auth/clerk/cli-config",
+                status.as_u16()
+            ),
+            "Check that --base-url names a working Proofline deployment and that no proxy blocks or redirects /auth/clerk/cli-config, then rerun proofline doctor --env.",
+        ));
+    }
+    let Ok(body) = response.bytes().await else {
+        return Err(Check::problem(
+            ISSUER_CHECK,
+            "not probed: could not read Clerk settings from the Proofline origin",
+            "Check that --base-url names a working Proofline deployment and that no proxy interrupts /auth/clerk/cli-config, then rerun proofline doctor --env.",
         ));
     };
-    match response.status() {
-        reqwest::StatusCode::OK => response
-            .bytes()
-            .await
-            .ok()
-            .and_then(|body| crate::clerk_sign_in::published_issuer(&body).ok())
-            .ok_or_else(|| unavailable("the Proofline origin published no valid Clerk settings")),
-        reqwest::StatusCode::NOT_FOUND => Err(unavailable(
-            "the Proofline origin publishes no Clerk sign-in",
-        )),
-        _ => Err(unavailable(
-            "the Proofline origin did not publish its Clerk settings",
-        )),
-    }
+    crate::clerk_sign_in::published_issuer(&body).map_err(|_| {
+        Check::problem(
+            ISSUER_CHECK,
+            "not probed: the Proofline origin published no valid Clerk settings",
+            "Check that --base-url names a working Proofline deployment publishing valid Clerk settings at /auth/clerk/cli-config and that no proxy rewrites the response, then rerun proofline doctor --env.",
+        )
+    })
 }
 
 fn report(
@@ -1032,9 +1046,9 @@ mod tests {
     }
 
     /// Serves HTTPS on 127.0.0.1 with an ephemeral certificate from a fresh
-    /// test CA and answers every request with `status` and `body`. Returns the
-    /// loopback origin and the test CA PEM.
-    fn tls_server(status: &'static str, body: String) -> (Origin, String) {
+    /// test CA and writes `response` verbatim on every connection before
+    /// closing it. Returns the loopback origin and the test CA PEM.
+    fn raw_tls_server(response: String) -> (Origin, String) {
         use std::io::Read as _;
 
         let material = probe_tls();
@@ -1063,11 +1077,7 @@ mod tests {
                         Ok(read) => request.extend_from_slice(&buffer[..read]),
                     }
                 }
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
+                let _ = stream.write_all(response.as_bytes());
                 let _ = stream.flush();
             }
         });
@@ -1075,6 +1085,16 @@ mod tests {
             Origin::parse(&format!("https://127.0.0.1:{port}")).unwrap(),
             material.ca_pem,
         )
+    }
+
+    /// Serves HTTPS on 127.0.0.1 with an ephemeral certificate from a fresh
+    /// test CA and answers every request with `status` and `body`. Returns the
+    /// loopback origin and the test CA PEM.
+    fn tls_server(status: &'static str, body: String) -> (Origin, String) {
+        raw_tls_server(format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        ))
     }
 
     /// An origin on a local port nothing listens on.
@@ -1292,10 +1312,12 @@ mod tests {
             assert!(!shown.contains("canary"), "{shown}");
         }
 
-        // An empty client ID is refused by sign-in, so no issuer is probed.
+        // An empty client ID is refused by sign-in, so no issuer is probed and
+        // the check blocks.
         let (origin, ca_pem) = tls_server(
             "200 OK",
-            serde_json::json!({"issuer": "https://id.clerk.example", "client_id": " "}).to_string(),
+            serde_json::json!({"issuer": "https://issuer-canary.example", "client_id": " "})
+                .to_string(),
         );
         let ([_, check], probed) = reachability(
             &client(Some(&ca_pem)),
@@ -1308,7 +1330,113 @@ mod tests {
             check.detail,
             "not probed: the Proofline origin published no valid Clerk settings"
         );
-        assert!(probed.is_none());
+        assert!(check.blocks(CLAUDE) && probed.is_none());
+        let shown = format!("{} {:?}", check.detail, check.fix);
+        assert!(!shown.contains("canary"), "{shown}");
+    }
+
+    /// Discovery matches `clerk_sign_in.rs`: only HTTP 404 is allowed without
+    /// `PROOFLINE_CLERK_DISCOVERY=1`. Any server error, non-404 refusal,
+    /// unreadable body or invalid payload fails the check without echoing the
+    /// response or probing an issuer.
+    #[tokio::test]
+    async fn unusable_published_settings_fail_discovery_whether_required_or_optional() {
+        let cases = [
+            (
+                "503 Service Unavailable",
+                r#"{"error":"upstream-secret-canary"}"#.to_owned(),
+                "not probed: the Proofline origin returned HTTP 503 for /auth/clerk/cli-config",
+            ),
+            (
+                "403 Forbidden",
+                "proxy-block-canary".to_owned(),
+                "not probed: the Proofline origin returned HTTP 403 for /auth/clerk/cli-config",
+            ),
+            (
+                "200 OK",
+                "{malformed-secret-canary".to_owned(),
+                "not probed: the Proofline origin published no valid Clerk settings",
+            ),
+            (
+                "200 OK",
+                serde_json::json!({
+                    "issuer": "http://issuer-canary.invalid/oauth",
+                    "client_id": "client-canary"
+                })
+                .to_string(),
+                "not probed: the Proofline origin published no valid Clerk settings",
+            ),
+            (
+                "200 OK",
+                serde_json::json!({
+                    "issuer": "https://issuer-canary.invalid",
+                    "client_id": "   "
+                })
+                .to_string(),
+                "not probed: the Proofline origin published no valid Clerk settings",
+            ),
+        ];
+
+        for (status, body, expected_detail) in cases {
+            let (origin, ca_pem) = tls_server(status, body);
+            for required in [false, true] {
+                let ([origin_check, issuer_check], probed) = reachability(
+                    &client(Some(&ca_pem)),
+                    &origin,
+                    &ClerkChoice::Published { required },
+                    &[],
+                )
+                .await;
+                assert!(origin_check.fix.is_none(), "{}", origin_check.detail);
+                assert_eq!(issuer_check.name, ISSUER_CHECK);
+                assert_eq!(issuer_check.detail, expected_detail);
+                assert!(issuer_check.blocks(CLAUDE), "{status} required={required}");
+                assert!(probed.is_none());
+                let fix = issuer_check.fix.as_deref().unwrap();
+                assert!(!fix.contains("PROOFLINE_CLERK_DISCOVERY"), "{fix}");
+                for json in [false, true] {
+                    let mut out = Vec::new();
+                    assert_eq!(
+                        report(std::slice::from_ref(&issuer_check), json, CLAUDE, &mut out)
+                            .unwrap(),
+                        Verdict::Blocked
+                    );
+                    let rendered = String::from_utf8(out).unwrap();
+                    assert!(!rendered.contains("canary"), "{rendered}");
+                    assert!(rendered.contains(expected_detail), "{rendered}");
+                }
+            }
+        }
+
+        // An unreadable 200 body fails discovery without disclosing what arrived.
+        let (truncated, ca_pem) = raw_tls_server(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 128\r\nconnection: close\r\n\r\n{\"issuer\":\"truncated-canary"
+                .to_owned(),
+        );
+        for required in [false, true] {
+            let ([origin_check, issuer_check], probed) = reachability(
+                &client(Some(&ca_pem)),
+                &truncated,
+                &ClerkChoice::Published { required },
+                &[],
+            )
+            .await;
+            assert!(origin_check.fix.is_none(), "{}", origin_check.detail);
+            assert_eq!(
+                issuer_check.detail,
+                "not probed: could not read Clerk settings from the Proofline origin"
+            );
+            assert!(issuer_check.blocks(CLAUDE) && probed.is_none());
+            for json in [false, true] {
+                let mut out = Vec::new();
+                assert_eq!(
+                    report(std::slice::from_ref(&issuer_check), json, CLAUDE, &mut out).unwrap(),
+                    Verdict::Blocked
+                );
+                let rendered = String::from_utf8(out).unwrap();
+                assert!(!rendered.contains("canary"), "{rendered}");
+            }
+        }
     }
 
     #[tokio::test]
