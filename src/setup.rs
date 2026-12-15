@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::{
     Verdict,
     api::Http,
-    credentials::{self, Credential, Source},
+    credentials::Credential,
     mcp,
     origin::{DEFAULT_ORIGIN, Origin},
     render,
@@ -127,14 +127,12 @@ impl Layout {
     }
 }
 
-/// Read the hosted setup status for the already resolved sign-in. The hosted
-/// tool authorizes the read again, even if the earlier delegation check
-/// reported an active grant.
+/// Read the hosted setup status with `credential`, the sign-in whose active
+/// setup delegation `proofline status` just read. No stored MCP sign-in is
+/// consulted, so a separate one cannot replace that grant or its organization.
+/// The hosted tool authorizes the read again, and its refusal is final.
 pub(crate) async fn read_status(http: &Http, credential: &Credential) -> anyhow::Result<Value> {
-    let token = (credential.source == Source::Environment).then(|| credential.token.clone());
-    let credential =
-        credentials::mcp_credential(http.origin(), token, Some(credential.organization_id)).await?;
-    let result = mcp::call(http, &credential, STATUS_TOOL, json!({})).await?;
+    let result = mcp::call(http, credential, STATUS_TOOL, json!({})).await?;
     if result.get("isError").and_then(Value::as_bool) == Some(true) {
         anyhow::bail!("the server refused setup status");
     }

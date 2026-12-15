@@ -103,7 +103,7 @@ admission to the Scheduled scans private beta. A sign-in that holds
 lookup that scope opens, so `server:` reports only that the server accepted the
 token for that lookup, not that the organization is admitted. A sign-in that may
 hold the browser-delegated setup grants also shows whether they are active, and
-the setup gaps under a `Setup status:` heading, after any first-review or import status that `proofline setup status` prints. When standard output is a pipe or
+the setup gaps under a `Setup status:` heading, after any first-review or import status that `proofline setup status` prints. It reads the gaps with that same sign-in and organization, even when a separate MCP sign-in is stored, and reports them as unavailable when the server refuses the read. When standard output is a pipe or
 file, it prints the same facts as lowercase `key: value` lines for scripts:
 `console:`, `organization:` (the ID), `token:`, the exact `scopes:`, `expires:`
 in whole hours, `server:`, then any `setup delegation:` line and one line per
