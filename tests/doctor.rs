@@ -1424,3 +1424,158 @@ fn claude_repairs_keep_the_running_binary_service_and_trust() {
     assert_eq!(std::fs::read_to_string(&user).unwrap(), stale);
     assert!(!root.join(".mcp.json").exists());
 }
+
+/// `doctor --env` with a clean proxy, trust and Clerk environment, run from
+/// `directory` against `origin`.
+fn environment_doctor(directory: &Path, origin: &str) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command.current_dir(directory).env("HOME", directory);
+    for name in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "PROOFLINE_CA_CERT",
+        "CLAUDE_CONFIG_DIR",
+        "PROOFLINE_BASE_URL",
+        "PROOFLINE_CLERK_ISSUER",
+        "PROOFLINE_CLERK_CLIENT_ID",
+        "PROOFLINE_CLERK_DISCOVERY",
+    ] {
+        command.env_remove(name);
+    }
+    command
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .args(["--base-url", origin, "doctor", "--env"]);
+    command
+}
+
+fn check_detail(report: &str, name: &str) -> String {
+    let body: Value = serde_json::from_str(report).unwrap();
+    body["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} check: {report}"))["detail"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// A deployment's published issuer is the host `NO_PROXY` is checked against
+/// once the origin publishes it, and a bypass of it stays advisory.
+#[tokio::test]
+async fn environment_preflight_checks_no_proxy_against_the_discovered_issuer() {
+    let app = Router::new().route(
+        "/auth/clerk/cli-config",
+        get(|| async {
+            Json(json!({"issuer": "https://localhost:9", "client_id": "cli", "default": true}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let directory = tempfile::tempdir().unwrap();
+
+    let output = environment_doctor(directory.path(), &origin)
+        .env("no_proxy", "nomatch.invalid, localhost")
+        .arg("--json")
+        .output()
+        .await
+        .unwrap();
+    let report = text(&output.stdout);
+    assert_eq!(
+        check_detail(&report, "NO_PROXY"),
+        "no_proxy is set. Warning: \"localhost\" matches localhost and bypasses any configured proxy."
+    );
+    assert!(
+        check_detail(&report, "Clerk issuer").starts_with("https://localhost:9 is unreachable")
+    );
+    let body: Value = serde_json::from_str(&report).unwrap();
+    let no_proxy = body["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "NO_PROXY")
+        .unwrap();
+    assert!(no_proxy.get("fix").is_none(), "{report}");
+
+    let output = environment_doctor(directory.path(), &origin)
+        .env("no_proxy", "nomatch.invalid")
+        .arg("--json")
+        .output()
+        .await
+        .unwrap();
+    let report = text(&output.stdout);
+    assert_eq!(
+        check_detail(&report, "NO_PROXY"),
+        "no_proxy is set. Check that the bypass list includes only hosts that should connect directly."
+    );
+}
+
+/// Half an explicit Clerk pair fails the issuer check in text and JSON
+/// without naming the value, and no published issuer replaces it.
+#[tokio::test]
+async fn environment_preflight_refuses_half_a_clerk_pair_without_another_issuer() {
+    let published = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::clone(&published);
+    let app = Router::new().route(
+        "/auth/clerk/cli-config",
+        get(move || {
+            reads.fetch_add(1, Ordering::Relaxed);
+            async { Json(json!({"issuer": "https://localhost:9", "client_id": "cli"})) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let directory = tempfile::tempdir().unwrap();
+
+    let json_output = environment_doctor(directory.path(), &origin)
+        .env("PROOFLINE_CLERK_ISSUER", "https://issuer-canary.invalid")
+        .env("no_proxy", "localhost")
+        .arg("--json")
+        .output()
+        .await
+        .unwrap();
+    assert!(!json_output.status.success());
+    let report = text(&json_output.stdout);
+    assert_eq!(
+        check_detail(&report, "Clerk issuer"),
+        "not probed: PROOFLINE_CLERK_ISSUER is set but PROOFLINE_CLERK_CLIENT_ID is not; set both to sign in through Clerk, or neither"
+    );
+    assert!(check_detail(&report, "Proofline origin").contains("is reachable"));
+    assert!(
+        !check_detail(&report, "NO_PROXY").contains("matches"),
+        "{report}"
+    );
+
+    let text_output = environment_doctor(directory.path(), &origin)
+        .env("PROOFLINE_CLERK_ISSUER", "https://issuer-canary.invalid")
+        .output()
+        .await
+        .unwrap();
+    assert!(!text_output.status.success());
+    let shown = text(&text_output.stdout);
+    assert!(
+        shown.contains(
+            "Clerk issuer: not probed: PROOFLINE_CLERK_ISSUER is set but PROOFLINE_CLERK_CLIENT_ID is not"
+        ) && shown.contains("  Set PROOFLINE_CLERK_ISSUER to your Clerk instance's HTTPS origin"),
+        "{shown}"
+    );
+    for output in [&json_output, &text_output] {
+        for stream in [&output.stdout, &output.stderr] {
+            assert!(!text(stream).contains("canary"), "{output:?}");
+        }
+    }
+    // Each run read the origin's answer once.
+    assert_eq!(published.load(Ordering::Relaxed), 2);
+}

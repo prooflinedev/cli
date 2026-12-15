@@ -402,15 +402,16 @@ pub(crate) async fn inspect(
     ));
     let read = |name: &str| std::env::var(name).ok();
     checks.push(proxy(["HTTPS_PROXY", "https_proxy"], &read));
-    let clerk = read(crate::clerk_sign_in::ISSUER_VARIABLE)
-        .and_then(|value| Origin::parse(value.trim()).ok());
-    if let Purpose::Claude { .. } = purpose {
+    // NO_PROXY waits for the issuer the origin may publish; init's preflight
+    // reads neither.
+    let no_proxy_at = if let Purpose::Claude { .. } = purpose {
         checks.push(proxy(["HTTP_PROXY", "http_proxy"], &read));
         checks.push(proxy(["ALL_PROXY", "all_proxy"], &read));
-        checks.push(no_proxy(&read, [origin, clerk.as_ref()]));
+        checks.len()
     } else {
         checks.push(no_proxy(&read, [None, None]));
-    }
+        usize::MAX
+    };
     let mut ca_settings = Vec::new();
     let mut ca_problem = false;
     for (name, value) in tls::CA_BUNDLE_VARIABLES
@@ -426,25 +427,37 @@ pub(crate) async fn inspect(
         checks.push(check);
     }
     if let Purpose::Claude { probe } = purpose {
+        let clerk = clerk_choice(&read);
         let skipped = if !probe {
             Some("not probed (--offline)")
         } else if ca_problem {
             Some("not probed until the CA settings above are fixed")
-        } else if origin.is_none() {
-            Some("not probed: --base-url is not a valid origin")
         } else {
             None
         };
-        if let Some(reason) = skipped {
-            checks.push(Check::new(ORIGIN_CHECK, reason));
-            checks.push(Check::new(ISSUER_CHECK, reason));
-        } else if let Some(origin) = origin {
-            // Every configured file parsed above, so this adds the same roots
-            // sign-in trusts.
-            tls::trust(explicit_ca)?;
-            let client = probe_client()?;
-            checks.extend(reachability(&client, origin, clerk, &ca_settings).await);
-        }
+        let (probed, issuer) = match (skipped, origin) {
+            (None, Some(origin)) => {
+                // Every configured file parsed above, so this adds the same
+                // roots sign-in trusts.
+                tls::trust(explicit_ca)?;
+                let client = probe_client()?;
+                reachability(&client, origin, &clerk, &ca_settings).await
+            }
+            (reason, _) => {
+                let reason = reason.unwrap_or("not probed: --base-url is not a valid origin");
+                let issuer_check = match &clerk {
+                    ClerkChoice::Invalid(problem) => clerk_problem(problem),
+                    _ => Check::new(ISSUER_CHECK, reason),
+                };
+                let issuer = match clerk {
+                    ClerkChoice::Explicit(issuer) => Some(issuer),
+                    _ => None,
+                };
+                ([Check::new(ORIGIN_CHECK, reason), issuer_check], issuer)
+            }
+        };
+        checks.insert(no_proxy_at, no_proxy(&read, [origin, issuer.as_ref()]));
+        checks.extend(probed);
     }
     report(&checks, json, purpose, &mut out)
 }
@@ -546,46 +559,105 @@ fn reach_check(name: &'static str, origin: &Origin, reach: &Reach, ca_settings: 
     }
 }
 
+/// The Clerk issuer a sign-in selects, as far as its variables decide it.
+enum ClerkChoice {
+    /// `PROOFLINE_CLERK_ISSUER` with its client ID.
+    Explicit(Origin),
+    /// The issuer the origin publishes; `required` under
+    /// `PROOFLINE_CLERK_DISCOVERY=1`, where sign-in refuses a deployment
+    /// without one.
+    Published { required: bool },
+    /// Sign-in refuses the variables, for the reason given, which names
+    /// variables and never their values.
+    Invalid(String),
+}
+
+fn clerk_choice(read: &impl Fn(&str) -> Option<String>) -> ClerkChoice {
+    use crate::clerk_sign_in::Config;
+    match Config::from_variables(read) {
+        Ok(Config::Explicit(settings)) => ClerkChoice::Explicit(settings.issuer().clone()),
+        Ok(Config::Deployment) => ClerkChoice::Published { required: true },
+        Ok(Config::Default) => ClerkChoice::Published { required: false },
+        Err(error) => ClerkChoice::Invalid(error.to_string()),
+    }
+}
+
+fn clerk_problem(reason: &str) -> Check {
+    use crate::clerk_sign_in::{CLIENT_ID_VARIABLE, ISSUER_VARIABLE};
+    Check::problem(
+        ISSUER_CHECK,
+        format!("not probed: {reason}"),
+        format!(
+            "Set {ISSUER_VARIABLE} to your Clerk instance's HTTPS origin and {CLIENT_ID_VARIABLE} to its client ID, or unset both, then rerun proofline doctor --env."
+        ),
+    )
+}
+
 /// Probes the origin through `/auth/clerk/cli-config`, whose answer names
 /// the issuer a sign-in or renewal uses when `PROOFLINE_CLERK_ISSUER` does
-/// not, then probes that issuer.
+/// not, then probes the issuer sign-in selects, which it also returns.
 async fn reachability(
     client: &reqwest::Client,
     origin: &Origin,
-    explicit_issuer: Option<Origin>,
+    clerk: &ClerkChoice,
     ca_settings: &[&str],
-) -> [Check; 2] {
-    #[derive(serde::Deserialize)]
-    struct Published {
-        issuer: String,
-    }
-
+) -> ([Check; 2], Option<Origin>) {
     let reached = reach(client, origin.join(["auth", "clerk", "cli-config"])).await;
     let origin_check = reach_check(ORIGIN_CHECK, origin, &reached, ca_settings);
-    let issuer = match (explicit_issuer, reached) {
-        (Some(issuer), _) => Ok(issuer),
-        (None, Reach::Answered(response)) => match response.status() {
-            reqwest::StatusCode::OK => response
-                .json::<Published>()
-                .await
-                .ok()
-                .and_then(|published| Origin::parse(&published.issuer).ok())
-                .ok_or("not probed: the Proofline origin published no valid issuer"),
-            reqwest::StatusCode::NOT_FOUND => {
-                Err("not probed: the Proofline origin publishes no Clerk sign-in")
-            }
-            _ => Err("not probed: the Proofline origin did not publish its Clerk settings"),
-        },
-        (None, _) => Err("not probed until the Proofline origin is reachable"),
+    let issuer = match clerk {
+        // Sign-in stops here; no other issuer stands in.
+        ClerkChoice::Invalid(reason) => Err(clerk_problem(reason)),
+        ClerkChoice::Explicit(issuer) => Ok(issuer.clone()),
+        ClerkChoice::Published { required } => published(reached, *required).await,
     };
-    let issuer_check = match issuer {
+    match issuer {
         Ok(issuer) => {
             let reached = reach(client, issuer.join([])).await;
-            reach_check(ISSUER_CHECK, &issuer, &reached, ca_settings)
+            let issuer_check = reach_check(ISSUER_CHECK, &issuer, &reached, ca_settings);
+            ([origin_check, issuer_check], Some(issuer))
         }
-        Err(reason) => Check::new(ISSUER_CHECK, reason),
+        Err(issuer_check) => ([origin_check, issuer_check], None),
+    }
+}
+
+/// The issuer the origin's answer publishes, read as sign-in reads it. A
+/// deployment without one fails the check only when discovery is required.
+async fn published(reached: Reach, required: bool) -> Result<Origin, Check> {
+    use crate::clerk_sign_in::DISCOVERY_VARIABLE;
+    let unavailable = |reason: &str| {
+        if required {
+            Check::problem(
+                ISSUER_CHECK,
+                format!("not probed: {reason}, which {DISCOVERY_VARIABLE}=1 requires"),
+                format!(
+                    "Check that --base-url names the deployment you sign in to, or unset {DISCOVERY_VARIABLE} to use its own sign-in, then rerun proofline doctor --env."
+                ),
+            )
+        } else {
+            Check::new(ISSUER_CHECK, format!("not probed: {reason}"))
+        }
     };
-    [origin_check, issuer_check]
+    let Reach::Answered(response) = reached else {
+        // The origin check above already fails.
+        return Err(Check::new(
+            ISSUER_CHECK,
+            "not probed until the Proofline origin is reachable",
+        ));
+    };
+    match response.status() {
+        reqwest::StatusCode::OK => response
+            .bytes()
+            .await
+            .ok()
+            .and_then(|body| crate::clerk_sign_in::published_issuer(&body).ok())
+            .ok_or_else(|| unavailable("the Proofline origin published no valid Clerk settings")),
+        reqwest::StatusCode::NOT_FOUND => Err(unavailable(
+            "the Proofline origin publishes no Clerk sign-in",
+        )),
+        _ => Err(unavailable(
+            "the Proofline origin did not publish its Clerk settings",
+        )),
+    }
 }
 
 fn report(
@@ -1036,7 +1108,14 @@ mod tests {
             serde_json::json!({"issuer": issuer.to_string(), "client_id": "test", "default": true})
                 .to_string(),
         );
-        let [reached, unreachable] = reachability(&client(Some(&ca_pem)), &origin, None, &[]).await;
+        let ([reached, unreachable], probed) = reachability(
+            &client(Some(&ca_pem)),
+            &origin,
+            &ClerkChoice::Published { required: false },
+            &[],
+        )
+        .await;
+        assert_eq!(probed, Some(issuer.clone()));
         assert!(reached.fix.is_none(), "{}", reached.detail);
         assert!(
             reached
@@ -1059,7 +1138,13 @@ mod tests {
     #[tokio::test]
     async fn an_untrusted_certificate_names_the_ca_setting_to_add() {
         let (origin, ca_pem) = tls_server("404 Not Found", String::new());
-        let [untrusted, issuer] = reachability(&client(None), &origin, None, &[]).await;
+        let ([untrusted, issuer], _) = reachability(
+            &client(None),
+            &origin,
+            &ClerkChoice::Published { required: false },
+            &[],
+        )
+        .await;
         assert!(
             untrusted
                 .detail
@@ -1076,8 +1161,13 @@ mod tests {
 
         // An explicit issuer is probed even when the origin is not trusted,
         // and the fix names the CA settings already in use.
-        let [_, untrusted] =
-            reachability(&client(None), &origin, Some(origin.clone()), &["--ca-cert"]).await;
+        let ([_, untrusted], _) = reachability(
+            &client(None),
+            &origin,
+            &ClerkChoice::Explicit(origin.clone()),
+            &["--ca-cert"],
+        )
+        .await;
         assert!(
             untrusted.detail.starts_with("TLS verification failed"),
             "{}",
@@ -1093,13 +1183,132 @@ mod tests {
             untrusted.fix
         );
 
-        // A deployment without Clerk publishes nothing to probe.
-        let [reached, issuer] = reachability(&client(Some(&ca_pem)), &origin, None, &[]).await;
+        // A deployment without Clerk publishes nothing to probe, which
+        // fails only a run that requires the deployment's Clerk settings.
+        let ([reached, issuer], probed) = reachability(
+            &client(Some(&ca_pem)),
+            &origin,
+            &ClerkChoice::Published { required: false },
+            &[],
+        )
+        .await;
         assert!(reached.fix.is_none(), "{}", reached.detail);
         assert_eq!(
             issuer.detail,
             "not probed: the Proofline origin publishes no Clerk sign-in"
         );
+        assert!(issuer.fix.is_none() && probed.is_none());
+        let ([_, required], _) = reachability(
+            &client(Some(&ca_pem)),
+            &origin,
+            &ClerkChoice::Published { required: true },
+            &[],
+        )
+        .await;
+        assert_eq!(
+            required.detail,
+            "not probed: the Proofline origin publishes no Clerk sign-in, which PROOFLINE_CLERK_DISCOVERY=1 requires"
+        );
+        assert!(required.blocks(CLAUDE));
+        assert!(
+            required
+                .fix
+                .as_deref()
+                .unwrap()
+                .contains("unset PROOFLINE_CLERK_DISCOVERY")
+        );
+    }
+
+    /// Doctor selects the issuer as sign-in does: a refused pair fails the
+    /// check without naming its values and selects no published issuer,
+    /// while a published answer sign-in would refuse is reported as such.
+    #[tokio::test]
+    async fn the_issuer_follows_sign_in_s_selection_without_echoing_values() {
+        let variables = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        };
+        let ClerkChoice::Explicit(issuer) = clerk_choice(&variables(&[
+            ("PROOFLINE_CLERK_ISSUER", " https://id.clerk.example "),
+            ("PROOFLINE_CLERK_CLIENT_ID", "cli"),
+            ("PROOFLINE_CLERK_DISCOVERY", "1"),
+        ])) else {
+            panic!("expected the explicit issuer")
+        };
+        assert_eq!(issuer.to_string(), "https://id.clerk.example");
+        assert!(matches!(
+            clerk_choice(&variables(&[("PROOFLINE_CLERK_DISCOVERY", "1")])),
+            ClerkChoice::Published { required: true }
+        ));
+        assert!(matches!(
+            clerk_choice(&variables(&[("PROOFLINE_CLERK_DISCOVERY", "0")])),
+            ClerkChoice::Published { required: false }
+        ));
+        for (pairs, starts) in [
+            (
+                &[("PROOFLINE_CLERK_ISSUER", "https://half-canary.example")][..],
+                "not probed: PROOFLINE_CLERK_ISSUER is set but PROOFLINE_CLERK_CLIENT_ID is not",
+            ),
+            (
+                &[("PROOFLINE_CLERK_CLIENT_ID", "client-canary")][..],
+                "not probed: PROOFLINE_CLERK_CLIENT_ID is set but PROOFLINE_CLERK_ISSUER is not",
+            ),
+            (
+                &[
+                    (
+                        "PROOFLINE_CLERK_ISSUER",
+                        "http://issuer-canary.example/path",
+                    ),
+                    ("PROOFLINE_CLERK_CLIENT_ID", "client-canary"),
+                ][..],
+                "not probed: PROOFLINE_CLERK_ISSUER does not name a Clerk issuer",
+            ),
+        ] {
+            let ClerkChoice::Invalid(reason) = clerk_choice(&variables(pairs)) else {
+                panic!("expected a refusal for {pairs:?}")
+            };
+            // The origin is still probed; no published issuer replaces the
+            // refused one.
+            let (origin, ca_pem) = tls_server(
+                "200 OK",
+                serde_json::json!({"issuer": closed_port().to_string(), "client_id": "test"})
+                    .to_string(),
+            );
+            let ([reached, check], probed) = reachability(
+                &client(Some(&ca_pem)),
+                &origin,
+                &ClerkChoice::Invalid(reason),
+                &[],
+            )
+            .await;
+            assert!(reached.fix.is_none(), "{}", reached.detail);
+            assert!(check.detail.starts_with(starts), "{}", check.detail);
+            assert!(check.blocks(CLAUDE) && probed.is_none());
+            let shown = format!("{} {:?}", check.detail, check.fix);
+            assert!(!shown.contains("canary"), "{shown}");
+        }
+
+        // An empty client ID is refused by sign-in, so no issuer is probed.
+        let (origin, ca_pem) = tls_server(
+            "200 OK",
+            serde_json::json!({"issuer": "https://id.clerk.example", "client_id": " "}).to_string(),
+        );
+        let ([_, check], probed) = reachability(
+            &client(Some(&ca_pem)),
+            &origin,
+            &ClerkChoice::Published { required: false },
+            &[],
+        )
+        .await;
+        assert_eq!(
+            check.detail,
+            "not probed: the Proofline origin published no valid Clerk settings"
+        );
+        assert!(probed.is_none());
     }
 
     #[tokio::test]

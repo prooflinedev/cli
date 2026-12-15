@@ -103,9 +103,25 @@ pub(crate) async fn run(
     if tokio::time::Instant::now().checked_add(wait).is_none() {
         anyhow::bail!("--timeout is too large");
     }
+    // Every command init prints runs this CLI against the signed-in
+    // organization on the same service and trust, as the ladder does.
+    let program = current_program();
+    let ca_cert = setup::explicit_ca_cert(
+        args.ca_cert.as_deref(),
+        std::env::var_os("PROOFLINE_CA_CERT").as_deref(),
+    );
+    let prefix = |organization: Uuid| {
+        setup::program_prefix(
+            &program,
+            Some(http.origin()),
+            Some(organization),
+            ca_cert.as_deref(),
+        )
+    };
     let outcome = match sign_in(&http, token, org, args).await? {
         Ok((credential, reused)) => {
-            match wait_for_installation(&http, &credential, args, wait).await {
+            let setup = prefix(credential.organization_id);
+            match wait_for_installation(&http, &credential, args, &setup, wait).await {
                 // A stored sign-in's setup grant ends with the browser session
                 // that approved it; a fresh sign-in renews it.
                 Err(Stop::Refused(reason)) if reused => {
@@ -116,9 +132,12 @@ pub(crate) async fn run(
                     match device_sign_in(&http, Some(credential.organization_id), scopes, args)
                         .await?
                     {
-                        Ok(credential) => wait_for_installation(&http, &credential, args, wait)
-                            .await
-                            .map(|(state, status)| (state, status, credential)),
+                        Ok(credential) => {
+                            let setup = prefix(credential.organization_id);
+                            wait_for_installation(&http, &credential, args, &setup, wait)
+                                .await
+                                .map(|(state, status)| (state, status, credential))
+                        }
                         Err(stop) => Err(stop),
                     }
                 }
@@ -130,11 +149,6 @@ pub(crate) async fn run(
     Ok(match outcome {
         Ok((state @ (Installation::Recorded | Installation::Unconfirmed), status, credential)) => {
             let installed = state == Installation::Recorded;
-            let program = current_program();
-            let ca_cert = setup::explicit_ca_cert(
-                args.ca_cert.as_deref(),
-                std::env::var_os("PROOFLINE_CA_CERT").as_deref(),
-            );
             let slack = slack_state(&http, &credential).await;
             let mut stdout = std::io::stdout().lock();
             let lines = ladder(
@@ -155,21 +169,20 @@ pub(crate) async fn run(
                 say(&organization_receipt(credential.organization_id));
                 say(&format!(
                     "{} The setup brief follows.",
-                    setup::gitlab_connection(&status).unwrap_or_else(|| app_line(installed))
+                    setup::gitlab_connection(&status).map_or_else(
+                        || app_line(installed, &prefix(credential.organization_id)),
+                        ToOwned::to_owned
+                    )
                 ));
                 write!(stdout, "\n{}", setup::GUIDE)?;
             }
             Verdict::Done
         }
-        Ok((Installation::Missing { install_url }, ..)) => {
-            say(&format!(
-                "The GitHub App installation was not recorded within {} minutes. {} then rerun the same init command.",
+        Ok((Installation::Missing { install_url }, _, credential)) => {
+            say(&missing_after_wait(
                 args.timeout,
-                if install_url.is_some() {
-                    "Install it at the address above,"
-                } else {
-                    "Run `proofline setup` to install it,"
-                }
+                install_url.is_some(),
+                &prefix(credential.organization_id),
             ));
             Verdict::NotComplete
         }
@@ -368,6 +381,7 @@ async fn wait_for_installation(
     http: &Http,
     credential: &Credential,
     args: &InitArgs,
+    prefix: &str,
     wait: Duration,
 ) -> Result<(Installation, Value), Stop> {
     let deadline = tokio::time::Instant::now() + wait;
@@ -388,7 +402,7 @@ async fn wait_for_installation(
         if announced.as_ref() != Some(&current) {
             match &current {
                 Installation::Missing { install_url } => {
-                    announce_install(install_url.as_deref(), args.no_browser);
+                    announce_install(install_url.as_deref(), args.no_browser, prefix);
                 }
                 Installation::Pending {
                     detail,
@@ -493,8 +507,7 @@ fn ladder(
     let mut lines = vec![
         organization_receipt(organization),
         setup::gitlab_connection(status)
-            .unwrap_or_else(|| app_line(installed))
-            .to_owned(),
+            .map_or_else(|| app_line(installed, &prefix), ToOwned::to_owned),
         String::new(),
     ];
     lines.push(if program == "proofline" {
@@ -772,12 +785,34 @@ fn organization_receipt(organization: Uuid) -> String {
 }
 
 /// What the status read says of the GitHub App once init stops waiting.
-fn app_line(installed: bool) -> &'static str {
+/// `prefix` is [`setup::program_prefix`] for the signed-in organization.
+fn app_line(installed: bool, prefix: &str) -> String {
     if installed {
-        "The GitHub App is installed."
+        "The GitHub App is installed.".to_owned()
     } else {
-        "Setup status neither records a GitHub App installation nor asks for one, as for an organization whose code is on another provider. `proofline setup status` lists what setup needs."
+        format!(
+            "Setup status neither records a GitHub App installation nor asks for one, as for an organization whose code is on another provider. `{prefix}setup status` lists what setup needs."
+        )
     }
+}
+
+/// The step init names when setup status gives no install address.
+fn install_without_address(prefix: &str) -> String {
+    format!(
+        "The organization has no GitHub App installation, and setup status names no install address. Run `{prefix}setup` to open installation. Waiting for the installation..."
+    )
+}
+
+/// What init says when the wait for a missing installation ends.
+fn missing_after_wait(timeout: u64, has_address: bool, prefix: &str) -> String {
+    let step = if has_address {
+        "Install it at the address above,".to_owned()
+    } else {
+        format!("Run `{prefix}setup` to install it,")
+    };
+    format!(
+        "The GitHub App installation was not recorded within {timeout} minutes. {step} then rerun the same init command."
+    )
 }
 
 /// Names the owner's approval as the next step. It opens no browser: the
@@ -796,11 +831,9 @@ fn announce_pending(detail: Option<&str>, request_url: Option<&str>) {
     say("Waiting for the approval...");
 }
 
-fn announce_install(install_url: Option<&str>, no_browser: bool) {
+fn announce_install(install_url: Option<&str>, no_browser: bool, prefix: &str) {
     let Some(address) = install_url else {
-        say(
-            "The organization has no GitHub App installation, and setup status names no install address. Run `proofline setup` to open installation. Waiting for the installation...",
-        );
+        say(&install_without_address(prefix));
         return;
     };
     let opened = try_open_browser(address, no_browser);
@@ -917,15 +950,16 @@ mod tests {
 
     use super::names;
     use super::{
-        DEFAULT_POLL, Installation, MAX_POLL, Slack, Stop, app_line, installation, ladder,
-        poll_interval, program, reusable, setup_scopes, sign_in_stop,
+        DEFAULT_POLL, Installation, MAX_POLL, Slack, Stop, app_line, install_without_address,
+        installation, ladder, missing_after_wait, poll_interval, program, reusable, setup_scopes,
+        sign_in_stop,
     };
     use crate::StorageRefused;
     use crate::api::ApiError;
     use crate::credentials::{Credential, Source};
     use crate::device::DeviceError;
     use crate::origin::{DEFAULT_ORIGIN, Origin};
-    use crate::setup::explicit_ca_cert;
+    use crate::setup::{self, explicit_ca_cert};
 
     const INSTALL: &str = "https://github.com/apps/proofline/installations/new";
 
@@ -1111,22 +1145,76 @@ mod tests {
 
     #[test]
     fn the_unconfirmed_ladder_neither_claims_nor_asks_for_an_installation() {
+        let credential = stored("setup:write", None);
         let lines = ladder(
             &json!({"gaps": [], "blockers": []}),
             false,
             "proofline",
             &default(),
             None,
-            &stored("setup:write", None),
+            &credential,
             None,
         );
-        assert_eq!(lines[1], app_line(false));
+        let prefix = format!("proofline --org {} ", credential.organization_id);
+        assert_eq!(lines[1], app_line(false, &prefix));
         for line in &lines {
             assert!(!line.contains("is installed"), "{lines:#?}");
             assert!(!line.contains("Install"), "{lines:#?}");
             assert!(!line.contains("github.com"), "{lines:#?}");
         }
-        assert!(app_line(false).contains("`proofline setup status`"));
+        assert!(app_line(false, &prefix).contains(&format!("`{prefix}setup status`")));
+    }
+
+    /// The recovery commands init prints while waiting, on timeout and for an
+    /// unconfirmed installation open setup for the signed-in organization on
+    /// the same service, with this binary and an explicit bundle.
+    #[cfg(unix)]
+    #[test]
+    fn recovery_commands_keep_the_organization_service_binary_and_bundle() {
+        let organization = Uuid::from_u128(42);
+        let origin = Origin::parse("https://proofline.example:8443").unwrap();
+        let bundle = Path::new("/etc/corp certs/it's root.pem");
+        let prefix = setup::program_prefix(
+            "'/opt/my bin/proofline'",
+            Some(&origin),
+            Some(organization),
+            Some(bundle),
+        );
+        let expected = format!(
+            "'/opt/my bin/proofline' --base-url https://proofline.example:8443 --org {organization} --ca-cert '/etc/corp certs/it'\\''s root.pem' "
+        );
+        assert_eq!(prefix, expected);
+        assert!(
+            install_without_address(&prefix)
+                .contains(&format!("Run `{expected}setup` to open installation.")),
+        );
+        assert_eq!(
+            missing_after_wait(5, false, &prefix),
+            format!(
+                "The GitHub App installation was not recorded within 5 minutes. Run `{expected}setup` to install it, then rerun the same init command."
+            )
+        );
+        assert_eq!(
+            missing_after_wait(5, true, &prefix),
+            "The GitHub App installation was not recorded within 5 minutes. Install it at the address above, then rerun the same init command."
+        );
+        assert!(app_line(false, &prefix).contains(&format!("`{expected}setup status` lists")));
+        assert_eq!(app_line(true, &prefix), "The GitHub App is installed.");
+
+        let credential = Credential {
+            organization_id: organization,
+            ..stored("setup:write", None)
+        };
+        let lines = ladder(
+            &json!({"gaps": [], "blockers": []}),
+            false,
+            "'/opt/my bin/proofline'",
+            &origin,
+            Some(bundle),
+            &credential,
+            None,
+        );
+        assert_eq!(lines[1], app_line(false, &expected));
     }
 
     #[test]

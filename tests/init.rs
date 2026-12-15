@@ -564,7 +564,14 @@ async fn a_terminal_gets_the_ladder_and_brief_adds_the_pointer() {
     assert!(shown.contains(&GUIDE.replace("\r\n", "\n")), "{shown}");
 }
 
-const UNCONFIRMED: &str = "Setup status neither records a GitHub App installation nor asks for one, as for an organization whose code is on another provider. `proofline setup status` lists what setup needs.";
+/// The unconfirmed-installation line, whose status command reads the
+/// signed-in organization on the same service with this binary.
+fn unconfirmed_line(origin: &str) -> String {
+    format!(
+        "Setup status neither records a GitHub App installation nor asks for one, as for an organization whose code is on another provider. `{} --base-url {origin} --org {ORG} setup status` lists what setup needs.",
+        program()
+    )
+}
 
 #[tokio::test]
 async fn an_organization_without_a_github_receipt_gets_the_brief_without_an_install_claim() {
@@ -574,7 +581,10 @@ async fn an_organization_without_a_github_receipt_gets_the_brief_without_an_inst
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     ladder(&output);
     assert!(
-        stderr.contains(&format!("{UNCONFIRMED} The setup brief follows.")),
+        stderr.contains(&format!(
+            "{} The setup brief follows.",
+            unconfirmed_line(&origin)
+        )),
         "{stderr}"
     );
     for claim in ["is installed", "Install", "Waiting", "github.com"] {
@@ -592,7 +602,8 @@ async fn a_terminal_summary_without_a_github_receipt_claims_no_installation() {
     assert_eq!(code, Some(0), "{shown}");
     assert!(
         shown.contains(&format!(
-            "Signed in to Proofline organization {ORG}.\n{UNCONFIRMED}\n"
+            "Signed in to Proofline organization {ORG}.\n{}\n",
+            unconfirmed_line(&origin)
         )),
         "{shown}"
     );
@@ -667,6 +678,91 @@ async fn an_installation_not_recorded_in_time_exits_two_without_the_brief() {
     assert!(output.stdout.is_empty());
     assert!(stderr.lines().any(|line| line == INSTALL), "{stderr}");
     assert!(stderr.contains("rerun the same init command"), "{stderr}");
+}
+
+/// Setup status that asks for the App but names no install address.
+fn not_installed_without_address() -> Answer {
+    status(&json!([{"code": "GITHUB_NOT_INSTALLED"}]))
+}
+
+/// Without an install address, the waiting and timeout lines name a setup
+/// command for the signed-in organization on the same service, run by this
+/// binary although PATH finds another `proofline`, and keep a bundle given
+/// on the command line. A bundle the environment selects stays there.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_addressless_install_names_setup_for_this_organization_service_and_binary() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempfile::tempdir().unwrap();
+    let other = home.path().join("other bin");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("proofline"), "#!/bin/sh\nexit 9\n").unwrap();
+    std::fs::set_permissions(
+        other.join("proofline"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let directory = home.path().join("corp certs");
+    std::fs::create_dir_all(&directory).unwrap();
+    let bundle = directory.join("it's root.pem");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        &bundle,
+    )
+    .unwrap();
+    let bundle = std::fs::canonicalize(bundle).unwrap();
+    let quoted = format!("'{}'", bundle.display().to_string().replace('\'', r"'\''"));
+
+    let run = |origin: &str, explicit: bool| {
+        let mut command = init_command(origin, home.path());
+        command
+            .args(["--org", ORG, "--timeout", "0"])
+            .env("PATH", &other)
+            .env("PROOFLINE_TOKEN", TOKEN);
+        if explicit {
+            command.arg("--ca-cert").arg(&bundle);
+        } else {
+            command.env("PROOFLINE_CA_CERT", &bundle);
+        }
+        run_init(command)
+    };
+
+    let (origin, _) = serve(vec![not_installed_without_address()]).await;
+    let output = run(&origin, true).await;
+    let shown = stderr(&output);
+    assert_eq!(output.status.code(), Some(2), "{shown}");
+    assert!(output.stdout.is_empty());
+    let setup = format!(
+        "{} --base-url {origin} --org {ORG} --ca-cert {quoted} setup",
+        program()
+    );
+    assert!(
+        shown.contains(&format!(
+            "setup status names no install address. Run `{setup}` to open installation."
+        )),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!(
+            "Run `{setup}` to install it, then rerun the same init command."
+        )),
+        "{shown}"
+    );
+    assert!(!shown.contains("`proofline setup"), "{shown}");
+    assert!(!shown.contains(TOKEN) && !shown.contains("BEGIN CERTIFICATE"));
+
+    let (origin, _) = serve(vec![not_installed_without_address()]).await;
+    let output = run(&origin, false).await;
+    let shown = stderr(&output);
+    assert_eq!(output.status.code(), Some(2), "{shown}");
+    let setup = format!("{} --base-url {origin} --org {ORG} setup", program());
+    assert_eq!(
+        shown.matches(&format!("Run `{setup}` to")).count(),
+        2,
+        "{shown}"
+    );
+    assert!(!shown.contains("--ca-cert"), "{shown}");
 }
 
 #[tokio::test]

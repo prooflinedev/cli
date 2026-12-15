@@ -327,6 +327,10 @@ pub(crate) fn styled_review(
         out.push(String::new());
         assessment(&mut out, item, style);
     }
+    if let Some(repair) = outcome::review_credit_repair(review) {
+        out.push(String::new());
+        out.push(repair.to_owned());
+    }
     reverifications(&mut out, &review.local_reverifications);
     out.push(String::new());
     out.join("\n")
@@ -620,6 +624,66 @@ mod tests {
             "{text}"
         );
         assert!(lines[7].contains("Port open"), "{text}");
+    }
+
+    /// An incomplete review whose code lane, environment check, both or
+    /// neither ran out of credits.
+    fn out_of_credits(code: bool, environment: bool) -> ReviewDetail {
+        let mut detail = sample("COMPLETED", Vec::new());
+        let codes = |out: bool, other: &str| {
+            Some(vec![if out { "OUT_OF_CREDITS" } else { other }.to_owned()])
+        };
+        detail.code_assessment = Some(crate::model::CodeAssessmentRead::Recorded(CodeAssessment {
+            id: uuid::Uuid::nil(),
+            status: crate::model::CodeAssessmentStatus::Incomplete,
+            base_commit_sha: "a".repeat(40),
+            head_commit_sha: detail.head_commit_sha.clone().unwrap(),
+            findings: Vec::new(),
+            incompleteness_kind: None,
+            reason_codes: codes(code, "MODEL_BUDGET_EXHAUSTED"),
+        }));
+        detail.assessments[0].status = "INCOMPLETE".to_owned();
+        detail.assessments[0].incompleteness_kind = None;
+        detail.assessments[0].reason_codes = codes(environment, "WORLD_UNAVAILABLE");
+        detail
+    }
+
+    #[test]
+    fn an_out_of_credits_review_names_its_repair_after_the_gaps() {
+        const OWN_KEY: &str = "Connect your own model provider API key for the repository in Settings to use the Free tier, or add credits in Billing, then run the review again.";
+        const CREDITS: &str = "Add credits in Billing, then run the review again.";
+        let url = |_| Url::parse("https://proofline.sh/r").unwrap();
+        for (code, environment, repair) in [
+            (true, false, Some(OWN_KEY)),
+            (false, true, Some(CREDITS)),
+            (true, true, Some(OWN_KEY)),
+            (false, false, None),
+        ] {
+            let detail = out_of_credits(code, environment);
+            let lines = run(
+                &serde_json::to_value(&detail).unwrap(),
+                url,
+                Style::default(),
+            )
+            .unwrap();
+            assert!(lines[1].starts_with("Gaps      "), "{lines:?}");
+            let shown = lines
+                .iter()
+                .position(|line| [OWN_KEY, CREDITS].contains(&line.as_str()));
+            assert_eq!(
+                shown.map(|at| (at, lines[at].as_str())),
+                repair.map(|repair| (2, repair)),
+                "{lines:?}"
+            );
+
+            let text = review(&detail, None, &url(detail.id));
+            let shown = [OWN_KEY, CREDITS].map(|line| text.lines().any(|item| item == line));
+            assert_eq!(
+                shown,
+                [repair == Some(OWN_KEY), repair == Some(CREDITS)],
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -947,6 +1011,7 @@ pub(crate) fn run(
             "Gaps      {}",
             one_line(&outcome::gaps(&review).join(", "))
         ));
+        out.extend(outcome::review_credit_repair(&review).map(str::to_owned));
     }
     out.extend([
         format!("Head      {}", short_sha(review.head_commit_sha.as_deref())),
@@ -2497,13 +2562,21 @@ pub(crate) fn open_fixable_findings(
         _ => {}
     }
     let review = &data["review"];
-    if let Some(assessments) = review["assessments"].as_array() {
-        for assessment in assessments {
-            let environment = one_line(assessment["environment"].as_str().unwrap_or("Environment"));
-            fix_assessment_gaps(&mut out, &environment, assessment);
-        }
+    let assessments = review["assessments"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    for assessment in assessments {
+        let environment = one_line(assessment["environment"].as_str().unwrap_or("Environment"));
+        fix_assessment_gaps(&mut out, &environment, assessment);
     }
     fix_assessment_gaps(&mut out, "Code assessment", &review["code_assessment"]);
+    out.extend(
+        outcome::credit_repair(
+            out_of_credits(&review["code_assessment"]),
+            assessments.iter().any(out_of_credits),
+        )
+        .map(str::to_owned),
+    );
     if data["truncated"] == true {
         out.push("More open fixable findings were omitted.".to_owned());
     }
@@ -2527,6 +2600,14 @@ fn fix_list_head(sha: Option<&str>, source: &serde_json::Value, style: Style) ->
         return format!("\x1b]8;;{target}\x1b\\{short}\x1b]8;;\x1b\\");
     }
     style.paint(Sgr::Bold, &short).to_string()
+}
+
+/// Whether an assessment in a JSON document records `OUT_OF_CREDITS`.
+fn out_of_credits(assessment: &serde_json::Value) -> bool {
+    assessment["incompleteness_kind"] == outcome::OUT_OF_CREDITS
+        || assessment["reason_codes"]
+            .as_array()
+            .is_some_and(|codes| codes.iter().any(|code| code == outcome::OUT_OF_CREDITS))
 }
 
 fn fix_assessment_gaps(out: &mut Vec<String>, name: &str, assessment: &serde_json::Value) {
@@ -2604,6 +2685,40 @@ mod fix_list_tests {
                 "Code assessment · model budget exhausted",
                 "More open fixable findings were omitted.",
             ]
+        );
+    }
+
+    #[test]
+    fn open_findings_name_the_out_of_credits_repair_after_the_gaps() {
+        let list = |code: &str, environment: &str| {
+            let response = json!({"structuredContent": {"ok": true, "data": {
+                "status": "AVAILABLE", "head_commit_sha": HEAD, "items": [], "truncated": false,
+                "review": {
+                    "code_assessment": {"status": "INCOMPLETE", "reason_codes": [code]},
+                    "assessments": [{"environment": "Production", "status": "INCOMPLETE",
+                        "reason_codes": [environment]}],
+                },
+            }}});
+            open_fixable_findings(&response, 7, Style::default()).unwrap()
+        };
+        let own_key = "Connect your own model provider API key for the repository in Settings to use the Free tier, or add credits in Billing, then run the review again.";
+        let credits = "Add credits in Billing, then run the review again.";
+        let lines = list("OUT_OF_CREDITS", "WORLD_UNAVAILABLE");
+        assert_eq!(
+            lines[lines.len() - 2..],
+            ["Code assessment · out of credits", own_key]
+        );
+        let lines = list("OUT_OF_CREDITS", "OUT_OF_CREDITS");
+        assert_eq!(lines.last().unwrap(), own_key);
+        let lines = list("MODEL_BUDGET_EXHAUSTED", "OUT_OF_CREDITS");
+        assert_eq!(
+            lines[lines.len() - 2..],
+            ["Code assessment · model budget exhausted", credits]
+        );
+        let lines = list("MODEL_BUDGET_EXHAUSTED", "WORLD_UNAVAILABLE");
+        assert_eq!(
+            lines.last().unwrap(),
+            "Code assessment · model budget exhausted"
         );
     }
 

@@ -10893,7 +10893,7 @@
                 "type": "null"
               }
             ],
-            "description": "Present only when source is file."
+            "description": "Present only when source is file and one line declares the override.\n A file pre-merge check has none."
           },
           "full_name": {
             "type": "string"
@@ -18775,11 +18775,11 @@
             "style": "form"
           },
           {
-            "description": "Return the repositories overriding this organization key.",
+            "description": "Return the repositories overriding this organization key, whose\n agent_review_policy differs from the default, or with `premerge_checks`\n those with an active pre-merge check of their own.",
             "in": "query",
             "name": "key",
             "schema": {
-              "description": "Return the repositories overriding this organization key.",
+              "description": "Return the repositories overriding this organization key, whose\n agent_review_policy differs from the default, or with `premerge_checks`\n those with an active pre-merge check of their own.",
               "type": [
                 "string",
                 "null"

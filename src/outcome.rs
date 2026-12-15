@@ -219,6 +219,34 @@ pub(crate) fn code_gap(code: &CodeAssessment) -> Option<Vec<String>> {
     (!reasons.is_empty()).then_some(reasons)
 }
 
+/// The public cause of a review that credits could not pay for.
+pub(crate) const OUT_OF_CREDITS: &str = "OUT_OF_CREDITS";
+
+/// The next step for a review that credits could not pay for. An own model
+/// provider key funds code reviews only, so an environment assessment alone
+/// out of credits names adding credits alone.
+pub(crate) fn credit_repair(code: bool, environment: bool) -> Option<&'static str> {
+    match (code, environment) {
+        (true, _) => Some(
+            "Connect your own model provider API key for the repository in Settings to use the Free tier, or add credits in Billing, then run the review again.",
+        ),
+        (false, true) => Some("Add credits in Billing, then run the review again."),
+        (false, false) => None,
+    }
+}
+
+/// [`credit_repair`] for a review whose code lane or environment assessments
+/// record `OUT_OF_CREDITS`.
+pub(crate) fn review_credit_repair(review: &ReviewDetail) -> Option<&'static str> {
+    let out = |gap: Option<Vec<String>>| {
+        gap.is_some_and(|codes| codes.iter().any(|code| code == OUT_OF_CREDITS))
+    };
+    credit_repair(
+        code_assessment(review).is_some_and(|code| out(code_gap(code))),
+        review.assessments.iter().any(|item| out(gap(item))),
+    )
+}
+
 /// Why an assessment's result is incomplete, or `None` when it is complete.
 pub fn gap(assessment: &Assessment) -> Option<Vec<String>> {
     let checks = &assessment.checks;
