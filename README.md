@@ -222,11 +222,17 @@ If the table ends with `More: --cursor CURSOR` or the JSON has a `next_cursor` v
 proofline reviews --repository-id UUID --search type:scan --cursor CURSOR
 ```
 
+Add `--all` instead of `--cursor` to follow `next_cursor` until the listing ends and print every page together. It cannot be combined with `--cursor`, `--repo`, `--pr` or `--head-sha`. `--max-pages PAGES` caps how many pages it reads (default 50); when it stops early, the result keeps `next_cursor` and sets `truncated`.
+
+```sh
+proofline reviews --repository-id UUID --search type:scan --all
+```
+
 You can read retained reviews you have access to even if your organization is outside the Scheduled scans private beta. Starting a new whole-repository review requires admission to that beta.
 
 `proofline reviews candidates` lists up to 20 open GitHub pull requests or GitLab merge requests eligible for a first review. Listing candidates starts no review. Use `--search TEXT` to match a title, repository or project path, author login or number. The command needs `reviews:read`. GitLab also requires a current browser grant for each project. A bearer token alone cannot read those merge requests.
 
-`proofline routing REVIEW_ID` reads recorded routing. At a terminal it prints the routing plan, then one block per finding with its placement, rule, reason codes and the reasons the record gives, in the recorded order, and says when the review recorded none; with `--json`, or when stdout is not a terminal, it prints the JSON document. `proofline run --repo owner/name --pr 7 --run 2` reads one retained run. At a terminal it prints the run's number, status, head commit, start and finish times, finding count and console link, then one line per finding with its severity and claim. When a completed run's assessment is incomplete, it shows `INCOMPLETE` with the gap codes that the review detail reports, and its finding count covers only the findings recorded so far. When a gap is `OUT_OF_CREDITS`, the review detail, the run and the open findings list add one next step that matches what ran out. For the code review alone, a model manager can use the Free tier when the repository's model uses the organization's active API key, unless the organization requires zero retention; otherwise hosted credits come through Billing or sales. Environment checks need hosted credits through Billing or sales, because an organization key funds eligible code reviews only. When both ran out, the step says which part the key can cover and that environment checks still need hosted credits. Then run the review again. JSON output and exit codes are unchanged. With `--json`, or when stdout is not a terminal, it prints the JSON document. `proofline history --repo owner/name --pr 7` reads the newest page of recorded runs. When more exist, the table ends with `More: --cursor CURSOR` and the JSON document carries `next_cursor`; pass that value with `--cursor` to the same command to read the next page. These commands can find the reviews your token can still read after a repository disconnects. With a clone URL or Git remote, they resolve the project on its registered host and read its runs by repository ID. A repository with no reviews in the organization exits nonzero. `proofline findings --pr 7` finds the pull request's newest review through the same route and counts only runs of the repository whose full name matches. None of these commands reads the organization's review list.
+`proofline routing REVIEW_ID` reads recorded routing. At a terminal it prints the routing plan, then one block per finding with its placement, rule, reason codes and the reasons the record gives, in the recorded order, and says when the review recorded none; with `--json`, or when stdout is not a terminal, it prints the JSON document. `proofline run --repo owner/name --pr 7 --run 2` reads one retained run. At a terminal it prints the run's number, status, head commit, start and finish times, finding count and console link, then one line per finding with its severity and claim. When a completed run's assessment is incomplete, it shows `INCOMPLETE` with the gap codes that the review detail reports, and its finding count covers only the findings recorded so far. When a gap is `OUT_OF_CREDITS`, the review detail, the run and the open findings list add one next step that matches what ran out. For the code review alone, a model manager can use the Free tier when the repository's model uses the organization's active API key, unless the organization requires zero retention; otherwise hosted credits come through Billing or sales. Environment checks need hosted credits through Billing or sales, because an organization key funds eligible code reviews only. When both ran out, the step says which part the key can cover and that environment checks still need hosted credits. Then run the review again. JSON output and exit codes are unchanged. With `--json`, or when stdout is not a terminal, it prints the JSON document. `proofline history --repo owner/name --pr 7` reads the newest page of recorded runs. When more exist, the table ends with `More: --cursor CURSOR` and the JSON document carries `next_cursor`; pass that value with `--cursor` to the same command to read the next page. Add `--all` to follow `next_cursor` until the history ends and print every run together; `--max-pages PAGES` caps it (default 50) and keeps `next_cursor` with `truncated` when it stops early. `--all` cannot be combined with `--cursor`. These commands can find the reviews your token can still read after a repository disconnects. With a clone URL or Git remote, they resolve the project on its registered host and read its runs by repository ID. A repository with no reviews in the organization exits nonzero. `proofline findings --pr 7` finds the pull request's newest review through the same route and counts only runs of the repository whose full name matches. None of these commands reads the organization's review list.
 
 Read a stored walkthrough with the selected organization and `reviews:read`. Like the [knowledge commands](#knowledge), this calls a hosted MCP tool (`get_walkthrough`). It never requests generation.
 
@@ -808,6 +814,7 @@ sign-in already selects its organization.
 ```sh
 proofline rules list --org ORGANIZATION_ID
 proofline rules list --org ORGANIZATION_ID --limit 10 --cursor NEXT_CURSOR
+proofline rules list --org ORGANIZATION_ID --all --limit 10
 proofline rules get RULE_NAME --org ORGANIZATION_ID
 ```
 
@@ -842,8 +849,14 @@ name, owner, revision, merge blocking and path patterns, then its markdown under
 a heading that marks it as untrusted rule text. `--json` prints the API
 document instead, and so does any run whose output is not a terminal: one page
 with each rule's name, revision, markdown, path patterns and `blocks_merge`,
-whose `next_cursor` you pass on the next call until it is null. Both commands
-send one request. A refusal prints the API problem type and exits nonzero.
+whose `next_cursor` you pass on the next call until it is null. Add `--all` to
+follow `next_cursor` until the listing ends and print every page together;
+`--limit` then caps the total rules, not one page, and a page trimmed to that
+cap cannot be resumed, so narrow the filters instead. `--max-pages PAGES` caps
+how many pages `--all` reads (default 50) and keeps `next_cursor` with
+`truncated` when more remain. `--all` cannot be combined with `--cursor`.
+Without `--all`, both commands send one request. A refusal prints the API
+problem type and exits nonzero.
 
 ## Learnings
 
@@ -862,6 +875,7 @@ proofline learnings list --org ORGANIZATION_ID
 proofline learnings list --org ORGANIZATION_ID --repository REPOSITORY_ID
 proofline learnings list --org ORGANIZATION_ID --status proposed
 proofline learnings list --org ORGANIZATION_ID --limit 20 --cursor NEXT_CURSOR
+proofline learnings list --org ORGANIZATION_ID --all --limit 50
 ```
 
 The list prints one page, as a table on a terminal or as JSON with `--json`
@@ -891,10 +905,15 @@ approved learning has no effect until they are turned back on
 ([Include repository guidelines](https://proofline.sh/help/include-repository-guidelines/)).
 `--repository` lists one repository's learnings, and `--status proposed` lists
 only those waiting for a decision; keep the same filters when you pass
-`next_cursor` on the next call, until the value is null. A token limited
-to some repositories sees only theirs. The command sends one request. A
-refusal prints the API error, including its problem type when present, and
-exits nonzero. If repository access checks cannot complete a page, narrow
+`next_cursor` on the next call, until the value is null. Add `--all` to follow
+`next_cursor` until the listing ends and print every page together; `--limit`
+then caps the total learnings, not one page, and a page trimmed to that cap
+cannot be resumed, so narrow the filters instead. `--max-pages PAGES` caps how
+many pages `--all` reads (default 50) and keeps `next_cursor` with `truncated`
+when more remain. `--all` cannot be combined with `--cursor`. A token limited
+to some repositories sees only theirs. Without `--all`, the command sends one
+request. A refusal prints the API error, including its problem type when
+present, and exits nonzero. If repository access checks cannot complete a page, narrow
 the read with `--repository`.
 
 For a repository learning, request the confirmation link for the action you
