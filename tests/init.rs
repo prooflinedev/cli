@@ -1311,6 +1311,8 @@ async fn a_named_organization_signs_in_again_when_the_stored_grant_is_not_confir
         json!([{"organization_id": OTHER, "github_login": "acme"}]),
         json!([{"organization_id": OTHER, "github_login": null}]),
         json!([{"organization_id": ORG, "github_login": "northstar"}]),
+        json!([{"organization_id": OTHER, "github_login": "northstar",
+                "source": {"provider": "gitlab", "host": "gitlab.com"}}]),
     ] {
         let challenges = Arc::new(Mutex::new(Vec::new()));
         let (origin, calls) = serve_with(
@@ -1365,23 +1367,77 @@ async fn a_named_organization_signs_in_again_when_the_stored_grant_is_not_confir
     }
 }
 
+/// A name in neither accepted form confirms no stored grant, so init reads
+/// no organization listing and sends the name to the sign-in unchanged, for
+/// the server to refuse or resolve.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_named_organization_in_another_form_signs_in_with_the_name_unchanged() {
+    for named in ["northstar", "bitbucket/northstar", "gitlab/platform//web"] {
+        let challenges = Arc::new(Mutex::new(Vec::new()));
+        let (origin, calls) = serve_with(device_routes(ORG, &challenges), vec![installed()]).await;
+        let home = tempfile::tempdir().unwrap();
+        store_sign_in(home.path(), &origin, ORG);
+        let mut command = init_command(&origin, home.path());
+        command.args(["--organization", named]);
+        let output = run_init(command).await;
+        let stderr = stderr(&output);
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "The stored sign-in for organization {ORG} is not confirmed as {named}."
+            )),
+            "{stderr}"
+        );
+        assert_eq!(challenges.lock().unwrap()[0]["organization"], named);
+        let calls = calls.lock().unwrap();
+        let [status] = calls.as_slice() else {
+            panic!("expected only the setup status read");
+        };
+        assert_eq!(status.params["name"], "get_setup_status");
+    }
+}
+
 /// The server confirms the stored grant's organization as the named one, so
-/// init reuses the grant without a sign-in.
+/// init reuses the grant without a sign-in: a GitHub organization by its
+/// login, and a GitLab group by its path on the host the server recorded.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_named_organization_reuses_the_stored_grant_the_server_confirms() {
     const OTHER: &str = "0190f3a0-0000-7000-8000-000000000002";
+    for (named, entry) in [
+        (
+            "github/Northstar",
+            json!({"organization_id": ORG, "github_login": "northstar",
+                   "source": {"provider": "github", "host": "github.com"}}),
+        ),
+        (
+            "gitlab/Platform/Web",
+            json!({"organization_id": ORG, "github_login": "platform/web",
+                   "source": {"provider": "gitlab", "host": "gitlab.com"}}),
+        ),
+        (
+            "gitlab/platform/web",
+            json!({"organization_id": ORG, "github_login": "Platform/Web",
+                   "source": {"provider": "gitlab", "host": "git.acme.example:8443"}}),
+        ),
+    ] {
+        reuses_the_confirmed_stored_grant(OTHER, named, entry).await;
+    }
+}
+
+async fn reuses_the_confirmed_stored_grant(other: &'static str, named: &str, entry: Value) {
     let challenges = Arc::new(Mutex::new(Vec::new()));
     let listed = with_data(json!({"organizations": [
-        {"organization_id": OTHER, "github_login": "acme"},
-        {"organization_id": ORG, "github_login": "northstar"},
+        {"organization_id": other, "github_login": "acme"},
+        entry,
     ]}));
     let (origin, calls) =
-        serve_with(device_routes(OTHER, &challenges), vec![listed, installed()]).await;
+        serve_with(device_routes(other, &challenges), vec![listed, installed()]).await;
     let home = tempfile::tempdir().unwrap();
     let (file, stored) = store_sign_in(home.path(), &origin, ORG);
     let mut command = init_command(&origin, home.path());
-    command.args(["--organization", "github/Northstar"]);
+    command.args(["--organization", named]);
     let output = run_init(command).await;
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(challenges.lock().unwrap().is_empty());

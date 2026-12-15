@@ -25,6 +25,7 @@ use crate::connections::{self, Slack};
 use crate::credentials::{self, Credential, CredentialError};
 use crate::device::{self, DeviceError};
 use crate::mcp::{self, McpError};
+use crate::organization_name::OrganizationName;
 use crate::origin::Origin;
 use crate::text::one_line;
 use crate::{
@@ -51,9 +52,11 @@ pub(crate) struct InitArgs {
     /// Print the sign-in and install addresses instead of opening a browser.
     #[arg(long)]
     no_browser: bool,
-    /// The organization to sign in to, as github/LOGIN, when a browser
-    /// sign-in is needed.
-    #[arg(long, value_name = "github/LOGIN")]
+    #[arg(
+        long,
+        value_name = "github/LOGIN|gitlab/GROUP_PATH",
+        help = "The organization to sign in to, as github/LOGIN or gitlab/GROUP_PATH, when a browser sign-in is needed"
+    )]
     organization: Option<String>,
     /// Print the setup ladder and the coding-agent pointer, even in a terminal.
     #[arg(long)]
@@ -243,11 +246,16 @@ async fn sign_in(
     // Only `--organization` selects the target here, and a stored sign-in
     // records an ID, so the server says which organization that ID is before
     // any setup request carries the stored grant.
+    // A name in neither accepted form confirms nothing; the sign-in sends it
+    // unchanged and the server refuses it.
     let named = match (&stored, org, args.organization.as_deref()) {
         (Some(stored), None, Some(named)) if reusable(stored, device::now()) => {
-            let matches = mcp::github_login(http, stored)
-                .await
-                .is_ok_and(|login| names(named, login.as_deref()));
+            let matches = match OrganizationName::parse(named) {
+                Some(parsed) => mcp::listed_organization(http, stored)
+                    .await
+                    .is_ok_and(|listed| listed.is_some_and(|listed| parsed.names(&listed))),
+                None => false,
+            };
             if !matches {
                 say(&format!(
                     "The stored sign-in for organization {} is not confirmed as {named}. Signing in to {named}.",
@@ -284,18 +292,6 @@ fn reusable(stored: &Credential, now: u64) -> bool {
             .iter()
             .all(|scope| held.contains(scope))
     }) && stored.expires_at.is_none_or(|expires_at| expires_at > now)
-}
-
-/// Whether `named`, as `github/LOGIN`, is the GitHub organization whose
-/// current login the server reported. GitHub compares logins without case.
-fn names(named: &str, login: Option<&str>) -> bool {
-    named
-        .trim()
-        .split_once('/')
-        .zip(login)
-        .is_some_and(|((provider, named), login)| {
-            provider.eq_ignore_ascii_case("github") && named.eq_ignore_ascii_case(login)
-        })
 }
 
 /// The stored sign-in's scopes plus the setup scopes, so a new sign-in keeps
@@ -948,7 +944,6 @@ mod tests {
     use serde_json::json;
     use uuid::Uuid;
 
-    use super::names;
     use super::{
         DEFAULT_POLL, Installation, MAX_POLL, Slack, Stop, app_line, install_without_address,
         installation, ladder, missing_after_wait, poll_interval, program, reusable, setup_scopes,
@@ -1027,20 +1022,6 @@ mod tests {
     }
 
     const SETTINGS: &str = "https://github.com/organizations/acme/settings/installations/7";
-
-    #[test]
-    fn a_named_organization_matches_only_its_reported_github_login() {
-        assert!(names("github/Northstar", Some("northstar")));
-        assert!(names("GitHub/northstar", Some("Northstar")));
-        for (named, login) in [
-            ("github/Northstar", Some("northstar-labs")),
-            ("github/Northstar", None),
-            ("gitlab/northstar", Some("northstar")),
-            ("northstar", Some("northstar")),
-        ] {
-            assert!(!names(named, login), "{named} {login:?}");
-        }
-    }
 
     #[test]
     fn other_blockers_do_not_hold_an_installed_organization() {

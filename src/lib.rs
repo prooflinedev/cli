@@ -22,6 +22,7 @@ mod init;
 mod mcp;
 pub mod model;
 mod notifications;
+mod organization_name;
 pub mod origin;
 pub mod outcome;
 mod postgres_catalog;
@@ -731,9 +732,11 @@ struct LoginArgs {
     /// Print the approval address instead of opening a browser.
     #[arg(long)]
     no_browser: bool,
-    /// The organization to sign in to, as github/LOGIN. The approval then
-    /// grants only that organization, whichever one the browser last used.
-    #[arg(long, value_name = "github/LOGIN")]
+    #[arg(
+        long,
+        value_name = "github/LOGIN|gitlab/GROUP_PATH",
+        help = "The organization to sign in to, as github/LOGIN or gitlab/GROUP_PATH. The approval then grants only that organization, whichever one the browser last used"
+    )]
     organization: Option<String>,
 }
 

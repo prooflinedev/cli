@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::api::{Http, McpHttpError};
 use crate::credentials::{Credential, McpSignIn};
+use crate::organization_name::ListedOrganization;
 
 const FRAME_LIMIT: usize = 256 * 1024;
 const PROTOCOL: &str = "2025-11-25";
@@ -492,26 +493,16 @@ pub(crate) async fn sole_organization(
     })
 }
 
-/// The GitHub login the server lists for the credential's own organization,
-/// read from `list_organizations`; `None` when the listing omits the
-/// organization or records no GitHub login for it.
-pub(crate) async fn github_login(
+/// The stored grant's organization as `list_organizations` reports it, or
+/// `None` when the listing omits it.
+pub(crate) async fn listed_organization(
     http: &Http,
     credential: &Credential,
-) -> Result<Option<String>, McpError> {
+) -> Result<Option<ListedOrganization>, McpError> {
     let listed = exchange(http, &credential.token, "list_organizations", json!({})).await?;
     Ok(listed
-        .pointer("/structuredContent/data/organizations")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|listed| {
-            listed
-                .get("organization_id")
-                .and_then(|id| serde_json::from_value::<Uuid>(id.clone()).ok())
-                == Some(credential.organization_id)
-        })
-        .and_then(|listed| listed.get("github_login")?.as_str().map(str::to_owned)))
+        .pointer("/structuredContent/data")
+        .and_then(|data| ListedOrganization::find(data, credential.organization_id)))
 }
 
 async fn exchange(
