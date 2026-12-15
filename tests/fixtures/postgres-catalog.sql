@@ -3,6 +3,7 @@
 -- system catalogs alone. Every sentinel literal must stay out of the snapshot.
 -- Run in an empty database with psql -v reader=ROLE -v password=PASSWORD.
 \set ON_ERROR_STOP on
+SET client_encoding = 'UTF8';
 CREATE ROLE :"reader" LOGIN PASSWORD :'password';
 CREATE SCHEMA synthetic_catalog;
 CREATE TABLE synthetic_catalog.orders (id bigint PRIMARY KEY, payload text NOT NULL);
@@ -20,6 +21,8 @@ CREATE TABLE synthetic_catalog.timeline (event_id integer) PARTITION BY RANGE (e
 CREATE TABLE synthetic_catalog.timeline_early PARTITION OF synthetic_catalog.timeline
   FOR VALUES FROM (0) TO (1000);
 INSERT INTO synthetic_catalog.timeline VALUES (1);
+-- A name that a LATIN1 client receives as bytes that are not UTF-8.
+CREATE TABLE synthetic_catalog."commandé" (id integer);
 ANALYZE synthetic_catalog.orders;
 ANALYZE synthetic_catalog.timeline_early;
 GRANT USAGE ON SCHEMA synthetic_catalog TO :"reader";

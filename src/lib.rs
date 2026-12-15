@@ -14,6 +14,7 @@ pub mod credentials;
 mod deploy;
 pub mod device;
 mod doctor;
+mod editor;
 pub mod git;
 mod github_actions;
 mod hooks;
@@ -38,6 +39,7 @@ mod severity;
 pub mod style;
 pub mod text;
 mod tls;
+mod unique_json;
 pub mod update;
 
 use std::io::{IsTerminal as _, Write as _};
@@ -403,7 +405,12 @@ enum Command {
     /// beta in the Proofline console.
     #[command(subcommand)]
     Session(tools::SessionCommand),
-    /// Read published wiki pages.
+    /// Retired: read wiki pages from an older Proofline server.
+    ///
+    /// The hosted Proofline service retired the codebase wiki and refuses
+    /// these reads. They still work against an older server that serves the
+    /// wiki. To ask a new question about code, run
+    /// `proofline ask --repo owner/name 'QUESTION'`.
     #[command(subcommand, hide = true)]
     Wiki(knowledge::WikiCommand),
     /// Ask about code or investigate a question about a linked environment.
@@ -420,38 +427,57 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Read a plan or start and inspect its approved implementation.
+    /// Retired: read plans and their implementations on an older Proofline server.
+    ///
+    /// The hosted Proofline service retired implementation plans and refuses
+    /// these calls, including starting an implementation. They still work
+    /// against an older server that serves plans. To ask a new question about
+    /// code, run `proofline ask --repo owner/name 'QUESTION'`.
     #[command(subcommand, hide = true)]
     Plan(knowledge::PlanCommand),
     /// Open browser onboarding, or read setup and its instructions from a shell.
     ///
-    /// Without a subcommand, opens the GitHub App installation in a browser;
-    /// cloud trust requires browser sign-in.
+    /// Without a subcommand, opens organization setup in a browser.
+    /// Cloud trust requires browser sign-in.
     #[command(args_conflicts_with_subcommands = true)]
     Setup {
         /// Print the address instead of opening a browser.
         #[arg(long)]
         print: bool,
-        /// GitHub organization slug; omit to open the authorized organization selector.
+        /// GitHub organization slug. Use --org with an organization ID for any provider.
         #[arg(long)]
         organization: Option<String>,
         #[command(subcommand)]
         command: Option<setup::Command>,
     },
-    /// Rerun the original immutable review subject.
+    /// Rerun a pull request review at the commits it recorded.
+    ///
+    /// Only a pull request review can be rerun. The rerun reads the original
+    /// review's pinned head and base commits again, not the pull request's
+    /// current head; run `proofline review --pr` for that. The server refuses
+    /// a review of local changes, pushed commits or selected files, and a
+    /// merge-group, deployment or whole-repository review. A rerun needs a
+    /// token with `reviews:rerun`. The command waits for the new review;
+    /// `--no-wait` returns its link instead.
     Rerun(tools::RerunArgs),
     /// Check a finding or a fix pull request again, or list its re-checks.
     ///
-    /// Works only when the organization has re-checks enabled; until then the
-    /// server answers as if the finding or fix were not found. Evidence is
-    /// re-checked from the console, not with this command.
+    /// Finding and fix re-checks, including `--list`, are in the Fixes private
+    /// beta (`beta-fixes`). An organization administrator can request access
+    /// in Settings → Organization → Private beta in the Proofline console.
+    ///
+    /// Every organization can re-check evidence in the console.
     Recheck(tools::RecheckArgs),
     /// Request a whole-repository review at one ref or commit, within a credit
     /// budget.
     ///
-    /// Whole-repository reviews are in private beta. An organization
-    /// administrator asks for access on the Private beta page of the
-    /// organization's settings in the Proofline console.
+    /// Whole-repository reviews are part of the Scheduled scans private beta.
+    /// An organization administrator can request access in Settings →
+    /// Organization → Private beta in the Proofline console.
+    ///
+    /// GitHub resolves a ref once and the review records the exact commit.
+    /// You can also give the full commit SHA. Proofline reads the repository's
+    /// files at that commit. File analysis is currently unavailable.
     Scan(scan::ScanArgs),
     /// Rebuild a landed change as a pull request to review again.
     ///
@@ -504,20 +530,23 @@ enum Command {
     UpdateCheck,
     /// Configure a coding agent to use the existing local MCP bridge.
     Agent(agent::AgentArgs),
-    /// Sign in, wait for the GitHub App installation and print the setup brief
+    /// Sign in, check the source connection and print the setup ladder
     ///
     /// Uses `PROOFLINE_TOKEN` when set, then a stored sign-in that holds
     /// `setup:write`, and otherwise signs in through the browser with the
-    /// setup scopes. When the organization has no GitHub App installation, it
+    /// setup scopes. For GitLab, it reports group and project selection.
+    /// When a GitHub organization needs the GitHub App, it
     /// prints the install address and waits for setup status to record one.
-    /// The setup brief for a coding agent goes to standard output when that is
-    /// not a terminal or `--brief` is set. In a terminal, a short summary of
-    /// the setup gaps and next steps takes its place. Progress goes to
-    /// standard error.
+    /// It then prints the setup ladder: Rung 0 the sign-in, Rung 1 the first
+    /// pull or merge request review, and the optional Rungs 2 to 4 for
+    /// `.proofline.yaml`, Slack and cloud evidence. Its commands run this
+    /// binary by full path when `proofline` on `PATH` is another one. When
+    /// standard output is not a terminal or `--brief` is set, the
+    /// coding-agent pointer that `setup guide` prints follows the ladder.
+    /// Progress goes to standard error.
     ///
     /// Exit codes:
-    ///   0  signed in, the GitHub App is installed, and the brief or summary
-    ///      is printed
+    ///   0  signed in and the ladder is printed
     ///   2  the GitHub App installation was not recorded within `--timeout`
     ///   3  sign-in was refused, expired, cannot be kept on this host, or the
     ///      token was refused for setup
@@ -689,6 +718,9 @@ struct LoginArgs {
     /// Sign in separately for the shared MCP resource (Clerk browser sign-in).
     #[arg(long, conflicts_with_all = ["scopes", "no_browser"])]
     mcp: bool,
+    /// Use this loopback port for the MCP browser callback (default: an available port).
+    #[arg(long, requires = "mcp", value_parser = clap::value_parser!(u16).range(1..))]
+    port: Option<u16>,
     /// Review API scope to ask for; repeat for several. Replaces the stored
     /// sign-in's scopes. The approval page can narrow them.
     #[arg(long = "scope", value_name = "SCOPE", default_values_t = DEFAULT_SCOPES.map(str::to_owned))]
@@ -716,7 +748,8 @@ struct RepositoryArgs {
     /// Connected repository name or clone URL. Defaults to the checkout's remote.
     #[arg(long, value_name = "NAME_OR_URL")]
     repo: Option<String>,
-    /// Source provider. Defaults to GitLab on gitlab.com and GitHub on other hosts.
+    /// Source provider. Hosts starting with `gitlab.` default to GitLab.
+    /// Other hosts default to GitHub. Set gitlab for a custom GitLab hostname.
     #[arg(long, env = "PROOFLINE_SOURCE_PROVIDER")]
     source_provider: Option<SourceProvider>,
     /// Git remote that names the repository.
@@ -741,11 +774,11 @@ impl SourceProvider {
     }
 
     /// The provider of a remote on `host`: the one `--source-provider`
-    /// chose, else GitLab on gitlab.com and GitHub on any other host.
+    /// chose, else the default for the normalized remote hostname.
     fn for_host(chosen: Option<Self>, host: &str) -> Self {
         match (chosen, host) {
             (Some(provider), _) => provider,
-            (None, "gitlab.com") => Self::Gitlab,
+            (None, host) if host.starts_with("gitlab.") => Self::Gitlab,
             (None, _) => Self::Github,
         }
     }
@@ -799,7 +832,7 @@ enum RepositorySelector {
 
 impl RepositorySelector {
     /// The provider whose nouns the command's messages use. A bare name
-    /// takes GitHub, as a remote on any host but gitlab.com does.
+    /// defaults to GitHub.
     const fn provider(&self) -> SourceProvider {
         match self {
             Self::Name(_) => SourceProvider::Github,
@@ -931,6 +964,10 @@ struct FindingsArgs {
     /// Export this retained pull-request review as SARIF 2.1.0.
     #[arg(long, requires = "review", conflicts_with_all = ["json", "pr", "head"])]
     sarif: bool,
+    /// Print the editor result (`proofline.editor-result.v1`): the review's
+    /// gaps, findings and reviewed lines as the editor extensions show them.
+    #[arg(long, conflicts_with_all = ["json", "sarif"])]
+    editor: bool,
     #[command(flatten)]
     repository: RepositoryArgs,
     #[command(flatten)]
@@ -942,6 +979,7 @@ enum OutputFormat {
     Text,
     Json,
     Sarif,
+    Editor,
 }
 
 impl OutputFormat {
@@ -979,7 +1017,8 @@ impl Cli {
     pub fn check_for_updates(&self) {
         if !matches!(
             self.command,
-            Command::Secret(_)
+            Command::Doctor(doctor::DoctorArgs { env: true, .. })
+                | Command::Secret(_)
                 | Command::Disconnect(_)
                 | Command::Config(
                     config::Command::Apply { file: Some(_), .. } | config::Command::Set { .. }
@@ -1050,8 +1089,27 @@ impl Cli {
 
 /// Runs one command. `token` is `PROOFLINE_TOKEN`, read by the caller.
 pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdict> {
-    if let Some(path) = &cli.ca_cert {
-        tls::trust(path)?;
+    if let Command::Doctor(args) = &cli.command
+        && args.env
+    {
+        let origin = Origin::parse(&cli.base_url).ok();
+        return doctor::environment(
+            args.json,
+            cli.ca_cert.as_deref(),
+            origin.as_ref(),
+            doctor::Purpose::Claude {
+                probe: !args.offline,
+            },
+            std::io::stdout().lock(),
+        )
+        .await;
+    }
+    if let Err(error) = tls::trust(cli.ca_cert.as_deref()) {
+        if matches!(cli.command, Command::Init(_)) {
+            // Trust is loaded before init can run its interactive sign-in preflight.
+            init::preflight_hint()?;
+        }
+        return Err(error.into());
     }
     if let Command::Review(args) = &cli.command
         && args.schema
@@ -1074,6 +1132,11 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         _ => {}
     }
     let origin = Origin::parse(&cli.base_url)?;
+    // A printed setup repair names a bundle given only on this command line.
+    let follow_ca = setup::explicit_ca_cert(
+        cli.ca_cert.as_deref(),
+        std::env::var_os("PROOFLINE_CA_CERT").as_deref(),
+    );
     let color = cli.color;
     match cli.command {
         Command::Completions { shell } => {
@@ -1094,12 +1157,13 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                 // commands need no --org.
                 let stored = token.is_none();
                 let (result, verdict, organization) =
-                    config::call(origin.clone(), token, cli.org, name, arguments).await?;
+                    config::setup_read(origin.clone(), token, cli.org, name, arguments).await?;
                 command.print_result(
                     &result,
                     verdict,
                     &origin,
                     (!stored).then_some(organization),
+                    follow_ca.as_deref(),
                     color.stdout(),
                 )
             } else {
@@ -1112,14 +1176,15 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             organization,
             command: None,
         } => {
-            let url = organization.as_deref().map_or_else(
-                || origin.join(["orgs"]),
-                |slug| origin.join(["orgs", "github", slug, "settings", "installation"]),
-            );
+            let url = match (organization.as_deref(), cli.org) {
+                (Some(slug), _) => {
+                    origin.join(["orgs", "github", slug, "settings", "installation"])
+                }
+                (None, Some(id)) => origin.join(["orgs", "by-id", &id.to_string(), "setup"]),
+                (None, None) => origin.join(["orgs"]),
+            };
             writeln!(std::io::stdout().lock(), "{url}")?;
-            if !print {
-                webbrowser::open(url.as_str())?;
-            }
+            clerk_pkce::try_open_browser(url.as_str(), print);
             Ok(Verdict::Done)
         }
         Command::Rules(command) => {
@@ -1143,7 +1208,15 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             notifications::follows(origin, token, cli.org, command, color.stdout()).await
         }
         Command::Config(command) => {
-            config::run(origin, token, cli.org, command, color.stdout()).await
+            config::run(
+                origin,
+                token,
+                cli.org,
+                follow_ca.as_deref(),
+                command,
+                color.stdout(),
+            )
+            .await
         }
         Command::Secret(secret::Command::Set(args)) => {
             let value = secret::value(&args)?;
@@ -1222,10 +1295,14 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         }
         Command::Reviews { list: args, .. } => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
+            let repository = match args.repo.as_deref() {
+                Some(name) => Some(api.review_repository_by_name(name).await?),
+                None => args.repository_id,
+            };
             // One repository without a search or cursor is the bounded
             // lookup the setup chat's `find_reviews` makes; a search or a
             // cursor pages the listing.
-            let found = match args.repository_id {
+            let found = match repository {
                 Some(repository) if args.search.is_none() && args.cursor.is_none() => {
                     api.find_repository_reviews(repository, args.pr, args.head_sha.as_deref())
                         .await?
@@ -1280,7 +1357,9 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             tools::session(&api, command).await
         }
-        Command::Agent(args) => agent::run(args, origin).await.map(|()| Verdict::Done),
+        Command::Agent(args) => agent::run(args, origin, cli.ca_cert, follow_ca)
+            .await
+            .map(|()| Verdict::Done),
         Command::Init(args) => init::run(Http::new(origin)?, token, cli.org, &args).await,
         Command::Login(mut args) => {
             let http = Http::new(origin)?;
@@ -1301,7 +1380,16 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         Command::Logout => logout(&origin, token.is_some())
             .await
             .map(|()| Verdict::Done),
-        Command::Status { json } => status(Http::new(origin)?, token, cli.org, json).await,
+        Command::Status { json } => {
+            status(
+                Http::new(origin)?,
+                token,
+                cli.org,
+                follow_ca.as_deref(),
+                json,
+            )
+            .await
+        }
         Command::Review(args) => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             review(&api, &args).await
@@ -1351,7 +1439,15 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             })
         }
         Command::Doctor(args) => {
-            doctor::run(Http::new(origin)?, token, cli.org, &args, color.stdout()).await
+            doctor::run(
+                Http::new(origin)?,
+                token,
+                cli.org,
+                &args,
+                follow_ca.as_deref(),
+                color.stdout(),
+            )
+            .await
         }
         Command::Guidance { repository, json } => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
@@ -1383,9 +1479,19 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         }
         Command::Mcp => {
             let http = Http::new(origin)?;
-            let sign_in = credentials::mcp_token(http.origin(), token, cli.org).await?;
-            let select = async || credentials::mcp_token(http.origin(), None, cli.org).await;
-            mcp::run(&http, sign_in, select).await?;
+            let program = init::program(
+                std::env::current_exe().ok().as_deref(),
+                std::env::var_os("PATH").as_deref(),
+            );
+            let sign_in = credentials::mcp_token(
+                http.origin(),
+                token,
+                cli.org,
+                &program,
+                follow_ca.as_deref(),
+            )
+            .await?;
+            mcp::run(&http, sign_in).await?;
             Ok(Verdict::Done)
         }
         Command::Ci(CiCommand::Review(args)) => {
@@ -1572,15 +1678,13 @@ async fn login(
     }
     let challenge = device::start(http, &args.scopes, args.organization.as_deref()).await?;
     let code = challenge.user_code.expose_secret();
-    let opened = !args.no_browser
-        && challenge
-            .verification_uri_complete
-            .as_ref()
-            .map_or(challenge.verification_uri.as_str(), |complete| {
-                complete.expose_secret()
-            })
-            .parse::<url::Url>()
-            .is_ok_and(|address| webbrowser::open(address.as_str()).is_ok());
+    let address = challenge
+        .verification_uri_complete
+        .as_ref()
+        .map_or(challenge.verification_uri.as_str(), |complete| {
+            complete.expose_secret()
+        });
+    let opened = clerk_pkce::try_open_browser(address, args.no_browser);
     for line in sign_in_lines(
         code,
         &challenge.verification_uri,
@@ -1623,7 +1727,14 @@ fn signed_in_line(origin: &Origin, credential: &Credential, terminal: bool) -> S
     let access = credential
         .scope
         .as_deref()
-        .map(|scope| format!(" It can use {}.", access_summary(scope)))
+        .map(|scope| {
+            let admission = if requests_scans(scope) {
+                format!(" Starting a whole-repository review {SCAN_ADMISSION}.")
+            } else {
+                String::new()
+            };
+            format!(" It can use {}.{admission}", access_summary(scope))
+        })
         .unwrap_or_default();
     format!("Signed in to {origin} for organization {organization}.{access}")
 }
@@ -1657,7 +1768,16 @@ fn clerk_signed_in_line(
     }
 }
 
-const WHOLE_REPOSITORY_REVIEWS: &str = "whole-repository reviews";
+/// `scans:request` permits asking for a whole-repository review; the server
+/// starts one only for an organization admitted to the Scheduled scans private
+/// beta, which no token scope shows.
+fn requests_scans(scope: &str) -> bool {
+    scope
+        .split_whitespace()
+        .any(|scope| scope == "scans:request")
+}
+
+const SCAN_ADMISSION: &str = "also requires Scheduled scans private beta admission";
 
 /// What a space-separated scope list lets a token do, in a person's words.
 /// `status --json` keeps the exact scopes.
@@ -1666,7 +1786,7 @@ fn access_summary(scope: &str) -> String {
         ("reviews:read", "reviews"),
         ("findings:read", "findings"),
         ("reviews:request", "review requests"),
-        ("scans:request", WHOLE_REPOSITORY_REVIEWS),
+        ("scans:request", "whole-repository review requests"),
         ("guidance:read", "guidance"),
         ("setup:write", "setup"),
         ("org:read", "organization settings"),
@@ -1805,7 +1925,7 @@ async fn clerk_login(
     }
     let (signed, resource) = if args.mcp {
         (
-            clerk_sign_in::sign_in_mcp(http.origin(), clerk, say).await?,
+            clerk_sign_in::sign_in_mcp(http.origin(), clerk, args.port, say).await?,
             Resource::Mcp,
         )
     } else {
@@ -2010,7 +2130,9 @@ struct StatusCredential {
 
 #[derive(serde::Serialize)]
 struct StatusServer {
-    /// JSON probe value: `reviews`, or `scans` for a sign-in narrowed to whole-repository reviews.
+    /// JSON probe value: `reviews`, or `scans` for a sign-in narrowed to
+    /// whole-repository review requests, whose probe reads only the
+    /// repository-name lookup.
     probe: &'static str,
     /// Whether the console answered at all.
     reachable: bool,
@@ -2022,7 +2144,7 @@ struct StatusServer {
 impl StatusServer {
     fn probe_label(&self) -> &'static str {
         if self.probe == "scans" {
-            WHOLE_REPOSITORY_REVIEWS
+            "the repository-name lookup"
         } else {
             self.probe
         }
@@ -2051,6 +2173,7 @@ async fn status(
     http: Http,
     token: Option<SecretString>,
     org: Option<Uuid>,
+    ca_cert: Option<&std::path::Path>,
     json: bool,
 ) -> anyhow::Result<Verdict> {
     use std::io::IsTerminal as _;
@@ -2086,7 +2209,7 @@ async fn status(
         }
         Err(error) => return Err(error),
     };
-    let (report, result) = status_report(&http, loaded, view).await;
+    let (report, result) = status_report(&http, loaded, view, ca_cert).await;
     let mut stdout = std::io::stdout().lock();
     match view {
         StatusView::Json => {
@@ -2114,6 +2237,7 @@ async fn status_report(
     http: &Http,
     loaded: credentials::ApiCredential,
     view: StatusView,
+    ca_cert: Option<&std::path::Path>,
 ) -> (StatusReport, Result<(), ApiError>) {
     let credentials::ApiCredential {
         credential,
@@ -2167,7 +2291,7 @@ async fn status_report(
     };
     let mut setup_lines = Vec::new();
     let setup = if result.is_ok() && !from_clerk && delegates {
-        Some(setup_diagnostics(&api, http, &credential, view, &mut setup_lines).await)
+        Some(setup_diagnostics(&api, http, &credential, view, ca_cert, &mut setup_lines).await)
     } else {
         None
     };
@@ -2220,7 +2344,17 @@ fn status_lines(report: &StatusReport) -> Vec<String> {
         report.credential.source,
         report.credential.kind,
     ) {
-        (Some(scopes), ..) => access_summary(&scopes.join(" ")),
+        (Some(scopes), ..) => {
+            let scopes = scopes.join(" ");
+            if requests_scans(&scopes) {
+                format!(
+                    "{}; starting a whole-repository review {SCAN_ADMISSION}",
+                    access_summary(&scopes)
+                )
+            } else {
+                access_summary(&scopes)
+            }
+        }
         (None, "environment", _) => "whatever PROOFLINE_TOKEN grants".to_owned(),
         (None, ..) => "your full account access".to_owned(),
     };
@@ -2283,7 +2417,7 @@ fn status_lines(report: &StatusReport) -> Vec<String> {
         .collect();
     if !report.setup_lines.is_empty() {
         lines.push(String::new());
-        lines.push("Setup gaps:".to_owned());
+        lines.push("Setup status:".to_owned());
         lines.extend(report.setup_lines.iter().map(|line| {
             if line.is_empty() {
                 String::new()
@@ -2345,6 +2479,7 @@ async fn setup_diagnostics(
     http: &Http,
     credential: &Credential,
     view: StatusView,
+    ca_cert: Option<&std::path::Path>,
     lines: &mut Vec<String>,
 ) -> StatusSetup {
     let pipe = view == StatusView::Pipe;
@@ -2390,9 +2525,9 @@ async fn setup_diagnostics(
                         setup::Layout::Blocks,
                     )
                 };
-                let gaps = setup::status_lines(
+                let gaps = setup::status_command_lines(
                     setup::status_data(&result),
-                    &setup::command_prefix(Some(http.origin()), target),
+                    &setup::program_prefix("proofline", Some(http.origin()), target, ca_cert),
                     layout,
                 )?
                 .context("the server returned no setup gap list")?;
@@ -2924,6 +3059,8 @@ async fn findings(api: &Api, args: &FindingsArgs) -> anyhow::Result<Verdict> {
     };
     let format = if args.sarif {
         OutputFormat::Sarif
+    } else if args.editor {
+        OutputFormat::Editor
     } else {
         OutputFormat::from_json(args.output.json)
     };
@@ -3105,7 +3242,7 @@ fn say_not_complete(ended: Outcome, style: Style) {
     let (prefix, detail) = if ended == Outcome::Incomplete {
         (
             "The result is incomplete:",
-            "a code or environment assessment is unavailable or incomplete.",
+            "a code or environment check is unavailable or incomplete.",
         )
     } else {
         (
@@ -3512,6 +3649,11 @@ fn print_audit(
             });
             writeln!(stdout, "{}", serde_json::to_string_pretty(&document)?)?;
         }
+        OutputFormat::Editor => {
+            let document =
+                editor::result(detail, &raw, Some(result::REPOSITORY_AUDIT), url.as_str());
+            writeln!(stdout, "{}", serde_json::to_string_pretty(&document)?)?;
+        }
         // `read_review` refuses SARIF for any review but a pull request's.
         OutputFormat::Sarif | OutputFormat::Text => {
             write!(stdout, "{}", render::styled_audit(&url, style))?;
@@ -3540,6 +3682,11 @@ fn print_review(
                 "review_url": api.review_url(detail.id).as_str(),
                 "review": raw,
             });
+            writeln!(stdout, "{}", serde_json::to_string_pretty(&document)?)?;
+        }
+        OutputFormat::Editor => {
+            let url = api.review_url(detail.id);
+            let document = editor::result(detail, &raw, state.map(Outcome::as_str), url.as_str());
             writeln!(stdout, "{}", serde_json::to_string_pretty(&document)?)?;
         }
         OutputFormat::Sarif => {
@@ -3591,6 +3738,50 @@ mod tests {
                 SourceProvider::for_host(Some(SourceProvider::Git), "git.example.com"),
             ),
         ]
+    }
+
+    #[tokio::test]
+    async fn gitlab_remotes_keep_their_host_and_project_path() {
+        for (url, host, chosen, provider) in [
+            (
+                "git@gitlab.com:team/sub/api.git",
+                "gitlab.com",
+                None,
+                "gitlab",
+            ),
+            (
+                "https://gitlab.example.test/team/sub/api.git",
+                "gitlab.example.test",
+                None,
+                "gitlab",
+            ),
+            (
+                "ssh://git@code.example.test/team/sub/api.git",
+                "code.example.test",
+                Some(SourceProvider::Gitlab),
+                "gitlab",
+            ),
+            (
+                "https://gitlab.example.test/team/sub/api.git",
+                "gitlab.example.test",
+                Some(SourceProvider::Github),
+                "github",
+            ),
+        ] {
+            let selector = repository_selector(&RepositoryArgs {
+                repo: Some(url.to_owned()),
+                source_provider: chosen,
+                remote: "origin".to_owned(),
+            })
+            .await
+            .unwrap();
+            let RepositorySelector::Remote(source, remote) = selector else {
+                panic!("expected a remote")
+            };
+            assert_eq!(source.as_str(), provider);
+            assert_eq!(remote.host, host);
+            assert_eq!(remote.full_name, "team/sub/api");
+        }
     }
 
     #[test]
@@ -4524,6 +4715,28 @@ mod tests {
             assert!(help_has(name), "{name} was missing from help");
             assert!(completion_has(name), "{name} was missing from completions");
         }
+        // Asked for by name, their help says the hosted service retired them
+        // and points a new code question to `proofline ask`.
+        for args in [
+            &["wiki", "--help"][..],
+            &["help", "wiki"],
+            &["wiki", "list", "--help"],
+            &["wiki", "get", "--help"],
+            &["plan", "--help"],
+            &["help", "plan"],
+            &["plan", "get", "--help"],
+            &["plan", "implement", "--help"],
+            &["plan", "implementation", "--help"],
+        ] {
+            let help = Cli::grouped_command()
+                .try_get_matches_from(std::iter::once("proofline").chain(args.iter().copied()))
+                .unwrap_err();
+            assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp, "{args:?}");
+            let help = help.to_string();
+            assert!(help.contains("Retired:"), "{args:?}: {help}");
+            assert!(help.contains("hosted"), "{args:?}: {help}");
+            assert!(help.contains("proofline ask --repo"), "{args:?}: {help}");
+        }
         assert!(Cli::try_parse_from(["proofline", "wiki", "list", "--repo", "owner/name"]).is_ok());
         assert!(
             Cli::try_parse_from([
@@ -4704,7 +4917,14 @@ mod tests {
             ),
             "reviews, findings, review requests, guidance, setup and organization changes"
         );
-        assert_eq!(access_summary("scans:request"), "whole-repository reviews");
+        assert_eq!(
+            access_summary("scans:request"),
+            "whole-repository review requests"
+        );
+        assert_eq!(
+            access_summary("reviews:read findings:read scans:request"),
+            "reviews, findings and whole-repository review requests"
+        );
         assert_eq!(
             access_summary("reviews:read future:thing"),
             "reviews and future:thing"
@@ -4816,7 +5036,7 @@ mod tests {
                 "Server:        accepted the token for reviews",
                 "Setup:         delegated for setup",
                 "",
-                "Setup gaps:",
+                "Setup status:",
                 "  Organization  GITHUB_APP_NOT_INSTALLED",
                 "    Install the GitHub App.",
                 "      proofline init",
@@ -4830,17 +5050,38 @@ mod tests {
             lines[1],
             "Organization:  00000000-0000-0000-0000-000000000001"
         );
-        assert!(!lines.iter().any(|line| line.starts_with("Setup gaps")));
+        assert!(!lines.iter().any(|line| line.starts_with("Setup status")));
 
         let mut scan = report(None, Vec::new());
         scan.scopes = Some(vec!["scans:request".to_owned()]);
         scan.server.probe = "scans";
         scan.setup = None;
         let lines = status_lines(&scan);
-        assert_eq!(lines[3], "Access:        whole-repository reviews");
+        assert_eq!(
+            lines[3],
+            "Access:        whole-repository review requests; starting a whole-repository review also requires Scheduled scans private beta admission"
+        );
+        // The scans probe establishes only the repository-name lookup.
         assert_eq!(
             lines[5],
-            "Server:        accepted the token for whole-repository reviews"
+            "Server:        accepted the token for the repository-name lookup"
+        );
+        assert_eq!(
+            piped_status_lines(&scan).last().unwrap(),
+            "server: accepted the token for the repository-name lookup"
+        );
+
+        // A mixed sign-in probes reviews but still names the admission.
+        scan.scopes = Some(vec!["reviews:read".to_owned(), "scans:request".to_owned()]);
+        scan.server.probe = "reviews";
+        let lines = status_lines(&scan);
+        assert_eq!(
+            lines[3],
+            "Access:        reviews and whole-repository review requests; starting a whole-repository review also requires Scheduled scans private beta admission"
+        );
+        assert_eq!(lines[5], "Server:        accepted the token for reviews");
+        assert!(
+            piped_status_lines(&scan).contains(&"scopes: reviews:read scans:request".to_owned())
         );
     }
 
@@ -4867,9 +5108,17 @@ mod tests {
             "Signed in to https://a.example for organization 00000000-0000-0000-0000-000000000001 with reviews:read findings:read guidance:read reviews:request setup:write org:configure."
         );
         credential.scope = Some("scans:request".to_owned());
-        assert!(
-            signed_in_line(&origin, &credential, true)
-                .ends_with("It can use whole-repository reviews.")
+        assert!(signed_in_line(&origin, &credential, true).ends_with(
+            "It can use whole-repository review requests. Starting a whole-repository review also requires Scheduled scans private beta admission."
+        ));
+        credential.scope = Some("reviews:read scans:request".to_owned());
+        assert!(signed_in_line(&origin, &credential, true).ends_with(
+            "It can use reviews and whole-repository review requests. Starting a whole-repository review also requires Scheduled scans private beta admission."
+        ));
+        // Redirected standard error keeps the exact mixed scopes.
+        assert_eq!(
+            signed_in_line(&origin, &credential, false),
+            "Signed in to https://a.example for organization 00000000-0000-0000-0000-000000000001 with reviews:read scans:request."
         );
         let [first, second] = signed_out_lines(&origin);
         assert_eq!(first, "Not signed in to https://a.example.");

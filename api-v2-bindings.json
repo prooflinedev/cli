@@ -447,12 +447,12 @@
         "operation_id": "get_config",
         "parameters": [
           {
-            "description": "Also return the source of each effective value.",
+            "description": "Also return each effective value\u2019s source and the ignored file settings.",
             "in": "query",
             "name": "explain",
             "schema": {
               "default": false,
-              "description": "Also return the source of each effective value.",
+              "description": "Also return each effective value\u2019s source and the ignored file settings.",
               "type": "boolean"
             },
             "style": "form"
@@ -495,12 +495,12 @@
             "style": "simple"
           },
           {
-            "description": "Also return the source of each effective value.",
+            "description": "Also return each effective value\u2019s source and the ignored file settings.",
             "in": "query",
             "name": "explain",
             "schema": {
               "default": false,
-              "description": "Also return the source of each effective value.",
+              "description": "Also return each effective value\u2019s source and the ignored file settings.",
               "type": "boolean"
             },
             "style": "form"
@@ -544,12 +544,12 @@
             "style": "form"
           },
           {
-            "description": "Full repository name, `OWNER/NAME`. This selects a repository within the caller's grant.",
+            "description": "Full repository path, including any subgroups (for example, `group/subgroup/project`).\n The repository must be within the caller's grant.",
             "in": "query",
             "name": "repository",
             "required": true,
             "schema": {
-              "description": "Full repository name, `OWNER/NAME`. This selects a repository within the caller's grant.",
+              "description": "Full repository path, including any subgroups (for example, `group/subgroup/project`).\n The repository must be within the caller's grant.",
               "type": "string"
             },
             "style": "form"
@@ -644,6 +644,77 @@
           }
         ],
         "path": "/v2/orgs/{org_id}/config/operations",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "config overrides": [
+      {
+        "method": "GET",
+        "operation_id": "list_repository_configuration_overrides",
+        "parameters": [
+          {
+            "description": "The preceding page\u2019s next_cursor for the same organization and key.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "The preceding page\u2019s next_cursor for the same organization and key.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Return the repositories overriding this organization key.",
+            "in": "query",
+            "name": "key",
+            "schema": {
+              "description": "Return the repositories overriding this organization key.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Candidate repositories to visit on this page, from 1 to 25. Defaults to 25.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "description": "Candidate repositories to visit on this page, from 1 to 25. Defaults to 25.",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/config/overrides",
         "request_body": null,
         "security": [
           {
@@ -810,6 +881,35 @@
         ],
         "target": "organization",
         "token_scope": "org:configure"
+      }
+    ],
+    "config schema": [
+      {
+        "method": "GET",
+        "operation_id": "get_configuration_schema",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "format": "uuid",
+              "title": "Uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/config/schema",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
       }
     ],
     "config set": [
@@ -1035,24 +1135,24 @@
         "operation_id": "disconnect_connection",
         "parameters": [
           {
-            "description": "Recorded connection ID, or the shared installation ID for Slack.",
+            "description": "The ID of the recorded connection in this organization.",
             "in": "path",
             "name": "connection_id",
             "required": true,
             "schema": {
-              "description": "Recorded connection ID, or the shared installation ID for Slack.",
+              "description": "The ID of the recorded connection in this organization.",
               "format": "uuid",
               "type": "string"
             },
             "style": "simple"
           },
           {
-            "description": "Organization in which the caller may propose the disconnect.",
+            "description": "Organization that owns the connection.",
             "in": "path",
             "name": "org_id",
             "required": true,
             "schema": {
-              "description": "Organization in which the caller may propose the disconnect.",
+              "description": "Organization that owns the connection.",
               "format": "uuid",
               "type": "string"
             },
@@ -2035,6 +2135,72 @@
         "token_scope": "reviews:read"
       }
     ],
+    "reviews --repo": [
+      {
+        "method": "GET",
+        "operation_id": "find_repository_reviews",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "Only reviews of this full commit SHA. A branch name is refused.",
+            "in": "query",
+            "name": "head_sha",
+            "schema": {
+              "description": "Only reviews of this full commit SHA. A branch name is refused.",
+              "pattern": "^[0-9a-fA-F]{40}$",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only runs of this pull request.",
+            "in": "query",
+            "name": "pull_request_number",
+            "schema": {
+              "description": "Only runs of this pull request.",
+              "format": "int64",
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/repos/{repo_id}/reviews",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "repository",
+        "token_scope": "reviews:read"
+      }
+    ],
     "reviews candidates": [
       {
         "method": "GET",
@@ -2415,6 +2581,14 @@
       "ConfigurationPatch": {
         "additionalProperties": false,
         "properties": {
+          "filter_bot_apps": {
+            "description": "Public slugs used to verify newly allowed GitHub App IDs.",
+            "items": {
+              "$ref": "#/components/schemas/FilterBotAppReference"
+            },
+            "maxItems": 128,
+            "type": "array"
+          },
           "set": {
             "additionalProperties": true,
             "description": "Registry keys to set at this layer.",
@@ -2446,6 +2620,14 @@
       "ConfigurationPlanRequest": {
         "additionalProperties": false,
         "properties": {
+          "filter_bot_apps": {
+            "description": "Public slugs used to verify newly allowed GitHub App IDs in a PATCH.",
+            "items": {
+              "$ref": "#/components/schemas/FilterBotAppReference"
+            },
+            "maxItems": 128,
+            "type": "array"
+          },
           "input": {
             "additionalProperties": true,
             "description": "A replacement override map for PUT, or a patch with `set` and `unset` for PATCH.",
@@ -2572,6 +2754,23 @@
         ],
         "type": "object"
       },
+      "FilterBotAppReference": {
+        "additionalProperties": false,
+        "properties": {
+          "app_id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "slug": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "app_id",
+          "slug"
+        ],
+        "type": "object"
+      },
       "LearningDecisionAction": {
         "enum": [
           "APPROVE",
@@ -2677,12 +2876,12 @@
           },
           {
             "const": "DEPLOY_REGRESSION",
-            "description": "A deploy that regressed after it landed, or after it failed\n once its rollout began. Its source is Verify's check of that\n deploy.",
+            "description": "A deploy that regressed after it landed, or after it failed\n once its rollout began. Its source is Verify's check of that\n deploy. Delivery requires admission to the Verify private beta.",
             "type": "string"
           },
           {
             "const": "INVESTIGATION_RESULT",
-            "description": "An alert investigation that found a likely cause or ranked leads.\n Its source is the investigation, which spans its\n environment's repositories, so the notice names no repository.",
+            "description": "An alert investigation that found a likely cause or ranked leads.\n Its source is the investigation, which spans its\n environment's repositories, so the notice names no repository.\n Delivery requires admission to the Investigations private beta.",
             "type": "string"
           },
           {
@@ -2717,7 +2916,7 @@
           },
           {
             "const": "TRIAL_ENDING",
-            "description": "A free review month funded a review in its last seven days. Its\n source is the organization, which has one free review month.",
+            "description": "A hosted trial funded its first qualifying review debit of its last\n seven days. Either enrollment cohort sends it: a free review month or\n a capped hosted trial. Its source is the organization, which has one\n hosted trial.",
             "type": "string"
           },
           {
@@ -2727,17 +2926,17 @@
           },
           {
             "const": "LATENT_RISK_FOUND",
-            "description": "An environment's scheduled review recorded problems no earlier\n review of the environment reported. Its source is that review, which\n examines an environment and no change, so the notice names no repository.",
+            "description": "An environment check recorded new problems that no earlier\n environment check of that environment reported. Its source is that\n check, which examines an environment and no change, so the notice\n names no repository.\n Delivery requires admission to the Scheduled scans private beta.",
             "type": "string"
           },
           {
             "const": "FIX_OFFERED",
-            "description": "Proofline marked a fix pull request ready for review after Kian's\n re-check of its commit found no counterexample. Its source\n is that re-check, and its repository the fix's.",
+            "description": "Proofline marked a fix pull request ready for review after Kian's\n re-check of its commit found no counterexample. Its source\n is that re-check, and its repository the fix's.\n Delivery requires admission to the Fixes private beta.",
             "type": "string"
           },
           {
             "const": "FIX_RECHECK_FAILED",
-            "description": "Kian's re-check of a fix pull request's commit found that the problem\n remains. Its source is that re-check.",
+            "description": "Kian's re-check of a fix pull request's commit found that the problem\n remains. Its source is that re-check.\n Delivery requires admission to the Fixes private beta.",
             "type": "string"
           },
           {
@@ -2914,7 +3113,7 @@
           },
           {
             "const": "evidence",
-            "description": "A Kian evidence re-check of a watched assessment, by its ID.",
+            "description": "A re-check of a watched environment check, by re-check ID.",
             "type": "string"
           }
         ]

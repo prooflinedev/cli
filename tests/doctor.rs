@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
 const TOKEN: &str = "pld_secretsecretsecret";
 const REPOSITORY: &str = "0190f3a0-0000-7000-8000-000000000022";
-const YAML: &str = "version: 2\nreview:\n  depth: deepest\n";
+const YAML: &str = "version: 3\nexclude_generated: true\nstrictness: STRICT\n";
 
 type Reply = Arc<dyn Fn() -> Response + Send + Sync>;
 
@@ -141,8 +141,8 @@ fn text(bytes: &[u8]) -> String {
 /// The route's 422 for an invalid file.
 fn invalid() -> Reply {
     refused(json!([
-        {"key": "review.depth", "line": 3, "reason": "unknown variant `deepest`"},
-        {"key": "review.mode", "line": null, "reason": "an organization rule locks this key"},
+        {"key": "strictness", "line": 3, "reason": "must be LOW, DEFAULT or HIGH"},
+        {"key": "exclude_generated", "line": null, "reason": "an organization rule locks this key"},
     ]))
 }
 
@@ -177,8 +177,8 @@ async fn doctor_prints_each_invalid_key_and_exits_nonzero() {
     assert_eq!(*fake.bodies.lock().unwrap(), [json!({"yaml": YAML})]);
     assert_eq!(
         text(&output.stdout),
-        ".proofline.yaml:3: review.depth: unknown variant `deepest`\n\
-         .proofline.yaml: review.mode: an organization rule locks this key\n",
+        ".proofline.yaml:3: strictness: must be LOW, DEFAULT or HIGH\n\
+         .proofline.yaml: exclude_generated: an organization rule locks this key\n",
         "{}",
         text(&output.stderr)
     );
@@ -186,8 +186,8 @@ async fn doctor_prints_each_invalid_key_and_exits_nonzero() {
     assert_eq!(styled.status.code(), Some(1));
     assert_eq!(
         text(&styled.stdout),
-        "\u{1b}[1;31m.proofline.yaml:3:\u{1b}[0m review.depth: unknown variant `deepest`\n\
-         \u{1b}[1;31m.proofline.yaml:\u{1b}[0m review.mode: an organization rule locks this key\n"
+        "\u{1b}[1;31m.proofline.yaml:3:\u{1b}[0m strictness: must be LOW, DEFAULT or HIGH\n\
+         \u{1b}[1;31m.proofline.yaml:\u{1b}[0m exclude_generated: an organization rule locks this key\n"
     );
 }
 
@@ -203,8 +203,8 @@ async fn doctor_json_lists_the_same_diagnostics() {
             "file": ".proofline.yaml",
             "status": "INVALID",
             "errors": [
-                {"file": ".proofline.yaml", "line": 3, "key": "review.depth", "message": "unknown variant `deepest`"},
-                {"file": ".proofline.yaml", "line": null, "key": "review.mode", "message": "an organization rule locks this key"},
+                {"file": ".proofline.yaml", "line": 3, "key": "strictness", "message": "must be LOW, DEFAULT or HIGH"},
+                {"file": ".proofline.yaml", "line": null, "key": "exclude_generated", "message": "an organization rule locks this key"},
             ],
             "notices": [],
         })
@@ -367,7 +367,53 @@ async fn doctor_without_a_file_names_the_checkout_and_sends_nothing() {
     assert_eq!(printed["file"], Value::Null);
 }
 
-const ABSENT: &str = "No .proofline.yaml or .proofline.yml in this checkout, so the CLI checked nothing and sent nothing. A pull request's review reads the file at its merge base, which can still have one.";
+const ABSENT: &str = "No .proofline.yaml or .proofline.yml in this checkout, so the CLI checked nothing and sent nothing. A change's review reads the file at its merge base, which can still have one.";
+
+fn absent(change: &str) -> String {
+    ABSENT.replacen("A change's", &format!("A {change}'s"), 1)
+}
+
+#[tokio::test]
+async fn doctor_without_a_file_names_the_change_in_the_remotes_provider_noun() {
+    let (origin, fake) = serve(invalid()).await;
+    for (remote, change) in [
+        ("https://github.com/acme/web.git", "pull request"),
+        ("git@gitlab.com:acme/web.git", "merge request"),
+        ("https://github.example.com/acme/web.git", "pull request"),
+    ] {
+        let checkout = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "--quiet"][..],
+            &["remote", "add", "origin", remote],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(checkout.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        let output = doctor_for(&origin, checkout.path(), &[], &[]).await;
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert_eq!(
+            text(&output.stdout),
+            format!("{}\n", absent(change)),
+            "{remote}"
+        );
+    }
+    // A host-qualified --repo names the provider without reading git.
+    let checkout = tempfile::tempdir().unwrap();
+    let selector = ["--repo", "gitlab.com:acme/web"];
+    let output = doctor_for(&origin, checkout.path(), &selector, &[]).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        format!("{}\n", absent("merge request"))
+    );
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 0);
+}
 
 async fn assert_local_refusal(checkout: &Path, filename: &str, reason: &str) {
     let (origin, fake) = serve(invalid()).await;
@@ -477,8 +523,9 @@ async fn doctor_names_the_permission_a_refused_credential_lacks() {
         stderr.contains("this API token needs the org:read scope"),
         "{stderr}"
     );
+    // `PROOFLINE_TOKEN` blocks login, so it is replaced or unset first.
     assert!(
-        stderr.ends_with("\nhint: to add the scope, run `proofline login --add-scope org:read`\n"),
+        stderr.ends_with(&format!("\nhint: replace `PROOFLINE_TOKEN` with a token that has the org:read scope, or unset it and run `proofline --base-url {origin} login --add-scope org:read`\n")),
         "{stderr}"
     );
     assert!(stderr.contains("scope\u{fffd}[2J"), "{stderr}");
@@ -503,7 +550,9 @@ async fn doctor_reports_validation_refusals_with_only_the_supported_hint() {
             None,
             None,
             "this API token needs the org:read scope",
-            Some("to add the scope, run `proofline login --add-scope org:read`"),
+            Some(
+                "replace `PROOFLINE_TOKEN` with a token that has the org:read scope, or unset it and run `proofline --base-url ORIGIN login --add-scope org:read`",
+            ),
         ),
         (
             StatusCode::UNAUTHORIZED,
@@ -595,7 +644,7 @@ async fn doctor_reports_validation_refusals_with_only_the_supported_hint() {
         assert!(stderr.contains(detail), "{stderr}");
         assert_eq!(
             stderr.lines().find_map(|line| line.strip_prefix("hint: ")),
-            hint,
+            hint.map(|hint| hint.replace("ORIGIN", &origin)).as_deref(),
             "{stderr}"
         );
         if status == StatusCode::NOT_FOUND {
@@ -693,13 +742,39 @@ async fn doctor_status_prints_the_v2_setup_gaps_without_a_checkout() {
         "Organization  Restore the GitHub App.  proofline --org {ORG} doctor --status\n\
          Organization  Accept the new permissions.  proofline --org {ORG} doctor --status\n"
     );
-    let linked_lines = format!("{owner_lines}Manage GitHub access at {access_url}\n");
-    let no_gaps = format!(
-        "No setup gaps were reported. This view does not show waits such as the GitHub repository import. Run `proofline setup status --org {ORG}` for details.\n"
+    let linked_lines = format!(
+        "{owner_lines}Manage GitHub access in the existing installation's settings at {access_url}\n"
     );
     let expected_gaps = format!(
         "Organization  Install the GitHub App.  proofline --org {ORG} init\n\
          acme/web\u{FFFD}[2J  Enable code reviews.  proofline --org {ORG} config get --repo OWNER/REPO\n"
+    );
+    // A missing App prints the recorded install page, which also shows a
+    // request waiting for approval; a legacy response without it, or an
+    // address that is not HTTPS, leaves the gap's command alone.
+    let install_url = "https://github.com/apps/proofline/installations/new?state=abc";
+    let mut missing = status.clone();
+    missing["github_app_install_url"] = json!(install_url);
+    let missing_lines = format!(
+        "{expected_gaps}Install the GitHub App, or see a request waiting for an organization owner's approval, at {install_url}\n"
+    );
+    let request_url = "https://github.com/organizations/acme/settings/installations/requests/7";
+    let mut pending = status.clone();
+    pending["github_app_install_url"] = json!(request_url);
+    let pending_lines = missing_lines.replace(install_url, request_url);
+    let mut unusable = status.clone();
+    unusable["github_app_install_url"] = json!("javascript:alert(1)");
+    // Each address keeps its own label when a read carries both.
+    let mut both = missing.clone();
+    both["github_repository_access_url"] = json!(access_url);
+    let both_lines = format!(
+        "{missing_lines}Manage GitHub access in the existing installation's settings at {access_url}\n"
+    );
+    // The install page names no installation step once the App gap closed.
+    let mut closed = owner_gaps.clone();
+    closed["github_app_install_url"] = json!(install_url);
+    let no_gaps = format!(
+        "No setup gaps were reported. This view does not show waits such as the GitHub repository import. Run `proofline setup status --org {ORG}` for details.\n"
     );
     // The model and cloud gap sentences point to the setup blockers, so the
     // text names the setup read that carries them, once for any number.
@@ -727,6 +802,11 @@ async fn doctor_status_prints_the_v2_setup_gaps_without_a_checkout() {
         (blocker_gaps, blocker_lines.as_str()),
         (environment_gap, environment_lines.as_str()),
         (status.clone(), expected_gaps.as_str()),
+        (missing, missing_lines.as_str()),
+        (pending, pending_lines.as_str()),
+        (unusable, expected_gaps.as_str()),
+        (both, both_lines.as_str()),
+        (closed, owner_lines.as_str()),
         (owner_gaps, owner_lines.as_str()),
         (linked, linked_lines.as_str()),
         // The v2 gap list is empty while the repository import runs.
@@ -755,6 +835,115 @@ async fn doctor_status_prints_the_v2_setup_gaps_without_a_checkout() {
     assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
     assert!(text(&output.stderr).contains("cannot be used with"));
     assert_eq!(*reads.lock().unwrap(), 0);
+}
+
+/// A root bundle given only with `--ca-cert` reaches each command the status
+/// view prints as its absolute path, so a copy run from a repository checkout
+/// keeps the read's trust. An inherited `PROOFLINE_CA_CERT` stays in the
+/// environment, and a read without a bundle names none.
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_status_carries_an_explicit_ca_bundle_into_copied_commands() {
+    let home = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(home.path()).unwrap();
+    let read = home.join("read");
+    let checkout = home.join("repository checkout");
+    std::fs::create_dir_all(read.join("corp certs")).unwrap();
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        read.join("corp certs/it's root.pem"),
+    )
+    .unwrap();
+    let relative = "corp certs/it's root.pem";
+    let absolute = read.join(relative).display().to_string();
+    let quoted = format!("'{}'", absolute.replace('\'', r"'\''"));
+    let run = |origin: &str, directory: &Path, ca_cert: Option<&str>, inherited: bool| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command
+            .args(["--base-url", origin, "--org", ORG])
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env_remove("PROOFLINE_CA_CERT")
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .current_dir(directory)
+            .kill_on_drop(true);
+        match (ca_cert, inherited) {
+            (Some(ca_cert), true) => {
+                command.env("PROOFLINE_CA_CERT", ca_cert);
+            }
+            (Some(ca_cert), false) => {
+                command.args(["--ca-cert", ca_cert]);
+            }
+            (None, _) => {}
+        }
+        command.args(["doctor", "--status"]);
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+
+    let gaps = json!({"gaps": [
+        {"code": "GITHUB_APP_SUSPENDED", "scope": {"kind": "organization"},
+         "sentence": "Restore the GitHub App.", "command": "proofline doctor --status"},
+    ]});
+    let (origin, reads) = serve_status(answer(gaps)).await;
+    let gap_command =
+        format!("proofline --base-url {origin} --org {ORG} --ca-cert {quoted} doctor --status");
+    let output = run(&origin, &read, Some(relative), false).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let printed = text(&output.stdout);
+    assert_eq!(
+        printed,
+        format!("Organization  Restore the GitHub App.  {gap_command}\n")
+    );
+
+    // The copy runs from the checkout, where the relative path names nothing.
+    let copied = gap_command.replacen(
+        "proofline",
+        &format!("'{}'", env!("CARGO_BIN_EXE_proofline")),
+        1,
+    );
+    let mut shell = tokio::process::Command::new("sh");
+    shell
+        .args(["-c", &copied])
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env_remove("PROOFLINE_ORGANIZATION_ID")
+        .env_remove("PROOFLINE_CA_CERT")
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .current_dir(&checkout)
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(15), shell.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), printed);
+
+    let bare = printed.replace(&format!(" --ca-cert {quoted}"), "");
+    for inherited in [
+        run(&origin, &read, Some(relative), true).await,
+        run(&origin, &read, None, false).await,
+    ] {
+        assert!(inherited.status.success(), "{}", text(&inherited.stderr));
+        assert_eq!(text(&inherited.stdout), bare);
+    }
+    assert_eq!(*reads.lock().unwrap(), 4);
+
+    // The empty-set sentence names the setup read with the same trust.
+    let (origin, _) = serve_status(answer(json!({"gaps": []}))).await;
+    let output = run(&origin, &read, Some(relative), false).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains(&format!(
+            "Run `proofline --base-url {origin} --ca-cert {quoted} setup status --org {ORG}` for details."
+        )),
+        "{}",
+        text(&output.stdout)
+    );
 }
 
 #[tokio::test]
@@ -824,4 +1013,414 @@ async fn doctor_status_refuses_an_environment_token_without_an_organization() {
     assert!(stderr.contains("--org ORGANIZATION_ID"), "{stderr}");
     assert!(stderr.contains("PROOFLINE_ORGANIZATION_ID"), "{stderr}");
     assert_eq!(*reads.lock().unwrap(), 0);
+}
+
+fn stored_command(home: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/proofline-test-unavailable-bus",
+        )
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .current_dir(home)
+        .kill_on_drop(true);
+    command
+}
+
+#[tokio::test]
+async fn doctor_status_pins_gap_commands_to_the_stored_api_organization() {
+    const MCP_ORG: &str = "0190f3a0-0000-7000-8000-000000000002";
+    let (origin, reads) = serve_status(answer(json!({"gaps": [
+        {"code": "CLOUD_ACCESS_FAILING", "scope": {"kind": "organization"},
+         "sentence": "Read the cloud blockers.", "command": "proofline setup status --json"},
+        {"code": "CODE_REVIEWS_OFF",
+         "scope": {"kind": "repository", "repository_id": REPOSITORY, "full_name": "acme/web"},
+         "sentence": "Enable code reviews.", "command": "proofline config get --repo OWNER/REPO"}
+    ]})))
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("proofline");
+    std::fs::create_dir_all(&config).unwrap();
+    let file = config.join("credentials.json");
+    let records = json!({
+        format!("{origin}#clerk-api"): {"token": TOKEN, "organization_id": ORG},
+        format!("{origin}#clerk-mcp"): {"token": "test-mcp-token", "organization_id": MCP_ORG}
+    });
+    std::fs::write(&file, records.to_string()).unwrap();
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+
+    for global in [&[][..], &["--org", ORG]] {
+        let before = *reads.lock().unwrap();
+        let output = stored_command(home.path())
+            .args(["--base-url", &origin])
+            .args(global)
+            .args(["doctor", "--status"])
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert_eq!(*reads.lock().unwrap(), before + 1);
+        let stdout = text(&output.stdout);
+        let mut lines = stdout.lines();
+        let setup = lines
+            .next()
+            .unwrap()
+            .strip_prefix("Organization  Read the cloud blockers.  ")
+            .unwrap();
+        let prefix = format!("proofline --base-url {origin} --org {ORG}");
+        assert_eq!(setup, format!("{prefix} setup status --json"));
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("acme/web  Enable code reviews.  {prefix} config get --repo acme/web")
+        );
+
+        let copied = stored_command(home.path())
+            .args(setup.strip_prefix("proofline ").unwrap().split_whitespace())
+            .output()
+            .await
+            .unwrap();
+        let stderr = text(&copied.stderr);
+        assert!(!copied.status.success());
+        assert!(
+            stderr.contains(&format!(
+                "MCP sign-in to {origin} is for organization {MCP_ORG}"
+            )),
+            "{stderr}"
+        );
+        assert_eq!(*reads.lock().unwrap(), before + 1);
+    }
+}
+
+/// A stored sign-in that lacks `org:read` gets the login on the selected
+/// service, never a token (#70460).
+#[tokio::test]
+async fn doctor_gives_a_stored_sign_in_the_scope_login_on_its_service() {
+    let (origin, fake) = serve(Arc::new(|| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "title": "forbidden",
+                "status": 403,
+                "code": "scope_required",
+                "detail": "this API token needs the org:read scope",
+            })),
+        )
+            .into_response()
+    }))
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("proofline");
+    std::fs::create_dir_all(&config).unwrap();
+    let file = config.join("credentials.json");
+    let record = json!({"token": TOKEN, "organization_id": ORG, "scope": "reviews:read"});
+    std::fs::write(&file, json!({ &origin: record }).to_string()).unwrap();
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(checkout.path().join(".git")).unwrap();
+    std::fs::write(checkout.path().join(".proofline.yaml"), YAML).unwrap();
+    let output = stored_command(home.path())
+        .args(["--base-url", &origin, "doctor", "--repo", "acme/web"])
+        .current_dir(checkout.path())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(fake.requests.load(Ordering::Relaxed), 1);
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.ends_with(&format!(
+            "\nhint: run `proofline --base-url {origin} login --add-scope org:read`\n"
+        )),
+        "{stderr}"
+    );
+    for stream in [&output.stdout, &output.stderr] {
+        assert!(!text(stream).contains(TOKEN), "{output:?}");
+    }
+}
+
+#[test]
+fn environment_preflight_runs_offline_with_broken_trust_and_redacts_proxy_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("work-profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join(".claude.json"),
+        br#"{"mcpServers":{"proofline":{"command":"proofline"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(directory.path().join(".mcp.json"), b"{}").unwrap();
+    let missing = directory.path().join("missing.pem");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+        .current_dir(directory.path())
+        .env("CLAUDE_CONFIG_DIR", &profile)
+        .env("HTTPS_PROXY", "http://user:proxy-canary@example.invalid")
+        .env("ALL_PROXY", "http://all-proxy.invalid")
+        .env_remove("HTTP_PROXY")
+        .env("http_proxy", "http://http-proxy.invalid")
+        .env("NO_PROXY", "intranet-canary.invalid")
+        .env("REQUESTS_CA_BUNDLE", &missing)
+        .env("PATH", directory.path())
+        .args(["doctor", "--env", "--offline", "--json"])
+        .output()
+        .unwrap();
+    let report = String::from_utf8(output.stdout).unwrap();
+    let body: Value = serde_json::from_str(&report).unwrap();
+    let detail = |name| {
+        body["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap()["detail"]
+            .as_str()
+            .unwrap()
+    };
+    assert!(detail("PATH").contains(env!("CARGO_BIN_EXE_proofline")));
+    assert!(detail("Claude Code project config").contains("has no Proofline entry"));
+    assert!(detail("Claude Code user config").contains("contains a Proofline entry"));
+    assert!(detail("HTTPS_PROXY").starts_with("HTTPS_PROXY is set."));
+    assert!(detail("ALL_PROXY").starts_with("ALL_PROXY is set."));
+    assert!(detail("HTTP_PROXY").starts_with("http_proxy is set."));
+    assert!(detail("NO_PROXY").contains("includes only hosts that should connect directly"));
+    assert!(!output.status.success());
+    for name in [
+        "PATH",
+        "CLAUDE_CONFIG_DIR",
+        ".mcp.json",
+        "managed-mcp.json",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+    ] {
+        assert!(report.contains(name), "missing {name}: {report}");
+    }
+    assert!(report.contains("work-profile") && report.contains("missing.pem"));
+    assert!(!report.contains("proxy-canary") && !report.contains("intranet-canary"));
+}
+
+#[test]
+fn environment_preflight_names_bypasses_of_the_selected_console_and_clerk_issuer() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+        .current_dir(directory.path())
+        .env("HOME", directory.path())
+        .env_remove("NO_PROXY")
+        .env(
+            "no_proxy",
+            "unrelated.invalid, .CONSOLE.invalid, clerk.invalid, proofline.sh",
+        )
+        .env("PROOFLINE_BASE_URL", "https://different-console.invalid")
+        .env("PROOFLINE_CLERK_ISSUER", "https://id.clerk.invalid")
+        .env("PROOFLINE_CLERK_CLIENT_ID", "test-client")
+        .args([
+            "--base-url",
+            "https://team.console.invalid:444",
+            "doctor",
+            "--env",
+            "--offline",
+        ])
+        .output()
+        .unwrap();
+    let report = text(&output.stdout);
+    assert!(
+        report.contains("\".CONSOLE.invalid\" matches team.console.invalid"),
+        "{report}"
+    );
+    assert!(
+        report.contains("\"clerk.invalid\" matches id.clerk.invalid"),
+        "{report}"
+    );
+    assert!(!report.contains("unrelated.invalid") && !report.contains("proofline.sh"));
+}
+
+/// Init lets CLI setup continue past this; the standalone check still refuses
+/// configuration that would keep Claude Code's stdio checks from passing.
+#[test]
+fn environment_preflight_refuses_unreadable_claude_configuration_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join(".mcp.json"), b"not json").unwrap();
+    let binary = std::fs::canonicalize(env!("CARGO_BIN_EXE_proofline")).unwrap();
+    let output = std::process::Command::new(&binary)
+        .current_dir(directory.path())
+        .env("HOME", directory.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("SSL_CERT_FILE")
+        .env_remove("REQUESTS_CA_BUNDLE")
+        .env_remove("NODE_EXTRA_CA_CERTS")
+        .env("PATH", binary.parent().unwrap())
+        .args(["doctor", "--env", "--offline"])
+        .output()
+        .unwrap();
+    let report = text(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{report}");
+    assert!(report.contains("Claude Code project config: "), "{report}");
+    assert!(report.contains("mcpServers object"), "{report}");
+    assert!(!report.contains("CLI setup continues"), "{report}");
+}
+
+/// The installer keeps an existing entry, so only doctor can point at a
+/// registration whose absolute binary moved away.
+#[test]
+fn environment_preflight_names_a_stale_absolute_claude_command() {
+    let directory = tempfile::tempdir().unwrap();
+    let binary = std::fs::canonicalize(env!("CARGO_BIN_EXE_proofline")).unwrap();
+    let moved = directory.path().join("old-install/proofline");
+    let run = |command: &Path| {
+        std::fs::write(
+            directory.path().join(".claude.json"),
+            json!({"mcpServers": {"proofline": {"type": "stdio", "command": command}}}).to_string(),
+        )
+        .unwrap();
+        let output = std::process::Command::new(&binary)
+            .current_dir(directory.path())
+            .env("HOME", directory.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("REQUESTS_CA_BUNDLE")
+            .env_remove("NODE_EXTRA_CA_CERTS")
+            .env("PATH", binary.parent().unwrap())
+            .args(["doctor", "--env", "--offline"])
+            .output()
+            .unwrap();
+        (output.status.code(), text(&output.stdout))
+    };
+    let (code, report) = run(&moved);
+    assert_eq!(code, Some(1), "{report}");
+    assert!(
+        report.contains(&format!("{} does not exist", moved.display())),
+        "{report}"
+    );
+    assert!(
+        report.contains("then run proofline agent install claude-code --scope user."),
+        "{report}"
+    );
+    let (code, report) = run(&binary);
+    assert_eq!(code, Some(0), "{report}");
+    assert!(!report.contains("does not exist"), "{report}");
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_repairs_keep_the_running_binary_service_and_trust() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let profile = root.join("custom profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let user = profile.join(".claude.json");
+    let stale = json!({"mcpServers":{"proofline":{"command":root.join("gone")}}}).to_string();
+    std::fs::write(&user, &stale).unwrap();
+    let shadow = root.join("proofline");
+    std::fs::write(&shadow, "#!/bin/sh\nexit 99\n").unwrap();
+    std::fs::set_permissions(&shadow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bundle = "team's root.pem";
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        root.join(bundle),
+    )
+    .unwrap();
+    let binary = Path::new(env!("CARGO_BIN_EXE_proofline"))
+        .canonicalize()
+        .unwrap();
+    let origin = "https://private.example:8443";
+    let run = |service: &str, json: bool| {
+        let mut cmd = Command::new(&binary);
+        cmd.current_dir(&root)
+            .env("HOME", &root)
+            .env("PATH", &root)
+            .env("CLAUDE_CONFIG_DIR", &profile)
+            .env("HTTPS_PROXY", "http://user:proxy-canary@example.invalid")
+            .env("PROOFLINE_TOKEN", "token-canary")
+            .args([
+                "--base-url",
+                service,
+                "--ca-cert",
+                bundle,
+                "doctor",
+                "--env",
+                "--offline",
+            ]);
+        if json {
+            cmd.arg("--json");
+        }
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let report = text(&output.stdout);
+        for secret in ["proxy-canary", "token-canary", "BEGIN CERTIFICATE"] {
+            assert!(!report.contains(secret), "{report}");
+        }
+        report
+    };
+    let report = run(origin, false);
+    let diagnostics: Value = serde_json::from_str(&run(origin, true)).unwrap();
+    for (name, field, scope) in [
+        ("Claude Code project config", "detail", "project"),
+        ("Claude Code user config", "fix", "user"),
+    ] {
+        let check = diagnostics["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap();
+        let advice = check[field].as_str().unwrap();
+        assert!(report.contains(advice), "{report}");
+        let command = advice
+            .rsplit_once("run ")
+            .unwrap()
+            .1
+            .strip_suffix('.')
+            .unwrap();
+        if scope == "user" {
+            std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o400)).unwrap();
+            let preview = run(origin, false);
+            let install = command.strip_suffix(" --scope user").unwrap();
+            assert!(
+                preview.contains(&format!(
+                    "file owner to replace the proofline entry with the one {install} --print"
+                )),
+                "{preview}"
+            );
+            assert!(!preview.contains("Remove the proofline entry"), "{preview}");
+        }
+        let args = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(r#"set -- {command}; printf '%s\0' "$@""#))
+            .output()
+            .unwrap();
+        assert!(args.status.success());
+        let words = String::from_utf8(args.stdout).unwrap();
+        assert_eq!(
+            words.split_terminator('\0').collect::<Vec<_>>(),
+            [
+                binary.to_str().unwrap(),
+                "--base-url",
+                origin,
+                "--ca-cert",
+                root.join(bundle).to_str().unwrap(),
+                "agent",
+                "install",
+                "claude-code",
+                "--scope",
+                scope
+            ]
+        );
+    }
+    let invalid = run("https://user:proxy-canary@private.example", false);
+    assert!(!invalid.contains("agent install"), "{invalid}");
+    assert!(invalid.contains("--base-url"), "{invalid}");
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), stale);
+    assert!(!root.join(".mcp.json").exists());
 }

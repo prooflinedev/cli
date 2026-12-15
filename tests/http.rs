@@ -715,6 +715,26 @@ async fn a_review_reads_with_unknown_fields_and_keeps_its_gap() {
             .unwrap()
             .validate(&result)
             .unwrap();
+        // The editor result reads the same review under the same outcome and
+        // exit status, without the raw document.
+        let output = cli(
+            &console,
+            &[
+                "findings",
+                "--review",
+                "0190f3a0-0000-7000-8000-0000000000aa",
+                "--editor",
+            ],
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let editor: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(editor["schema"], "proofline.editor-result.v1");
+        assert_eq!(editor["outcome"], "INCOMPLETE");
+        assert_eq!(editor["review_url"], result["review_url"]);
+        assert_eq!(editor["head"], "89abcdef0123456789abcdef0123456789abcdef");
+        assert!(editor.get("review").is_none());
+        assert!(!editor["incomplete"].as_array().unwrap().is_empty());
 
         let wrong = Api::new(
             Http::new(serve(Fake::default()).await).unwrap(),
@@ -790,11 +810,11 @@ async fn v2_configuration_problems_keep_their_type_and_recovery_members() {
         (
             v2(
                 "key_owned_by_file",
-                json!({ "key": "review.depth", "owner": {
+                json!({ "key": "review_depth", "owner": {
                     "path": ".proofline.yaml\u{1b}[2J", "commit_sha": "0a1b", "line": 7 } }),
             ),
             ConfigurationProblem::KeyOwnedByFile {
-                key: "review.depth".to_owned(),
+                key: "review_depth".to_owned(),
                 owner: FileOwner {
                     path: ".proofline.yaml\u{FFFD}[2J".to_owned(),
                     commit_sha: "0a1b".to_owned(),
@@ -805,11 +825,11 @@ async fn v2_configuration_problems_keep_their_type_and_recovery_members() {
         (
             v2(
                 "key_locked",
-                json!({ "key": "review.depth", "owner": {
+                json!({ "key": "review_depth", "owner": {
                     "layer": "enterprise", "resource_id": "ent_1" } }),
             ),
             ConfigurationProblem::KeyLocked {
-                key: "review.depth".to_owned(),
+                key: "review_depth".to_owned(),
                 owner: LockOwner {
                     layer: "enterprise".to_owned(),
                     resource_id: "ent_1".to_owned(),
@@ -875,7 +895,7 @@ async fn legacy_unknown_and_malformed_problems_stay_plain_http_errors() {
 
     let unknown = refused_with(
         StatusCode::CONFLICT,
-        v2("request_id_conflict", json!({ "key": "review.depth" })),
+        v2("request_id_conflict", json!({ "key": "review_depth" })),
     )
     .await;
     assert_eq!(unknown.status(), Some(409));
@@ -889,7 +909,7 @@ async fn legacy_unknown_and_malformed_problems_stay_plain_http_errors() {
         v2("approval_required", json!({ "approval_id": "apr_1" })),
         v2(
             "key_locked",
-            json!({ "key": "review.depth", "owner": "enterprise" }),
+            json!({ "key": "review_depth", "owner": "enterprise" }),
         ),
         v2("invalid_configuration", json!({ "errors": "many" })),
     ] {
@@ -3095,6 +3115,95 @@ fn reviews_page() -> Value {
     })
 }
 
+#[tokio::test]
+async fn reviews_resolves_a_full_repository_name_and_reads_the_bounded_page() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    let app = Router::new().fallback(move |request: axum::extract::Request| {
+        let seen = Arc::clone(&seen);
+        async move {
+            assert_eq!(request.method(), axum::http::Method::GET);
+            assert_eq!(request.headers()[header::AUTHORIZATION], format!("Bearer {TOKEN}"));
+            let uri = request.uri().to_string().trim_end_matches('?').to_owned();
+            seen.lock().unwrap().push(uri.clone());
+            if uri == format!("/api/v1/organizations/{ORG}/review-repository-source?full_name=Acme%2FWeb.Service") {
+                return Json(json!({"repository_id": REPOSITORY})).into_response();
+            }
+            if uri.starts_with(&format!("/v2/orgs/{ORG}/repos/{REPOSITORY}/reviews")) {
+                return Json(reviews_page()).into_response();
+            }
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({"type": "urn:proofline:api:v2:not_found", "title": "Not Found",
+                    "status": 404, "detail": "repository not found"})),
+            )
+                .into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let resolve = format!(
+        "/api/v1/organizations/{ORG}/review-repository-source?full_name=Acme%2FWeb.Service"
+    );
+    let reviews = format!("/v2/orgs/{ORG}/repos/{REPOSITORY}/reviews");
+    let head = "c".repeat(40);
+    for (filters, path) in [
+        (vec![], reviews.clone()),
+        (
+            vec!["--pr", "7", "--head-sha", &head],
+            format!("{reviews}?pull_request_number=7&head_sha={head}"),
+        ),
+    ] {
+        let mut args = vec!["reviews", "--repo", "Acme/Web.Service"];
+        args.extend(filters);
+        let output = cli(&origin, &args).await;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            reviews_page()
+        );
+        assert_eq!(
+            std::mem::take(&mut *requests.lock().unwrap()),
+            [resolve.clone(), path]
+        );
+    }
+
+    let missing = cli(&origin, &["reviews", "--repo", "acme/missing"]).await;
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("repository not found"));
+    assert_eq!(
+        std::mem::take(&mut *requests.lock().unwrap()),
+        [format!(
+            "/api/v1/organizations/{ORG}/review-repository-source?full_name=acme%2Fmissing"
+        )]
+    );
+
+    let conflict = cli(
+        &origin,
+        &[
+            "reviews",
+            "--repo",
+            "Acme/Web.Service",
+            "--repository-id",
+            REPOSITORY,
+        ],
+    )
+    .await;
+    assert_eq!(conflict.status.code(), Some(1), "{conflict:?}");
+    let error = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        error.contains("cannot be used with")
+            && error.contains("--repo")
+            && error.contains("--repository-id"),
+        "{error}"
+    );
+    assert!(requests.lock().unwrap().is_empty());
+    server.abort();
+}
+
 /// The continuation that page one of a pull request's history prints reads
 /// page two through the same command, scoped to the named repository when
 /// another owner's repository has the same name, without reading page one
@@ -3389,6 +3498,18 @@ async fn native_knowledge_negotiates_and_reports_a_tool_refusal() {
 
 #[tokio::test]
 async fn setup_handoff_uses_customer_routes_without_a_token() {
+    let org = "00000000-0000-4000-8000-000000000123";
+    let scoped = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+        .env_remove("PROOFLINE_TOKEN")
+        .args(["--org", org, "setup", "--print"])
+        .output()
+        .await
+        .unwrap();
+    assert!(scoped.status.success());
+    assert_eq!(
+        String::from_utf8(scoped.stdout).unwrap().trim(),
+        format!("https://proofline.sh/orgs/by-id/{org}/setup")
+    );
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
         .env_remove("PROOFLINE_TOKEN")
         .args(["setup", "--print", "--organization", "example-org"])
@@ -3400,6 +3521,44 @@ async fn setup_handoff_uses_customer_routes_without_a_token() {
         String::from_utf8(output.stdout).unwrap().trim(),
         "https://proofline.sh/orgs/github/example-org/settings/installation"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn setup_prints_the_address_when_headless_or_the_browser_fails() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempfile::tempdir().unwrap();
+    let browser = home.path().join("lynx");
+    std::fs::write(&browser, "#!/bin/sh\n: > opened-address\nexit 1\n").unwrap();
+    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    for headless in [true, false] {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command
+            .args(["--base-url", "https://proofline.example", "setup"])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "")
+            .env("XDG_DATA_DIRS", home.path())
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .env("PROOFLINE_TEST_CONTAINER_ROOT", home.path())
+            .env("BROWSER", &browser)
+            .current_dir(home.path());
+        if headless {
+            command.env("SSH_CONNECTION", "remote");
+        } else {
+            command.env("DISPLAY", ":1");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.stdout, b"https://proofline.example/orgs\n");
+        assert!(
+            output.status.success(),
+            "headless={headless}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(home.path().join("opened-address").exists(), !headless);
+    }
 }
 
 #[tokio::test]
@@ -3741,6 +3900,106 @@ async fn setup_gaps_keep_the_explicit_organization_in_copied_commands() {
     );
 }
 
+/// A root bundle given only with `--ca-cert` reaches each copied setup repair
+/// as its absolute path, so the copy keeps the read's trust when it runs from
+/// another directory, such as a repository checkout. The same file selected by
+/// `PROOFLINE_CA_CERT` stays in the environment instead.
+#[cfg(unix)]
+#[tokio::test]
+async fn setup_repairs_carry_an_explicit_ca_bundle_to_another_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(home.path()).unwrap();
+    let read = home.join("read");
+    let checkout = home.join("repository checkout");
+    std::fs::create_dir_all(read.join("corp certs")).unwrap();
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        read.join("corp certs/it's root.pem"),
+    )
+    .unwrap();
+    let relative = "corp certs/it's root.pem";
+    let absolute = read.join(relative).display().to_string();
+    let quoted = format!("'{}'", absolute.replace('\'', r"'\''"));
+
+    let result = configuration_result(json!({
+        "gaps": [{"scope":{"kind":"organization"}, "sentence":"Restore GitHub App access.",
+                  "command":"proofline setup status --json"}],
+        "blockers": []
+    }));
+    let server = ConfigServer::with_routes(result.clone(), status_routes()).await;
+    let expected = format!(
+        "proofline --base-url {} --org {ORG} --ca-cert {quoted} setup status --json",
+        server.origin
+    );
+    let run = |args: &[&str], directory: &std::path::Path, ca_cert: Option<&str>| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+        command
+            .args(["--base-url", &server.origin, "--org", ORG])
+            .args(args)
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env_remove("PROOFLINE_CA_CERT")
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .current_dir(directory)
+            .kill_on_drop(true);
+        if let Some(ca_cert) = ca_cert {
+            command.env("PROOFLINE_CA_CERT", ca_cert);
+        }
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    for view in [&["setup", "status"][..], &["status"]] {
+        let output = run(&[&["--ca-cert", relative][..], view].concat(), &read, None).await;
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let line = stdout.lines().last().unwrap();
+        let (_, command) = line.rsplit_once("  ").unwrap();
+        assert_eq!(command, expected, "{view:?}");
+
+        // The copy runs from the checkout, where the relative path names nothing.
+        let copied = command.replacen(
+            "proofline",
+            &format!("'{}'", env!("CARGO_BIN_EXE_proofline")),
+            1,
+        );
+        let mut shell = tokio::process::Command::new("sh");
+        shell
+            .args(["-c", &copied])
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env_remove("PROOFLINE_CA_CERT")
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .current_dir(&checkout)
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(15), shell.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            result
+        );
+
+        // Without a bundle, or with the inherited one, the command names none.
+        let inherited = run(view, &read, Some(relative)).await;
+        assert!(inherited.status.success(), "{inherited:?}");
+        let without = run(view, &read, None).await;
+        assert!(without.status.success(), "{without:?}");
+        let bare = expected.replace(&format!(" --ca-cert {quoted}"), "");
+        for output in [inherited, without] {
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(!stdout.contains("--ca-cert"), "{stdout}");
+            assert!(stdout.ends_with(&format!("  {bare}\n")), "{stdout}");
+        }
+    }
+}
+
 // #65075: an empty gap list beside a recorded first review reads as that
 // review, with the setup prompt's precedence: completion, then a running review
 // or retry, then the latest stopped attempt and the command that opens it.
@@ -3767,6 +4026,10 @@ async fn setup_status_reports_the_recorded_first_review_ahead_of_its_gaps() {
     let failed_line = format!(
         "First review {REVIEW}  Proofline could not finish reviewing the first pull request. {next}  {open}\n"
     );
+    let without_promise = format!(
+        "First review {REVIEW}  Proofline could not finish reviewing the first pull request.  {open}\n"
+    );
+    let completed_line = "First pull request review complete.\n";
     let cases = [
         // A retry runs after an incomplete attempt: the running review wins.
         (
@@ -3781,8 +4044,20 @@ async fn setup_status_reports_the_recorded_first_review_ahead_of_its_gaps() {
         ),
         (
             json!({"gaps":[], "blockers":[], "stopped_first_review":stopped("FAILED"),
-                "first_pull_request_review_complete":false}),
+                "first_pull_request_review_complete":false, "code_review":"ON"}),
             failed_line.clone(),
+        ),
+        // #72920: with code review off, or a server that omits the policy, the
+        // stopped review keeps its command but promises no next review.
+        (
+            json!({"gaps":[], "blockers":[], "stopped_first_review":stopped("FAILED"),
+                "first_pull_request_review_complete":false, "code_review":"OFF"}),
+            without_promise.clone(),
+        ),
+        (
+            json!({"gaps":[], "blockers":[], "stopped_first_review":stopped("FAILED"),
+                "first_pull_request_review_complete":false}),
+            without_promise.clone(),
         ),
         (
             json!({"gaps":[], "blockers":[], "stopped_first_review":stopped("INCOMPLETE"),
@@ -3792,14 +4067,40 @@ async fn setup_status_reports_the_recorded_first_review_ahead_of_its_gaps() {
             ),
         ),
         (
+            // #72058: a gap or a repository import stands before the next
+            // review, so the stopped review promises none.
             json!({"gaps":[gap.clone()], "blockers":[], "stopped_first_review":stopped("FAILED"),
-                "first_pull_request_review_complete":false}),
-            format!("{failed_line}{gap_line}"),
+                "first_pull_request_review_complete":false, "code_review":"ON"}),
+            format!("{without_promise}{gap_line}"),
         ),
-        // A recorded completion wins over a running blocker in the same read.
         (
-            json!({"gaps":[], "blockers":[running], "stopped_first_review":null,
+            json!({"gaps":[], "blockers":[{"code":"GITHUB_IMPORT_FAILED",
+                "detail":"The import failed."}], "stopped_first_review":stopped("FAILED"),
+                "first_pull_request_review_complete":false, "code_review":"ON"}),
+            format!("{without_promise}GitHub repository import failed: The import failed.\n"),
+        ),
+        (
+            json!({"gaps":[], "blockers":[], "stopped_first_review":null,
                 "first_pull_request_review_complete":true}),
+            completed_line.to_owned(),
+        ),
+        // A recorded completion takes precedence over stale first-review activity.
+        (
+            json!({"gaps":[], "blockers":[running], "stopped_first_review":stopped("FAILED"),
+                "first_pull_request_review_complete":true}),
+            completed_line.to_owned(),
+        ),
+        (
+            json!({"gaps":[gap], "blockers":[{"code":"GITHUB_IMPORT_RUNNING",
+                "detail":"The import from GitHub is still running."}],
+                "first_pull_request_review_complete":true}),
+            format!(
+                "{completed_line}GitHub repository import is running: The import from GitHub is still running.\n\
+                 Read setup status again once the import finishes.\n{gap_line}"
+            ),
+        ),
+        (
+            json!({"gaps":[], "blockers":[], "first_pull_request_review_complete":false}),
             "Setup has no gaps.\n".to_owned(),
         ),
         (
@@ -3815,6 +4116,25 @@ async fn setup_status_reports_the_recorded_first_review_ahead_of_its_gaps() {
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
             on(&server.origin, &expected)
+        );
+        // #72058: plain status ends with the same lines from its one read.
+        let output = cli(&server.origin, &["status"]).await;
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.ends_with(&format!(
+                "setup delegation: active for setup:write\n{}",
+                on(&server.origin, &expected)
+            )),
+            "{stdout}"
+        );
+        assert_eq!(server.requests().len(), 2);
+        let output = cli(&server.origin, &["status", "--json"]).await;
+        assert!(output.status.success(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            report["setup"]["gaps"],
+            result["structuredContent"]["data"]["gaps"]
         );
         let output = cli(&server.origin, &["setup", "status", "--json"]).await;
         assert!(output.status.success());
@@ -4110,7 +4430,7 @@ async fn status_keeps_review_and_scan_only_sign_ins_out_of_setup() {
         ("reviews:read", "reviews", "reviews", "reviews"),
         (
             "scans:request",
-            "whole-repository reviews",
+            "the repository-name lookup",
             "scans",
             "scan-repository-names",
         ),
@@ -4302,7 +4622,8 @@ async fn config_apply_prints_the_route_result_or_sensitive_approval_and_exits_wh
             let mut args = vec!["config", "apply", SELECTED_REVIEW];
             args.extend(flags);
             let output = cli(&server.origin, &args).await;
-            assert_eq!(output.status.code(), Some(i32::from(sensitive)));
+            // A held change exits 2, like `config apply --file` awaiting approval.
+            assert_eq!(output.status.code(), Some(if sensitive { 2 } else { 0 }));
             assert_eq!(
                 serde_json::from_slice::<Value>(&output.stdout).unwrap(),
                 result
@@ -5335,8 +5656,15 @@ const PERSONAL_ASK_TOKEN: &str = "plp_ask_fixture";
 #[tokio::test]
 async fn ask_starts_and_reads_a_private_question_with_the_personal_grant_alone() {
     const INVESTIGATION: &str = "0190f3a0-0000-7000-8000-000000000044";
+    let receipt = json!({
+        "id": INVESTIGATION, "environment_id": "0190f3a0-0000-7000-8000-000000000045",
+        "status": "RUNNING", "result": null
+    });
     let asked: Arc<Mutex<Vec<Value>>> = Arc::default();
     let recorded = Arc::clone(&asked);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let served = receipt.clone();
     let routes = Router::new()
         .route(
             &format!("/api/v1/organizations/{ORG}/investigations/questions"),
@@ -5357,12 +5685,17 @@ async fn ask_starts_and_reads_a_private_question_with_the_personal_grant_alone()
         )
         .route(
             &format!("/api/v1/organizations/{ORG}/investigations/questions/{INVESTIGATION}"),
-            get(|headers: HeaderMap| async move {
-                assert_eq!(
-                    headers[header::AUTHORIZATION],
-                    format!("Bearer {PERSONAL_ASK_TOKEN}")
-                );
-                Json(json!({"id": INVESTIGATION, "status": "RUNNING"}))
+            get(move |headers: HeaderMap| {
+                let counted = Arc::clone(&counted);
+                let served = served.clone();
+                async move {
+                    assert_eq!(
+                        headers[header::AUTHORIZATION],
+                        format!("Bearer {PERSONAL_ASK_TOKEN}")
+                    );
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    Json(served)
+                }
             }),
         );
     let server = ConfigServer::with_token(Value::Null, routes, PERSONAL_ASK_TOKEN).await;
@@ -5373,10 +5706,12 @@ async fn ask_starts_and_reads_a_private_question_with_the_personal_grant_alone()
         "acme/api",
         "production: why did checkout fail?",
     ];
-    for _ in 0..2 {
+    let mut json_args = args.to_vec();
+    json_args.push("--json");
+    for args in [args.as_slice(), &json_args] {
         let output = cli_with_token(
             &server.origin,
-            &args,
+            args,
             directory.path(),
             ORG,
             false,
@@ -5389,15 +5724,71 @@ async fn ask_starts_and_reads_a_private_question_with_the_personal_grant_alone()
             String::from_utf8_lossy(&output.stderr)
         );
         let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(printed["status"], "RUNNING");
+        assert_eq!(printed, receipt);
     }
     assert_eq!(server.frames.load(Ordering::SeqCst), 0);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
     let asked = asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 2);
     assert_eq!(asked[0]["repository"], "acme/api");
     assert_eq!(asked[0]["question"], "production: why did checkout fail?");
     assert_eq!(asked[0]["request_key"], asked[1]["request_key"]);
     assert_eq!(asked[0]["request_key"].as_str().unwrap().len(), 64);
+}
+
+#[tokio::test]
+async fn ask_blocks_on_a_refused_environment_start_without_another_call() {
+    let directory = tempfile::tempdir().unwrap();
+    for outcome in [
+        json!({
+            "outcome": "CHOOSE_ENVIRONMENT",
+            "environments": [{"key": "prod", "name": "Production"}, {"key": "stage", "name": "Staging"}],
+            "named": []
+        }),
+        json!({"outcome": "NO_ENVIRONMENT"}),
+        json!({"outcome": "UNUSABLE_START", "detail": "The start is after the question was asked."}),
+    ] {
+        let served = outcome.clone();
+        let routes = Router::new()
+            .route(
+                &format!("/api/v1/organizations/{ORG}/investigations/questions"),
+                post(move || {
+                    let served = served.clone();
+                    async move { Json(served) }
+                }),
+            )
+            .route(
+                &format!("/api/v1/organizations/{ORG}/investigations/questions/{{id}}"),
+                get(|| async { panic!("a refused start has no investigation to read") }),
+            );
+        let server = ConfigServer::with_token(
+            configuration_result(json!({"status": "ANSWERED"})),
+            routes,
+            PERSONAL_ASK_TOKEN,
+        )
+        .await;
+        for json_flag in [false, true] {
+            let mut args = vec!["ask", "--repo", "acme/api", "why did checkout fail?"];
+            if json_flag {
+                args.push("--json");
+            }
+            let output = cli_with_token(
+                &server.origin,
+                &args,
+                directory.path(),
+                ORG,
+                false,
+                PERSONAL_ASK_TOKEN,
+            )
+            .await;
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                outcome
+            );
+        }
+        assert_eq!(server.frames.load(Ordering::SeqCst), 0, "{outcome}");
+    }
 }
 
 #[tokio::test]

@@ -30,7 +30,90 @@ pub(crate) enum Command {
         /// Print the service's JSON document instead of the table.
         #[arg(long)]
         json: bool,
+        /// List only this group's connections. `--json` keeps the document's
+        /// shape with only that group's items.
+        #[arg(long, value_enum)]
+        kind: Option<Kind>,
     },
+}
+
+/// A group of connections, as the service's list names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Kind {
+    Code,
+    /// Slack and other message workspaces.
+    Messages,
+    /// AWS, Google Cloud and Azure.
+    Clouds,
+    Errors,
+    Tickets,
+}
+
+impl Kind {
+    pub(crate) const fn wire(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Messages => "messages",
+            Self::Clouds => "clouds",
+            Self::Errors => "errors",
+            Self::Tickets => "tickets",
+        }
+    }
+}
+
+/// Keep only `kind`'s items in a connection list document; every other
+/// field stays as the service sent it.
+fn retain_kind(document: &mut Value, kind: Kind) {
+    if let Some(items) = document.get_mut("items").and_then(Value::as_array_mut) {
+        items.retain(|item| item["group"] == kind.wire());
+    }
+}
+
+/// Whether Slack is connected, from a connection list document. A workspace
+/// the service lists in any other state, or none, is not connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Slack {
+    Connected,
+    NeedsAttention,
+    NotConnected,
+}
+
+impl Slack {
+    pub(crate) fn read(document: &Value) -> Self {
+        let states: Vec<&str> = document["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["group"] == Kind::Messages.wire() && item["provider"] == "SLACK")
+            .filter_map(|item| item["state"].as_str())
+            .collect();
+        if states.contains(&"connected") {
+            Self::Connected
+        } else if states.contains(&"needs_attention") {
+            Self::NeedsAttention
+        } else {
+            Self::NotConnected
+        }
+    }
+}
+
+/// The organization's connection list document, as `connections list` reads it.
+pub(crate) async fn list_document(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+) -> anyhow::Result<Value> {
+    config::organization_document(
+        origin,
+        token,
+        org,
+        "connections list",
+        "organization",
+        &[],
+        &[],
+        None,
+    )
+    .await
 }
 
 #[derive(Debug, Args)]
@@ -47,6 +130,7 @@ pub(crate) struct DisconnectArgs {
     #[arg(long)]
     provider_cleanup_acknowledged: bool,
     /// Reuse a previous request's UUID with the same connection and inputs.
+    /// A changed connection, provider or input takes a fresh key.
     #[arg(long)]
     idempotency_key: Option<Uuid>,
     /// Print the service's JSON receipt instead of the one-line summary.
@@ -135,7 +219,8 @@ pub(crate) async fn disconnect(
                 connection_id,
                 provider,
             } = serde_json::from_value(document.clone())
-                .context("the service did not return a disconnect receipt")?;
+                .context("the service did not return a disconnect receipt")
+                .map_err(|error| unanswered(error, "disconnect", key))?;
             if connection_id != args.connection_id || provider != args.provider {
                 bail!("the disconnect receipt names a different connection or provider");
             }
@@ -156,6 +241,9 @@ pub(crate) async fn disconnect(
                 ..
             }) = error.configuration()
             else {
+                if ambiguous(&error) {
+                    return Err(unanswered(error, "disconnect", key));
+                }
                 return Err(config::refused(error, "disconnect"));
             };
             let mut out = std::io::stdout().lock();
@@ -194,18 +282,11 @@ pub(crate) async fn run(
     command: Command,
     style: Style,
 ) -> anyhow::Result<Verdict> {
-    let Command::List { json } = command;
-    let document = config::organization_document(
-        origin,
-        token,
-        org,
-        "connections list",
-        "organization",
-        &[],
-        &[],
-        None,
-    )
-    .await?;
+    let Command::List { json, kind } = command;
+    let mut document = list_document(origin, token, org).await?;
+    if let Some(kind) = kind {
+        retain_kind(&mut document, kind);
+    }
     if json {
         return tools::json(&document);
     }
@@ -307,6 +388,10 @@ pub(crate) enum ConnectCommand {
         /// The connection's cloud provider.
         #[arg(long, value_enum)]
         provider: Provider,
+        /// Reuse a previous request's UUID with the same connection and provider.
+        /// A changed connection or provider takes a fresh key.
+        #[arg(long)]
+        idempotency_key: Option<Uuid>,
         /// Print the service's JSON document instead of the summary.
         #[arg(long)]
         json: bool,
@@ -354,8 +439,9 @@ struct Report {
     detail: Option<String>,
 }
 
-/// Send one `connect verify` request with a new `Idempotency-Key`, and print
-/// the approval link or the result the service returns.
+/// Send one `connect verify` request with the caller's or a new
+/// `Idempotency-Key`, and print the approval link or the result the service
+/// returns.
 pub(crate) async fn verify(
     origin: Origin,
     token: Option<SecretString>,
@@ -365,8 +451,10 @@ pub(crate) async fn verify(
     let ConnectCommand::Verify {
         connection_id,
         provider,
+        idempotency_key,
         json,
     } = command;
+    let key = idempotency_key.unwrap_or_else(Uuid::now_v7);
     let (_, answer) = config::organization_request(
         origin,
         token,
@@ -376,12 +464,14 @@ pub(crate) async fn verify(
         &[],
         &[],
         Some(json!({"provider": provider.wire(), "connection_id": connection_id})),
-        Some(Uuid::now_v7()),
+        Some(key),
     )
     .await?;
     let lines = match answer {
         Ok(document) if json => return tools::json(&document),
-        Ok(document) => result(document)?,
+        Ok(document) => {
+            result(document).map_err(|error| unanswered(error, "connect verify", key))?
+        }
         Err(error) => {
             let Some(ConfigurationProblem::ApprovalRequired {
                 approval_id,
@@ -389,6 +479,9 @@ pub(crate) async fn verify(
                 approval_categories,
             }) = error.configuration().cloned()
             else {
+                if ambiguous(&error) {
+                    return Err(unanswered(error, "connect verify", key));
+                }
                 return Err(refusal(error));
             };
             if json {
@@ -412,6 +505,29 @@ pub(crate) async fn verify(
         writeln!(out, "{line}")?;
     }
     Ok(Verdict::Done)
+}
+
+/// Whether the service may have admitted the proposal although the command
+/// read no answer: the connection failed or timed out, the service failed
+/// with a 5xx status, or its answer could not be read.
+const fn ambiguous(error: &ApiError) -> bool {
+    match error {
+        ApiError::Transport { .. } | ApiError::Protocol { .. } => true,
+        ApiError::Problem { status, .. } => *status >= 500,
+        ApiError::Renewal { .. } => false,
+    }
+}
+
+/// The error for a proposal whose outcome the command could not read, naming
+/// the key that retries the same proposal instead of a second one.
+fn unanswered(error: impl Into<anyhow::Error>, command: &str, key: Uuid) -> anyhow::Error {
+    crate::hinted(
+        error,
+        format!("Proofline may have received `{command}` without its answer reaching this command"),
+        format!(
+            "rerun the same command with --idempotency-key {key} to read that request's outcome; a changed request takes a fresh key"
+        ),
+    )
 }
 
 fn refusal(error: ApiError) -> anyhow::Error {
@@ -477,6 +593,44 @@ fn result(document: Value) -> anyhow::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn listed() -> Value {
+        json!({"items": [
+            {"group": "code", "provider": "GITHUB", "state": "connected"},
+            {"group": "messages", "provider": "SLACK", "state": "not_connected"},
+            {"group": "clouds", "provider": "AWS", "state": "connected", "connection_id": Uuid::nil()},
+        ], "next_cursor": null})
+    }
+
+    #[test]
+    fn a_kind_keeps_only_its_group_and_the_document_shape() {
+        let mut document = listed();
+        retain_kind(&mut document, Kind::Clouds);
+        assert_eq!(
+            document,
+            json!({"items": [
+                {"group": "clouds", "provider": "AWS", "state": "connected", "connection_id": Uuid::nil()},
+            ], "next_cursor": null})
+        );
+        let mut document = listed();
+        retain_kind(&mut document, Kind::Tickets);
+        assert_eq!(document["items"], json!([]));
+        assert!(document.get("next_cursor").is_some());
+    }
+
+    #[test]
+    fn slack_is_connected_only_when_the_list_says_so() {
+        assert_eq!(Slack::read(&listed()), Slack::NotConnected);
+        let mut document = listed();
+        document["items"][1]["state"] = json!("connected");
+        assert_eq!(Slack::read(&document), Slack::Connected);
+        document["items"][1]["state"] = json!("needs_attention");
+        assert_eq!(Slack::read(&document), Slack::NeedsAttention);
+        // A Slack row outside the messages group, or none, is not Slack.
+        document["items"][1]["group"] = json!("code");
+        assert_eq!(Slack::read(&document), Slack::NotConnected);
+        assert_eq!(Slack::read(&json!({"items": []})), Slack::NotConnected);
+    }
 
     fn row(provider: &str, state: &str, account: Option<&str>, reason: Option<&str>) -> Row {
         Row {

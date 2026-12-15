@@ -595,23 +595,77 @@ pub(crate) async fn mcp_credential(
     if token.is_some() {
         return Ok(load(origin, token, org).await?);
     }
-    Ok(stored_mcp(Stores::platform(), origin, org).await?.0)
+    let stores = Stores::platform();
+    let (credential, from_clerk) = stored_mcp(stores, origin, org, "proofline ").await?;
+    if from_clerk && expired_at(credential.expires_at, device::now()) {
+        return Ok(load_slot(
+            stores,
+            origin,
+            Slot::Clerk(Resource::Mcp),
+            None,
+            Some(credential.organization_id),
+        )
+        .await?);
+    }
+    Ok(credential)
+}
+
+/// `setup status` and `setup candidates` read with the browser-delegated setup
+/// grant `init` stored, so the commands it prints need no MCP sign-in beside a
+/// Clerk API sign-in. Only an unexpired grant holding `setup:write` for `org`,
+/// or for its own organization when none is named, is selected; any other
+/// case, and an explicit token, resolves as [`mcp_credential`] does.
+pub(crate) async fn setup_read_credential(
+    origin: &Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+) -> anyhow::Result<Credential> {
+    if token.is_none()
+        && let Some(grant) = setup_grant(Stores::platform(), origin, org).await?
+    {
+        return Ok(grant);
+    }
+    mcp_credential(origin, token, org).await
+}
+
+async fn setup_grant(
+    stores: &Stores,
+    origin: &Origin,
+    org: Option<Uuid>,
+) -> Result<Option<Credential>, CredentialError> {
+    let found = read(stores, origin, Slot::Device, Read::Once).await?;
+    Ok(found
+        .filter(|(stored, _)| {
+            org.is_none_or(|org| org == stored.organization_id)
+                && !expired(stored, device::now())
+                && stored
+                    .scope
+                    .as_deref()
+                    .is_some_and(|scope| scope.split_whitespace().any(|held| held == "setup:write"))
+        })
+        .map(|(stored, source)| stored.into_credential(source).0))
 }
 
 /// The bridge's token and the message that answers its HTTP 401.
 pub(crate) struct McpSignIn {
     pub(crate) token: SecretString,
     pub(crate) renew: String,
-    /// When a Clerk MCP sign-in expires. The bridge selects its sign-in again
-    /// before it would send the token after that, which renews it.
+    pub(crate) command: Option<String>,
+    pub(crate) clerk_organization: Option<Uuid>,
+    /// The bridge refreshes the token before sending a message past this time.
     pub(crate) clerk_expires_at: Option<u64>,
 }
 
-/// The stdio bridge passes an explicit token through without organization discovery.
+/// The stdio bridge passes an explicit token through without organization
+/// discovery. The renewal command starts with `program`, the shell word that
+/// runs this CLI, and names `ca_cert`, a root bundle the bridge was given on
+/// its command line, so the sign-in reaches Proofline through the same proxy.
 pub(crate) async fn mcp_token(
     origin: &Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
+    program: &str,
+    ca_cert: Option<&std::path::Path>,
 ) -> anyhow::Result<McpSignIn> {
     const RESTART: &str = "then restart the agent's MCP server";
     if let Some(token) = token {
@@ -620,16 +674,19 @@ pub(crate) async fn mcp_token(
             renew: format!(
                 "Proofline refused PROOFLINE_TOKEN with HTTP 401 because it is expired, revoked or malformed; replace PROOFLINE_TOKEN in the agent's environment, {RESTART}"
             ),
+            command: None,
+            clerk_organization: None,
             clerk_expires_at: None,
         });
     }
-    let (credential, from_clerk) = stored_mcp(Stores::platform(), origin, org).await?;
     // A Clerk MCP sign-in is renewed by its own command: a plain
     // `proofline login` would store an API sign-in, which the bridge does not use.
+    let prefix = crate::setup::program_prefix(program, Some(origin), None, ca_cert);
+    let (credential, from_clerk) = stored_mcp(Stores::platform(), origin, org, &prefix).await?;
     let command = if from_clerk {
-        format!("proofline login --mcp --org {}", credential.organization_id)
+        format!("{prefix}login --mcp --org {}", credential.organization_id)
     } else {
-        let mut command = format!("proofline login --org {}", credential.organization_id);
+        let mut command = format!("{prefix}login --org {}", credential.organization_id);
         for scope in credential
             .scope
             .as_deref()
@@ -650,8 +707,45 @@ pub(crate) async fn mcp_token(
         renew: format!(
             "Proofline refused the sign-in for {origin} with HTTP 401 because it expired or was revoked; run `{command}`, {RESTART}"
         ),
+        command: Some(command),
+        clerk_organization: from_clerk.then_some(credential.organization_id),
         clerk_expires_at: credential.expires_at.filter(|_| from_clerk),
     })
+}
+
+impl McpSignIn {
+    /// Refresh only the bridge's original MCP slot and organization. Re-read
+    /// first in case another process has already rotated its refresh token.
+    pub(crate) async fn refresh(&mut self, origin: &Origin) -> anyhow::Result<bool> {
+        let Some(org) = self.clerk_organization else {
+            return Ok(false);
+        };
+        let stores = Stores::platform();
+        let Some((stored, _)) =
+            read(stores, origin, Slot::Clerk(Resource::Mcp), Read::Again).await?
+        else {
+            return Ok(false);
+        };
+        if stored.organization_id != org {
+            return Ok(false);
+        }
+        let fresh = if stored.token == self.token.expose_secret() || expired(&stored, device::now())
+        {
+            match renewed(stores, origin, Resource::Mcp, stored).await {
+                Ok((next, _)) => next,
+                Err(Unrenewed::Refused) => return Ok(false),
+                Err(Unrenewed::Store(error)) => return Err(error.into()),
+                Err(Unrenewed::Failed(reason)) => {
+                    anyhow::bail!("could not renew the MCP sign-in ({reason})")
+                }
+            }
+        } else {
+            stored
+        };
+        self.token = SecretString::from(fresh.token);
+        self.clerk_expires_at = fresh.expires_at;
+        Ok(true)
+    }
 }
 
 /// Whether a sign-in the MCP bridge would select is stored for `origin`, read
@@ -679,34 +773,39 @@ async fn has_mcp_sign_in_at(stores: &Stores, origin: &Origin) -> Result<bool, Cr
         .is_some())
 }
 
-/// The stored MCP sign-in, and whether it is the Clerk record.
+/// The stored MCP sign-in, and whether it is the Clerk record. A refusal
+/// names `login --mcp` after `prefix`, the words that reach this deployment,
+/// for the requested organization or a placeholder, never the stored one.
 async fn stored_mcp(
     stores: &Stores,
     origin: &Origin,
     org: Option<Uuid>,
+    prefix: &str,
 ) -> anyhow::Result<(Credential, bool)> {
-    let command = "proofline login --mcp --org ORGANIZATION_ID";
-    match load_slot(stores, origin, Slot::Clerk(Resource::Mcp), None, org).await {
-        Ok(credential) => Ok((credential, true)),
-        Err(CredentialError::OtherOrganization(id)) => anyhow::bail!(
+    let target = org.map_or_else(|| "ORGANIZATION_ID".to_owned(), |org| org.to_string());
+    let command = format!("{prefix}login --mcp --org {target}");
+    if let Some((stored, source)) =
+        read(stores, origin, Slot::Clerk(Resource::Mcp), Read::Once).await?
+    {
+        let id = stored.organization_id;
+        anyhow::ensure!(
+            org.is_none_or(|org| org == id),
             "MCP sign-in to {origin} is for organization {id}; run `{command}` for the intended organization"
-        ),
-        Err(CredentialError::Missing(_)) => {
-            // A Clerk API sign-in selects the Clerk path even before a separate
-            // MCP sign-in exists. Only a standalone Proofline sign-in can serve MCP.
-            if read(stores, origin, Slot::Clerk(Resource::Api), Read::Once)
-                .await?
-                .is_none()
-            {
-                return Ok((
-                    load_slot(stores, origin, Slot::Device, None, org).await?,
-                    false,
-                ));
-            }
-            anyhow::bail!("no MCP sign-in for {origin}; run `{command}`");
-        }
-        Err(error) => Err(error.into()),
+        );
+        // The stdio bridge needs even an expired record so it can name the
+        // pending JSON-RPC request if the refresh grant was revoked.
+        return Ok((stored.into_credential(source).0, true));
     }
+    if read(stores, origin, Slot::Clerk(Resource::Api), Read::Once)
+        .await?
+        .is_some()
+    {
+        anyhow::bail!("no MCP sign-in for {origin}; run `{command}`");
+    }
+    Ok((
+        load_slot(stores, origin, Slot::Device, None, org).await?,
+        false,
+    ))
 }
 
 async fn load_slot(
@@ -744,14 +843,22 @@ async fn load_named(
         return Ok((credential, None));
     }
     let (stored, source) = stored_for(stores, origin, slot, organization).await?;
-    let credential = Credential {
-        token: SecretString::from(stored.token),
-        organization_id: stored.organization_id,
-        scope: stored.scope,
-        expires_at: stored.expires_at,
-        source,
-    };
-    Ok((credential, stored.organization_name))
+    Ok(stored.into_credential(source))
+}
+
+impl Stored {
+    fn into_credential(self, source: Source) -> (Credential, Option<String>) {
+        (
+            Credential {
+                token: SecretString::from(self.token),
+                organization_id: self.organization_id,
+                scope: self.scope,
+                expires_at: self.expires_at,
+                source,
+            },
+            self.organization_name,
+        )
+    }
 }
 
 /// Resolves only the token for `origin`, with no request. The raw MCP bridge
@@ -1637,6 +1744,48 @@ mod resource_tests {
     }
 
     #[tokio::test]
+    async fn only_a_current_setup_grant_for_the_organization_serves_a_setup_read() {
+        const OTHER: Uuid = Uuid::from_u128(2);
+        let fixture = Fixture::new();
+        let stores = fixture.stores(Keychain::Unreachable);
+        let origin = origin("a.example");
+        let now = device::now();
+        assert!(setup_grant(&stores, &origin, None).await.unwrap().is_none());
+        for (scope, expires_at, org, selected) in [
+            ("reviews:read setup:write", now + 3600, None, true),
+            (
+                "reviews:read setup:write",
+                now + 3600,
+                Some(ORGANIZATION),
+                true,
+            ),
+            ("reviews:read setup:write", now + 3600, Some(OTHER), false),
+            ("reviews:read setup:write", now, Some(ORGANIZATION), false),
+            ("reviews:read setup:writer", now + 3600, None, false),
+        ] {
+            let grant = credential("setup-grant", scope, expires_at);
+            store_slot(&stores, &origin, Slot::Device, &grant)
+                .await
+                .unwrap();
+            let found = setup_grant(&stores, &origin, org).await.unwrap();
+            assert_eq!(
+                found.map(|found| found.token.expose_secret().to_owned()),
+                selected.then(|| "setup-grant".to_owned()),
+                "{scope} {org:?}"
+            );
+        }
+        // A Clerk record is never a setup grant.
+        let stores = Fixture::new().stores(Keychain::Unreachable);
+        let clerk = credential("api-token", "setup:write", now + 3600);
+        for resource in [Resource::Api, Resource::Mcp] {
+            store_slot(&stores, &origin, Slot::Clerk(resource), &clerk)
+                .await
+                .unwrap();
+        }
+        assert!(setup_grant(&stores, &origin, None).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn an_unusable_credential_never_selects_another_resources() {
         for keychain in [Keychain::Answers, Keychain::Unreachable] {
             let fixture = Fixture::new();
@@ -1897,7 +2046,7 @@ mod resource_tests {
         let mut selected = (None, None);
         for _ in 0..2 {
             let api = api_in(stores, origin, None, None).await;
-            let mcp = stored_mcp(stores, origin, None).await;
+            let mcp = stored_mcp(stores, origin, None, "proofline ").await;
             selected = (
                 api.ok().map(|api| token(api.credential)),
                 mcp.ok().map(|(credential, _)| token(credential)),

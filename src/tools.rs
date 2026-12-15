@@ -234,9 +234,22 @@ pub(crate) async fn recheck(
         return json(&document);
     }
     let lines = if args.list {
-        crate::render::rechecks(&document, subject, args.id, style)?
+        crate::render::rechecks(
+            &document,
+            subject,
+            args.id,
+            |id| api.review_url(id),
+            |id| api.investigation_url(id),
+            style,
+        )?
     } else {
-        crate::render::recheck(&document, subject, |id| api.review_url(id), style)?
+        crate::render::recheck(
+            &document,
+            subject,
+            |id| api.review_url(id),
+            |id| api.investigation_url(id),
+            style,
+        )?
     };
     let mut out = std::io::stdout().lock();
     for line in lines {
@@ -245,14 +258,13 @@ pub(crate) async fn recheck(
     Ok(Verdict::Done)
 }
 
-/// The server answers 404 both for a subject it cannot find and for an
-/// organization outside the re-check rollout, and cannot tell the caller
-/// which: name both causes instead of a bare `not found`.
+/// The server answers 404 for a subject the caller cannot read, whether it is
+/// missing or belongs elsewhere: name the subject instead of a bare `not found`.
 fn recheck_error(error: ApiError, subject: &str, id: Uuid) -> anyhow::Error {
     match error {
-        ApiError::Problem { status: 404, .. } => anyhow::anyhow!(
-            "Proofline found no {subject} {id} to re-check, or this organization does not have re-checks yet"
-        ),
+        ApiError::Problem { status: 404, .. } => {
+            anyhow::anyhow!("Proofline found no {subject} {id} to re-check")
+        }
         error => error.into(),
     }
 }
@@ -321,26 +333,43 @@ pub(crate) struct ListArgs {
     /// Only this repository's reviews: alone, its 20 newest and `truncated`
     /// when more exist; with `--search` or `--cursor`, a page. An unfiltered
     /// page lists the IDs under `filters.repositories`.
-    #[arg(long)]
+    #[arg(long, group = "review_repository")]
     pub repository_id: Option<Uuid>,
+    /// Only this repository's 20 newest reviews, by full repository path.
+    #[arg(
+        long,
+        value_name = "OWNER/NAME",
+        group = "review_repository",
+        conflicts_with_all = ["repository_id", "search", "cursor"]
+    )]
+    pub repo: Option<String>,
     /// Search text, as the console's Reviews search takes it. A full head
     /// commit SHA returns the latest run at that commit.
+    ///
+    /// List saved whole-repository reviews you have access to with
+    /// `proofline reviews --repository-id UUID --search type:scan`.
+    /// Starting a new whole-repository review requires admission to the
+    /// Scheduled scans private beta. You can read saved reviews without it.
     #[arg(long)]
     pub search: Option<String>,
-    /// Continue from the `next_cursor` of the preceding page; keep the same
-    /// filters.
+    /// If there is another page, repeat the command with `--cursor` and the
+    /// value from `More: --cursor CURSOR` in the table or `next_cursor` in
+    /// JSON. Keep the same repository and search filters.
     #[arg(long)]
     pub cursor: Option<String>,
-    /// Only runs of this pull request in `--repository-id`: at most the 20
+    /// Only runs of this pull request in the selected repository: at most the 20
     /// newest, each with its console link, and `truncated` when more match.
-    #[arg(long, requires = "repository_id", conflicts_with_all = ["search", "cursor"])]
+    #[arg(long, requires = "review_repository", conflicts_with_all = ["search", "cursor"])]
     pub pr: Option<u64>,
-    /// Only reviews of this full commit SHA in `--repository-id`, bounded as
+    /// Only reviews of this full commit SHA in the selected repository, bounded as
     /// `--pr` is.
-    #[arg(long, requires = "repository_id", conflicts_with_all = ["search", "cursor"])]
+    #[arg(long, requires = "review_repository", conflicts_with_all = ["search", "cursor"])]
     pub head_sha: Option<String>,
     /// Print the JSON document instead of the table. Output that is not a
     /// terminal is always JSON.
+    ///
+    /// In the table, FINDINGS shows `in report` only when the row records
+    /// an audit mode.
     #[arg(long)]
     pub json: bool,
 }

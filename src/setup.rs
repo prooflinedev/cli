@@ -1,6 +1,8 @@
 //! Setup from a shell: the hosted setup reads, and the setup instructions.
 
+use std::ffi::OsStr;
 use std::io::{IsTerminal as _, Write as _};
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use clap::Subcommand;
@@ -20,9 +22,11 @@ use crate::{
     tools,
 };
 
-/// The versioned brief both coding-agent plugins read from this CLI release.
+/// The versioned pointer both coding-agent plugins read from this CLI release.
 pub(crate) const GUIDE: &str = include_str!("setup_guide.md");
 const STATUS_TOOL: &str = "get_setup_status";
+const GITLAB_NEXT: &str =
+    "Open or update a merge request in a selected GitLab project with code reviews enabled.";
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
@@ -64,13 +68,15 @@ impl Command {
 
     /// Prints a read's answer. `target` is the organization a printed
     /// command must name with `--org`: `None` when a stored sign-in already
-    /// selects it. `style` paints the candidate list.
+    /// selects it. `ca_cert` is the bundle it must name with `--ca-cert`, from
+    /// [`explicit_ca_cert`]. `style` paints the candidate list.
     pub(crate) fn print_result(
         &self,
         result: &Value,
         verdict: Verdict,
         origin: &Origin,
         target: Option<Uuid>,
+        ca_cert: Option<&Path>,
         style: Style,
     ) -> anyhow::Result<Verdict> {
         if let Self::Candidates { query, json } = self
@@ -86,7 +92,7 @@ impl Command {
             && verdict == Verdict::Done
             && let Some(lines) = status_command_lines(
                 status_data(result),
-                &command_prefix(Some(origin), target),
+                &program_prefix("proofline", Some(origin), target, ca_cert),
                 Layout::for_stdout(),
             )?
         {
@@ -229,11 +235,11 @@ pub(crate) fn status_lines(
     Ok(Some(lines))
 }
 
-/// What `proofline setup status` prints: the recorded first-review activity
-/// ahead of [`status_lines`]. An empty gap list beside that activity reads as
-/// the activity alone, never "Setup has no gaps." `None` when an older server
-/// sends no gap list.
-fn status_command_lines(
+/// What `proofline setup status` and `proofline status` print: the recorded
+/// first-review status ahead of [`status_lines`]. When the first-review status
+/// appears, omit the empty gap message. `None` when an older server sends no
+/// gap list.
+pub(crate) fn status_command_lines(
     status: &Value,
     prefix: &str,
     layout: Layout,
@@ -242,6 +248,9 @@ fn status_command_lines(
         return Ok(None);
     };
     let mut review = first_review_lines(status, prefix, layout);
+    if let Some(connection) = gitlab_connection(status) {
+        review.insert(0, connection.to_owned());
+    }
     if review.is_empty() {
         return Ok(Some(lines));
     }
@@ -258,13 +267,35 @@ fn status_command_lines(
     Ok(Some(review))
 }
 
-/// The first pull request review the status records, with the setup prompt's
-/// precedence: a recorded completion shows nothing, a running review or
-/// retry comes next, then the latest review that failed or ended incomplete,
-/// with the command that opens it. Empty when none applies.
-fn first_review_lines(status: &Value, prefix: &str, layout: Layout) -> Vec<String> {
+/// Only a recorded GitLab status identifies a GitLab organization. Older
+/// servers omit it, as do organizations on other providers.
+pub(crate) fn gitlab_connection(status: &Value) -> Option<&'static str> {
+    Some(match status["gitlab_connection"].as_str()? {
+        "CONNECTED" => "GitLab group connected. Projects selected.",
+        "NO_PROJECTS" => "Select projects in your connected GitLab group.",
+        "DISCONNECTED" => {
+            "Connect your GitLab group and select projects in Settings → Connections."
+        }
+        _ => "GitLab connection status unknown.",
+    })
+}
+
+/// The first pull request review the status records, in the setup prompt's
+/// order: recorded completion, a running review or retry, then the latest
+/// review that failed or ended incomplete with the command that opens it.
+/// A stopped review promises the next pull request's review only when the
+/// status confirms `code_review` is `ON`, no gap or repository import stands
+/// in the way and reviews do not run on deployments only. A server that omits
+/// the policy gets no promise. Empty when none applies.
+pub(crate) fn first_review_lines(status: &Value, prefix: &str, layout: Layout) -> Vec<String> {
+    let gitlab = gitlab_connection(status).is_some();
+    let change = if gitlab {
+        "merge request"
+    } else {
+        "pull request"
+    };
     if status["first_pull_request_review_complete"] == true {
-        return Vec::new();
+        return vec![format!("First {change} review complete.")];
     }
     let running = status
         .get("blockers")
@@ -273,10 +304,9 @@ fn first_review_lines(status: &Value, prefix: &str, layout: Layout) -> Vec<Strin
         .flatten()
         .find(|blocker| blocker["code"] == "FIRST_REVIEW_RUNNING");
     if let Some(running) = running {
-        let detail = running["detail"].as_str().map_or_else(
-            || "Proofline is reviewing a pull request.".to_owned(),
-            one_line,
-        );
+        let detail = running["detail"]
+            .as_str()
+            .map_or_else(|| format!("Proofline is reviewing a {change}."), one_line);
         let wait = "Read setup status again once the review finishes.";
         return match layout {
             Layout::Lines => vec![format!("First review  {detail}  {wait}")],
@@ -287,6 +317,26 @@ fn first_review_lines(status: &Value, prefix: &str, layout: Layout) -> Vec<Strin
             ],
         };
     }
+    let gaps_remain = status
+        .get("gaps")
+        .and_then(Value::as_array)
+        .is_none_or(|gaps| !gaps.is_empty());
+    let importing = status
+        .get("blockers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|blocker| {
+            matches!(
+                blocker["code"].as_str(),
+                Some("GITHUB_IMPORT_RUNNING" | "GITHUB_IMPORT_FAILED")
+            )
+        });
+    let automatic = status["code_review"] == "ON"
+        && !gaps_remain
+        && !importing
+        && status["deployments_only_reviews"] != true;
+    let gitlab_ready = status["gitlab_connection"] == "CONNECTED" && automatic;
     let stopped = &status["stopped_first_review"];
     let (Some(review), Some(outcome)) = (
         stopped["review_id"]
@@ -294,15 +344,25 @@ fn first_review_lines(status: &Value, prefix: &str, layout: Layout) -> Vec<Strin
             .and_then(|id| Uuid::parse_str(id).ok()),
         stopped["outcome"].as_str(),
     ) else {
+        if gitlab_ready {
+            return vec![GITLAB_NEXT.to_owned()];
+        }
+        if status["gitlab_connection"] == "CONNECTED" && !gaps_remain {
+            return vec![
+                "Check automatic merge request reviews in Settings → Review policy.".to_owned(),
+            ];
+        }
         return Vec::new();
     };
     let mut sentence = match outcome {
-        "FAILED" => "Proofline could not finish reviewing the first pull request.",
-        "INCOMPLETE" => "Proofline reviewed the first pull request but could not finish.",
+        "FAILED" => format!("Proofline could not finish reviewing the first {change}."),
+        "INCOMPLETE" => format!("Proofline reviewed the first {change} but could not finish."),
         _ => return Vec::new(),
-    }
-    .to_owned();
-    if status["deployments_only_reviews"] != true {
+    };
+    if gitlab_ready {
+        sentence.push(' ');
+        sentence.push_str(GITLAB_NEXT);
+    } else if !gitlab && automatic {
         sentence
             .push_str(" It reviews the next pull request in a repository the GitHub App can read.");
     }
@@ -349,7 +409,37 @@ fn awaiting_approval(gaps: &Value, approval: &Value) -> Value {
 /// when `organization` is given. Pass `None` for what the environment or a
 /// stored sign-in already selects. The prefix carries no credential.
 pub(crate) fn command_prefix(origin: Option<&Origin>, organization: Option<Uuid>) -> String {
-    let mut parts = vec!["proofline".to_owned()];
+    program_prefix("proofline", origin, organization, None)
+}
+
+/// The root bundle a printed command names with `--ca-cert`: the one given on
+/// the command line, as an absolute path so a command run from a repository
+/// checkout still finds it. None when no bundle was given or
+/// `PROOFLINE_CA_CERT` selects the same file, which a command run from the
+/// same shell reads again.
+pub(crate) fn explicit_ca_cert(
+    given: Option<&Path>,
+    environment: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let given = given?;
+    if environment.is_some_and(|selected| Path::new(selected) == given) {
+        return None;
+    }
+    Some(std::path::absolute(given).unwrap_or_else(|_| given.to_owned()))
+}
+
+/// [`command_prefix`] started by `program`, a shell word that runs this CLI,
+/// such as its quoted full path when `proofline` on `PATH` is another binary,
+/// and ending with `--ca-cert` when `ca_cert` names a root bundle the
+/// environment does not already select. The option names the file and
+/// carries none of its contents.
+pub(crate) fn program_prefix(
+    program: &str,
+    origin: Option<&Origin>,
+    organization: Option<Uuid>,
+    ca_cert: Option<&Path>,
+) -> String {
+    let mut parts = vec![program.to_owned()];
     if let Some(origin) = origin.map(Origin::as_key)
         && origin != DEFAULT_ORIGIN
     {
@@ -368,8 +458,28 @@ pub(crate) fn command_prefix(origin: Option<&Origin>, organization: Option<Uuid>
     if let Some(organization) = organization {
         parts.extend(["--org".to_owned(), organization.to_string()]);
     }
+    if let Some(ca_cert) = ca_cert {
+        parts.extend(["--ca-cert".to_owned(), path_word(ca_cert)]);
+    }
     parts.push(String::new());
     parts.join(" ")
+}
+
+/// `path` as one shell word: double-quoted for PowerShell on Windows, and
+/// elsewhere bare when every byte is literal to a POSIX shell and otherwise
+/// single-quoted, with each single quote closed, escaped and reopened.
+pub(crate) fn path_word(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        format!("\"{path}\"")
+    } else if path
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_'))
+    {
+        path.into_owned()
+    } else {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    }
 }
 
 /// Each gap's scope, sentence and closing command, or the empty-set line for
@@ -498,6 +608,27 @@ mod tests {
     const ORG: Uuid = Uuid::from_u128(1);
 
     #[test]
+    fn gitlab_readiness_requires_a_connection_and_review_policy() {
+        let mut status =
+            json!({"gaps":[],"blockers":[],"code_review":"ON","gitlab_connection":"DISCONNECTED"});
+        let lines = |status: &serde_json::Value| {
+            status_command_lines(status, "proofline ", Layout::Lines)
+                .unwrap()
+                .unwrap()
+                .join(" ")
+        };
+        assert!(lines(&status).contains("Connect your GitLab group"));
+        assert!(!lines(&status).contains("Open or update"));
+        status["gitlab_connection"] = json!("CONNECTED");
+        assert!(lines(&status).contains("merge request"));
+        assert!(!lines(&status).contains("GitHub"));
+        status["deployments_only_reviews"] = json!(true);
+        assert!(!lines(&status).contains("Open or update"));
+        status["first_pull_request_review_complete"] = json!(true);
+        assert!(lines(&status).contains("First merge request review complete."));
+    }
+
+    #[test]
     fn a_terminal_puts_the_stopped_first_review_in_a_block_above_the_gaps() {
         let review = Uuid::from_u128(9);
         let status = json!({
@@ -513,7 +644,7 @@ mod tests {
             lines,
             [
                 format!("First review {review}  FAILED"),
-                "  Proofline could not finish reviewing the first pull request. It reviews the next pull request in a repository the GitHub App can read.".to_owned(),
+                "  Proofline could not finish reviewing the first pull request.".to_owned(),
                 format!("    proofline findings --review {review}"),
                 String::new(),
                 "Organization  CODE_REVIEWS_OFF".to_owned(),
@@ -521,6 +652,45 @@ mod tests {
                 "    proofline config get".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn a_stopped_first_review_promises_the_next_only_while_code_review_is_on() {
+        let review = Uuid::from_u128(9);
+        let sentence = "Proofline could not finish reviewing the first pull request.";
+        let next = " It reviews the next pull request in a repository the GitHub App can read.";
+        let command = format!("proofline --org {ORG} findings --review {review}");
+        let prefix = command_prefix(None, Some(ORG));
+        for (policy, promise) in [(Some("ON"), next), (Some("OFF"), ""), (None, "")] {
+            let mut status = json!({
+                "gaps":[], "blockers":[], "first_pull_request_review_complete":false,
+                "stopped_first_review":{"review_id":review, "outcome":"FAILED"},
+            });
+            if let Some(policy) = policy {
+                status["code_review"] = json!(policy);
+            }
+            let lines = |layout| {
+                status_command_lines(&status, &prefix, layout)
+                    .unwrap()
+                    .unwrap()
+            };
+            assert_eq!(
+                lines(Layout::Blocks),
+                [
+                    format!("First review {review}  FAILED"),
+                    format!("  {sentence}{promise}"),
+                    format!("    {command}"),
+                ],
+                "{policy:?}"
+            );
+            assert_eq!(
+                lines(Layout::Lines),
+                [format!(
+                    "First review {review}  {sentence}{promise}  {command}"
+                )],
+                "{policy:?}"
+            );
+        }
     }
 
     #[test]
@@ -738,8 +908,8 @@ mod tests {
     #[test]
     fn setup_brief_commands_are_available_in_this_release() {
         let (_, reference) = GUIDE
-            .split_once("## Commands available today\n")
-            .expect("the brief distinguishes shipped commands from the gap-list contract");
+            .split_once("| Need | Hosted tool | Command |\n")
+            .expect("the pointer maps each hosted tool to its command");
         assert!(GUIDE.lines().any(|line| {
             line.strip_prefix("Brief version ")
                 .and_then(|version| version.parse::<u32>().ok())
@@ -747,7 +917,8 @@ mod tests {
         }));
         let mut rows = reference
             .lines()
-            .filter_map(|line| line.strip_prefix("| `"))
+            .take_while(|line| line.starts_with('|'))
+            .filter_map(|line| line.split_once(" | `").map(|(_, row)| row))
             .peekable();
         assert!(rows.peek().is_some(), "the command reference is empty");
         for row in rows {

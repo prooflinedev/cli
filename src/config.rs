@@ -8,7 +8,7 @@ use anyhow::{Context as _, bail};
 use clap::{Subcommand, ValueEnum};
 use reqwest::header;
 use secrecy::{ExposeSecret as _, SecretString};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -21,6 +21,7 @@ use crate::{
     render::{self, RuleOwner},
     style::Style,
     tools,
+    unique_json::UniqueJson,
 };
 
 /// The command that signs in for setup and configuration with
@@ -56,6 +57,14 @@ pub(crate) const SETUP_SCOPES: [&str; 6] = [
 pub(crate) enum Command {
     #[command(flatten)]
     Tool(Tool),
+    /// List visible repositories overriding organization settings, grouped by key.
+    Overrides {
+        /// List only repositories overriding this setting.
+        key: Option<String>,
+        /// Print JSON. This is also the default when stdout is not a terminal.
+        #[arg(long)]
+        json: bool,
+    },
     /// Read whether a configuration approval is still pending, with its
     /// expiry and redacted change. Reads only. At a terminal, prints a
     /// summary. With `--json` or when stdout is not a terminal, prints the
@@ -95,6 +104,9 @@ pub(crate) enum Command {
     /// Preview a settings change for the selected organization, repository or
     /// enterprise. Writes nothing. At a terminal, prints a summary. With
     /// `--json` or when stdout is not a terminal, prints the JSON plan.
+    ///
+    /// Exits 0 for a valid plan, including plans that require approval.
+    /// Exits 1 for a plan with refused keys or an HTTP problem.
     Plan {
         /// Plan for this enterprise with the enterprise configure grant in
         /// `PROOFLINE_TOKEN`. Takes no organization.
@@ -151,6 +163,26 @@ pub(crate) enum Command {
         #[arg(value_parser = json_value, allow_negative_numbers = true)]
         value: Value,
         /// Set the override for this repository in the selected organization.
+        #[arg(long, value_name = "REPOSITORY_ID")]
+        repo: Option<Uuid>,
+        /// The unquoted revision from the reviewed plan.
+        #[arg(long, value_parser = reviewed_revision)]
+        revision: String,
+        /// A UUID to reuse when resending this exact request.
+        #[arg(long, value_name = "UUID")]
+        idempotency_key: Uuid,
+        /// Print JSON instead of the terminal summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove overrides from the selected organization or repository so each
+    /// key inherits its value again. The server refuses an unknown,
+    /// file-owned or locked key.
+    Unset {
+        /// The settings registry keys to stop overriding.
+        #[arg(required = true, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        keys: Vec<String>,
+        /// Remove the overrides of this repository in the selected organization.
         #[arg(long, value_name = "REPOSITORY_ID")]
         repo: Option<Uuid>,
         /// The unquoted revision from the reviewed plan.
@@ -234,9 +266,22 @@ pub(crate) enum Tool {
         /// value: a layer, its revision and author, or a file, commit and line.
         #[arg(long, conflicts_with_all = ["environment", "gcp_installer", "namespaces"])]
         explain: bool,
+        /// Limit `--explain` to the named settings, for example
+        /// `--explain review_depth strictness`. An unknown key fails the command.
+        #[arg(value_name = "KEY", requires = "explain")]
+        keys: Vec<String>,
         /// Print the JSON document instead of the summary, the enterprise
         /// view or the `--explain` table. Output that is not a terminal and a
         /// `--gcp-installer` read are always JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List setting keys, scopes, types and bounds. Omit keys to list all settings.
+    Schema {
+        /// Select one or more exact setting names.
+        #[arg(value_name = "KEY")]
+        keys: Vec<String>,
+        /// Print the JSON schema document. Piped output is always JSON.
         #[arg(long)]
         json: bool,
     },
@@ -299,7 +344,16 @@ fn parameter(value: &str) -> Result<(String, String), String> {
 }
 
 fn json_value(value: &str) -> Result<Value, String> {
-    serde_json::from_str(value).map_err(|error| format!("expected one JSON value: {error}"))
+    let parsed =
+        serde_json::from_str(value).map_err(|error| format!("expected one JSON value: {error}"))?;
+    // `Value` keeps only the last of repeated members, so a repeated member
+    // would silently drop part of the setting.
+    serde_json::from_str::<UniqueJson>(value).map_err(|error| {
+        format!(
+            "the JSON value is ambiguous: {error}; keep one member with that name in each object"
+        )
+    })?;
+    Ok(parsed)
 }
 
 fn reviewed_revision(revision: &str) -> Result<String, String> {
@@ -342,6 +396,7 @@ impl Tool {
                 }
                 Ok(("get_configuration", arguments))
             }
+            Self::Schema { .. } => bail!("`config schema` reads through API v2, not MCP"),
             Self::Operations { .. } => bail!("`config operations` reads through API v2, not MCP"),
             Self::Describe { .. } => bail!("`config describe` reads through API v2, not MCP"),
             Self::Propose { .. } => bail!("`config propose` writes through API v2, not MCP"),
@@ -349,17 +404,180 @@ impl Tool {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct OverrideGroup {
+    pub key: String,
+    count: usize,
+    pub repositories: Vec<OverrideRepository>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct OverrideRepository {
+    repository_id: Uuid,
+    pub full_name: String,
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_source: Option<OverrideFile>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct OverrideFile {
+    pub path: String,
+    pub line: usize,
+    pub commit_sha: String,
+}
+
+async fn override_pages<T: serde::de::DeserializeOwned>(
+    origin: &Origin,
+    token: Option<&SecretString>,
+    org: Option<Uuid>,
+    key: Option<&str>,
+) -> anyhow::Result<Vec<T>> {
+    #[derive(Deserialize)]
+    struct Page<T> {
+        items: Vec<T>,
+        next_cursor: Option<String>,
+    }
+
+    let mut items = Vec::new();
+    let mut cursor = None;
+    loop {
+        // The service visits at most 25 candidates per request. A page can
+        // have a continuation even when none of its candidates are visible.
+        let query: Vec<_> = [("key", key), ("cursor", cursor.as_deref())]
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?)))
+            .collect();
+        let document = organization_document(
+            origin.clone(),
+            token.cloned(),
+            org,
+            "config overrides",
+            "organization",
+            &[],
+            &query,
+            None,
+        )
+        .await?;
+        let page: Page<T> =
+            serde_json::from_value(document).context("invalid repository override page")?;
+        items.extend(page.items);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Ok(items);
+        }
+    }
+}
+
+async fn overrides(
+    origin: &Origin,
+    token: Option<&SecretString>,
+    org: Option<Uuid>,
+    key: Option<String>,
+    json: bool,
+) -> anyhow::Result<Verdict> {
+    let as_json = tools::prints_json(json, std::io::stdout().is_terminal());
+    let groups = if let Some(key) = key {
+        let repositories = override_pages(origin, token, org, Some(&key)).await?;
+        if as_json {
+            return tools::json(&json!({"items": repositories, "next_cursor": null}));
+        }
+        vec![OverrideGroup {
+            key,
+            count: repositories.len(),
+            repositories,
+        }]
+    } else {
+        let mut groups = std::collections::BTreeMap::new();
+        for page in override_pages::<OverrideGroup>(origin, token, org, None).await? {
+            let group = groups
+                .entry(page.key.clone())
+                .or_insert_with(|| OverrideGroup {
+                    key: page.key,
+                    count: 0,
+                    repositories: Vec::new(),
+                });
+            group.count += page.count;
+            group.repositories.extend(page.repositories);
+        }
+        // Summary pages include only five examples per key. A key-specific
+        // traversal has its own cursor and replaces the samples entirely.
+        for group in groups.values_mut() {
+            if group.count > group.repositories.len() {
+                group.repositories = override_pages(origin, token, org, Some(&group.key)).await?;
+                group.count = group.repositories.len();
+            }
+        }
+        let groups: Vec<_> = groups.into_values().collect();
+        if as_json {
+            return tools::json(&json!({"items": groups, "next_cursor": null}));
+        }
+        groups
+    };
+    let mut out = std::io::stdout().lock();
+    for line in render::config_overrides(&groups) {
+        writeln!(out, "{line}")?;
+    }
+    Ok(Verdict::Done)
+}
+
+/// Prints a `config get --explain` document, which a successful read must
+/// carry as an `explain` object: an empty object explains no settings. The
+/// check comes before the output choice so a script never takes an
+/// unexplained reply as the explained read it asked for. Named `keys` keep
+/// only those settings in both the table and the JSON document.
+fn read_explained(mut document: Value, keys: &[String], json: bool) -> anyhow::Result<Verdict> {
+    let explain = document
+        .get_mut("explain")
+        .and_then(Value::as_object_mut)
+        .context("the service's configuration read has no `explain` object")?;
+    only_named(explain, keys)?;
+    tools::read(&document, json, render::config_explain)
+}
+
+/// Keeps the named settings of an `explain` object in the order the service
+/// sent them, or all of them when none is named. A key the read does not
+/// explain fails, naming it, so a mistyped key never reads as silence.
+fn only_named(explain: &mut serde_json::Map<String, Value>, keys: &[String]) -> anyhow::Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut unknown: Vec<&str> = Vec::new();
+    for key in keys {
+        if !explain.contains_key(key) && !unknown.contains(&key.as_str()) {
+            unknown.push(key);
+        }
+    }
+    if !unknown.is_empty() {
+        bail!(
+            "this configuration read has no setting {}; run `config get --explain` to list the keys",
+            unknown
+                .iter()
+                .map(|key| format!("`{key}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    explain.retain(|key, _| keys.contains(key));
+    Ok(())
+}
+
 pub(crate) async fn run(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
+    ca_cert: Option<&std::path::Path>,
     command: Command,
     style: Style,
 ) -> anyhow::Result<Verdict> {
     let (command, summarize) = match command {
+        Command::Overrides { key, json } => {
+            return overrides(&origin, token.as_ref(), org, key, json).await;
+        }
         Command::Tool(Tool::Get {
             enterprise: Some(enterprise),
             explain,
+            keys,
             json,
             ..
         }) => {
@@ -367,7 +585,7 @@ pub(crate) async fn run(
             // names locks; JSON output keeps the plain read.
             let table = !tools::prints_json(json, std::io::stdout().is_terminal());
             let query = (explain || table).then_some(("explain", "true"));
-            let document = enterprise_document(
+            let answer = enterprise_answer(
                 origin,
                 token,
                 org,
@@ -377,8 +595,12 @@ pub(crate) async fn run(
                 None,
             )
             .await?;
+            let document = match answer {
+                Ok(document) => document,
+                Err(refusal) => return refusal.print(json),
+            };
             if explain {
-                return tools::read(&document, json, render::config_explain);
+                return read_explained(document, &keys, json);
             }
             print_view(&document, json, || {
                 render::config_enterprise(&document, style)
@@ -387,12 +609,44 @@ pub(crate) async fn run(
         }
         Command::Tool(Tool::Get {
             explain: true,
+            keys,
             repo,
             json,
             ..
         }) => {
-            let document = organization_config(origin, token, org, repo.as_deref(), None).await?;
-            return tools::read(&document, json, render::config_explain);
+            let answer = organization_config(origin, token, org, repo.as_deref(), None).await?;
+            let document = match answer {
+                Ok(document) => document,
+                Err(refusal) => return refusal.print(json),
+            };
+            return read_explained(document, &keys, json);
+        }
+        Command::Tool(Tool::Schema { keys, json }) => {
+            let mut document = organization_document(
+                origin,
+                token,
+                org,
+                "config schema",
+                "organization",
+                &[],
+                &[],
+                None,
+            )
+            .await?;
+            if !keys.is_empty() {
+                let settings = document
+                    .get_mut("settings")
+                    .and_then(Value::as_array_mut)
+                    .context("the service's configuration schema has no settings list")?;
+                let mut missing: std::collections::BTreeSet<_> =
+                    keys.iter().map(String::as_str).collect();
+                settings
+                    .retain(|entry| entry["key"].as_str().is_some_and(|key| missing.remove(key)));
+                if let Some(key) = missing.first() {
+                    bail!("unknown configuration key `{}`", crate::text::one_line(key));
+                }
+            }
+            return readable(&document, json, || render::config_schema(&document, style));
         }
         Command::Tool(Tool::Operations {
             area,
@@ -457,6 +711,14 @@ pub(crate) async fn run(
                 .with_context(|| format!("could not read {}", file.display()))?;
             let mut change: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)
                 .with_context(|| format!("{} must contain a JSON change object", file.display()))?;
+            // A map keeps only the last of repeated members, so a repeated
+            // member would silently drop part of the proposal.
+            if let Err(error) = serde_json::from_slice::<UniqueJson>(&bytes) {
+                bail!(
+                    "{} is ambiguous: {error}; keep one member with that name in each object",
+                    file.display()
+                );
+            }
             // The path names the organization. A file that names one must
             // name the selected one, checked before anything is sent.
             if let Some(target) = change.remove("organization_id") {
@@ -474,7 +736,8 @@ pub(crate) async fn run(
             }
             // Every invocation is a new proposal.
             change.insert("request_id".to_owned(), json!(Uuid::now_v7()));
-            let document = organization_document(
+            let prefix = crate::setup::program_prefix("proofline", Some(&origin), org, ca_cert);
+            let answer = organization_answer(
                 origin,
                 token,
                 org,
@@ -483,9 +746,16 @@ pub(crate) async fn run(
                 &[],
                 &[],
                 Some(Value::Object(change)),
+                None,
             )
             .await?;
-            return tools::read(&document, json, render::config_proposal);
+            let document = match answer {
+                Ok(document) => document,
+                Err(refusal) => return refusal.print(json),
+            };
+            return tools::read(&document, json, |document| {
+                render::config_proposal(document, &prefix)
+            });
         }
         Command::Apply {
             change_id: Some(change_id),
@@ -559,6 +829,27 @@ pub(crate) async fn run(
             )
             .await;
         }
+        Command::Unset {
+            keys,
+            repo,
+            revision,
+            idempotency_key,
+            json,
+        } => {
+            return write_configuration(
+                origin,
+                token,
+                org,
+                "config unset",
+                repo,
+                PlanMethod::Patch,
+                json!({ "unset": keys }),
+                &revision,
+                idempotency_key,
+                json,
+            )
+            .await;
+        }
         // An installer read is a script to save, so it stays JSON.
         Command::Tool(
             command @ Tool::Get {
@@ -599,10 +890,19 @@ pub(crate) async fn run(
             json,
         } => {
             let enterprise_put = enterprise.is_some() && method == PlanMethod::Put;
-            let input = configuration_input(&file, enterprise_put).await?;
-            let body = json!({"method": method.wire(), "input": input});
-            let plan = if let Some(enterprise) = enterprise {
-                enterprise_document(
+            let mut input = configuration_input(&file, enterprise_put).await?;
+            let filter_bot_apps = match &mut input {
+                Value::Object(input) if enterprise.is_none() && method == PlanMethod::Patch => {
+                    input.remove("filter_bot_apps")
+                }
+                _ => None,
+            };
+            let mut body = json!({"method": method.wire(), "input": input});
+            if let Some(apps) = filter_bot_apps {
+                body["filter_bot_apps"] = apps;
+            }
+            let answer = if let Some(enterprise) = enterprise {
+                enterprise_answer(
                     origin,
                     token,
                     org,
@@ -616,15 +916,29 @@ pub(crate) async fn run(
                 let repo = repo.map(|id| id.to_string());
                 organization_config(origin, token, org, repo.as_deref(), Some(body)).await?
             };
+            let plan = match answer {
+                Ok(plan) => plan,
+                Err(refusal) => return refusal.print(json),
+            };
+            // Read validity before printing, so a terminal, a pipe and
+            // `--json` agree on it and a malformed plan prints nothing.
+            let refused = !render::plan_lists(&plan)?.1.is_empty();
             print_view(&plan, json, || render::config_plan(&plan, style))?;
-            return Ok(Verdict::Done);
+            return Ok(if refused {
+                Verdict::Blocked
+            } else {
+                Verdict::Done
+            });
         }
     };
     let (name, arguments) = command.request().await?;
+    let prefix = crate::setup::program_prefix("proofline", Some(&origin), org, ca_cert);
     let (result, verdict, _) = call(origin, token, org, name, arguments).await?;
     // A refusal keeps its JSON document on stdout.
     if summarize && result.get("isError").and_then(Value::as_bool) != Some(true) {
-        print_view(&result, false, || render::config_summary(&result, style))?;
+        print_view(&result, false, || {
+            render::config_summary(&result, &prefix, style)
+        })?;
     } else {
         tools::json(&result)?;
     }
@@ -685,7 +999,13 @@ async fn write_configuration(
         "organization"
     };
     let parameter = repo.as_deref().map(|id| ("repo_id", id));
-    let binding = binding_for_shape(command, target, Some(method.write_shape()))?;
+    // `config unset` sends the same PATCH that `config set` is bound to.
+    let operation = if command == "config unset" {
+        "config set"
+    } else {
+        command
+    };
+    let binding = binding_for_shape(operation, target, Some(method.write_shape()))?;
     let request = JsonRequest::Conditional(ConditionalWrite {
         method: &binding.method,
         body: input,
@@ -694,8 +1014,9 @@ async fn write_configuration(
             ("Idempotency-Key", idempotency_key.to_string()),
         ],
     });
+    let environment_token = token.is_some();
     let (_, answer) = send_organization_operation(
-        origin,
+        origin.clone(),
         token,
         org,
         command,
@@ -706,46 +1027,66 @@ async fn write_configuration(
         request,
     )
     .await?;
-    match answer {
+    match answer.map_err(ApiError::from) {
         Ok(receipt) => {
             let revision = receipt["revision"]
                 .as_str()
                 .filter(|revision| !revision.is_empty())
                 .context("the configuration write receipt is missing its saved revision")?;
             print_view(&receipt, json, || {
-                Ok(vec![format!(
+                let mut lines = vec![format!(
                     "Saved configuration revision {}",
                     crate::text::terminal_safe(revision)
-                )])
+                )];
+                lines.extend(render::file_warnings(&receipt));
+                Ok(lines)
             })?;
             Ok(Verdict::Done)
         }
         Err(error) => {
-            if let Some(ConfigurationProblem::ApprovalRequired {
-                approval_id,
-                approval_url,
-                approval_categories,
-            }) = error.configuration()
-            {
-                let pending = json!({
-                    "type": error.problem_type(),
-                    "approval_id": approval_id,
-                    "approval_url": approval_url,
-                    "approval_categories": approval_categories,
-                });
-                print_view(&pending, json, || {
-                    Ok(vec![
-                        format!("Approval required for {}", approval_categories.join(", ")),
-                        format!("Approve in the browser at {approval_url}"),
-                    ])
-                })?;
-                return Ok(Verdict::NotComplete);
+            match error.configuration() {
+                Some(ConfigurationProblem::ApprovalRequired {
+                    approval_id,
+                    approval_url,
+                    approval_categories,
+                }) => {
+                    let pending = json!({
+                        "type": error.problem_type(),
+                        "approval_id": approval_id,
+                        "approval_url": approval_url,
+                        "approval_categories": approval_categories,
+                    });
+                    print_view(&pending, json, || {
+                        Ok(vec![
+                            format!("Approval required for {}", approval_categories.join(", ")),
+                            format!("Approve in the browser at {approval_url}"),
+                        ])
+                    })?;
+                    return Ok(Verdict::NotComplete);
+                }
+                Some(ConfigurationProblem::KeyOwnedByFile { key, owner }) if json => {
+                    tools::json(&json!({
+                        "type": error.problem_type(),
+                        "key": key,
+                        "owner": {"path": owner.path, "commit_sha": owner.commit_sha, "line": owner.line},
+                    }))?;
+                }
+                Some(ConfigurationProblem::KeyLocked { key, owner }) if json => {
+                    tools::json(&json!({
+                        "type": error.problem_type(),
+                        "key": key,
+                        "owner": {"layer": owner.layer, "resource_id": owner.resource_id},
+                    }))?;
+                }
+                _ => {}
             }
             Err(configuration_write_refusal(
                 error,
                 command,
                 target,
                 &binding.token_scope,
+                &origin,
+                environment_token,
             ))
         }
     }
@@ -756,6 +1097,8 @@ fn configuration_write_refusal(
     command: &str,
     target: &str,
     scope: &str,
+    origin: &Origin,
+    environment_token: bool,
 ) -> anyhow::Error {
     let detail = match error.configuration() {
         Some(ConfigurationProblem::InvalidConfiguration { errors }) if !errors.is_empty() => {
@@ -775,13 +1118,17 @@ fn configuration_write_refusal(
         )),
         _ => None,
     };
-    let refusal = organization_refusal(
-        error,
-        &format!("`{command}` on the {target}"),
-        target,
-        scope,
-        &format!("proofline login --add-scope {scope}"),
-    );
+    let what = format!("`{command}` on the {target}");
+    let refusal =
+        configuration_refusal(error, &what, &[scope], origin, environment_token, |error| {
+            organization_refusal(
+                error,
+                &what,
+                target,
+                scope,
+                &format!("proofline login --add-scope {scope}"),
+            )
+        });
     match detail {
         Some(detail) => refusal.context(detail),
         None => refusal,
@@ -815,6 +1162,7 @@ async fn approval(
     if binding.method != "GET" {
         bail!("`config approval` must be a GET, not {}", binding.method);
     }
+    let environment_token = token.is_some();
     let credential = credentials::load_api(&origin, token, org)
         .await
         .map_err(|error| crate::sign_in_for(error, "the approval read", APPROVAL_LOGIN))?
@@ -841,7 +1189,7 @@ async fn approval(
     read_approval(wait, view, async || {
         send(&http, &credential.token, &segments, &[], JsonRequest::Get)
             .await
-            .map_err(approval_refusal)
+            .map_err(|error| approval_refusal(error, http.origin(), environment_token))
     })
     .await
 }
@@ -943,27 +1291,34 @@ async fn read_approval(
     })
 }
 
-/// The approval read's refusal, with the sign-in to run when it lacks the scope.
-fn approval_refusal(error: ApiError) -> anyhow::Error {
-    if error.is_private_beta_required() {
-        return error.into();
-    }
-    let needs_scope = matches!(
+fn approval_refusal(error: ApiError, origin: &Origin, environment_token: bool) -> anyhow::Error {
+    const WHAT: &str = "the approval read";
+    configuration_refusal(
         error,
-        ApiError::Problem {
-            status: 401 | 403,
-            ..
-        }
-    );
-    if needs_scope {
-        crate::hinted(
-            error,
-            "the approval read needs the org:read scope",
-            format!("run `{APPROVAL_LOGIN}`"),
-        )
-    } else {
-        refused(error, "the approval read")
-    }
+        WHAT,
+        &["org:read"],
+        origin,
+        environment_token,
+        |error| {
+            if !error.is_private_beta_required()
+                && matches!(
+                    error,
+                    ApiError::Problem {
+                        status: 401 | 403,
+                        ..
+                    }
+                )
+            {
+                crate::hinted(
+                    error,
+                    "the approval read needs the org:read scope",
+                    format!("run `{APPROVAL_LOGIN}`"),
+                )
+            } else {
+                refused(error, WHAT)
+            }
+        },
+    )
 }
 
 /// One variant of a generated binding: the public operation a command calls.
@@ -1207,10 +1562,13 @@ pub(crate) enum LearningsCommand {
     /// repository ID. A terminal prints each learning's status (from its
     /// latest decision, with the reason a returned approval came back),
     /// repository (`organization` for an organization learning), ID and
-    /// sentence. `--json`, or output that is not a terminal, adds each
-    /// learning's `last_confirmed_at` and evidence references, and the page's
-    /// `reviews_read_review_md`. Select the organization with --org or the
-    /// stored sign-in.
+    /// sentence. Below an approved learning's row it prints `REVIEW.md pull
+    /// request <url>`, or says the pull request is pending or failed. Below a
+    /// returned approval with a fixable cause it prints `Fix before approving
+    /// again: …`. `--json`, or output that is not a terminal, adds each
+    /// learning's `last_confirmed_at`, evidence references, `review_md_move`
+    /// and `returned`, and the page's `reviews_read_review_md`. Select the
+    /// organization with --org or the stored sign-in.
     List {
         /// List only this repository's learnings. Keep it when continuing with
         /// a cursor.
@@ -1378,18 +1736,35 @@ async fn enterprise_document(
     query: &[(&str, &str)],
     body: Option<Value>,
 ) -> anyhow::Result<Value> {
+    Ok(enterprise_answer(origin, token, org, command, parameters, query, body).await??)
+}
+
+/// Execute one generated enterprise binding as [`enterprise_document`] does,
+/// and return a refusal with the service's problem document.
+async fn enterprise_answer(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    parameters: &[(&str, &str)],
+    query: &[(&str, &str)],
+    body: Option<Value>,
+) -> anyhow::Result<Result<Value, Refusal>> {
     let expected = if body.is_some() { "POST" } else { "GET" };
     let (token, segments) = enterprise_request(token, org, command, parameters, expected)?;
     let http = Http::new(origin)?;
-    send(
+    let answer = answer(
         &http,
         &token,
         &segments,
         query,
         JsonRequest::read_or_post(body, None),
     )
-    .await
-    .map_err(|error| refused(error, &format!("`{command} --enterprise`")))
+    .await;
+    Ok(answer.map_err(|problem| Refusal {
+        error: refused(*problem.error, &format!("`{command} --enterprise`")),
+        document: problem.document,
+    }))
 }
 
 /// Resolve one enterprise route and its explicit grant before any request.
@@ -1426,7 +1801,7 @@ async fn organization_config(
     org: Option<Uuid>,
     repository: Option<&str>,
     plan: Option<Value>,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<Result<Value, Refusal>> {
     let (command, mut query) = if plan.is_some() {
         ("config plan", Vec::new())
     } else {
@@ -1435,15 +1810,15 @@ async fn organization_config(
     let repo_id = repository
         .and_then(|repository| Uuid::parse_str(repository).ok())
         .map(|id| id.to_string());
-    let (target, parameter) = match (repo_id.as_deref(), repository) {
-        (Some(id), _) => ("repository", Some(("repo_id", id))),
+    let (target, parameter, named_repository) = match (repo_id.as_deref(), repository) {
+        (Some(id), _) => ("repository", Some(("repo_id", id)), None),
         (None, Some(repository)) => {
             query.push(("repository", repository));
-            ("repository_name", None)
+            ("repository_name", None, Some(repository))
         }
-        (None, None) => ("organization", None),
+        (None, None) => ("organization", None, None),
     };
-    organization_document(
+    organization_answer(
         origin,
         token,
         org,
@@ -1452,6 +1827,7 @@ async fn organization_config(
         parameter.as_slice(),
         &query,
         plan,
+        named_repository,
     )
     .await
 }
@@ -1469,17 +1845,180 @@ pub(crate) async fn organization_document(
     query: &[(&str, &str)],
     body: Option<Value>,
 ) -> anyhow::Result<Value> {
+    Ok(organization_answer(
+        origin, token, org, command, target, parameters, query, body, None,
+    )
+    .await??)
+}
+
+/// Send one generated organization binding as [`organization_document`]
+/// does, and return a refusal with the service's problem document.
+async fn organization_answer(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    target: &str,
+    parameters: &[(&str, &str)],
+    query: &[(&str, &str)],
+    body: Option<Value>,
+    named_repository: Option<&str>,
+) -> anyhow::Result<Result<Value, Refusal>> {
+    let config_scopes: &[&str] = match command {
+        "config describe" => &["org:read", "org:configure"],
+        "config plan" | "config propose" => &["org:configure"],
+        "config get" | "config operations" | "config schema" | "config overrides" => &["org:read"],
+        _ => &[],
+    };
     let (scope, login) = match (command, &body) {
         ("config describe", _) => ("org:configure", DESCRIBE_LOGIN),
         (_, Some(_)) => ("org:configure", PLAN_LOGIN),
         (_, None) => ("org:read", APPROVAL_LOGIN),
     };
-    let what = format!("`{command}` on the {target}");
-    let (_, answer) = organization_request(
-        origin, token, org, command, target, parameters, query, body, None,
+    // Keep the generated binding key for routing, and the typed name for display.
+    let what = named_repository.map_or_else(
+        || format!("`{command}` on the {target}"),
+        |name| {
+            format!(
+                "`{command}` on the repository {}",
+                crate::text::one_line(name)
+            )
+        },
+    );
+    let recovery = (!config_scopes.is_empty()).then(|| (origin.clone(), token.is_some()));
+    let (_, answer) = organization_operation(
+        origin,
+        token,
+        org,
+        command,
+        target,
+        parameters,
+        query,
+        JsonRequest::read_or_post(body, None),
     )
     .await?;
-    answer.map_err(|error| organization_refusal(error, &what, target, scope, login))
+    Ok(answer.map_err(|problem| {
+        let error = match recovery {
+            Some((origin, environment_token)) => configuration_refusal(
+                *problem.error,
+                &what,
+                config_scopes,
+                &origin,
+                environment_token,
+                |error| {
+                    if command != "config get" {
+                        return organization_refusal(error, &what, target, scope, login);
+                    }
+                    explain_refusal(error, &what, target, &origin, environment_token, scope)
+                },
+            ),
+            None => organization_refusal(*problem.error, &what, target, scope, login),
+        };
+        Refusal {
+            error,
+            document: problem.document,
+        }
+    }))
+}
+
+/// The recovery for a read refused for a confirmed missing `scope`.
+pub(crate) fn scope_recovery(origin: &Origin, environment_token: bool, scope: &str) -> String {
+    configuration_scope_recovery(origin, environment_token, &[scope])
+}
+
+fn scope_requirement(scopes: &[&str]) -> String {
+    match scopes {
+        [scope] => format!("{scope} scope"),
+        _ => format!("{} scopes", scopes.join(" and ")),
+    }
+}
+
+fn scope_login(origin: &Origin, scopes: &[&str]) -> String {
+    format!(
+        "{}login --add-scope {}",
+        crate::setup::command_prefix(Some(origin), None),
+        scopes.join(" --add-scope ")
+    )
+}
+
+/// Login uses the selected service and requires unsetting an environment token first.
+fn configuration_scope_recovery(
+    origin: &Origin,
+    environment_token: bool,
+    scopes: &[&str],
+) -> String {
+    let login = scope_login(origin, scopes);
+    if environment_token {
+        format!(
+            "replace `PROOFLINE_TOKEN` with a token that has the {}, or unset it and run `{login}`",
+            scope_requirement(scopes)
+        )
+    } else {
+        format!("run `{login}`")
+    }
+}
+
+fn configuration_refusal(
+    error: ApiError,
+    what: &str,
+    scopes: &[&str],
+    origin: &Origin,
+    environment_token: bool,
+    fallback: impl FnOnce(ApiError) -> anyhow::Error,
+) -> anyhow::Error {
+    let every_repository = match classify_auth_refusal(&error, scopes) {
+        Some(AuthRefusal::MissingScopeForEveryRepository) => true,
+        Some(AuthRefusal::MissingScope) => false,
+        _ => return fallback(error),
+    };
+    let requirement = scope_requirement(scopes);
+    let recovery = configuration_scope_recovery(origin, environment_token, scopes);
+    let (diagnostic, hint) = if every_repository {
+        (
+            format!("{what} needs a sign-in with the {requirement} for every repository"),
+            format!("{recovery} and allow every repository when you approve it"),
+        )
+    } else {
+        (format!("{what} needs the {requirement}"), recovery)
+    };
+    crate::hinted(refused(error, what), diagnostic, hint)
+}
+
+/// Word an explained read's refusal for the credential that sent it. Login
+/// refuses while `PROOFLINE_TOKEN` is set, so a 401 tells an environment token
+/// to replace or unset it first. A typed `sso_required` 403 gets the single
+/// sign-on recovery `doctor` gives.
+fn explain_refusal(
+    error: ApiError,
+    what: &str,
+    target: &str,
+    origin: &Origin,
+    environment_token: bool,
+    scope: &str,
+) -> anyhow::Error {
+    let login = scope_login(origin, &[scope]);
+    match (error.status(), error.code()) {
+        (Some(401), _) => {
+            let hint = if environment_token {
+                format!(
+                    "replace `PROOFLINE_TOKEN` with a valid token that has the {scope} scope, or unset it and run `{login}`"
+                )
+            } else {
+                format!("run `{login}`")
+            };
+            crate::hinted(
+                refused(error, what),
+                format!("{what} needs a valid sign-in with the {scope} scope"),
+                hint,
+            )
+        }
+        (Some(403), Some("sso_required")) => crate::hinted(
+            refused(error, what),
+            format!("{what} needs single sign-on"),
+            "complete single sign-on in the Proofline console, then retry",
+        ),
+        _ => organization_refusal(error, what, target, scope, &login),
+    }
 }
 
 /// The cause of an HTTP 401 or 403 refusal on an organization endpoint,
@@ -1500,7 +2039,7 @@ enum AuthRefusal {
     AmbiguousForbidden,
 }
 
-fn classify_auth_refusal(error: &ApiError, scope: &str) -> Option<AuthRefusal> {
+fn classify_auth_refusal(error: &ApiError, scopes: &[&str]) -> Option<AuthRefusal> {
     if error.is_private_beta_required() {
         return None;
     }
@@ -1511,7 +2050,7 @@ fn classify_auth_refusal(error: &ApiError, scope: &str) -> Option<AuthRefusal> {
         401 => Some(AuthRefusal::Unauthenticated),
         403 => {
             let restricted = is_repository_restriction(detail);
-            if is_missing_scope(detail, scope) {
+            if scopes.iter().any(|scope| is_missing_scope(detail, scope)) {
                 Some(if restricted {
                     AuthRefusal::MissingScopeForEveryRepository
                 } else {
@@ -1585,7 +2124,7 @@ pub(crate) fn organization_refusal(
     scope: &str,
     login: &str,
 ) -> anyhow::Error {
-    let classification = classify_auth_refusal(&error, scope);
+    let classification = classify_auth_refusal(&error, &[scope]);
     let error = refused(error, what);
     let organization_wide = !matches!(target, "repository" | "repository_name");
     match classification {
@@ -1638,7 +2177,7 @@ pub(crate) async fn organization_request(
     body: Option<Value>,
     idempotency_key: Option<Uuid>,
 ) -> anyhow::Result<(Uuid, Result<Value, ApiError>)> {
-    organization_operation(
+    let (organization, answer) = organization_operation(
         origin,
         token,
         org,
@@ -1648,7 +2187,8 @@ pub(crate) async fn organization_request(
         query,
         JsonRequest::read_or_post(body, idempotency_key),
     )
-    .await
+    .await?;
+    Ok((organization, answer.map_err(ApiError::from)))
 }
 
 pub(crate) async fn disconnect_request(
@@ -1673,7 +2213,7 @@ pub(crate) async fn disconnect_request(
         },
     )
     .await?;
-    Ok(answer)
+    Ok(answer.map_err(ApiError::from))
 }
 
 /// Send a generated organization binding's conditional write, a PATCH or a
@@ -1697,7 +2237,7 @@ pub(crate) async fn conditional_request(
         JsonRequest::Conditional(write),
     )
     .await?;
-    Ok(answer)
+    Ok(answer.map_err(ApiError::from))
 }
 
 /// A PATCH or PUT with the JSON body and the conditional and idempotency
@@ -1749,7 +2289,7 @@ async fn organization_operation(
     parameters: &[(&str, &str)],
     query: &[(&str, &str)],
     request: JsonRequest<'_>,
-) -> anyhow::Result<(Uuid, Result<Value, ApiError>)> {
+) -> anyhow::Result<(Uuid, Result<Value, Problem>)> {
     let method = request.method();
     let binding = binding(command, target)?;
     if binding.method != method {
@@ -1774,7 +2314,7 @@ async fn send_organization_operation(
     parameters: &[(&str, &str)],
     query: &[(&str, &str)],
     request: JsonRequest<'_>,
-) -> anyhow::Result<(Uuid, Result<Value, ApiError>)> {
+) -> anyhow::Result<(Uuid, Result<Value, Problem>)> {
     // An environment token without an organization would require a discovery request.
     if token.is_some() && org.is_none() {
         bail!(
@@ -1797,7 +2337,7 @@ async fn send_organization_operation(
     parameters.push(("org_id", &organization));
     let segments = route(&binding.path, &parameters)?;
     let http = Http::new(origin)?;
-    let answer = send(&http, &credential.token, &segments, query, request).await;
+    let answer = answer(&http, &credential.token, &segments, query, request).await;
     Ok((credential.organization_id, answer))
 }
 
@@ -1809,6 +2349,69 @@ async fn send(
     query: &[(&str, &str)],
     request: JsonRequest<'_>,
 ) -> Result<Value, ApiError> {
+    answer(http, token, segments, query, request)
+        .await
+        .map_err(ApiError::from)
+}
+
+/// A refusal from the service with the JSON problem document its answer
+/// carried, so a JSON-mode command can print the document as the service
+/// wrote it.
+struct Problem {
+    error: Box<ApiError>,
+    document: Option<Value>,
+}
+
+impl From<ApiError> for Problem {
+    fn from(error: ApiError) -> Self {
+        Self {
+            error: Box::new(error),
+            document: None,
+        }
+    }
+}
+
+impl From<Problem> for ApiError {
+    fn from(problem: Problem) -> Self {
+        *problem.error
+    }
+}
+
+/// A command's refusal and the service's problem document behind it.
+struct Refusal {
+    error: anyhow::Error,
+    document: Option<Value>,
+}
+
+impl Refusal {
+    /// Print the problem document on stdout in JSON mode and return the
+    /// command's error, which still reports on stderr and sets the exit
+    /// status. A terminal gets the error alone.
+    fn print(self, json: bool) -> anyhow::Result<Verdict> {
+        if let Some(document) = &self.document
+            && tools::prints_json(json, std::io::stdout().is_terminal())
+        {
+            tools::json(document)?;
+        }
+        Err(self.error)
+    }
+}
+
+impl From<Refusal> for anyhow::Error {
+    fn from(refusal: Refusal) -> Self {
+        refusal.error
+    }
+}
+
+/// Send one request and return the JSON document of its answer, or the
+/// refusal with its problem document.
+async fn answer(
+    http: &Http,
+    token: &SecretString,
+    segments: &[String],
+    query: &[(&str, &str)],
+    request: JsonRequest<'_>,
+) -> Result<Value, Problem> {
     let mut url = http.origin().join(segments.iter().map(String::as_str));
     if !query.is_empty() {
         url.query_pairs_mut().extend_pairs(query.iter().copied());
@@ -1844,9 +2447,12 @@ async fn send(
         )
         .await?;
     if !reply.status.is_success() {
-        return Err(http.problem(&reply));
+        return Err(Problem {
+            error: Box::new(http.problem(&reply)),
+            document: serde_json::from_slice(&reply.body).ok(),
+        });
     }
-    serde_json::from_slice(&reply.body).map_err(|error| http.protocol(error.to_string()))
+    serde_json::from_slice(&reply.body).map_err(|error| http.protocol(error.to_string()).into())
 }
 
 /// The command's error for a refusal, naming the server's problem type.
@@ -1882,6 +2488,14 @@ async fn configuration_input(
         .await
         .with_context(|| format!("could not read {}", file.display()))?;
     let input = if let Ok(input) = serde_json::from_slice::<Value>(&bytes) {
+        // `Value` keeps only the last of repeated members, so a repeated member
+        // would silently drop a setting from the request.
+        if let Err(error) = serde_json::from_slice::<UniqueJson>(&bytes) {
+            bail!(
+                "{} is ambiguous: {error}; keep one member with that name in each object",
+                file.display()
+            );
+        }
         input
     } else {
         let text = std::str::from_utf8(&bytes)
@@ -1950,7 +2564,31 @@ pub(crate) async fn call(
     let credential = credentials::mcp_credential(&origin, token, org)
         .await
         .map_err(|error| crate::sign_in_for(error, "configuration", LOGIN))?;
-    let value = match mcp::call(&Http::new(origin)?, &credential, name, arguments).await {
+    call_as(origin, &credential, name, arguments).await
+}
+
+/// [`call`] for `setup status` and `setup candidates`, which read with the
+/// stored setup grant `init` used when it is current for `org`.
+pub(crate) async fn setup_read(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    name: &'static str,
+    arguments: Value,
+) -> anyhow::Result<(Value, Verdict, Uuid)> {
+    let credential = credentials::setup_read_credential(&origin, token, org)
+        .await
+        .map_err(|error| crate::sign_in_for(error, "configuration", LOGIN))?;
+    call_as(origin, &credential, name, arguments).await
+}
+
+async fn call_as(
+    origin: Origin,
+    credential: &credentials::Credential,
+    name: &'static str,
+    arguments: Value,
+) -> anyhow::Result<(Value, Verdict, Uuid)> {
+    let value = match mcp::call(&Http::new(origin)?, credential, name, arguments).await {
         // MCP admission refuses a sign-in without `reviews:read` before any
         // tool runs, so no tool refusal names the missing scope.
         Err(error @ mcp::McpError::Http(McpHttpError::Http(401 | 403))) => {
@@ -1986,13 +2624,21 @@ pub(crate) async fn call(
         }
         _ => {}
     }
-    let held = name == "apply_change"
-        && value
-            .pointer("/structuredContent/data/applied")
-            .and_then(Value::as_bool)
-            == Some(false);
-    let verdict = if refused || held {
+    let data = value
+        .pointer("/structuredContent/data")
+        .filter(|_| name == "apply_change");
+    let unapplied = data
+        .and_then(|data| data.get("applied"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    // Only a change awaiting approval carries its approval link; a rejected or
+    // expired one ends unapplied without it. Exit 2 matches `config apply
+    // --file` and `config approval --wait` for the same pending state.
+    let awaiting = unapplied && data.and_then(|data| data.get("approval_url")).is_some();
+    let verdict = if refused || (unapplied && !awaiting) {
         Verdict::Blocked
+    } else if awaiting {
+        Verdict::NotComplete
     } else {
         Verdict::Done
     };
@@ -2132,6 +2778,80 @@ mod tests {
     }
 
     #[test]
+    fn explain_takes_keys_anywhere_and_keys_require_it() {
+        let parse = |args: &[&str]| Config::try_parse_from([&["config", "get"], args].concat());
+        let keys = |args: &[&str]| match parse(args).unwrap().command {
+            super::Tool::Get {
+                explain,
+                keys,
+                json,
+                ..
+            } => (explain, keys, json),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(keys(&["--explain"]), (true, vec![], false));
+        let named = (
+            true,
+            vec!["review_depth".to_owned(), "strictness".to_owned()],
+            true,
+        );
+        assert_eq!(
+            keys(&["--explain", "review_depth", "strictness", "--json"]),
+            named
+        );
+        assert_eq!(
+            keys(&["review_depth", "--json", "strictness", "--explain"]),
+            named
+        );
+        assert!(parse(&["review_depth"]).is_err());
+    }
+
+    #[test]
+    fn named_keys_keep_their_settings_and_an_unknown_key_is_named() {
+        let mut document = json!({"explain": {
+            "proof": {"value": "anthropic", "source": {"kind": "defaults"}},
+            "strictness": {
+                "value": "HIGH",
+                "source": {"kind": "document", "layer": "organization", "revision": "9"},
+                "file_owner": {"kind": "file", "path": ".proofline.yaml", "line": 2, "commit_sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"}
+            },
+            "review_depth": {"value": "NORMAL", "source": {"kind": "defaults"}}
+        }, "ignored": [
+            {"key": "review_depth", "reason": "file_cannot_own", "path": ".proofline.yaml", "commit_sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "line": 3},
+            {"key": "strictness", "reason": "locked", "path": ".proofline.yaml", "commit_sha": "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "line": 2}
+        ]});
+        let ignored = document["ignored"].clone();
+        let explain = document["explain"].as_object_mut().unwrap();
+        let error = super::only_named(
+            &mut explain.clone(),
+            &[
+                "proof".to_owned(),
+                "review_dpth".to_owned(),
+                "review_dpth".to_owned(),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("no setting `review_dpth`;"), "{error}");
+        super::only_named(&mut explain.clone(), &[]).unwrap();
+        super::only_named(explain, &["strictness".to_owned()]).unwrap();
+        // The table keeps only the named key's ignored line; the document
+        // keeps the service's list whole.
+        let lines = crate::render::config_explain(&document).unwrap();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[1].starts_with("strictness"), "{lines:?}");
+        assert!(
+            lines[1].ends_with("organization revision 9 (edit .proofline.yaml:2 at 4b825dc642cb)"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[2].ends_with(".proofline.yaml:2 at 4b825dc642cb: locked"),
+            "{lines:?}"
+        );
+        assert_eq!(document["ignored"], ignored);
+    }
+
+    #[test]
     fn the_enterprise_read_is_the_generated_public_operation() {
         let binding = super::binding("config get", "enterprise").unwrap();
         assert_eq!(binding.method, "GET");
@@ -2256,7 +2976,7 @@ mod tests {
         ] {
             let error = problem(403, detail);
             assert_eq!(
-                super::classify_auth_refusal(&error, "org:read"),
+                super::classify_auth_refusal(&error, &["org:read"]),
                 Some(super::AuthRefusal::MissingScope),
                 "{detail}"
             );
@@ -2285,7 +3005,7 @@ mod tests {
         ] {
             let error = problem(403, detail);
             assert_eq!(
-                super::classify_auth_refusal(&error, "org:read"),
+                super::classify_auth_refusal(&error, &["org:read"]),
                 Some(super::AuthRefusal::RepositoryRestriction),
                 "{detail}"
             );
@@ -2310,7 +3030,7 @@ mod tests {
 
         let ambiguous = problem(403, "Access refused.");
         assert_eq!(
-            super::classify_auth_refusal(&ambiguous, "org:read"),
+            super::classify_auth_refusal(&ambiguous, &["org:read"]),
             Some(super::AuthRefusal::AmbiguousForbidden)
         );
         let org_rendered = format!(
@@ -2358,7 +3078,7 @@ mod tests {
 
         let unauthorized = problem(401, "authentication required");
         assert_eq!(
-            super::classify_auth_refusal(&unauthorized, "org:configure"),
+            super::classify_auth_refusal(&unauthorized, &["org:configure"]),
             Some(super::AuthRefusal::Unauthenticated)
         );
         let unauth_rendered = format!(
@@ -2381,7 +3101,7 @@ mod tests {
         );
 
         assert_eq!(
-            super::classify_auth_refusal(&problem(404, "not found"), "org:read"),
+            super::classify_auth_refusal(&problem(404, "not found"), &["org:read"]),
             None
         );
     }
@@ -2403,7 +3123,7 @@ mod tests {
             "Slack is in private beta.",
             Some("urn:proofline:api:v2:forbidden"),
         );
-        assert_eq!(super::classify_auth_refusal(&org_beta, "org:read"), None);
+        assert_eq!(super::classify_auth_refusal(&org_beta, &["org:read"]), None);
         let org_rendered = format!(
             "{:#}",
             super::organization_refusal(
@@ -2428,7 +3148,11 @@ mod tests {
             "Enterprise configuration is in private beta.",
             Some("urn:proofline:api:v2:forbidden"),
         );
-        let approval_rendered = format!("{:#}", super::approval_refusal(approval_beta));
+        let origin = super::Origin::parse("https://api.example").unwrap();
+        let approval_rendered = format!(
+            "{:#}",
+            super::approval_refusal(approval_beta, &origin, true)
+        );
         assert_eq!(
             approval_rendered,
             format!("Enterprise configuration is in private beta. {PRIVATE_BETA_GUIDANCE}")

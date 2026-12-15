@@ -494,12 +494,27 @@ struct Defaults {
     defaults: Vec<KindDefault>,
 }
 
+/// The kind's copyable key, followed by the name the console shows for it
+/// when the two differ.
+fn kind_label(kind: &str) -> String {
+    let key = one_line(kind);
+    match kind {
+        "LATENT_RISK_FOUND" => format!("{key} (New problems)"),
+        "WEEKLY_SUMMARY" => format!("{key} (Weekly digest)"),
+        "DEPLOY_REGRESSION" => format!("{key} (Deploy regressions)"),
+        "INVESTIGATION_RESULT" => format!("{key} (Alert investigations)"),
+        "FIX_OFFERED" => format!("{key} (Fix pull requests ready for review)"),
+        "FIX_RECHECK_FAILED" => format!("{key} (Fix re-checks that find the problem remains)"),
+        _ => key,
+    }
+}
+
 /// The defaults as aligned columns under a header, then the revision.
 fn defaults_table(defaults: &Defaults) -> Vec<String> {
     let kinds: Vec<String> = defaults
         .defaults
         .iter()
-        .map(|default| one_line(&default.kind))
+        .map(|default| kind_label(&default.kind))
         .collect();
     let width = kinds
         .iter()
@@ -644,7 +659,7 @@ fn settings(document: Value, style: Style) -> anyhow::Result<Vec<String>> {
     let rows: Vec<_> = settings
         .choices
         .iter()
-        .map(|(kind, channels)| (one_line(kind), channels))
+        .map(|(kind, channels)| (kind_label(kind), channels))
         .collect();
     let kind_width = rows
         .iter()
@@ -755,7 +770,7 @@ fn page(document: Value, continued: bool, style: Style) -> anyhow::Result<Vec<St
                 style.paint_if(tone, &level)
             ));
             if !item.kinds.is_empty() {
-                let kinds: Vec<String> = item.kinds.iter().map(|kind| one_line(kind)).collect();
+                let kinds: Vec<String> = item.kinds.iter().map(|kind| kind_label(kind)).collect();
                 out.push(format!(
                     "  {} {}",
                     style.paint(Sgr::Dim, "kinds:"),
@@ -850,7 +865,7 @@ mod tests {
             "--revision",
             "r7",
             "--kind",
-            "REVIEW_PUBLISHED",
+            "LATENT_RISK_FOUND",
             "--channel",
             "email",
             "--enabled",
@@ -863,7 +878,7 @@ mod tests {
             request.write,
             Some(ConditionalWrite {
                 method: "PATCH",
-                body: json!({"change": {"kind": "REVIEW_PUBLISHED", "channel": "EMAIL", "enabled": null}}),
+                body: json!({"change": {"kind": "LATENT_RISK_FOUND", "channel": "EMAIL", "enabled": null}}),
                 headers: vec![
                     ("If-Match", "\"r7\"".to_owned()),
                     ("Idempotency-Key", key.to_owned()),
@@ -963,6 +978,58 @@ mod tests {
     }
 
     #[test]
+    fn beta_kinds_show_their_console_labels_beside_unchanged_keys() {
+        let off = json!({"enabled": false, "default": false, "available": false, "override": null});
+        let on = json!({"enabled": true, "default": true, "available": true, "override": null});
+        let document = json!({
+            "revision": "r9",
+            "email": {"address": null, "addresses": [], "routed": false},
+            "choices": {
+                "DEPLOY_REGRESSION": {"INBOX": on, "EMAIL": on},
+                "INVESTIGATION_RESULT": {"INBOX": off, "EMAIL": off},
+                "FIX_OFFERED": {"INBOX": on, "EMAIL": off},
+                "FIX_RECHECK_FAILED": {"INBOX": off, "EMAIL": on}
+            }
+        });
+        let plain = settings(document.clone(), Style::default()).unwrap();
+        assert_eq!(
+            plain[plain.len() - 6..],
+            [
+                "KIND                                                              INBOX              EMAIL",
+                "DEPLOY_REGRESSION (Deploy regressions)                            on                 on",
+                "FIX_OFFERED (Fix pull requests ready for review)                  on                 off (unavailable)",
+                "FIX_RECHECK_FAILED (Fix re-checks that find the problem remains)  off (unavailable)  on",
+                "INVESTIGATION_RESULT (Alert investigations)                       off (unavailable)  off (unavailable)",
+                "Revision: r9",
+            ]
+        );
+        let styled = settings(document, crate::style::Color::Always.stdout()).unwrap();
+        assert!(styled.iter().any(|line| {
+            line.starts_with("INVESTIGATION_RESULT (Alert investigations)")
+                && line.contains("\x1b[2m (unavailable)\x1b[0m")
+        }));
+        assert!(styled.iter().any(
+            |line| line.starts_with("DEPLOY_REGRESSION (Deploy regressions)")
+                && line.contains("\x1b[32mon\x1b[0m")
+        ));
+        let request = notifications(&[
+            "set",
+            "--revision",
+            "r9",
+            "--kind",
+            "FIX_RECHECK_FAILED",
+            "--channel",
+            "email",
+            "--enabled",
+            "off",
+        ]);
+        assert_eq!(
+            request.write.unwrap().body["change"]["kind"],
+            "FIX_RECHECK_FAILED"
+        );
+    }
+
+    #[test]
     fn settings_print_the_route_the_choices_and_the_revision() {
         let document = json!({
             "revision": "r7",
@@ -975,6 +1042,14 @@ mod tests {
                 "CREDITS_LOW": {
                     "INBOX": {"enabled": false, "default": true, "available": true, "override": false},
                     "EMAIL": {"enabled": false, "default": false, "available": false, "override": null}
+                },
+                "LATENT_RISK_FOUND": {
+                    "INBOX": {"enabled": true, "default": true, "available": true, "override": null},
+                    "EMAIL": {"enabled": false, "default": false, "available": true, "override": null}
+                },
+                "WEEKLY_SUMMARY": {
+                    "INBOX": {"enabled": true, "default": false, "available": true, "override": true},
+                    "EMAIL": {"enabled": false, "default": false, "available": true, "override": null}
                 }
             }
         });
@@ -983,19 +1058,23 @@ mod tests {
             [
                 "Email: me@example.com (chosen)",
                 "Verified addresses: me@example.com, me@work.example",
-                "KIND              INBOX      EMAIL",
-                "CREDITS_LOW       off (set)  off (unavailable)",
-                "REVIEW_PUBLISHED  on         on (set)",
+                "KIND                              INBOX      EMAIL",
+                "CREDITS_LOW                       off (set)  off (unavailable)",
+                "LATENT_RISK_FOUND (New problems)  on         off",
+                "REVIEW_PUBLISHED                  on         on (set)",
+                "WEEKLY_SUMMARY (Weekly digest)    on (set)   off",
                 "Revision: r7",
             ]
         );
         let styled = settings(document, crate::style::Color::Always.stdout()).unwrap();
         assert_eq!(
             styled[2],
-            "\x1b[1mKIND              INBOX      EMAIL\x1b[0m"
+            "\x1b[1mKIND                              INBOX      EMAIL\x1b[0m"
         );
         assert!(styled[3].ends_with("\x1b[2moff\x1b[0m\x1b[2m (unavailable)\x1b[0m"));
-        assert!(styled[4].contains("\x1b[32mon\x1b[0m         \x1b[32mon\x1b[0m"));
+        assert!(styled[4].starts_with("LATENT_RISK_FOUND (New problems)  \x1b[32mon\x1b[0m"));
+        assert!(styled[5].contains("\x1b[32mon\x1b[0m         \x1b[32mon\x1b[0m"));
+        assert!(styled[6].starts_with("WEEKLY_SUMMARY (Weekly digest)    \x1b[32mon\x1b[0m"));
         assert_eq!(
             saved(json!({"revision": "r8"})).unwrap(),
             "Saved. Revision: r8"
@@ -1016,7 +1095,7 @@ mod tests {
             [
                 "SUBJECT        LEVEL   REVISION",
                 "repository:a   CUSTOM  s1",
-                "  kinds: DEPLOY_REGRESSION",
+                "  kinds: DEPLOY_REGRESSION (Deploy regressions)",
                 "environment:b  IGNORE  s2",
                 "More: --cursor next",
             ]
@@ -1181,14 +1260,32 @@ mod tests {
                     catalog_default: true,
                     enabled: Some(false),
                 },
+                KindDefault {
+                    kind: "LATENT_RISK_FOUND".to_owned(),
+                    catalog_default: true,
+                    enabled: None,
+                },
+                KindDefault {
+                    kind: "WEEKLY_SUMMARY".to_owned(),
+                    catalog_default: false,
+                    enabled: None,
+                },
+                KindDefault {
+                    kind: "SOMETHING_NEW".to_owned(),
+                    catalog_default: false,
+                    enabled: Some(true),
+                },
             ],
         };
         assert_eq!(
             defaults_table(&defaults),
             [
-                "KIND                 INBOX    SOURCE",
-                "REVIEW_PUBLISHED     on       catalog",
-                "DEPLOYMENT_GATE\u{FFFD}[2J  off      organization",
+                "KIND                              INBOX    SOURCE",
+                "REVIEW_PUBLISHED                  on       catalog",
+                "DEPLOYMENT_GATE\u{FFFD}[2J               off      organization",
+                "LATENT_RISK_FOUND (New problems)  on       catalog",
+                "WEEKLY_SUMMARY (Weekly digest)    off      catalog",
+                "SOMETHING_NEW                     on       organization",
                 "Revision: r7",
             ]
         );

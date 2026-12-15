@@ -114,6 +114,7 @@ async fn cli(origin: Option<&str>, pg: &[(&str, &str)], args: &[&str]) -> Output
         "PGDATABASE",
         "PGSSLMODE",
         "PGSERVICE",
+        "PGCLIENTENCODING",
     ] {
         command.env_remove(name);
     }
@@ -324,6 +325,37 @@ async fn capture_redacts_the_password_and_refuses_anything_but_one_snapshot_obje
 }
 
 #[tokio::test]
+async fn capped_psql_stderr_omits_password_fragments() {
+    let directory = tempfile::tempdir().unwrap();
+    let prefix = "catalog-secret-start";
+    let suffix = "catalog-secret-end";
+    let password = format!("{prefix}{suffix}");
+    // Both the 16 KiB cap and a cut one password earlier land between the sentinels.
+    let padding = 16 * 1024 - password.len() - prefix.len();
+    let failing = fake_psql(
+        directory.path(),
+        &format!("printf '%{padding}s%s%s' '' \"$PGPASSWORD\" \"$PGPASSWORD\" >&2\nexit 2"),
+    );
+    let output = cli(
+        None,
+        &[("PGPASSWORD", &password)],
+        &[
+            "postgres-catalog",
+            "capture",
+            "--psql",
+            failing.to_str().unwrap(),
+        ],
+    )
+    .await;
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(stderr.contains("exit status: 2"));
+    assert!(!stderr.contains(prefix) && !stderr.contains(suffix));
+    assert!(stderr.contains("psql stderr omitted"));
+}
+
+#[tokio::test]
 async fn a_stalled_psql_is_stopped_at_the_deadline_and_nothing_is_written_or_uploaded() {
     let directory = tempfile::tempdir().unwrap();
     // Like psql waiting on an unreachable server: it neither prints nor exits.
@@ -438,7 +470,8 @@ impl Fixture {
             .unwrap()
     }
 
-    /// libpq's environment for the reader role.
+    /// libpq's environment for the reader role, with a client encoding other
+    /// than UTF-8 as a CI job's locale can choose.
     fn reader_env(&self) -> Vec<(&str, &str)> {
         let mut env: Vec<(&str, &str)> = self
             .admin
@@ -450,6 +483,7 @@ impl Fixture {
             ("PGUSER", self.reader.as_str()),
             ("PGPASSWORD", self.password.as_str()),
             ("PGDATABASE", self.database.as_str()),
+            ("PGCLIENTENCODING", "LATIN1"),
         ]);
         env
     }
@@ -555,6 +589,21 @@ async fn capture_reads_only_the_catalog_of_a_database_whose_rows_it_cannot_read(
         "{}",
         text(&denied.stderr)
     );
+
+    // The reader's own sessions send the accented name in LATIN1, which is not
+    // UTF-8; the CLI below runs in that same environment.
+    let listed = std::process::Command::new(&fixture.psql)
+        .args(["-X", "-q", "-A", "-t", "-w", "-v", "ON_ERROR_STOP=1"])
+        .args([
+            "-c",
+            "SELECT current_setting('client_encoding'), relname FROM pg_class \
+             WHERE relname LIKE 'command_'",
+        ])
+        .envs(reader.iter().copied())
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{}", text(&listed.stderr));
+    assert_eq!(listed.stdout, b"LATIN1|command\xe9\n");
 
     let directory = tempfile::tempdir().unwrap();
     let artifact = directory.path().join("snapshot.json");
@@ -676,4 +725,5 @@ async fn capture_reads_only_the_catalog_of_a_database_whose_rows_it_cannot_read(
             })
     );
     assert_eq!(table("timeline")["partitioned"], true);
+    table("commandé");
 }

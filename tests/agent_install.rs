@@ -1,8 +1,10 @@
 //! The noninteractive install contract exercised through the shipped binary.
 
 use std::fs;
+use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::thread;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -16,6 +18,10 @@ fn command(binary: &Path, home: &Path) -> Command {
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
+        .env_remove("PROOFLINE_CLERK_DISCOVERY")
+        .env_remove("PROOFLINE_CLERK_ISSUER")
+        .env_remove("PROOFLINE_CLERK_CLIENT_ID")
+        .env_remove("PROOFLINE_CA_CERT")
         .env("PROOFLINE_NO_UPDATE_CHECK", "1")
         // Sign-ins come from the credential file under `home`, never the
         // keychain of the person running the tests.
@@ -26,6 +32,20 @@ fn command(binary: &Path, home: &Path) -> Command {
         )
         .stdin(Stdio::null());
     command
+}
+
+fn run_output(command: &mut Command) -> Output {
+    // On Linux, a sibling test thread that forks while `fs::copy` holds a
+    // write descriptor to the freshly copied binary can briefly trigger
+    // `ETXTBSY` until the child reaches `execve`, a window of microseconds.
+    for _ in 0..1000 {
+        match command.output() {
+            Ok(output) => return output,
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => thread::yield_now(),
+            Err(error) => panic!("failed to run command: {error}"),
+        }
+    }
+    command.output().unwrap()
 }
 
 #[test]
@@ -40,7 +60,10 @@ fn unattended_registration_preserves_settings_and_uses_the_installed_binary() {
     } else {
         "proofline"
     });
-    fs::copy(env!("CARGO_BIN_EXE_proofline"), &binary).unwrap();
+    let source = Path::new(env!("CARGO_BIN_EXE_proofline"));
+    if fs::hard_link(source, &binary).is_err() {
+        fs::copy(source, &binary).unwrap();
+    }
     let executable = binary.canonicalize().unwrap();
     for (client, relative) in [
         ("claude-code", ".claude.json"),
@@ -57,10 +80,8 @@ fn unattended_registration_preserves_settings_and_uses_the_installed_binary() {
             .to_string()
         };
         fs::write(&path, &original).unwrap();
-        let installed = command(&binary, &home)
-            .args(["agent", "install", client, "--yes"])
-            .output()
-            .unwrap();
+        let installed =
+            run_output(command(&binary, &home).args(["agent", "install", client, "--yes"]));
         assert!(
             installed.status.success(),
             "{}",
@@ -86,10 +107,8 @@ fn unattended_registration_preserves_settings_and_uses_the_installed_binary() {
             server["args"],
             json!(["--base-url", "https://proofline.sh", "mcp"])
         );
-        let replay = command(&binary, &home)
-            .args(["agent", "install", client, "--yes"])
-            .output()
-            .unwrap();
+        let replay =
+            run_output(command(&binary, &home).args(["agent", "install", client, "--yes"]));
         assert!(replay.status.success());
         assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
     }
@@ -152,14 +171,6 @@ fn unattended_confirmation_keeps_refusals_and_manual_preview() {
     assert_eq!(fs::read_to_string(&path).unwrap(), private);
     fs::remove_file(&path).unwrap();
     let custom = home.path().join("custom");
-    let refused = command(binary, home.path())
-        .env("CLAUDE_CONFIG_DIR", &custom)
-        .args(["agent", "install", "claude-code", "--yes"])
-        .output()
-        .unwrap();
-    assert!(!refused.status.success());
-    assert!(!path.exists());
-    assert!(!custom.exists());
     let preview = command(binary, home.path())
         .env("CLAUDE_CONFIG_DIR", &custom)
         .args(["agent", "install", "claude-code", "--print"])
@@ -169,6 +180,43 @@ fn unattended_confirmation_keeps_refusals_and_manual_preview() {
     assert!(serde_json::from_slice::<Value>(&preview.stdout).is_ok());
     assert!(!path.exists());
     assert!(!custom.exists());
+    let installed = command(binary, home.path())
+        .env("CLAUDE_CONFIG_DIR", &custom)
+        .args([
+            "agent",
+            "install",
+            "claude-code",
+            "--scope",
+            "user",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    assert!(!path.exists());
+    assert_eq!(
+        fs::read(custom.join(".claude.json")).unwrap(),
+        preview.stdout
+    );
+
+    let project = home.path().join("workspace");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    let installed = command(binary, home.path())
+        .env("CLAUDE_CONFIG_DIR", &custom)
+        .current_dir(&project)
+        .args(["agent", "install", "claude", "--scope", "project", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    assert_eq!(fs::read(project.join(".mcp.json")).unwrap(), preview.stdout);
 }
 
 #[cfg(unix)]
@@ -261,11 +309,15 @@ fn setup_flags_skip_absent_agents_and_report_one_line() {
     }
 }
 
-/// Installs into a fresh home for `origin`, with a device sign-in stored in
-/// the credential file for the console `stored` names, and returns the install
-/// message.
+/// Installs into a fresh home for `origin`, with `environment` set and a device
+/// sign-in stored in the credential file for the console `stored` names, and
+/// returns the install message.
 #[cfg(all(unix, not(target_vendor = "apple")))]
-fn install_message(origin: Option<&str>, stored: Option<&str>) -> String {
+fn install_message(
+    origin: Option<&str>,
+    stored: Option<&str>,
+    environment: &[(&str, &str)],
+) -> String {
     use std::os::unix::fs::PermissionsExt as _;
 
     let root = TempDir::new().unwrap();
@@ -281,6 +333,11 @@ fn install_message(origin: Option<&str>, stored: Option<&str>) -> String {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
     }
     let mut install = command(Path::new(env!("CARGO_BIN_EXE_proofline")), home);
+    install.env(
+        "PATH",
+        prepend_path(Path::new(env!("CARGO_BIN_EXE_proofline")).parent().unwrap()),
+    );
+    install.envs(environment.iter().copied());
     if let Some(origin) = origin {
         install.args(["--base-url", origin]);
     }
@@ -293,21 +350,88 @@ fn install_message(origin: Option<&str>, stored: Option<&str>) -> String {
     message
 }
 
+/// A console on a local port that answers every request with `status` and
+/// `body`, as `/auth/clerk/cli-config` would, and returns its origin.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn console(status: &'static str, body: &'static str) -> String {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&buffer[..read]),
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    origin
+}
+
+const CLERK_DEFAULT: &str =
+    r#"{"issuer":"https://clerk.proofline.example","client_id":"cli","default":true}"#;
+
 #[cfg(all(unix, not(target_vendor = "apple")))]
 #[test]
 fn without_a_sign_in_install_names_login_for_members_and_init_for_administrators() {
-    let message = install_message(None, None);
+    let legacy = console("404 Not Found", "{}");
+    let message = install_message(Some(&legacy), None, &[]);
+    let proofline = format!("proofline --base-url {legacy} ");
     assert!(
-        message.contains(
-            "Run `proofline login` for review access, or `proofline init` if you are an administrator setting up the organization."
-        ),
+        message.contains(&format!(
+            "Run `{proofline}login` for review access, or `{proofline}init` if you are an administrator setting up the organization."
+        )),
+        "{message}"
+    );
+    assert!(!message.contains("--mcp"), "{message}");
+
+    // A deployment that publishes Clerk settings without making Clerk its
+    // default still signs in with the device sign-in.
+    let optional = console(
+        "200 OK",
+        r#"{"issuer":"https://clerk.proofline.example","client_id":"cli","default":false}"#,
+    );
+    let message = install_message(Some(&optional), None, &[]);
+    assert!(message.contains("for review access"), "{message}");
+    assert!(!message.contains("--mcp"), "{message}");
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[test]
+fn without_a_sign_in_on_clerk_install_names_the_mcp_consent_for_the_chosen_organization() {
+    let clerk = console("200 OK", CLERK_DEFAULT);
+    let message = install_message(Some(&clerk), None, &[]);
+    let proofline = format!("proofline --base-url {clerk} ");
+    assert!(
+        message.contains(&format!(
+            "Run `{proofline}login` to choose your organization and `{proofline}status` to read its ID, then `{proofline}login --mcp --org ORGANIZATION_ID` to let the coding agent use it. If you are an administrator setting up the organization, run `{proofline}init` first."
+        )),
         "{message}"
     );
 
-    let message = install_message(Some("https://staging.proofline.example"), None);
+    // Explicit Clerk settings choose Clerk without asking the deployment, and
+    // the default console needs no --base-url.
+    let message = install_message(
+        None,
+        None,
+        &[
+            ("PROOFLINE_CLERK_ISSUER", "https://clerk.proofline.example"),
+            ("PROOFLINE_CLERK_CLIENT_ID", "cli"),
+        ],
+    );
     assert!(
         message.contains(
-            "Run `proofline --base-url https://staging.proofline.example login` for review access, or `proofline --base-url https://staging.proofline.example init` if you are an administrator"
+            "Run `proofline login` to choose your organization and `proofline status` to read its ID, then `proofline login --mcp --org ORGANIZATION_ID`"
         ),
         "{message}"
     );
@@ -318,7 +442,7 @@ fn without_a_sign_in_install_names_login_for_members_and_init_for_administrators
 fn with_a_stored_sign_in_install_names_no_sign_in_command() {
     for origin in [None, Some("https://staging.proofline.example")] {
         let console = origin.unwrap_or("https://proofline.sh");
-        let message = install_message(origin, Some(console));
+        let message = install_message(origin, Some(console), &[]);
         assert!(
             message.contains(&format!(
                 "The coding agent uses this CLI's sign-in to {console}.\n"
@@ -330,9 +454,74 @@ fn with_a_stored_sign_in_install_names_no_sign_in_command() {
     }
 
     // A sign-in to another console is not the agent's.
-    let message = install_message(
-        Some("https://staging.proofline.example"),
-        Some("https://proofline.sh"),
-    );
+    let legacy = console("404 Not Found", "{}");
+    let message = install_message(Some(&legacy), Some("https://proofline.sh"), &[]);
     assert!(message.contains("none is stored yet"), "{message}");
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+#[test]
+fn sign_in_commands_keep_the_installed_executable_and_trust_when_shadowed() {
+    let binary = Path::new(env!("CARGO_BIN_EXE_proofline"))
+        .canonicalize()
+        .unwrap();
+    for (origin, commands) in [
+        (console("404 Not Found", "{}"), &["login", "init"][..]),
+        (
+            console("200 OK", CLERK_DEFAULT),
+            &[
+                "login",
+                "status",
+                "login --mcp --org ORGANIZATION_ID",
+                "init",
+            ][..],
+        ),
+    ] {
+        let home = TempDir::new().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let bundle = "team's root.pem";
+        fs::copy(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+            root.join(bundle),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/bin/false", root.join("proofline")).unwrap();
+        let output = command(&binary, &root)
+            .current_dir(&root)
+            .env("PATH", prepend_path(&root))
+            .args([
+                "--base-url",
+                &origin,
+                "--ca-cert",
+                bundle,
+                "agent",
+                "install",
+                "claude-code",
+                "--yes",
+            ])
+            .output()
+            .unwrap();
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{message}");
+        let prefix = format!(
+            r"{} --base-url {origin} --ca-cert '{}/team'\''s root.pem'",
+            binary.display(),
+            root.display()
+        );
+        for subcommand in commands {
+            assert!(
+                message.contains(&format!("`{prefix} {subcommand}`")),
+                "{message}"
+            );
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn prepend_path(directory: &Path) -> std::ffi::OsString {
+    std::env::join_paths(
+        std::iter::once(directory.to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap()
 }

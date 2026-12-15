@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::api::Http;
 pub use crate::clerk_pkce::SignIn;
-use crate::clerk_pkce::{BrowserUnavailable, PublicClient};
+use crate::clerk_pkce::{BrowserUnavailable, PublicClient, browser_available, open_browser};
 use crate::credentials::{Credential, Renewal, Resource};
 use crate::device::{self, DeviceError, clerk};
 use crate::origin::Origin;
@@ -306,7 +306,7 @@ pub async fn sign_in(
     let issuer = Http::new(config.issuer.clone())?;
     let document = clerk::document(&issuer).await?;
     let resource = api_resource(proofline);
-    if browser {
+    if browser && browser_available() {
         let client = browser_client(config, &issuer, &document, resource.clone())?;
         say("Finish signing in to Proofline in the browser window that opens. Waiting...");
         let signing_in = Wait::start("Waiting for the browser sign-in")
@@ -344,22 +344,36 @@ pub async fn sign_in(
 pub(crate) async fn sign_in_mcp(
     proofline: &Origin,
     config: &Settings,
+    port: Option<u16>,
     say: impl Fn(&str),
 ) -> anyhow::Result<SignIn> {
     let issuer = Http::new(config.issuer.clone())?;
     let document = clerk::document(&issuer).await?;
     let resource = resource_url(proofline, Resource::Mcp);
     let client = browser_client(config, &issuer, &document, resource)?;
-    say("Finish signing in for MCP in the browser window that opens. Waiting...");
-    let signing_in = Wait::start("Waiting for the browser sign-in")
-        .during(client.authorize_sign_in(&[], BROWSER_TIMEOUT))
-        .await;
-    match signing_in {
-        Err(error) if error.is::<BrowserUnavailable>() => anyhow::bail!(
-            "MCP sign-in needs a browser on this machine; run `proofline login --mcp --org ORGANIZATION_ID` on a host with a browser"
-        ),
-        result => result,
-    }
+    let open = |url: Url, port| async move {
+        if browser_available() {
+            say("Finish signing in for MCP in the browser window that opens.");
+            if open_browser(url.clone()).await.is_ok() {
+                return Ok(());
+            }
+        }
+        say(&format!(
+            "Listening for the MCP callback on 127.0.0.1:{port}."
+        ));
+        say(
+            "If connected over SSH, run this on your own machine. Replace SSH_HOST with your SSH destination.",
+        );
+        say(&format!("ssh -L {port}:127.0.0.1:{port} -N SSH_HOST"));
+        say(
+            "Open this address in your browser and keep any SSH forward running until sign-in finishes.",
+        );
+        say(url.as_str());
+        Ok(())
+    };
+    Wait::start("Waiting for the browser sign-in")
+        .during(client.authorize_with(&[], BROWSER_TIMEOUT, port.unwrap_or(0), open))
+        .await
 }
 
 fn browser_client(

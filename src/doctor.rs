@@ -3,6 +3,9 @@
 //! with `--status` lists the organization's setup gaps from the API v2 status
 //! read.
 
+mod environment;
+pub(crate) use environment::{Purpose, inspect as environment};
+
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -13,7 +16,7 @@ use tokio::io::AsyncReadExt as _;
 use uuid::Uuid;
 
 use crate::{
-    RepositoryArgs, RepositorySelector, Verdict,
+    RepositoryArgs, RepositorySelector, SourceProvider, Verdict,
     api::{Api, ApiError, FileValidation, Http},
     origin::Origin,
     style::{Sgr, Style},
@@ -29,12 +32,24 @@ const NOT_REGULAR: &str = "configuration entry must be a regular file";
 const TOO_LARGE: &str = "configuration exceeds the 64 KiB file limit";
 
 #[derive(Debug, clap::Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent command-line flag"
+)]
 pub(crate) struct DoctorArgs {
     #[command(flatten)]
     pub repository: RepositoryArgs,
     /// Print the diagnostics as one JSON object.
     #[arg(long)]
     pub json: bool,
+    /// Inspect CLI, Claude Code, proxy and CA configuration, then connect to
+    /// Proofline and the Clerk issuer through it.
+    #[arg(long, conflicts_with_all = ["status", "repo"])]
+    pub env: bool,
+    /// With --env, skip the TLS requests to the Proofline origin and the
+    /// Clerk issuer, so every check runs locally.
+    #[arg(long, requires = "env")]
+    pub offline: bool,
     /// List the organization's setup gaps instead of checking the checkout.
     #[arg(long, conflicts_with = "repo")]
     pub status: bool,
@@ -238,7 +253,28 @@ fn line(diagnostic: &Diagnostic, notice: bool, style: Style) -> String {
     text
 }
 
-fn print(report: &Report, json: bool, style: Style) -> anyhow::Result<Verdict> {
+/// What the checkout's provider calls a proposed change: the selected
+/// provider's noun, else the one for the host of a host-qualified `--repo` or
+/// of the remote in local git. Without either, the noun is the neutral "change".
+async fn change_noun(args: &RepositoryArgs) -> &'static str {
+    let host = if args.source_provider.is_some() {
+        Some(String::new())
+    } else if let Some(value) = args.repo.as_deref().filter(|value| value.contains(':')) {
+        crate::git::RemoteRepository::parse(value).map(|remote| remote.host)
+    } else {
+        crate::git::remote_repository(&args.remote)
+            .await
+            .ok()
+            .map(|remote| remote.host)
+    };
+    host.map_or("change", |host| {
+        SourceProvider::for_host(args.source_provider, &host).change_request()
+    })
+}
+
+/// Print `report`, which names no file only when the checkout has none; that
+/// message names the change in `change`, the checkout's provider noun.
+fn print(report: &Report, json: bool, style: Style, change: &str) -> anyhow::Result<Verdict> {
     let invalid = report.status == "INVALID" || !report.errors.is_empty();
     let mut stdout = std::io::stdout().lock();
     if json {
@@ -264,7 +300,7 @@ fn print(report: &Report, json: bool, style: Style) -> anyhow::Result<Verdict> {
     } else {
         writeln!(
             stdout,
-            "No .proofline.yaml or .proofline.yml in this checkout, so the CLI checked nothing and sent nothing. A pull request's review reads the file at its merge base, which can still have one."
+            "No .proofline.yaml or .proofline.yml in this checkout, so the CLI checked nothing and sent nothing. A {change}'s review reads the file at its merge base, which can still have one."
         )?;
     }
     Ok(if invalid {
@@ -279,10 +315,11 @@ pub(crate) async fn run(
     token: Option<SecretString>,
     org: Option<Uuid>,
     args: &DoctorArgs,
+    ca_cert: Option<&Path>,
     style: Style,
 ) -> anyhow::Result<Verdict> {
     if args.status {
-        return status(http.origin().clone(), token, org, args.json).await;
+        return status(http.origin().clone(), token, org, ca_cert, args.json).await;
     }
     let root = checkout_root(&std::env::current_dir()?)?;
     let (file, yaml) = match find(&root).await? {
@@ -293,7 +330,8 @@ pub(crate) async fn run(
                 errors: Vec::new(),
                 notices: Vec::new(),
             };
-            return print(&absent, args.json, style);
+            let change = change_noun(&args.repository).await;
+            return print(&absent, args.json, style, change);
         }
         Found::Invalid(name, message) => {
             let invalid = Report {
@@ -307,7 +345,7 @@ pub(crate) async fn run(
                 }],
                 notices: Vec::new(),
             };
-            return print(&invalid, args.json, style);
+            return print(&invalid, args.json, style, "change");
         }
         Found::One(file, yaml) => (file, yaml),
     };
@@ -317,8 +355,8 @@ pub(crate) async fn run(
     let validation = api
         .validate_repository_file(url, &yaml)
         .await
-        .map_err(|error| validation_refusal(error, &name, using_env_token))?;
-    print(&report(file, validation)?, args.json, style)
+        .map_err(|error| validation_refusal(error, &name, api.origin(), using_env_token))?;
+    print(&report(file, validation)?, args.json, style, "change")
 }
 
 async fn validation_url(api: &Api, args: &RepositoryArgs) -> anyhow::Result<(String, url::Url)> {
@@ -359,7 +397,12 @@ async fn validation_url(api: &Api, args: &RepositoryArgs) -> anyhow::Result<(Str
     Ok((name, url))
 }
 
-fn validation_refusal(error: ApiError, name: &str, using_env_token: bool) -> anyhow::Error {
+fn validation_refusal(
+    error: ApiError,
+    name: &str,
+    origin: &Origin,
+    using_env_token: bool,
+) -> anyhow::Error {
     let ApiError::Problem {
         status: status @ (401 | 403),
         detail,
@@ -372,22 +415,26 @@ fn validation_refusal(error: ApiError, name: &str, using_env_token: bool) -> any
     let hint = match (*status, code.as_deref()) {
         (_, Some("private_beta_required")) => return error.into(),
         (401, _) if using_env_token => {
-            Some("replace `PROOFLINE_TOKEN` with a valid token for this organization")
+            Some("replace `PROOFLINE_TOKEN` with a valid token for this organization".to_owned())
         }
-        (401, _) => Some("renew your Proofline sign-in for this organization"),
+        (401, _) => Some("renew your Proofline sign-in for this organization".to_owned()),
         // Validation's only required scope is org:read. Older responses can
         // name that scope in the detail alone.
         (403, code)
             if code == Some("scope_required")
                 || (code.is_none() && detail == "this API token needs the org:read scope") =>
         {
-            Some("to add the scope, run `proofline login --add-scope org:read`")
+            Some(crate::config::scope_recovery(
+                origin,
+                using_env_token,
+                "org:read",
+            ))
         }
         (403, Some("repository_write_access_required")) => {
-            Some("ask a repository administrator for write access")
+            Some("ask a repository administrator for write access".to_owned())
         }
         (403, Some("sso_required")) => {
-            Some("complete single sign-on in the Proofline console, then retry")
+            Some("complete single sign-on in the Proofline console, then retry".to_owned())
         }
         _ => None,
     };
@@ -407,16 +454,11 @@ async fn status(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
+    ca_cert: Option<&Path>,
     json: bool,
 ) -> anyhow::Result<Verdict> {
-    // A stored sign-in selects its own organization, so its commands need no --org.
-    let stored = token.is_none();
-    // Each printed command names the selected service, so it reaches the same
-    // one when copied into the same shell.
-    let service = crate::setup::command_prefix(Some(&origin), None);
-    let selected = origin.clone();
     let (org, answer) = crate::config::organization_request(
-        origin,
+        origin.clone(),
         token,
         org,
         "doctor --status",
@@ -427,6 +469,7 @@ async fn status(
         None,
     )
     .await?;
+    let service = crate::setup::program_prefix("proofline", Some(&origin), None, ca_cert);
     let status = match answer {
         Ok(status) => status,
         Err(ApiError::Problem {
@@ -453,9 +496,30 @@ async fn status(
         )?;
     } else {
         let layout = crate::setup::Layout::for_stdout();
-        let prefix = crate::setup::command_prefix(Some(&selected), (!stored).then_some(org));
+        // A follow-up can use a different stored sign-in than the API read.
+        let prefix = crate::setup::program_prefix("proofline", Some(&origin), Some(org), ca_cert);
         for line in crate::setup::gap_list_lines(gaps, &prefix, layout)? {
             writeln!(stdout, "{line}")?;
+        }
+        // The install page also shows a request waiting for an organization
+        // owner, so it serves both a missing App and a pending request. Only
+        // an HTTPS address is printed; without one the gap's command stands.
+        let app_missing = gaps.as_array().is_some_and(|gaps| {
+            gaps.iter()
+                .any(|gap| gap["code"] == "GITHUB_APP_NOT_INSTALLED")
+        });
+        let install_url = status["github_app_install_url"]
+            .as_str()
+            .filter(|url| app_missing && url.starts_with("https://"));
+        if let Some(url) = install_url {
+            if layout == crate::setup::Layout::Blocks {
+                writeln!(stdout)?;
+            }
+            writeln!(
+                stdout,
+                "Install the GitHub App, or see a request waiting for an organization owner's approval, at {}",
+                crate::text::one_line(url)
+            )?;
         }
         if let Some(url) = status["github_repository_access_url"].as_str() {
             if layout == crate::setup::Layout::Blocks {
@@ -463,7 +527,7 @@ async fn status(
             }
             writeln!(
                 stdout,
-                "Manage GitHub access at {}",
+                "Manage GitHub access in the existing installation's settings at {}",
                 crate::text::one_line(url)
             )?;
         }
@@ -505,7 +569,7 @@ mod tests {
             FileValidation::Refused(serde_json::json!({
                 "status": 422,
                 "errors": [
-                    {"key": "review.depth", "line": 3, "reason": "unknown variant `deepest`"},
+                    {"key": "strictness", "line": 3, "reason": "must be LOW, DEFAULT or HIGH"},
                     {"key": "", "reason": "the file is not a mapping"},
                 ],
                 "notices": [{"key": "legacy", "line": 9, "reason": "does nothing"}],
@@ -521,7 +585,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                ".proofline.yaml:3: review.depth: unknown variant `deepest`",
+                ".proofline.yaml:3: strictness: must be LOW, DEFAULT or HIGH",
                 ".proofline.yaml: the file is not a mapping",
             ]
         );

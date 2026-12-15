@@ -1,9 +1,8 @@
 //! Add one server while retaining the user's other configuration.
 
-use std::collections::HashSet;
 use std::fmt;
 
-use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
+use serde::de::{MapAccess, Visitor};
 use serde::ser::SerializeMap as _;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
@@ -12,16 +11,17 @@ use toml_edit::{Array, DocumentMut, InlineTable, Item, Table};
 
 use super::{Client, InstallError};
 use crate::origin::Origin;
+use crate::unique_json::UniqueJson;
 
 pub(super) enum Update {
-    Existing,
+    Existing(Option<ClaudeEntry>),
     Change(Vec<u8>),
 }
 
 impl fmt::Debug for Update {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Existing => formatter.write_str("Existing"),
+            Self::Existing(_) => formatter.write_str("Existing"),
             Self::Change(bytes) => formatter
                 .debug_struct("Change")
                 .field("bytes", &bytes.len())
@@ -30,30 +30,44 @@ impl fmt::Debug for Update {
     }
 }
 
-pub(super) fn snippet(client: Client, origin: &Origin) -> Result<String, InstallError> {
-    match prepare(client, None, origin)? {
+/// What the registered server command reaches and trusts.
+pub(super) struct Launch<'a> {
+    pub(super) origin: &'a Origin,
+    /// The absolute path of a root bundle given by `--ca-cert` or
+    /// `PROOFLINE_CA_CERT`. The agent starts the server without this
+    /// shell's environment, so the entry names the file itself.
+    pub(super) ca_cert: Option<&'a str>,
+}
+
+pub(super) fn snippet(client: Client, launch: &Launch<'_>) -> Result<String, InstallError> {
+    match prepare(client, None, launch)? {
         Update::Change(bytes) => {
             String::from_utf8(bytes).map_err(|_| InstallError::InvalidConfig(client))
         }
-        Update::Existing => Err(InstallError::InvalidConfig(client)),
+        Update::Existing(_) => Err(InstallError::InvalidConfig(client)),
     }
 }
 
 pub(super) fn prepare(
     client: Client,
     original: Option<&[u8]>,
-    origin: &Origin,
+    launch: &Launch<'_>,
 ) -> Result<Update, InstallError> {
     match client {
-        Client::Codex => codex(original, origin),
+        Client::Codex => codex(original, launch),
         Client::ClaudeCode | Client::Cursor | Client::Gemini | Client::Kiro => {
-            json(client, original, origin)
+            json(client, original, launch)
         }
     }
 }
 
-fn arguments(origin: &Origin) -> [String; 3] {
-    ["--base-url".to_owned(), origin.as_key(), "mcp".to_owned()]
+fn arguments(launch: &Launch<'_>) -> Vec<String> {
+    let mut arguments = vec!["--base-url".to_owned(), launch.origin.as_key()];
+    if let Some(ca_cert) = launch.ca_cert {
+        arguments.extend(["--ca-cert".to_owned(), ca_cert.to_owned()]);
+    }
+    arguments.push("mcp".to_owned());
+    arguments
 }
 
 fn executable() -> Result<String, InstallError> {
@@ -64,7 +78,7 @@ fn executable() -> Result<String, InstallError> {
         .map_err(|_| InstallError::ExecutableEncoding)
 }
 
-fn codex(original: Option<&[u8]>, origin: &Origin) -> Result<Update, InstallError> {
+fn codex(original: Option<&[u8]>, launch: &Launch<'_>) -> Result<Update, InstallError> {
     let raw = std::str::from_utf8(original.unwrap_or_default())
         .map_err(|_| InstallError::InvalidConfig(Client::Codex))?;
     // TOML diagnostics quote private configuration lines. Keep them out of errors.
@@ -72,7 +86,7 @@ fn codex(original: Option<&[u8]>, origin: &Origin) -> Result<Update, InstallErro
         .parse()
         .map_err(|_| InstallError::InvalidConfig(Client::Codex))?;
     let mut args = Array::new();
-    for argument in arguments(origin) {
+    for argument in arguments(launch) {
         args.push(argument);
     }
     match document.get_mut("mcp_servers") {
@@ -83,13 +97,13 @@ fn codex(original: Option<&[u8]>, origin: &Origin) -> Result<Update, InstallErro
         }
         Some(Item::Table(servers)) => {
             if servers.contains_key("proofline") {
-                return Ok(Update::Existing);
+                return Ok(Update::Existing(None));
             }
             servers.insert("proofline", Item::Table(codex_server(args)?));
         }
         Some(Item::Value(toml_edit::Value::InlineTable(servers))) => {
             if servers.contains_key("proofline") {
-                return Ok(Update::Existing);
+                return Ok(Update::Existing(None));
             }
             let mut server = InlineTable::new();
             server.insert("command", executable()?.into());
@@ -113,8 +127,11 @@ fn codex_server(args: Array) -> Result<Table, InstallError> {
     Ok(server)
 }
 
-fn json(client: Client, original: Option<&[u8]>, origin: &Origin) -> Result<Update, InstallError> {
-    let mut document = match original {
+fn json_servers(
+    client: Client,
+    original: Option<&[u8]>,
+) -> Result<(RawObject, Option<usize>, RawObject), InstallError> {
+    let document = match original {
         None => RawObject(Vec::new()),
         Some(raw) => {
             // Validate duplicate members recursively before merging. Keep other
@@ -128,7 +145,7 @@ fn json(client: Client, original: Option<&[u8]>, origin: &Origin) -> Result<Upda
         }
     };
     let position = document.0.iter().position(|(key, _)| key == "mcpServers");
-    let mut servers = match position {
+    let servers = match position {
         Some(index) => {
             serde_json::from_str::<RawObject>(document.0[index].1.get()).map_err(|_| {
                 InstallError::ConfigShape {
@@ -139,8 +156,56 @@ fn json(client: Client, original: Option<&[u8]>, origin: &Origin) -> Result<Upda
         }
         None => RawObject(Vec::new()),
     };
-    if servers.0.iter().any(|(key, _)| key == "proofline") {
-        return Ok(Update::Existing);
+    Ok((document, position, servers))
+}
+
+/// Claude Code's `proofline` server entry in one configuration file.
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub(crate) enum ClaudeEntry {
+    Missing,
+    /// `command` is the executable a stdio entry launches, and `None` for a
+    /// remote entry or one without a string command.
+    Present {
+        command: Option<String>,
+        /// Omitted arguments mean an empty list. Malformed arguments are unknown.
+        args: Option<Vec<String>>,
+    },
+}
+
+pub(super) fn claude_entry(bytes: &[u8]) -> Result<ClaudeEntry, InstallError> {
+    let (_, _, servers) = json_servers(Client::ClaudeCode, Some(bytes))?;
+    Ok(servers
+        .proofline()
+        .map_or(ClaudeEntry::Missing, claude_server))
+}
+
+fn claude_server(raw: &RawValue) -> ClaudeEntry {
+    // The raw value already parsed as JSON, so only a non-object yields no command.
+    let server: Value = serde_json::from_str(raw.get()).unwrap_or(Value::Null);
+    let stdio = server
+        .get("type")
+        .is_none_or(|kind| kind.as_str() == Some("stdio"));
+    let command = server
+        .get("command")
+        .and_then(Value::as_str)
+        .filter(|_| stdio)
+        .map(str::to_owned);
+    let args = server.get("args").map_or_else(
+        || Some(Vec::new()),
+        |value| Vec::<String>::deserialize(value).ok(),
+    );
+    ClaudeEntry::Present { command, args }
+}
+
+fn json(
+    client: Client,
+    original: Option<&[u8]>,
+    launch: &Launch<'_>,
+) -> Result<Update, InstallError> {
+    let (mut document, position, mut servers) = json_servers(client, original)?;
+    if let Some(server) = servers.proofline() {
+        let entry = (client == Client::ClaudeCode).then(|| claude_server(server));
+        return Ok(Update::Existing(entry));
     }
     let mut server = Map::new();
     if matches!(client, Client::Cursor | Client::ClaudeCode) {
@@ -149,7 +214,7 @@ fn json(client: Client, original: Option<&[u8]>, origin: &Origin) -> Result<Upda
     server.insert("command".to_owned(), Value::String(executable()?));
     server.insert(
         "args".to_owned(),
-        Value::Array(arguments(origin).into_iter().map(Value::String).collect()),
+        Value::Array(arguments(launch).into_iter().map(Value::String).collect()),
     );
     servers.0.push((
         "proofline".to_owned(),
@@ -167,6 +232,15 @@ fn json(client: Client, original: Option<&[u8]>, origin: &Origin) -> Result<Upda
 }
 
 struct RawObject(Vec<(String, Box<RawValue>)>);
+
+impl RawObject {
+    fn proofline(&self) -> Option<&RawValue> {
+        self.0
+            .iter()
+            .find(|(key, _)| key == "proofline")
+            .map(|(_, raw)| raw.as_ref())
+    }
+}
 
 impl fmt::Debug for RawObject {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -209,65 +283,5 @@ impl<'de> Visitor<'de> for RawObjectVisitor {
             object.push(entry);
         }
         Ok(RawObject(object))
-    }
-}
-
-#[derive(Debug)]
-struct UniqueJson;
-
-impl<'de> Deserialize<'de> for UniqueJson {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(UniqueVisitor)
-    }
-}
-
-#[derive(Debug)]
-struct UniqueVisitor;
-
-impl<'de> Visitor<'de> for UniqueVisitor {
-    type Value = UniqueJson;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a JSON value with unique object members")
-    }
-
-    fn visit_bool<E: serde::de::Error>(self, _value: bool) -> Result<Self::Value, E> {
-        Ok(UniqueJson)
-    }
-
-    fn visit_i64<E: serde::de::Error>(self, _value: i64) -> Result<Self::Value, E> {
-        Ok(UniqueJson)
-    }
-
-    fn visit_u64<E: serde::de::Error>(self, _value: u64) -> Result<Self::Value, E> {
-        Ok(UniqueJson)
-    }
-
-    fn visit_f64<E: serde::de::Error>(self, _value: f64) -> Result<Self::Value, E> {
-        Ok(UniqueJson)
-    }
-
-    fn visit_str<E: serde::de::Error>(self, _value: &str) -> Result<Self::Value, E> {
-        Ok(UniqueJson)
-    }
-
-    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-        Ok(UniqueJson)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut values: A) -> Result<Self::Value, A::Error> {
-        while values.next_element::<UniqueJson>()?.is_some() {}
-        Ok(UniqueJson)
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut values: A) -> Result<Self::Value, A::Error> {
-        let mut keys = HashSet::new();
-        while let Some(key) = values.next_key::<String>()? {
-            if !keys.insert(key) {
-                return Err(A::Error::custom("duplicate JSON member"));
-            }
-            values.next_value::<UniqueJson>()?;
-        }
-        Ok(UniqueJson)
     }
 }

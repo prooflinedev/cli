@@ -9,6 +9,24 @@ use tokio::task::JoinHandle;
 
 use super::*;
 
+#[test]
+fn ssh_disallows_an_automatic_browser_even_with_a_forwarded_display() {
+    assert!(!has_local_browser_session(|name| name == "SSH_CONNECTION"));
+    assert!(!has_local_browser_session(|name| matches!(
+        name,
+        "SSH_CONNECTION" | "DISPLAY"
+    )));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_requires_a_display_or_wsl_integration() {
+    assert!(!has_local_browser_session(|_| false));
+    for session in ["DISPLAY", "WAYLAND_DISPLAY", "WSL_INTEROP"] {
+        assert!(has_local_browser_session(|name| name == session));
+    }
+}
+
 const TEST_CODE: &str = "some code+with&escaping";
 const RESOURCE: &str = "https://api.example.test/v2";
 const SCOPES: &str = "reviews:read findings:read";
@@ -119,12 +137,12 @@ impl Clerk {
             .map(str::to_owned)
             .collect::<Vec<_>>();
         let (send_url, url) = oneshot::channel();
-        let login = self
-            .client
-            .authorize_with(&scopes, Duration::from_secs(5), |url| async move {
-                send_url.send(url).unwrap();
-                Ok(())
-            });
+        let login =
+            self.client
+                .authorize_with(&scopes, Duration::from_secs(5), 0, |url, _| async move {
+                    send_url.send(url).unwrap();
+                    Ok(())
+                });
         let browser = async {
             let response = crate::api::client_builder()
                 .no_proxy()
@@ -239,7 +257,7 @@ async fn timeout_without_a_callback_skips_token_exchange() {
         .authorize_with_listener(
             &[],
             Duration::from_secs(30),
-            |url| {
+            |url, _| {
                 assert_eq!(
                     url.query_pairs()
                         .find(|(key, _)| key == "redirect_uri")
