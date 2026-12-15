@@ -1153,16 +1153,24 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                 // A stored sign-in selects its own organization, so its
                 // commands need no --org.
                 let stored = token.is_none();
-                let (result, verdict, organization) =
-                    config::setup_read(origin.clone(), token, cli.org, name, arguments).await?;
-                command.print_result(
-                    &result,
-                    verdict,
-                    &origin,
+                let program = init::current_program();
+                let (result, verdict, organization) = config::setup_read(
+                    origin.clone(),
+                    token,
+                    cli.org,
+                    &program,
+                    follow_ca.as_deref(),
+                    name,
+                    arguments,
+                )
+                .await?;
+                let prefix = setup::program_prefix(
+                    &program,
+                    Some(&origin),
                     (!stored).then_some(organization),
                     follow_ca.as_deref(),
-                    color.stdout(),
-                )
+                );
+                command.print_result(&result, verdict, &prefix, color.stdout())
             } else {
                 write!(std::io::stdout().lock(), "{}", setup::GUIDE)?;
                 Ok(Verdict::Done)
@@ -2519,9 +2527,10 @@ async fn setup_diagnostics(
                         setup::Layout::Blocks,
                     )
                 };
+                let program = init::current_program();
                 let gaps = setup::status_command_lines(
                     setup::status_data(&result),
-                    &setup::program_prefix("proofline", Some(http.origin()), target, ca_cert),
+                    &setup::program_prefix(&program, Some(http.origin()), target, ca_cert),
                     layout,
                 )?
                 .context("the server returned no setup gap list")?;

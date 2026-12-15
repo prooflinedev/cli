@@ -1596,7 +1596,7 @@ dependencies = [
 
 [[package]]
 name = "proofline-cli"
-version = "0.42.12"
+version = "0.42.13"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
@@ -1615,6 +1615,7 @@ dependencies = [
  "rustix",
  "rustls",
  "secrecy",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2",

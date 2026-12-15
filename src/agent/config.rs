@@ -1,6 +1,8 @@
 //! Add one server while retaining the user's other configuration.
 
+use std::ffi::OsStr;
 use std::fmt;
+use std::path::Path;
 
 use serde::de::{MapAccess, Visitor};
 use serde::ser::SerializeMap as _;
@@ -172,6 +174,65 @@ pub(crate) enum ClaudeEntry {
     },
 }
 
+impl ClaudeEntry {
+    /// Parses an installer-shaped Proofline stdio launch into its normalized
+    /// service origin and optional `--ca-cert` argument, matching [`arguments`].
+    /// Returns `None` for missing, remote, indirect, variable-expanded or
+    /// malformed launches without touching the filesystem or network.
+    pub(crate) fn installer_launch(
+        &self,
+        running: Option<&Path>,
+    ) -> Option<(Origin, Option<&str>)> {
+        let Self::Present {
+            command: Some(command),
+            args: Some(args),
+        } = self
+        else {
+            return None;
+        };
+        if !is_proofline_command(command, running) {
+            return None;
+        }
+        let (service, ca_cert) = match args.as_slice() {
+            [flag, service, subcommand] if flag == "--base-url" && subcommand == "mcp" => {
+                (service.as_str(), None)
+            }
+            [flag, service, ca_flag, ca_cert, subcommand]
+                if flag == "--base-url" && ca_flag == "--ca-cert" && subcommand == "mcp" =>
+            {
+                if ca_cert.is_empty() || ca_cert.contains("${") {
+                    return None;
+                }
+                (service.as_str(), Some(ca_cert.as_str()))
+            }
+            _ => return None,
+        };
+        if service.contains("${") {
+            return None;
+        }
+        let origin = Origin::parse(service).ok()?;
+        Some((origin, ca_cert))
+    }
+}
+
+fn is_proofline_command(command: &str, running: Option<&Path>) -> bool {
+    if command.is_empty() || command.contains("${") || command.ends_with(['/', '\\']) {
+        return false;
+    }
+    let path = Path::new(command);
+    if running.is_some_and(|binary| path == binary) {
+        return true;
+    }
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case("proofline") || name.eq_ignore_ascii_case("proofline.exe")
+    } else {
+        name == "proofline"
+    }
+}
+
 pub(super) fn claude_entry(bytes: &[u8]) -> Result<ClaudeEntry, InstallError> {
     let (_, _, servers) = json_servers(Client::ClaudeCode, Some(bytes))?;
     Ok(servers
@@ -283,5 +344,69 @@ impl<'de> Visitor<'de> for RawObjectVisitor {
             object.push(entry);
         }
         Ok(RawObject(object))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_installer_launch_round_trips_generated_entries_and_normalizes_origins() {
+        let running = std::env::current_exe().unwrap();
+        let origin = Origin::parse("https://private.example:8443").unwrap();
+        for ca_cert in [None, Some("/etc/ssl/team root.pem")] {
+            let rendered = snippet(
+                Client::ClaudeCode,
+                &Launch {
+                    origin: &origin,
+                    ca_cert,
+                },
+            )
+            .unwrap();
+            let entry = claude_entry(rendered.as_bytes()).unwrap();
+            assert_eq!(
+                entry.installer_launch(Some(&running)),
+                Some((origin.clone(), ca_cert))
+            );
+        }
+
+        let normalized = claude_entry(
+            br#"{"mcpServers":{"proofline":{"command":"/opt/proofline","args":["--base-url","HTTPS://PRIVATE.EXAMPLE:443/","mcp"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            normalized.installer_launch(None),
+            Some((Origin::parse("https://private.example").unwrap(), None))
+        );
+    }
+
+    #[test]
+    fn claude_installer_launch_leaves_remote_indirect_and_malformed_entries_unclassified() {
+        let cases = [
+            r#"{"mcpServers":{}}"#,
+            r#"{"mcpServers":{"proofline":{"type":"http","url":"https://old.example","command":"proofline","args":["--base-url","https://old.example","mcp"]}}}"#,
+            r#"{"mcpServers":{"proofline":{"command":"/bin/sh","args":["-c","proofline --base-url https://old.example mcp"]}}}"#,
+            r#"{"mcpServers":{"proofline":{"command":"/usr/bin/env","args":["proofline","--base-url","https://old.example","mcp"]}}}"#,
+            r#"{"mcpServers":{"proofline":{"command":"/opt/proofline-wrapper","args":["--base-url","https://old.example","mcp"]}}}"#,
+            r#"{"mcpServers":{"proofline":{"command":"${PROOFLINE_BIN}","args":["--base-url","https://old.example","mcp"]}}}"#,
+            r#"{"mcpServers":{"proofline":{"command":"proofline/","args":["--base-url","https://old.example","mcp"]}}}"#,
+            r#"{"mcpServers":{"proofline":{"command":"proofline"}}}"#,
+            r#"{"mcpServers":{"proofline":{"command":"proofline","args":["mcp"]}}}"#,
+            r#"{"mcpServers":{"proofline":{"command":"proofline","args":"mcp"}}}"#,
+            r#"{"mcpServers":{"proofline":{"command":"proofline","args":[1]}}}"#,
+            r#"{"mcpServers":{"proofline":{"command":"proofline","args":["--base-url","not-an-origin","mcp"]}}}"#,
+            r#"{"mcpServers":{"proofline":{"command":"proofline","args":["--base-url","http://remote.example","mcp"]}}}"#,
+            r#"{"mcpServers":{"proofline":{"command":"proofline","args":["--base-url","https://user:secret@old.example","mcp"]}}}"#,
+            r#"{"mcpServers":{"proofline":{"command":"proofline","args":["--base-url","${PROOFLINE_BASE_URL}","mcp"]}}}"#,
+            r#"{"mcpServers":{"proofline":{"command":"proofline","args":["--base-url","https://old.example","--ca-cert","${CA}","mcp"]}}}"#,
+            r#"{"mcpServers":{"proofline":{"command":"proofline","args":["--base-url","https://old.example","--ca-cert","","mcp"]}}}"#,
+            r#"{"mcpServers":{"proofline":{"command":"proofline","args":["--base-url","https://old.example","--org","1","mcp"]}}}"#,
+            r#"{"mcpServers":{"proofline":[]}}"#,
+        ];
+        for raw in cases {
+            let entry = claude_entry(raw.as_bytes()).unwrap();
+            assert_eq!(entry.installer_launch(None), None, "{raw}");
+        }
     }
 }

@@ -30,8 +30,7 @@ use crate::{
 pub(crate) const LOGIN: &str = "proofline init";
 
 /// The sign-in the API v2 reads need: the approval status read and the
-/// organization and repository configuration reads take `org:read`, which
-/// [`LOGIN`] does not ask for.
+/// organization and repository configuration reads take `org:read`.
 /// Each adds its scope to the stored sign-in's, which `--scope` would replace.
 const APPROVAL_LOGIN: &str = "proofline login --add-scope org:read";
 pub(crate) const PLAN_LOGIN: &str = "proofline login --add-scope org:configure";
@@ -44,12 +43,13 @@ const DESCRIBE_LOGIN: &str = "proofline login --add-scope org:read --add-scope o
 const BINDINGS: &str = include_str!("../api-v2-bindings.json");
 
 /// The scopes `proofline init` asks for.
-pub(crate) const SETUP_SCOPES: [&str; 6] = [
+pub(crate) const SETUP_SCOPES: [&str; 7] = [
     "reviews:read",
     "findings:read",
     "guidance:read",
     "reviews:request",
     "setup:write",
+    "org:read",
     "org:configure",
 ];
 
@@ -614,7 +614,8 @@ pub(crate) async fn run(
             json,
             ..
         }) => {
-            let answer = organization_config(origin, token, org, repo.as_deref(), None).await?;
+            let answer =
+                organization_config(origin, token, org, ca_cert, repo.as_deref(), None).await?;
             let document = match answer {
                 Ok(document) => document,
                 Err(refusal) => return refusal.print(json),
@@ -736,11 +737,11 @@ pub(crate) async fn run(
             }
             // Every invocation is a new proposal.
             change.insert("request_id".to_owned(), json!(Uuid::now_v7()));
-            let prefix = crate::setup::program_prefix("proofline", Some(&origin), org, ca_cert);
             let answer = organization_answer(
-                origin,
+                origin.clone(),
                 token,
                 org,
+                ca_cert,
                 "config propose",
                 "organization",
                 &[],
@@ -754,6 +755,8 @@ pub(crate) async fn run(
                 Err(refusal) => return refusal.print(json),
             };
             return tools::read(&document, json, |document| {
+                let program = crate::init::current_program();
+                let prefix = crate::setup::program_prefix(&program, Some(&origin), org, ca_cert);
                 render::config_proposal(document, &prefix)
             });
         }
@@ -914,7 +917,8 @@ pub(crate) async fn run(
                 .await?
             } else {
                 let repo = repo.map(|id| id.to_string());
-                organization_config(origin, token, org, repo.as_deref(), Some(body)).await?
+                organization_config(origin, token, org, ca_cert, repo.as_deref(), Some(body))
+                    .await?
             };
             let plan = match answer {
                 Ok(plan) => plan,
@@ -932,11 +936,12 @@ pub(crate) async fn run(
         }
     };
     let (name, arguments) = command.request().await?;
-    let prefix = crate::setup::program_prefix("proofline", Some(&origin), org, ca_cert);
-    let (result, verdict, _) = call(origin, token, org, name, arguments).await?;
+    let (result, verdict, _) = call(origin.clone(), token, org, name, arguments).await?;
     // A refusal keeps its JSON document on stdout.
     if summarize && result.get("isError").and_then(Value::as_bool) != Some(true) {
         print_view(&result, false, || {
+            let program = crate::init::current_program();
+            let prefix = crate::setup::program_prefix(&program, Some(&origin), org, ca_cert);
             render::config_summary(&result, &prefix, style)
         })?;
     } else {
@@ -1119,8 +1124,14 @@ fn configuration_write_refusal(
         _ => None,
     };
     let what = format!("`{command}` on the {target}");
-    let refusal =
-        configuration_refusal(error, &what, &[scope], origin, environment_token, |error| {
+    let prefix = crate::setup::command_prefix(Some(origin), None);
+    let refusal = configuration_refusal(
+        error,
+        &what,
+        &[scope],
+        &prefix,
+        environment_token,
+        |error| {
             organization_refusal(
                 error,
                 &what,
@@ -1128,7 +1139,8 @@ fn configuration_write_refusal(
                 scope,
                 &format!("proofline login --add-scope {scope}"),
             )
-        });
+        },
+    );
     match detail {
         Some(detail) => refusal.context(detail),
         None => refusal,
@@ -1297,7 +1309,7 @@ fn approval_refusal(error: ApiError, origin: &Origin, environment_token: bool) -
         error,
         WHAT,
         &["org:read"],
-        origin,
+        &crate::setup::command_prefix(Some(origin), None),
         environment_token,
         |error| {
             if !error.is_private_beta_required()
@@ -1799,6 +1811,7 @@ async fn organization_config(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
+    ca_cert: Option<&std::path::Path>,
     repository: Option<&str>,
     plan: Option<Value>,
 ) -> anyhow::Result<Result<Value, Refusal>> {
@@ -1822,6 +1835,7 @@ async fn organization_config(
         origin,
         token,
         org,
+        ca_cert,
         command,
         target,
         parameter.as_slice(),
@@ -1846,17 +1860,20 @@ pub(crate) async fn organization_document(
     body: Option<Value>,
 ) -> anyhow::Result<Value> {
     Ok(organization_answer(
-        origin, token, org, command, target, parameters, query, body, None,
+        origin, token, org, None, command, target, parameters, query, body, None,
     )
     .await??)
 }
 
 /// Send one generated organization binding as [`organization_document`]
-/// does, and return a refusal with the service's problem document.
+/// does, and return a refusal with the service's problem document. A
+/// configuration read's scope recovery names the running executable, `origin`,
+/// the organization the caller selected and `ca_cert`.
 async fn organization_answer(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
+    ca_cert: Option<&std::path::Path>,
     command: &str,
     target: &str,
     parameters: &[(&str, &str)],
@@ -1899,19 +1916,23 @@ async fn organization_answer(
     .await?;
     Ok(answer.map_err(|problem| {
         let error = match recovery {
-            Some((origin, environment_token)) => configuration_refusal(
-                *problem.error,
-                &what,
-                config_scopes,
-                &origin,
-                environment_token,
-                |error| {
-                    if command != "config get" {
-                        return organization_refusal(error, &what, target, scope, login);
-                    }
-                    explain_refusal(error, &what, target, &origin, environment_token, scope)
-                },
-            ),
+            Some((origin, environment_token)) => {
+                let program = crate::init::current_program();
+                let prefix = crate::setup::program_prefix(&program, Some(&origin), org, ca_cert);
+                configuration_refusal(
+                    *problem.error,
+                    &what,
+                    config_scopes,
+                    &prefix,
+                    environment_token,
+                    |error| {
+                        if command != "config get" {
+                            return organization_refusal(error, &what, target, scope, login);
+                        }
+                        explain_refusal(error, &what, target, &prefix, environment_token, scope)
+                    },
+                )
+            }
             None => organization_refusal(*problem.error, &what, target, scope, login),
         };
         Refusal {
@@ -1921,9 +1942,10 @@ async fn organization_answer(
     }))
 }
 
-/// The recovery for a read refused for a confirmed missing `scope`.
-pub(crate) fn scope_recovery(origin: &Origin, environment_token: bool, scope: &str) -> String {
-    configuration_scope_recovery(origin, environment_token, &[scope])
+/// The recovery for a read refused for a confirmed missing `scope`, whose
+/// login starts with `prefix`, a [`crate::setup::program_prefix`].
+pub(crate) fn scope_recovery(prefix: &str, environment_token: bool, scope: &str) -> String {
+    configuration_scope_recovery(prefix, environment_token, &[scope])
 }
 
 fn scope_requirement(scopes: &[&str]) -> String {
@@ -1933,21 +1955,13 @@ fn scope_requirement(scopes: &[&str]) -> String {
     }
 }
 
-fn scope_login(origin: &Origin, scopes: &[&str]) -> String {
-    format!(
-        "{}login --add-scope {}",
-        crate::setup::command_prefix(Some(origin), None),
-        scopes.join(" --add-scope ")
-    )
+fn scope_login(prefix: &str, scopes: &[&str]) -> String {
+    format!("{prefix}login --add-scope {}", scopes.join(" --add-scope "))
 }
 
 /// Login uses the selected service and requires unsetting an environment token first.
-fn configuration_scope_recovery(
-    origin: &Origin,
-    environment_token: bool,
-    scopes: &[&str],
-) -> String {
-    let login = scope_login(origin, scopes);
+fn configuration_scope_recovery(prefix: &str, environment_token: bool, scopes: &[&str]) -> String {
+    let login = scope_login(prefix, scopes);
     if environment_token {
         format!(
             "replace `PROOFLINE_TOKEN` with a token that has the {}, or unset it and run `{login}`",
@@ -1962,7 +1976,7 @@ fn configuration_refusal(
     error: ApiError,
     what: &str,
     scopes: &[&str],
-    origin: &Origin,
+    prefix: &str,
     environment_token: bool,
     fallback: impl FnOnce(ApiError) -> anyhow::Error,
 ) -> anyhow::Error {
@@ -1972,7 +1986,7 @@ fn configuration_refusal(
         _ => return fallback(error),
     };
     let requirement = scope_requirement(scopes);
-    let recovery = configuration_scope_recovery(origin, environment_token, scopes);
+    let recovery = configuration_scope_recovery(prefix, environment_token, scopes);
     let (diagnostic, hint) = if every_repository {
         (
             format!("{what} needs a sign-in with the {requirement} for every repository"),
@@ -1992,11 +2006,11 @@ fn explain_refusal(
     error: ApiError,
     what: &str,
     target: &str,
-    origin: &Origin,
+    prefix: &str,
     environment_token: bool,
     scope: &str,
 ) -> anyhow::Error {
-    let login = scope_login(origin, &[scope]);
+    let login = scope_login(prefix, &[scope]);
     match (error.status(), error.code()) {
         (Some(401), _) => {
             let hint = if environment_token {
@@ -2564,22 +2578,30 @@ pub(crate) async fn call(
     let credential = credentials::mcp_credential(&origin, token, org)
         .await
         .map_err(|error| crate::sign_in_for(error, "configuration", LOGIN))?;
-    call_as(origin, &credential, name, arguments).await
+    call_as(origin, &credential, name, arguments, "configuration", LOGIN).await
 }
 
 /// [`call`] for `setup status` and `setup candidates`, which read with the
-/// stored setup grant `init` used when it is current for `org`.
+/// stored setup grant `init` used when it is current for `org`. Recovery hints
+/// keep the running executable, selected deployment, requested organization
+/// and explicit CA bundle.
 pub(crate) async fn setup_read(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
+    program: &str,
+    ca_cert: Option<&std::path::Path>,
     name: &'static str,
     arguments: Value,
 ) -> anyhow::Result<(Value, Verdict, Uuid)> {
-    let credential = credentials::setup_read_credential(&origin, token, org)
+    let login = format!(
+        "{}init",
+        crate::setup::program_prefix(program, Some(&origin), org, ca_cert)
+    );
+    let credential = credentials::setup_read_credential(&origin, token, org, program, ca_cert)
         .await
-        .map_err(|error| crate::sign_in_for(error, "configuration", LOGIN))?;
-    call_as(origin, &credential, name, arguments).await
+        .map_err(|error| crate::sign_in_for(error, "setup", &login))?;
+    call_as(origin, &credential, name, arguments, "setup", &login).await
 }
 
 async fn call_as(
@@ -2587,6 +2609,8 @@ async fn call_as(
     credential: &credentials::Credential,
     name: &'static str,
     arguments: Value,
+    what: &str,
+    login: &str,
 ) -> anyhow::Result<(Value, Verdict, Uuid)> {
     let value = match mcp::call(&Http::new(origin)?, credential, name, arguments).await {
         // MCP admission refuses a sign-in without `reviews:read` before any
@@ -2594,8 +2618,8 @@ async fn call_as(
         Err(error @ mcp::McpError::Http(McpHttpError::Http(401 | 403))) => {
             return Err(crate::hinted(
                 error,
-                "Proofline refused the sign-in for configuration",
-                format!("run `{LOGIN}` to sign in again"),
+                format!("Proofline refused the sign-in for {what}"),
+                format!("run `{login}` to sign in again"),
             ));
         }
         result => result?,
@@ -2610,7 +2634,7 @@ async fn call_as(
                 eprintln!("{message}");
             }
         }
-        Some("NOT_AUTHORIZED") => eprintln!("If a required scope is missing, run `{LOGIN}`."),
+        Some("NOT_AUTHORIZED") => eprintln!("If a required scope is missing, run `{login}`."),
         // The browser sign-in that approved the setup grants ended; a plain
         // `proofline login` would drop them (#58112).
         Some("NOT_AUTHENTICATED") => {
@@ -2620,7 +2644,7 @@ async fn call_as(
             {
                 eprintln!("{}", crate::text::one_line(message));
             }
-            eprintln!("{LOGIN}");
+            eprintln!("{login}");
         }
         _ => {}
     }

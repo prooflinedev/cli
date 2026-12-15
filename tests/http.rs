@@ -3845,6 +3845,7 @@ async fn setup_gaps_keep_the_explicit_organization_in_copied_commands() {
             .env("PROOFLINE_TOKEN", TOKEN)
             .env_remove("PROOFLINE_ORGANIZATION_ID")
             .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .env("PATH", "")
             .kill_on_drop(true);
         async move {
             tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
@@ -3879,7 +3880,11 @@ async fn setup_gaps_keep_the_explicit_organization_in_copied_commands() {
     ]) {
         let (_, command) = line.rsplit_once("  ").unwrap();
         assert_eq!(command, on(&server.origin, &expected));
-        let args = command.split_ascii_whitespace().skip(1).collect::<Vec<_>>();
+        let args = command
+            .strip_prefix(&format!("{} ", program_word()))
+            .unwrap()
+            .split_ascii_whitespace()
+            .collect::<Vec<_>>();
         let output = copied(&args).await;
         assert!(output.status.success(), "{output:?}");
         assert_eq!(
@@ -3928,8 +3933,9 @@ async fn setup_repairs_carry_an_explicit_ca_bundle_to_another_directory() {
         "blockers": []
     }));
     let server = ConfigServer::with_routes(result.clone(), status_routes()).await;
+    let program = program_word();
     let expected = format!(
-        "proofline --base-url {} --org {ORG} --ca-cert {quoted} setup status --json",
+        "{program} --base-url {} --org {ORG} --ca-cert {quoted} setup status --json",
         server.origin
     );
     let run = |args: &[&str], directory: &std::path::Path, ca_cert: Option<&str>| {
@@ -3941,6 +3947,7 @@ async fn setup_repairs_carry_an_explicit_ca_bundle_to_another_directory() {
             .env_remove("PROOFLINE_ORGANIZATION_ID")
             .env_remove("PROOFLINE_CA_CERT")
             .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .env("PATH", "")
             .current_dir(directory)
             .kill_on_drop(true);
         if let Some(ca_cert) = ca_cert {
@@ -3961,15 +3968,12 @@ async fn setup_repairs_carry_an_explicit_ca_bundle_to_another_directory() {
         let (_, command) = line.rsplit_once("  ").unwrap();
         assert_eq!(command, expected, "{view:?}");
 
-        // The copy runs from the checkout, where the relative path names nothing.
-        let copied = command.replacen(
-            "proofline",
-            &format!("'{}'", env!("CARGO_BIN_EXE_proofline")),
-            1,
-        );
-        let mut shell = tokio::process::Command::new("sh");
+        // The copy runs as printed from the checkout, where PATH is empty and
+        // the relative CA path names nothing.
+        let mut shell = tokio::process::Command::new("/bin/sh");
         shell
-            .args(["-c", &copied])
+            .args(["-c", command])
+            .env("PATH", "")
             .env("PROOFLINE_TOKEN", TOKEN)
             .env_remove("PROOFLINE_ORGANIZATION_ID")
             .env_remove("PROOFLINE_CA_CERT")
@@ -3998,6 +4002,226 @@ async fn setup_repairs_carry_an_explicit_ca_bundle_to_another_directory() {
             assert!(stdout.ends_with(&format!("  {bare}\n")), "{stdout}");
         }
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn setup_and_status_copied_commands_follow_the_running_cli_across_path_and_spaces() {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let spaced_bin = root.join("my cli");
+    let shadow_bin = root.join("shadow");
+    std::fs::create_dir_all(&spaced_bin).unwrap();
+    std::fs::create_dir_all(&shadow_bin).unwrap();
+    let binary = spaced_bin.join("proofline");
+    std::fs::copy(env!("CARGO_BIN_EXE_proofline"), &binary).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let shadow = shadow_bin.join("proofline");
+    std::fs::write(&shadow, "#!/bin/sh\nexit 99\n").unwrap();
+    std::fs::set_permissions(&shadow, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cert_dir = root.join("corp certs");
+    std::fs::create_dir_all(&cert_dir).unwrap();
+    let bundle = cert_dir.join("it's root.pem");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        &bundle,
+    )
+    .unwrap();
+    let quoted_binary = format!("'{}'", binary.display());
+    let quoted_bundle = format!("'{}'", bundle.display().to_string().replace('\'', r"'\''"));
+
+    let result = configuration_result(json!({
+        "gaps": [{"scope":{"kind":"organization"}, "sentence":"Restore GitHub App access.",
+                  "command":"proofline setup status --json"}],
+        "blockers": []
+    }));
+    let server = ConfigServer::with_routes(result.clone(), status_routes()).await;
+    let run = |path: &OsStr, args: &[&str]| {
+        let mut command = tokio::process::Command::new(&binary);
+        command
+            .args([
+                "--base-url",
+                &server.origin,
+                "--org",
+                ORG,
+                "--ca-cert",
+                bundle.to_str().unwrap(),
+            ])
+            .args(args)
+            .env("PATH", path)
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env_remove("PROOFLINE_CA_CERT")
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .current_dir(&root)
+            .kill_on_drop(true);
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+
+    for (path, expected_program) in [
+        (OsStr::new(""), quoted_binary.as_str()),
+        (shadow_bin.as_os_str(), quoted_binary.as_str()),
+        (spaced_bin.as_os_str(), "proofline"),
+    ] {
+        let expected = format!(
+            "{expected_program} --base-url {} --org {ORG} --ca-cert {quoted_bundle} setup status --json",
+            server.origin
+        );
+
+        for view in [&["setup", "status"][..], &["status"]] {
+            let output = run(path, view).await;
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let line = stdout.lines().last().unwrap();
+            let (_, command) = line.rsplit_once("  ").unwrap();
+            assert_eq!(command, expected, "{view:?}");
+
+            // Execute the printed command in a shell with the same PATH to
+            // confirm it reaches the intended executable, never the shadow.
+            let mut shell = tokio::process::Command::new("/bin/sh");
+            shell
+                .args(["-c", command])
+                .env("PATH", path)
+                .env("PROOFLINE_TOKEN", TOKEN)
+                .env_remove("PROOFLINE_ORGANIZATION_ID")
+                .env_remove("PROOFLINE_CA_CERT")
+                .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+                .current_dir(&root)
+                .kill_on_drop(true);
+            let copied = tokio::time::timeout(std::time::Duration::from_secs(15), shell.output())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(copied.status.success(), "{copied:?}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&copied.stdout).unwrap(),
+                result
+            );
+        }
+
+        // JSON outputs remain unchanged regardless of PATH.
+        let setup_json = run(path, &["setup", "status", "--json"]).await;
+        assert!(setup_json.status.success(), "{setup_json:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&setup_json.stdout).unwrap(),
+            result
+        );
+        let status_json = run(path, &["status", "--json"]).await;
+        assert!(status_json.status.success(), "{status_json:?}");
+        let status_body: Value = serde_json::from_slice(&status_json.stdout).unwrap();
+        assert_eq!(
+            status_body["setup"]["gaps"],
+            result["structuredContent"]["data"]["gaps"]
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn setup_status_recovery_keeps_deployment_executable_and_ca() {
+    let home = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(home.path()).unwrap();
+    let ca_dir = root.join("corp certs");
+    std::fs::create_dir_all(&ca_dir).unwrap();
+    let ca_path = ca_dir.join("it's root.pem");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        &ca_path,
+    )
+    .unwrap();
+    let quoted_ca = format!("'{}'", ca_path.display().to_string().replace('\'', r"'\''"));
+    let program = std::fs::canonicalize(env!("CARGO_BIN_EXE_proofline"))
+        .unwrap()
+        .display()
+        .to_string();
+
+    // Missing credentials: no MCP call, setup init hint keeps deployment, org and CA.
+    let server = ConfigServer::start(configuration_result(json!({"gaps": []}))).await;
+    let expected_init = format!(
+        "{program} --base-url {} --org {ORG} --ca-cert {quoted_ca} init",
+        server.origin
+    );
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+            .args(["--base-url", &server.origin, "--org", ORG])
+            .arg("--ca-cert")
+            .arg(&ca_path)
+            .args(["setup", "status"])
+            .env("HOME", &root)
+            .env("XDG_CONFIG_HOME", &root)
+            .env_remove("PROOFLINE_TOKEN")
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env_remove("PROOFLINE_CA_CERT")
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/proofline-test-unavailable-bus",
+            )
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .env("PATH", "")
+            .current_dir(&root)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("hint: run `{expected_init}`\n")),
+        "{stderr}"
+    );
+    assert_eq!(server.frames.load(Ordering::SeqCst), 0);
+
+    // Refused read: HTTP 401 keeps the same target in the sign-in-again hint.
+    let app = Router::new().route("/mcp", post(|| async { StatusCode::UNAUTHORIZED }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let refused_origin = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let refused_init =
+        format!("{program} --base-url {refused_origin} --org {ORG} --ca-cert {quoted_ca} init");
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+            .args(["--base-url", &refused_origin, "--org", ORG])
+            .arg("--ca-cert")
+            .arg(&ca_path)
+            .args(["setup", "status"])
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env_remove("PROOFLINE_CA_CERT")
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/proofline-test-unavailable-bus",
+            )
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .env("PATH", "")
+            .current_dir(&root)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    task.abort();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("hint: run `{refused_init}` to sign in again\n")),
+        "{stderr}"
+    );
+    assert_eq!(stderr.matches("--org ").count(), 1, "{stderr}");
+    assert!(!stderr.contains(TOKEN), "{stderr}");
 }
 
 // #65075: an empty gap list beside a recorded first review reads as that
@@ -4653,7 +4877,7 @@ async fn config_refusals_keep_server_reasons_and_do_not_retry_or_apply() {
             "The browser sign-in that approved this agent has ended; sign in to Proofline in the browser, then reconnect the agent and approve setup:write again.",
         ),
         (
-            vec!["setup", "status"],
+            vec!["setup", "status", "--json"],
             "NOT_AUTHENTICATED",
             "The browser sign-in that approved this agent has ended; sign in to Proofline in the browser, then reconnect the agent and approve setup:write again.",
         ),
@@ -4707,6 +4931,15 @@ async fn config_refusals_keep_server_reasons_and_do_not_retry_or_apply() {
         );
         assert!(!String::from_utf8_lossy(&output.stdout).contains(TOKEN));
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let program = std::fs::canonicalize(env!("CARGO_BIN_EXE_proofline"))
+            .unwrap()
+            .display()
+            .to_string();
+        let expected_login = if args.first().copied() == Some("setup") {
+            format!("{program} --base-url {} --org {ORG} init", server.origin)
+        } else {
+            SETUP_LOGIN.to_owned()
+        };
         match code {
             "PRIVATE_BETA_REQUIRED" => {
                 assert!(
@@ -4717,10 +4950,10 @@ async fn config_refusals_keep_server_reasons_and_do_not_retry_or_apply() {
                 );
                 assert!(!stderr.contains(SETUP_LOGIN), "{stderr}");
             }
-            "NOT_AUTHORIZED" => assert!(stderr.contains(SETUP_LOGIN), "{stderr}"),
+            "NOT_AUTHORIZED" => assert!(stderr.contains(&expected_login), "{stderr}"),
             // The server's reason, then the setup sign-in on its own line.
             "NOT_AUTHENTICATED" => assert!(
-                stderr.contains(&format!("{message}\n{SETUP_LOGIN}\n")),
+                stderr.contains(&format!("{message}\n{expected_login}\n")),
                 "{stderr}"
             ),
             _ => assert!(!stderr.contains(SETUP_LOGIN), "{stderr}"),
@@ -4729,6 +4962,31 @@ async fn config_refusals_keep_server_reasons_and_do_not_retry_or_apply() {
         assert_eq!(server.requests().len(), 1);
         assert_eq!(server.frames.load(Ordering::SeqCst), 3);
     }
+
+    // Human-mode `setup status` (without `--json`) must not dump the raw MCP envelope to stdout.
+    let message = "The browser sign-in that approved this agent has ended; sign in to Proofline in the browser, then reconnect the agent and approve setup:write again.";
+    let body = json!({"ok":false,"error":{"code":"NOT_AUTHENTICATED","message":message,"retryable":false}});
+    let result = json!({"isError":true,"structuredContent":body,
+        "content":[{"type":"text","text":body.to_string()}]});
+    let server = ConfigServer::start(result).await;
+    let output = cli(&server.origin, &["setup", "status"]).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output.stdout.is_empty(),
+        "unexpected stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let program = std::fs::canonicalize(env!("CARGO_BIN_EXE_proofline"))
+        .unwrap()
+        .display()
+        .to_string();
+    let expected_login = format!("{program} --base-url {} --org {ORG} init", server.origin);
+    assert!(
+        stderr.contains(&format!("{message}\n{expected_login}\n")),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(TOKEN), "{stderr}");
 }
 
 #[tokio::test]
@@ -4946,7 +5204,7 @@ async fn foreign_native_targets_preserve_server_refusals_without_fallback_or_ret
             "--commit",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ],
-        vec!["setup", "status"],
+        vec!["setup", "status", "--json"],
         vec!["config", "get"],
         vec!["config", "apply", SELECTED_REVIEW],
     ] {
@@ -6016,11 +6274,24 @@ async fn guidance_off_a_terminal_and_with_json_prints_the_unchanged_document() {
     server.abort();
 }
 
-/// `text` with each printed command naming the test service at `origin`, as
-/// a command copied from a session that selected it with `--base-url` must.
+fn program_word() -> String {
+    let path = env!("CARGO_BIN_EXE_proofline");
+    if cfg!(windows) {
+        format!("& \"{path}\"")
+    } else if path
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_'))
+    {
+        path.to_owned()
+    } else {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    }
+}
+
+/// Give each expected command the running binary and selected test service.
 fn on(origin: &str, text: &str) -> String {
     text.replace(
         "proofline --org",
-        &format!("proofline --base-url {origin} --org"),
+        &format!("{} --base-url {origin} --org", program_word()),
     )
 }
