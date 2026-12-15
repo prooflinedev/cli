@@ -2270,16 +2270,33 @@ fn plan_change(change: &serde_json::Value) -> String {
             format!("{key}: changed (value withheld)")
         }
         _ => {
-            let sides = if change["override"].is_object() {
-                &change["override"]
-            } else {
-                &change["effective"]
+            let stored = &change["override"];
+            let effective = &change["effective"];
+            let arrow = |sides: &serde_json::Value| {
+                format!(
+                    "{} -> {}",
+                    plan_value(sides.get("before")),
+                    plan_value(sides.get("after"))
+                )
             };
-            format!(
-                "{key}: {} -> {}",
-                plan_value(sides.get("before")),
-                plan_value(sides.get("after"))
-            )
+            if !stored.is_object() {
+                // A derived change moves only the effective value.
+                format!("{key}: {}", arrow(effective))
+            } else if !effective.is_object() || stored == effective {
+                format!("{key}: {}", arrow(stored))
+            } else if effective.get("before") == effective.get("after") {
+                format!(
+                    "{key}: override {}, effective stays {}",
+                    arrow(stored),
+                    plan_value(effective.get("after"))
+                )
+            } else {
+                format!(
+                    "{key}: override {}, effective {}",
+                    arrow(stored),
+                    arrow(effective)
+                )
+            }
         }
     };
     if change["change"].as_str() != Some("lock") {
@@ -4062,6 +4079,18 @@ mod table_tests {
                 {"key": "review_drafts", "change": "remove", "redacted": false,
                  "override": {"before": true}, "effective": {"before": true, "after": false},
                  "inherits": "defaults"},
+                {"key": "ignore_paths", "change": "add", "redacted": false,
+                 "override": {"after": []}, "effective": {"before": [], "after": []}},
+                {"key": "inline_ceiling", "change": "derived", "redacted": false,
+                 "effective": {"before": 5, "after": 10}},
+                {"key": "max_findings", "change": "remove", "redacted": false,
+                 "override": {"before": 0}, "effective": {"before": 0, "after": null},
+                 "inherits": "enterprise"},
+                {"key": "label", "change": "change", "redacted": false,
+                 "override": {"before": null, "after": "x"},
+                 "effective": {"before": null, "after": "x"}},
+                {"key": "review_threshold", "change": "add", "redacted": false, "lock": "add",
+                 "override": {"after": false}, "effective": {"before": false, "after": false}},
                 {"key": "api_key", "change": "change", "redacted": true},
                 {"key": "model", "change": "lock", "redacted": false, "lock": "add"},
                 {"key": "scheduled_reviews", "change": "add", "redacted": false,
@@ -4086,7 +4115,12 @@ mod table_tests {
                 "Plan is valid against revision rev-4.",
                 "Changes:",
                 "  strictness: DEFAULT -> HIGH",
-                "  review_drafts: true -> unset (inherits from defaults)",
+                "  review_drafts: override true -> unset, effective true -> false (inherits from defaults)",
+                "  ignore_paths: override unset -> [], effective stays []",
+                "  inline_ceiling: 5 -> 10",
+                "  max_findings: override 0 -> unset, effective 0 -> null (inherits from enterprise)",
+                "  label: null -> x",
+                "  review_threshold: override unset -> false, effective stays false, locked",
                 "  api_key: changed (value withheld)",
                 "  model: locked",
                 "  scheduled_reviews: unset -> {\"cron\":\"0 6 * * 1\"} (an organization administrator approves)",

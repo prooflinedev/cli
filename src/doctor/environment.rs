@@ -105,49 +105,94 @@ fn path_check(binary: &Path) -> Check {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EffectiveScope {
+    Project,
+    User,
+    Managed,
+}
+
+struct LaunchTarget<'a> {
+    binary: Option<&'a Path>,
+    origin: Option<&'a Origin>,
+    ca_cert: Option<&'a Path>,
+    install: Option<&'a str>,
+}
+
+fn launch_mismatch(entry: &ClaudeEntry, target: &LaunchTarget<'_>) -> Option<String> {
+    let origin = target.origin?;
+    let (recorded_origin, recorded_ca) = entry.installer_launch(target.binary)?;
+    let wrong_service = recorded_origin != *origin;
+    let ca_issue = target.ca_cert.and_then(|expected| match recorded_ca {
+        None => Some("omits the required --ca-cert argument"),
+        Some(recorded) if Path::new(recorded) != expected => {
+            Some("selects a different --ca-cert argument")
+        }
+        Some(_) => None,
+    });
+    match (wrong_service, ca_issue) {
+        (true, Some(ca_issue)) => Some(format!(
+            "which targets a different Proofline deployment than {origin} and {ca_issue}"
+        )),
+        (true, None) => Some(format!(
+            "which targets a different Proofline deployment than {origin}"
+        )),
+        (false, Some(ca_issue)) => Some(format!("which {ca_issue}")),
+        (false, None) => None,
+    }
+}
+
 fn claude_checks(
     project: &Path,
     user: &Path,
     managed: &Path,
     settings: &Path,
-    install: Option<&str>,
+    target: &LaunchTarget<'_>,
 ) -> [Check; 4] {
     let project_entry = agent::claude_registration(project);
     let user_entry = agent::claude_registration(user);
     let managed_entry = agent::claude_registration(managed);
     // A managed file is exclusive. A project entry overrides the whole user
     // entry. Never look through an unreadable or malformed higher scope.
-    let entry = match &managed_entry {
+    let (effective, entry) = match &managed_entry {
         Ok(None) => match &project_entry {
-            Ok(None | Some(ClaudeEntry::Missing)) => {
-                user_entry.as_ref().ok().and_then(Option::as_ref)
-            }
-            Ok(entry) => entry.as_ref(),
-            Err(_) => None,
+            Ok(None | Some(ClaudeEntry::Missing)) => (
+                matches!(user_entry, Ok(Some(ClaudeEntry::Present { .. })))
+                    .then_some(EffectiveScope::User),
+                user_entry.as_ref().ok().and_then(Option::as_ref),
+            ),
+            Ok(entry) => (Some(EffectiveScope::Project), entry.as_ref()),
+            Err(_) => (None, None),
         },
-        Ok(entry) => entry.as_ref(),
-        Err(_) => None,
+        Ok(entry) => (
+            matches!(entry, Some(ClaudeEntry::Present { .. })).then_some(EffectiveScope::Managed),
+            entry.as_ref(),
+        ),
+        Err(_) => (None, None),
     };
     [
         registration(
             "Claude Code project config",
             project,
             Some("project"),
-            install,
+            target,
+            effective == Some(EffectiveScope::Project),
             &project_entry,
         ),
         registration(
             "Claude Code user config",
             user,
             Some("user"),
-            install,
+            target,
+            effective == Some(EffectiveScope::User),
             &user_entry,
         ),
         registration(
             "Claude Code managed config",
             managed,
             None,
-            install,
+            target,
+            effective == Some(EffectiveScope::Managed),
             &managed_entry,
         ),
         mcp_policy(settings, entry),
@@ -159,12 +204,13 @@ fn registration(
     name: &'static str,
     path: &Path,
     scope: Option<&str>,
-    install: Option<&str>,
+    target: &LaunchTarget<'_>,
+    effective: bool,
     entry: &anyhow::Result<Option<ClaudeEntry>>,
 ) -> Check {
     let location = path.display();
     let advice = |readonly: bool, stale: bool| {
-        let Some(cmd) = install else {
+        let Some(cmd) = target.install else {
             return "Correct --base-url and rerun the check before installing.".to_owned();
         };
         match scope {
@@ -184,7 +230,7 @@ fn registration(
             Some(scope) => format!("To install in this scope, run {cmd} --scope {scope}."),
         }
     };
-    let registered = match entry {
+    let registered_entry = match entry {
         Ok(Some(registered)) => registered,
         Ok(None) => {
             let detail = if scope.is_some() {
@@ -213,7 +259,7 @@ fn registration(
     } else {
         "present"
     };
-    let (registered, command) = match registered {
+    let (registered, command) = match registered_entry {
         ClaudeEntry::Missing => (false, None),
         ClaudeEntry::Present { command, .. } => (true, command.as_deref()),
     };
@@ -226,22 +272,25 @@ fn registration(
     if registered {
         // Claude Code launches an absolute command as is, and the installer
         // keeps an existing entry, so a moved binary needs this repair.
-        let Some(command) = command.filter(|command| {
+        if let Some(command) = command.filter(|command| {
             let command = Path::new(command);
             command.is_absolute() && !executable(command)
-        }) else {
-            return Check::new(name, detail);
-        };
-        let state = if Path::new(command).exists() {
-            "is not an executable file"
-        } else {
-            "does not exist"
-        };
-        Check::problem(
-            name,
-            format!("{detail}, whose command {command} {state}"),
-            advice(readonly, true),
-        )
+        }) {
+            let state = if Path::new(command).exists() {
+                "is not an executable file"
+            } else {
+                "does not exist"
+            };
+            return Check::problem(
+                name,
+                format!("{detail}, whose command {command} {state}"),
+                advice(readonly, true),
+            );
+        }
+        if effective && let Some(reason) = launch_mismatch(registered_entry, target) {
+            return Check::problem(name, format!("{detail}, {reason}"), advice(readonly, true));
+        }
+        Check::new(name, detail)
     } else if managed {
         Check::problem(name, detail, advice(readonly, false))
     } else {
@@ -384,6 +433,9 @@ pub(crate) async fn inspect(
             ),
         ),
     ];
+    let expected_ca = explicit_ca
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.to_owned()));
     let install = origin.map(|origin| {
         let program = crate::init::program(Some(&binary), std::env::var_os("PATH").as_deref());
         let bundle = crate::setup::explicit_ca_cert(
@@ -393,12 +445,18 @@ pub(crate) async fn inspect(
         let prefix = crate::setup::program_prefix(&program, Some(origin), None, bundle.as_deref());
         format!("{prefix}agent install claude-code")
     });
+    let target = LaunchTarget {
+        binary: Some(&binary),
+        origin,
+        ca_cert: expected_ca.as_deref(),
+        install: install.as_deref(),
+    };
     checks.extend(claude_checks(
         &project,
         &user,
         agent::managed_mcp_path(),
         agent::managed_settings_path(),
-        install.as_deref(),
+        &target,
     ));
     let read = |name: &str| std::env::var(name).ok();
     checks.push(proxy(["HTTPS_PROXY", "https_proxy"], &read));
@@ -794,6 +852,15 @@ mod tests {
         assert_eq!(empty.detail, "NO_PROXY is empty");
     }
 
+    fn install_target(install: Option<&str>) -> LaunchTarget<'_> {
+        LaunchTarget {
+            binary: None,
+            origin: None,
+            ca_cert: None,
+            install,
+        }
+    }
+
     fn managed_without_entry(directory: &Path) -> Check {
         let managed = directory.join("managed-mcp.json");
         std::fs::write(&managed, br#"{"mcpServers":{"other":{"command":"other"}}}"#).unwrap();
@@ -801,7 +868,8 @@ mod tests {
             "Claude Code managed config",
             &managed,
             None,
-            Some(INSTALL),
+            &install_target(Some(INSTALL)),
+            false,
             &agent::claude_registration(&managed),
         )
         .claude_only()
@@ -878,7 +946,8 @@ mod tests {
         let user = directory.path().join(".claude.json");
         let managed = directory.path().join("managed-mcp.json");
         let settings = directory.path().join("managed-settings.json");
-        let checks = || claude_checks(&project, &user, &managed, &settings, Some(INSTALL));
+        let target = install_target(Some(INSTALL));
+        let checks = || claude_checks(&project, &user, &managed, &settings, &target);
         let write_server = |path: &Path, server: serde_json::Value| {
             let config = serde_json::json!({"mcpServers":{"proofline":server}});
             std::fs::write(path, config.to_string()).unwrap();
@@ -1476,7 +1545,8 @@ mod tests {
             "Claude Code user config",
             &user,
             Some("user"),
-            Some("proofline agent install claude-code"),
+            &install_target(Some("proofline agent install claude-code")),
+            true,
             &agent::claude_registration(&user),
         )
         .claude_only()
@@ -1530,7 +1600,8 @@ mod tests {
             "Claude Code managed config",
             &managed,
             None,
-            Some(INSTALL),
+            &install_target(Some(INSTALL)),
+            true,
             &agent::claude_registration(&managed),
         );
         assert!(
@@ -1560,5 +1631,354 @@ mod tests {
                 check.detail
             );
         }
+    }
+
+    fn write_claude_server(path: &Path, server: &serde_json::Value) {
+        std::fs::write(
+            path,
+            serde_json::json!({"mcpServers": {"proofline": server}}).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn claude_launch_mismatch_diagnoses_service_and_ca_without_printing_raw_arguments() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join(".mcp.json");
+        let user = directory.path().join(".claude.json");
+        let managed = directory.path().join("managed-mcp.json");
+        let settings = directory.path().join("managed-settings.json");
+        let running = std::env::current_exe().unwrap();
+        let target_origin = Origin::parse("https://private.example").unwrap();
+        let expected_ca = directory.path().join("corp root.pem");
+        let normalized_ca = directory.path().join("./corp root.pem");
+        let foreign_ca = directory.path().join("secret-ca-canary.pem");
+
+        let check_user = |args: serde_json::Value, ca_cert: Option<&Path>| {
+            write_claude_server(
+                &user,
+                &serde_json::json!({"type": "stdio", "command": running, "args": args}),
+            );
+            let target = LaunchTarget {
+                binary: Some(&running),
+                origin: Some(&target_origin),
+                ca_cert,
+                install: Some(INSTALL),
+            };
+            claude_checks(&project, &user, &managed, &settings, &target)
+        };
+
+        // Normalized matching service and CA pass, and an extra CA is allowed
+        // when the caller did not select one.
+        for (args, ca_cert) in [
+            (
+                serde_json::json!(["--base-url", "HTTPS://PRIVATE.EXAMPLE:443/", "mcp"]),
+                None,
+            ),
+            (
+                serde_json::json!([
+                    "--base-url",
+                    "https://private.example/",
+                    "--ca-cert",
+                    foreign_ca,
+                    "mcp"
+                ]),
+                None,
+            ),
+            (
+                serde_json::json!([
+                    "--base-url",
+                    "https://private.example",
+                    "--ca-cert",
+                    normalized_ca,
+                    "mcp"
+                ]),
+                Some(expected_ca.as_path()),
+            ),
+        ] {
+            let checks = check_user(args, ca_cert);
+            assert!(checks[1].fix.is_none(), "{}", checks[1].detail);
+            assert!(
+                checks[1].detail.ends_with("contains a Proofline entry"),
+                "{}",
+                checks[1].detail
+            );
+        }
+
+        // Changed service, missing CA, different CA (including relative) and
+        // combined mismatches block only Claude checks without printing raw args.
+        let mismatch_cases = [
+            (
+                serde_json::json!(["--base-url", "https://old-canary.invalid:8443", "mcp"]),
+                None,
+                "targets a different Proofline deployment than https://private.example",
+            ),
+            (
+                serde_json::json!(["--base-url", "https://private.example", "mcp"]),
+                Some(expected_ca.as_path()),
+                "omits the required --ca-cert argument",
+            ),
+            (
+                serde_json::json!([
+                    "--base-url",
+                    "https://private.example",
+                    "--ca-cert",
+                    foreign_ca,
+                    "mcp"
+                ]),
+                Some(expected_ca.as_path()),
+                "selects a different --ca-cert argument",
+            ),
+            (
+                serde_json::json!([
+                    "--base-url",
+                    "https://private.example",
+                    "--ca-cert",
+                    "corp root.pem",
+                    "mcp"
+                ]),
+                Some(expected_ca.as_path()),
+                "selects a different --ca-cert argument",
+            ),
+            (
+                serde_json::json!(["--base-url", "https://old-canary.invalid", "mcp"]),
+                Some(expected_ca.as_path()),
+                "targets a different Proofline deployment than https://private.example and omits the required --ca-cert argument",
+            ),
+            (
+                serde_json::json!([
+                    "--base-url",
+                    "https://old-canary.invalid",
+                    "--ca-cert",
+                    foreign_ca,
+                    "mcp"
+                ]),
+                Some(expected_ca.as_path()),
+                "targets a different Proofline deployment than https://private.example and selects a different --ca-cert argument",
+            ),
+        ];
+        for (args, ca_cert, expected_detail) in mismatch_cases {
+            let checks = check_user(args, ca_cert);
+            assert!(
+                checks[1].detail.contains(expected_detail),
+                "{}",
+                checks[1].detail
+            );
+            let fix = checks[1].fix.as_deref().unwrap();
+            assert!(fix.starts_with("Remove the proofline entry from "), "{fix}");
+            assert!(
+                fix.ends_with(&format!("run {INSTALL} --scope user.")),
+                "{fix}"
+            );
+            for json in [false, true] {
+                let mut out = Vec::new();
+                assert_eq!(
+                    report(&checks, json, CLAUDE, &mut out).unwrap(),
+                    Verdict::Blocked
+                );
+                let rendered = String::from_utf8(out).unwrap();
+                assert!(!rendered.contains("canary"), "{rendered}");
+                assert!(rendered.contains(expected_detail), "{rendered}");
+            }
+            let mut sign_in_out = Vec::new();
+            assert_eq!(
+                report(&checks, false, Purpose::SignIn, &mut sign_in_out).unwrap(),
+                Verdict::Done
+            );
+            let sign_in = String::from_utf8(sign_in_out).unwrap();
+            assert!(sign_in.contains("CLI setup continues"), "{sign_in}");
+            assert!(!sign_in.contains("canary"), "{sign_in}");
+        }
+    }
+
+    #[test]
+    fn claude_launch_mismatch_respects_managed_exclusivity_and_project_precedence() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join(".mcp.json");
+        let user = directory.path().join(".claude.json");
+        let managed = directory.path().join("managed-mcp.json");
+        let settings = directory.path().join("managed-settings.json");
+        let running = std::env::current_exe().unwrap();
+        let target_origin = Origin::parse("https://current.example").unwrap();
+        let target = LaunchTarget {
+            binary: Some(&running),
+            origin: Some(&target_origin),
+            ca_cert: None,
+            install: Some(INSTALL),
+        };
+        let matching = serde_json::json!({
+            "type": "stdio",
+            "command": running,
+            "args": ["--base-url", "https://current.example", "mcp"]
+        });
+        let stale = serde_json::json!({
+            "type": "stdio",
+            "command": running,
+            "args": ["--base-url", "https://stale-canary.invalid", "mcp"]
+        });
+
+        // A matching project entry shadows a stale user entry.
+        write_claude_server(&user, &stale);
+        write_claude_server(&project, &matching);
+        let checks = claude_checks(&project, &user, &managed, &settings, &target);
+        assert!(checks.iter().all(|check| check.fix.is_none()));
+
+        // A stale project entry overrides a matching user entry and names the
+        // project repair.
+        write_claude_server(&user, &matching);
+        write_claude_server(&project, &stale);
+        let checks = claude_checks(&project, &user, &managed, &settings, &target);
+        assert!(
+            checks[0]
+                .detail
+                .contains("targets a different Proofline deployment than https://current.example"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[0]
+                .fix
+                .as_deref()
+                .unwrap()
+                .ends_with(&format!("run {INSTALL} --scope project."))
+        );
+        assert!(checks[1].fix.is_none());
+
+        // An unreadable project file shadows a stale user entry.
+        write_claude_server(&user, &stale);
+        std::fs::write(&project, b"{").unwrap();
+        let checks = claude_checks(&project, &user, &managed, &settings, &target);
+        assert!(checks[0].fix.is_some());
+        assert!(checks[1].fix.is_none());
+
+        // A matching managed file is exclusive over stale project and user entries.
+        write_claude_server(&project, &stale);
+        write_claude_server(&user, &stale);
+        write_claude_server(&managed, &matching);
+        let checks = claude_checks(&project, &user, &managed, &settings, &target);
+        assert!(checks.iter().all(|check| check.fix.is_none()));
+
+        // A managed file without proofline still shadows stale project and user entries.
+        std::fs::write(&managed, br#"{"mcpServers":{}}"#).unwrap();
+        let checks = claude_checks(&project, &user, &managed, &settings, &target);
+        assert!(checks[0].fix.is_none());
+        assert!(checks[1].fix.is_none());
+        assert!(checks[2].detail.contains("has no Proofline entry"));
+        assert!(checks[2].fix.is_some());
+
+        // A stale managed entry produces the administrator handoff and blocks
+        // only Claude checks.
+        write_claude_server(&managed, &stale);
+        let checks = claude_checks(&project, &user, &managed, &settings, &target);
+        assert!(checks[0].fix.is_none());
+        assert!(checks[1].fix.is_none());
+        assert!(
+            checks[2]
+                .detail
+                .contains("targets a different Proofline deployment than https://current.example"),
+            "{}",
+            checks[2].detail
+        );
+        let fix = checks[2].fix.as_deref().unwrap();
+        assert!(
+            fix.starts_with(
+                "Ask your administrator to replace the proofline entry in the managed configuration"
+            ),
+            "{fix}"
+        );
+        assert!(fix.contains(&format!("{INSTALL} --print")), "{fix}");
+        assert_eq!(
+            report(&checks, false, CLAUDE, &mut Vec::new()).unwrap(),
+            Verdict::Blocked
+        );
+        assert_eq!(
+            report(&checks, false, Purpose::SignIn, &mut Vec::new()).unwrap(),
+            Verdict::Done
+        );
+    }
+
+    #[test]
+    fn claude_launch_leaves_remote_indirect_and_malformed_entries_unclassified() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join(".mcp.json");
+        let user = directory.path().join(".claude.json");
+        let managed = directory.path().join("managed-mcp.json");
+        let settings = directory.path().join("managed-settings.json");
+        let running = std::env::current_exe().unwrap();
+        let target_origin = Origin::parse("https://current.example").unwrap();
+        let expected_ca = directory.path().join("corp.pem");
+        let target = LaunchTarget {
+            binary: Some(&running),
+            origin: Some(&target_origin),
+            ca_cert: Some(&expected_ca),
+            install: Some(INSTALL),
+        };
+        let cases = [
+            serde_json::json!({
+                "type": "http",
+                "url": "https://old-canary.invalid",
+                "command": "proofline",
+                "args": ["--base-url", "https://old-canary.invalid", "mcp"]
+            }),
+            serde_json::json!({
+                "command": "/bin/sh",
+                "args": ["-c", "proofline --base-url https://old-canary.invalid mcp"]
+            }),
+            serde_json::json!({
+                "command": "env",
+                "args": ["proofline", "--base-url", "https://old-canary.invalid", "mcp"]
+            }),
+            serde_json::json!({
+                "command": "wrapper",
+                "args": ["--base-url", "https://old-canary.invalid", "mcp"]
+            }),
+            serde_json::json!({
+                "command": "${PROOFLINE_BIN}",
+                "args": ["--base-url", "https://old-canary.invalid", "mcp"]
+            }),
+            serde_json::json!({"command": running, "args": "mcp"}),
+            serde_json::json!({"command": running, "args": [1]}),
+            serde_json::json!({"command": running, "args": ["mcp"]}),
+            serde_json::json!({"command": running, "args": ["--base-url", "not-a-url", "mcp"]}),
+            serde_json::json!({
+                "command": running,
+                "args": ["--base-url", "${PROOFLINE_BASE_URL}", "mcp"]
+            }),
+            serde_json::json!({
+                "command": running,
+                "args": ["--base-url", "https://old-canary.invalid", "--ca-cert", "${CA}", "mcp"]
+            }),
+            serde_json::json!({
+                "command": running,
+                "args": ["--base-url", "https://old-canary.invalid", "--org", "1", "mcp"]
+            }),
+        ];
+        for server in cases {
+            write_claude_server(&user, &server);
+            let checks = claude_checks(&project, &user, &managed, &settings, &target);
+            assert!(checks[1].fix.is_none(), "{server}: {}", checks[1].detail);
+            assert!(
+                checks[1].detail.ends_with("contains a Proofline entry"),
+                "{server}: {}",
+                checks[1].detail
+            );
+        }
+
+        // An invalid target origin never classifies a valid launch as a mismatch.
+        write_claude_server(
+            &user,
+            &serde_json::json!({
+                "command": running,
+                "args": ["--base-url", "https://old-canary.invalid", "mcp"]
+            }),
+        );
+        let invalid_target = LaunchTarget {
+            binary: Some(&running),
+            origin: None,
+            ca_cert: Some(&expected_ca),
+            install: None,
+        };
+        let checks = claude_checks(&project, &user, &managed, &settings, &invalid_target);
+        assert!(checks[1].fix.is_none(), "{}", checks[1].detail);
     }
 }

@@ -1,7 +1,7 @@
 //! Setup from a shell: the hosted setup reads, and the setup instructions.
 
 use std::ffi::OsStr;
-use std::io::{IsTerminal as _, Write as _};
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -66,43 +66,90 @@ impl Command {
         }
     }
 
-    /// Prints a read's answer. `target` is the organization a printed
-    /// command must name with `--org`: `None` when a stored sign-in already
-    /// selects it. `ca_cert` is the bundle it must name with `--ca-cert`, from
-    /// [`explicit_ca_cert`]. `style` paints the candidate list.
+    /// Prints a read's answer using the same CLI and target for status follow-ups.
     pub(crate) fn print_result(
         &self,
         result: &Value,
         verdict: Verdict,
-        origin: &Origin,
-        target: Option<Uuid>,
-        ca_cert: Option<&Path>,
+        prefix: &str,
         style: Style,
     ) -> anyhow::Result<Verdict> {
-        if let Self::Candidates { query, json } = self
-            && verdict == Verdict::Done
-            && !tools::prints_json(*json, std::io::stdout().is_terminal())
+        let mut stdout = std::io::stdout().lock();
+        let mut stderr = std::io::stderr().lock();
+        self.write_result(
+            result,
+            verdict,
+            prefix,
+            style,
+            std::io::stdout().is_terminal(),
+            &mut stdout,
+            &mut stderr,
+        )
+    }
+
+    fn write_result(
+        &self,
+        result: &Value,
+        verdict: Verdict,
+        prefix: &str,
+        style: Style,
+        is_terminal: bool,
+        stdout: &mut dyn std::io::Write,
+        stderr: &mut dyn std::io::Write,
+    ) -> anyhow::Result<Verdict> {
+        let wants_json = match self {
+            Self::Status { json } => *json,
+            Self::Candidates { json, .. } => tools::prints_json(*json, is_terminal),
+            Self::Guide => false,
+        };
+        if verdict != Verdict::Done {
+            if wants_json {
+                serde_json::to_writer_pretty(&mut *stdout, result)?;
+                writeln!(stdout)?;
+            } else {
+                // `config::call_as` already printed `NOT_AUTHENTICATED`, `NOT_AUTHORIZED`,
+                // and `PRIVATE_BETA_REQUIRED` guidance to stderr. Surface other tool errors
+                // concisely without dumping the raw MCP envelope to stdout.
+                let code = result
+                    .pointer("/structuredContent/error/code")
+                    .and_then(Value::as_str);
+                if !matches!(
+                    code,
+                    Some("NOT_AUTHENTICATED" | "NOT_AUTHORIZED" | "PRIVATE_BETA_REQUIRED")
+                ) && let Some(message) = result
+                    .pointer("/structuredContent/error/message")
+                    .and_then(Value::as_str)
+                {
+                    writeln!(stderr, "{}", one_line(message))?;
+                }
+            }
+            return Ok(verdict);
+        }
+        if let Self::Candidates { query, .. } = self
+            && !wants_json
         {
             let lines = render::setup_candidates(result, query.as_deref(), style)?;
-            let mut stdout = std::io::stdout().lock();
             for line in lines {
                 writeln!(stdout, "{line}")?;
             }
         } else if matches!(self, Self::Status { json: false })
-            && verdict == Verdict::Done
             && let Some(lines) = status_command_lines(
                 status_data(result),
-                &program_prefix("proofline", Some(origin), target, ca_cert),
-                Layout::for_stdout(),
+                prefix,
+                if is_terminal {
+                    Layout::Blocks
+                } else {
+                    Layout::Lines
+                },
             )?
         {
-            let mut stdout = std::io::stdout().lock();
             for line in lines {
                 writeln!(stdout, "{line}")?;
             }
         } else {
-            // Older servers omit gaps. Their original status still carries readiness and blockers.
-            tools::json(result)?;
+            // `--json`, piped candidates, or older servers that omit `gaps` on `Verdict::Done`.
+            serde_json::to_writer_pretty(&mut *stdout, result)?;
+            writeln!(stdout)?;
         }
         Ok(verdict)
     }
@@ -939,5 +986,108 @@ mod tests {
                 assert_eq!(setup.request().map(|(name, _)| name), Some(tool));
             }
         }
+    }
+
+    #[test]
+    fn human_mode_error_omits_raw_mcp_json_while_json_and_legacy_done_keep_it() {
+        use super::{Command, Value, Verdict};
+        let plain = crate::style::Color::Never.stdout();
+
+        let error_envelope = json!({
+            "isError": true,
+            "content": [{"type": "text", "text": "raw"}],
+            "structuredContent": {
+                "ok": false,
+                "error": {
+                    "code": "NOT_AUTHENTICATED",
+                    "message": "The browser sign-in ended.",
+                    "retryable": false
+                }
+            }
+        });
+
+        // Human `setup status` on NOT_AUTHENTICATED writes no raw MCP JSON to stdout.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let verdict = Command::Status { json: false }
+            .write_result(
+                &error_envelope,
+                Verdict::Blocked,
+                "proofline ",
+                plain,
+                true,
+                &mut out,
+                &mut err,
+            )
+            .unwrap();
+        assert_eq!(verdict, Verdict::Blocked);
+        assert!(
+            out.is_empty(),
+            "unexpected stdout: {}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(
+            err.is_empty(),
+            "NOT_AUTHENTICATED already printed by call_as"
+        );
+
+        // Human `setup status` on other error codes surfaces the one-line message on stderr only.
+        let other_error = json!({
+            "isError": true,
+            "structuredContent": {
+                "ok": false,
+                "error": {"code": "INTERNAL_ERROR", "message": "Backend\nunavailable."}
+            }
+        });
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        Command::Status { json: false }
+            .write_result(
+                &other_error,
+                Verdict::Blocked,
+                "proofline ",
+                plain,
+                false,
+                &mut out,
+                &mut err,
+            )
+            .unwrap();
+        assert!(out.is_empty());
+        assert_eq!(String::from_utf8_lossy(&err), "Backend unavailable.\n");
+
+        // `--json` still prints the full MCP JSON envelope on error.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        Command::Status { json: true }
+            .write_result(
+                &error_envelope,
+                Verdict::Blocked,
+                "proofline ",
+                plain,
+                true,
+                &mut out,
+                &mut err,
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out).unwrap(),
+            error_envelope
+        );
+        assert!(err.is_empty());
+
+        // Older server omitting `gaps` on Verdict::Done still falls back to JSON.
+        let legacy_done = json!({"structuredContent": {"ok": true, "data": {"ready": true}}});
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let verdict = Command::Status { json: false }
+            .write_result(
+                &legacy_done,
+                Verdict::Done,
+                "proofline ",
+                plain,
+                true,
+                &mut out,
+                &mut err,
+            )
+            .unwrap();
+        assert_eq!(verdict, Verdict::Done);
+        assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), legacy_done);
+        assert!(err.is_empty());
     }
 }

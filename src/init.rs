@@ -121,7 +121,7 @@ pub(crate) async fn run(
             ca_cert.as_deref(),
         )
     };
-    let outcome = match sign_in(&http, token, org, args).await? {
+    let outcome = match sign_in(&http, token, org, args, &program).await? {
         Ok((credential, reused)) => {
             let setup = prefix(credential.organization_id);
             match wait_for_installation(&http, &credential, args, &setup, wait).await {
@@ -232,6 +232,7 @@ async fn sign_in(
     token: Option<SecretString>,
     org: Option<Uuid>,
     args: &InitArgs,
+    program: &str,
 ) -> anyhow::Result<Result<(Credential, bool), Stop>> {
     if token.is_some() {
         return Ok(credentials::load(http.origin(), token, org)
@@ -274,7 +275,17 @@ async fn sign_in(
             ));
             return Ok(Ok((stored, true)));
         }
-        stored => setup_scopes(stored.and_then(|stored| stored.scope).as_deref()),
+        Some(stored) => {
+            let missing = missing_org_scopes(&stored);
+            if stored.scope.is_some() && !missing.is_empty() {
+                say(&format!(
+                    "The stored sign-in lacks {}. Approve the upgrade in the browser now or rerun `{program} init` with the same options later.",
+                    missing.join(" and ")
+                ));
+            }
+            setup_scopes(stored.scope.as_deref())
+        }
+        None => setup_scopes(None),
     };
     Ok(device_sign_in(http, org, scopes, args)
         .await?
@@ -286,12 +297,10 @@ async fn sign_in(
 /// again, so `proofline init` adds the configuration access the configure
 /// skill sends people to it for.
 fn reusable(stored: &Credential, now: u64) -> bool {
-    stored.scope.as_deref().is_some_and(|scope| {
-        let held: Vec<&str> = scope.split_whitespace().collect();
-        config::SETUP_SCOPES
+    stored.expires_at.is_none_or(|expires_at| expires_at > now)
+        && config::SETUP_SCOPES
             .iter()
-            .all(|scope| held.contains(scope))
-    }) && stored.expires_at.is_none_or(|expires_at| expires_at > now)
+            .all(|scope| has_scope(stored, scope))
 }
 
 /// The stored sign-in's scopes plus the setup scopes, so a new sign-in keeps
@@ -482,9 +491,8 @@ pub(crate) fn resolve(path: Option<&OsStr>) -> Option<PathBuf> {
 /// request and request its review, or the console's First review step when
 /// only a closed pull request qualifies. Rungs 2 to 4 are optional and name the
 /// commands that read their state; Rung 4 also says whether cloud evidence is
-/// ready, pending or not started when setup status reports it ([`CloudEvidence`]),
-/// after the step that adds the org:read
-/// they all need when the credential lacks it. Setup status carries no organization name,
+/// ready, pending or not started when setup status reports it ([`CloudEvidence`]).
+/// Setup status carries no organization name,
 /// so the ladder names the organization by its ID. Each command that reads the
 /// organization names it, a non-default origin and an explicit `ca_cert`, so a
 /// copy run from the same shell keeps a target and trust given only on init's
@@ -583,22 +591,26 @@ fn ladder(
     lines.push("Optional, when the person asks for one:".to_owned());
     let mut optional_steps = Vec::new();
     let indented = format!("        {prefix}");
-    let has_org_read = has_org_read(credential);
-    // Each optional rung reads the organization with org:read, so the step
-    // that adds it comes before any of them and holds when Rung 2 is skipped.
-    let org_read = if has_org_read {
-        None
-    } else if credential.source == credentials::Source::Environment {
-        Some(
-            "  Rungs 2 to 4 need org:read. PROOFLINE_TOKEN takes precedence over a stored sign-in: replace it with a token that also grants org:read, or unset it and sign in:",
-        )
-    } else {
-        Some("  Rungs 2 to 4 need org:read, which this sign-in lacks:")
-    };
-    if org_read.is_some() {
+    // A server can grant fewer scopes than requested. Show one repair before
+    // the optional rungs, even when the person skips directly to Slack.
+    let missing = missing_org_scopes(credential);
+    let approval;
+    if !missing.is_empty() {
+        let names = missing.join(" and ");
+        if credential.source == credentials::Source::Environment {
+            lines.push("  Rungs 2 to 4 need org:read. PROOFLINE_TOKEN takes precedence over a stored sign-in. If it lacks org:read, replace it or unset it before signing in.".to_owned());
+        } else {
+            lines.push(format!(
+                "  This sign-in lacks {names}. Run this command to upgrade it."
+            ));
+        }
+        approval = format!("approve {names} in the browser");
         optional_steps.push((
-            format!("{indented}login --add-scope org:read"),
-            "approve org:read in the browser",
+            format!(
+                "{indented}login --add-scope {}",
+                missing.join(" --add-scope ")
+            ),
+            approval.as_str(),
         ));
     }
     let repository = "OWNER/REPO";
@@ -629,8 +641,7 @@ fn ladder(
         cloud_evidence_step,
     ]);
     let mut optional = commands(&optional_steps).into_iter();
-    if let Some(heading) = org_read {
-        lines.push(heading.to_owned());
+    if !missing.is_empty() {
         lines.extend(optional.next());
     }
     lines.push("  Rung 2  Repository YAML".to_owned());
@@ -641,18 +652,30 @@ fn ladder(
     lines
 }
 
-fn has_org_read(credential: &Credential) -> bool {
+fn missing_org_scopes(credential: &Credential) -> Vec<&'static str> {
+    // Environment tokens carry no local scope metadata. Only the read scope
+    // is needed for the optional commands. Configuration requires browser consent.
+    ["org:read", "org:configure"]
+        .into_iter()
+        .filter(|&scope| {
+            scope == "org:read" || credential.source != credentials::Source::Environment
+        })
+        .filter(|&scope| !has_scope(credential, scope))
+        .collect()
+}
+
+fn has_scope(credential: &Credential, required: &str) -> bool {
     credential
         .scope
         .as_deref()
-        .is_some_and(|scope| scope.split_whitespace().any(|scope| scope == "org:read"))
+        .is_some_and(|scope| scope.split_whitespace().any(|scope| scope == required))
 }
 
 /// Whether Slack is connected, from the read `connections list` makes. None
 /// when the sign-in lacks org:read or the read fails: Rung 3 then names the
 /// command without a state.
 async fn slack_state(http: &Http, credential: &Credential) -> Option<Slack> {
-    if !has_org_read(credential) {
+    if !has_scope(credential, "org:read") {
         return None;
     }
     let token =
@@ -1353,7 +1376,7 @@ mod tests {
     }
 
     #[test]
-    fn the_org_read_step_precedes_every_optional_rung_only_when_the_grant_lacks_it() {
+    fn one_upgrade_before_rung_two_names_only_missing_organization_scopes() {
         let organization = Uuid::from_u128(42);
         let prefix = format!("proofline --org {organization} ");
         let status = json!({"first_pull_request_review_complete": true, "blockers": []});
@@ -1380,37 +1403,40 @@ mod tests {
             lines[start + 1..].to_vec()
         };
 
-        // A stored setup-only sign-in adds org:read before Rung 2, so a person
-        // who goes straight to Slack or cloud evidence has already seen it.
+        for (held, missing, flags) in [
+            ("org:configure", "org:read", "--add-scope org:read"),
+            ("org:read", "org:configure", "--add-scope org:configure"),
+            (
+                "",
+                "org:read and org:configure",
+                "--add-scope org:read --add-scope org:configure",
+            ),
+        ] {
+            let lines = optional(&Credential {
+                organization_id: organization,
+                ..stored(&format!("setup:write {held}"), None)
+            });
+            assert_eq!(
+                lines[0],
+                format!("  This sign-in lacks {missing}. Run this command to upgrade it.")
+            );
+            assert!(
+                lines[1]
+                    .trim_start()
+                    .starts_with(&format!("{prefix}login {flags} ")),
+                "{lines:#?}"
+            );
+            assert!(lines[1].ends_with(&format!("approve {missing} in the browser")));
+            assert_eq!(lines[2], "  Rung 2  Repository YAML");
+            assert_eq!(
+                lines.iter().filter(|line| line.contains("login ")).count(),
+                1
+            );
+        }
+
         let lines = optional(&Credential {
             organization_id: organization,
             ..stored(&setup, None)
-        });
-        assert_eq!(
-            lines[0],
-            "  Rungs 2 to 4 need org:read, which this sign-in lacks:"
-        );
-        assert!(
-            lines[1]
-                .trim_start()
-                .starts_with(&format!("{prefix}login --add-scope org:read ")),
-            "{lines:#?}"
-        );
-        assert!(lines[1].ends_with("approve org:read in the browser"));
-        assert_eq!(lines[2], "  Rung 2  Repository YAML");
-        assert_eq!(
-            lines
-                .iter()
-                .filter(|line| line.contains("org:read"))
-                .count(),
-            2,
-            "{lines:#?}"
-        );
-
-        // A grant that holds org:read gets no extra approval.
-        let lines = optional(&Credential {
-            organization_id: organization,
-            ..stored(&format!("{setup} org:read"), None)
         });
         assert_eq!(lines[0], "  Rung 2  Repository YAML");
         assert!(lines.iter().all(|line| !line.contains("org:read")));
@@ -1423,11 +1449,12 @@ mod tests {
         let lines = optional(&Credential {
             organization_id: organization,
             source: Source::Environment,
-            ..stored(&setup, None)
+            scope: None,
+            ..stored("", None)
         });
         assert_eq!(
             lines[0],
-            "  Rungs 2 to 4 need org:read. PROOFLINE_TOKEN takes precedence over a stored sign-in: replace it with a token that also grants org:read, or unset it and sign in:"
+            "  Rungs 2 to 4 need org:read. PROOFLINE_TOKEN takes precedence over a stored sign-in. If it lacks org:read, replace it or unset it before signing in."
         );
         assert!(lines[1].contains(&format!("{prefix}login --add-scope org:read ")));
         assert_eq!(lines[2], "  Rung 2  Repository YAML");
@@ -1640,7 +1667,7 @@ mod tests {
     fn the_ladder_keeps_a_custom_origin_and_this_binary_in_its_commands() {
         let organization = Uuid::from_u128(42);
         let origin = Origin::parse("https://proofline.example:8443").unwrap();
-        let scopes = format!("{} org:read", crate::config::SETUP_SCOPES.join(" "));
+        let scopes = crate::config::SETUP_SCOPES.join(" ");
         let credential = Credential {
             organization_id: organization,
             ..stored(&scopes, None)

@@ -355,7 +355,12 @@ pub(crate) async fn run(
     let validation = api
         .validate_repository_file(url, &yaml)
         .await
-        .map_err(|error| validation_refusal(error, &name, api.origin(), using_env_token))?;
+        .map_err(|error| {
+            // Login selects by origin, so name the organization the caller chose.
+            let program = crate::init::current_program();
+            let prefix = crate::setup::program_prefix(&program, Some(api.origin()), org, ca_cert);
+            validation_refusal(error, &name, &prefix, using_env_token)
+        })?;
     print(&report(file, validation)?, args.json, style, "change")
 }
 
@@ -400,7 +405,7 @@ async fn validation_url(api: &Api, args: &RepositoryArgs) -> anyhow::Result<(Str
 fn validation_refusal(
     error: ApiError,
     name: &str,
-    origin: &Origin,
+    prefix: &str,
     using_env_token: bool,
 ) -> anyhow::Error {
     let ApiError::Problem {
@@ -425,7 +430,7 @@ fn validation_refusal(
                 || (code.is_none() && detail == "this API token needs the org:read scope") =>
         {
             Some(crate::config::scope_recovery(
-                origin,
+                prefix,
                 using_env_token,
                 "org:read",
             ))
@@ -488,6 +493,8 @@ async fn status(
     let gaps = status
         .get("gaps")
         .context("Proofline sent a setup status without a gap list")?;
+    let program = crate::init::current_program();
+    let service = crate::setup::program_prefix(&program, Some(&origin), None, ca_cert);
     let mut stdout = std::io::stdout().lock();
     if gaps.as_array().is_some_and(Vec::is_empty) {
         writeln!(
@@ -497,7 +504,7 @@ async fn status(
     } else {
         let layout = crate::setup::Layout::for_stdout();
         // A follow-up can use a different stored sign-in than the API read.
-        let prefix = crate::setup::program_prefix("proofline", Some(&origin), Some(org), ca_cert);
+        let prefix = crate::setup::program_prefix(&program, Some(&origin), Some(org), ca_cert);
         for line in crate::setup::gap_list_lines(gaps, &prefix, layout)? {
             writeln!(stdout, "{line}")?;
         }

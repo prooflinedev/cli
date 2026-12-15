@@ -525,7 +525,7 @@ async fn doctor_names_the_permission_a_refused_credential_lacks() {
     );
     // `PROOFLINE_TOKEN` blocks login, so it is replaced or unset first.
     assert!(
-        stderr.ends_with(&format!("\nhint: replace `PROOFLINE_TOKEN` with a token that has the org:read scope, or unset it and run `proofline --base-url {origin} login --add-scope org:read`\n")),
+        stderr.ends_with(&format!("\nhint: replace `PROOFLINE_TOKEN` with a token that has the org:read scope, or unset it and run `{} --base-url {origin} --org {ORG} login --add-scope org:read`\n", program_word())),
         "{stderr}"
     );
     assert!(stderr.contains("scope\u{fffd}[2J"), "{stderr}");
@@ -551,7 +551,7 @@ async fn doctor_reports_validation_refusals_with_only_the_supported_hint() {
             None,
             "this API token needs the org:read scope",
             Some(
-                "replace `PROOFLINE_TOKEN` with a token that has the org:read scope, or unset it and run `proofline --base-url ORIGIN login --add-scope org:read`",
+                "replace `PROOFLINE_TOKEN` with a token that has the org:read scope, or unset it and run `PROGRAM --base-url ORIGIN --org ORG login --add-scope org:read`",
             ),
         ),
         (
@@ -644,7 +644,11 @@ async fn doctor_reports_validation_refusals_with_only_the_supported_hint() {
         assert!(stderr.contains(detail), "{stderr}");
         assert_eq!(
             stderr.lines().find_map(|line| line.strip_prefix("hint: ")),
-            hint.map(|hint| hint.replace("ORIGIN", &origin)).as_deref(),
+            hint.map(|hint| hint
+                .replace("PROGRAM", &program_word())
+                .replace("ORIGIN", &origin)
+                .replace("ORG", ORG))
+                .as_deref(),
             "{stderr}"
         );
         if status == StatusCode::NOT_FOUND {
@@ -694,6 +698,20 @@ async fn serve_status(reply: Reply) -> (String, Arc<Mutex<usize>>) {
 /// `ORG`.
 async fn doctor_status(origin: &str, args: &[&str]) -> std::process::Output {
     doctor_status_as(origin, &["--org", ORG], args).await
+}
+
+fn program_word() -> String {
+    let path = env!("CARGO_BIN_EXE_proofline");
+    if cfg!(windows) {
+        format!("& \"{path}\"")
+    } else if path
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_'))
+    {
+        path.to_owned()
+    } else {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    }
 }
 
 /// Runs `doctor --status` outside any checkout with an environment token and
@@ -815,10 +833,12 @@ async fn doctor_status_prints_the_v2_setup_gaps_without_a_checkout() {
         let (origin, reads) = serve_status(answer(body.clone())).await;
         let output = doctor_status(&origin, &[]).await;
         assert!(output.status.success(), "{}", text(&output.stderr));
-        // Each printed command names the service the command selected.
+        // Each printed command names the running CLI (PATH is empty) and the
+        // selected service.
+        let program = program_word();
         assert_eq!(
             text(&output.stdout),
-            expected.replace("proofline ", &format!("proofline --base-url {origin} "))
+            expected.replace("proofline ", &format!("{program} --base-url {origin} "))
         );
         let output = doctor_status(&origin, &["--json"]).await;
         assert!(output.status.success(), "{}", text(&output.stderr));
@@ -866,6 +886,7 @@ async fn doctor_status_carries_an_explicit_ca_bundle_into_copied_commands() {
             .env_remove("PROOFLINE_ORGANIZATION_ID")
             .env_remove("PROOFLINE_CA_CERT")
             .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .env("PATH", "")
             .current_dir(directory)
             .kill_on_drop(true);
         match (ca_cert, inherited) {
@@ -886,13 +907,14 @@ async fn doctor_status_carries_an_explicit_ca_bundle_into_copied_commands() {
         }
     };
 
+    let program = program_word();
     let gaps = json!({"gaps": [
         {"code": "GITHUB_APP_SUSPENDED", "scope": {"kind": "organization"},
          "sentence": "Restore the GitHub App.", "command": "proofline doctor --status"},
     ]});
     let (origin, reads) = serve_status(answer(gaps)).await;
     let gap_command =
-        format!("proofline --base-url {origin} --org {ORG} --ca-cert {quoted} doctor --status");
+        format!("{program} --base-url {origin} --org {ORG} --ca-cert {quoted} doctor --status");
     let output = run(&origin, &read, Some(relative), false).await;
     assert!(output.status.success(), "{}", text(&output.stderr));
     let printed = text(&output.stdout);
@@ -901,15 +923,12 @@ async fn doctor_status_carries_an_explicit_ca_bundle_into_copied_commands() {
         format!("Organization  Restore the GitHub App.  {gap_command}\n")
     );
 
-    // The copy runs from the checkout, where the relative path names nothing.
-    let copied = gap_command.replacen(
-        "proofline",
-        &format!("'{}'", env!("CARGO_BIN_EXE_proofline")),
-        1,
-    );
-    let mut shell = tokio::process::Command::new("sh");
+    // The copy runs as printed from the checkout, where PATH is empty and the
+    // relative CA path names nothing.
+    let mut shell = tokio::process::Command::new("/bin/sh");
     shell
-        .args(["-c", &copied])
+        .args(["-c", &gap_command])
+        .env("PATH", "")
         .env("PROOFLINE_TOKEN", TOKEN)
         .env_remove("PROOFLINE_ORGANIZATION_ID")
         .env_remove("PROOFLINE_CA_CERT")
@@ -933,16 +952,177 @@ async fn doctor_status_carries_an_explicit_ca_bundle_into_copied_commands() {
     }
     assert_eq!(*reads.lock().unwrap(), 4);
 
-    // The empty-set sentence names the setup read with the same trust.
+    // The empty-set sentence names the setup read with the same CLI and trust.
     let (origin, _) = serve_status(answer(json!({"gaps": []}))).await;
     let output = run(&origin, &read, Some(relative), false).await;
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert!(
         text(&output.stdout).contains(&format!(
-            "Run `proofline --base-url {origin} --ca-cert {quoted} setup status --org {ORG}` for details."
+            "Run `{program} --base-url {origin} --ca-cert {quoted} setup status --org {ORG}` for details."
         )),
         "{}",
         text(&output.stdout)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_status_copied_commands_follow_the_running_cli_across_path_and_spaces() {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let spaced_bin = root.join("my cli");
+    let shadow_bin = root.join("shadow");
+    std::fs::create_dir_all(&spaced_bin).unwrap();
+    std::fs::create_dir_all(&shadow_bin).unwrap();
+    let binary = spaced_bin.join("proofline");
+    std::fs::copy(env!("CARGO_BIN_EXE_proofline"), &binary).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let shadow = shadow_bin.join("proofline");
+    std::fs::write(&shadow, "#!/bin/sh\nexit 99\n").unwrap();
+    std::fs::set_permissions(&shadow, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cert_dir = root.join("corp certs");
+    std::fs::create_dir_all(&cert_dir).unwrap();
+    let bundle = cert_dir.join("it's root.pem");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        &bundle,
+    )
+    .unwrap();
+    let quoted_binary = format!("'{}'", binary.display());
+    let quoted_bundle = format!("'{}'", bundle.display().to_string().replace('\'', r"'\''"));
+
+    let body = json!({"gaps": [
+        {"code": "CLOUD_ACCESS_FAILING", "scope": {"kind": "organization"},
+         "sentence": "Read the cloud blockers.", "command": "proofline doctor --status"},
+    ]});
+    let (origin, reads) = serve_status(answer(body.clone())).await;
+
+    let run = |path: &OsStr, extra: &[&str]| {
+        let mut command = tokio::process::Command::new(&binary);
+        command
+            .args([
+                "--base-url",
+                &origin,
+                "--org",
+                ORG,
+                "--ca-cert",
+                bundle.to_str().unwrap(),
+                "doctor",
+                "--status",
+            ])
+            .args(extra)
+            .env("PATH", path)
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env_remove("PROOFLINE_CA_CERT")
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .current_dir(&root)
+            .kill_on_drop(true);
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+
+    for (path, expected_program) in [
+        (OsStr::new(""), quoted_binary.as_str()),
+        (shadow_bin.as_os_str(), quoted_binary.as_str()),
+        (spaced_bin.as_os_str(), "proofline"),
+    ] {
+        let output = run(path, &[]).await;
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let stdout = text(&output.stdout);
+        let expected_gap = format!(
+            "{expected_program} --base-url {origin} --org {ORG} --ca-cert {quoted_bundle} doctor --status"
+        );
+        let expected_details = format!(
+            "{expected_program} --base-url {origin} --ca-cert {quoted_bundle} setup status --org {ORG} --json"
+        );
+        assert_eq!(
+            stdout,
+            format!(
+                "Organization  Read the cloud blockers.  {expected_gap}\n\
+                 The setup blockers hold the model and cloud details these gaps name. With your setup sign-in, run `{expected_details}` to read them.\n"
+            )
+        );
+
+        // Execute the copied gap command in a shell with the same PATH so a
+        // shadowing binary would fail with exit 99 if selected.
+        let before = *reads.lock().unwrap();
+        let mut shell = tokio::process::Command::new("/bin/sh");
+        shell
+            .args(["-c", &expected_gap])
+            .env("PATH", path)
+            .env("PROOFLINE_TOKEN", TOKEN)
+            .env_remove("PROOFLINE_ORGANIZATION_ID")
+            .env_remove("PROOFLINE_CA_CERT")
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .current_dir(&root)
+            .kill_on_drop(true);
+        let copied = tokio::time::timeout(std::time::Duration::from_secs(15), shell.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(copied.status.success(), "{}", text(&copied.stderr));
+        assert_eq!(text(&copied.stdout), stdout);
+        assert_eq!(*reads.lock().unwrap(), before + 1);
+
+        // Machine-readable JSON stays unchanged regardless of PATH.
+        let json_output = run(path, &["--json"]).await;
+        assert!(
+            json_output.status.success(),
+            "{}",
+            text(&json_output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&json_output.stdout).unwrap(),
+            body
+        );
+    }
+
+    // Credential refusal stays on the short `proofline` spelling even when shadowed.
+    let (refused_origin, _) = serve_status(Arc::new(|| {
+        (
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, "application/problem+json")],
+            Json(json!({
+                "title": "Forbidden",
+                "status": 403,
+                "detail": "this API token needs the org:read scope",
+            })),
+        )
+            .into_response()
+    }))
+    .await;
+    let refused = tokio::process::Command::new(&binary)
+        .args([
+            "--base-url",
+            &refused_origin,
+            "--org",
+            ORG,
+            "doctor",
+            "--status",
+        ])
+        .env("PATH", &shadow_bin)
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env_remove("PROOFLINE_ORGANIZATION_ID")
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        text(&refused.stderr).contains(&format!(
+            "`proofline --base-url {refused_origin} setup status --org {ORG}`"
+        )),
+        "{}",
+        text(&refused.stderr)
     );
 }
 
@@ -1071,7 +1251,8 @@ async fn doctor_status_pins_gap_commands_to_the_stored_api_organization() {
             .unwrap()
             .strip_prefix("Organization  Read the cloud blockers.  ")
             .unwrap();
-        let prefix = format!("proofline --base-url {origin} --org {ORG}");
+        let program = program_word();
+        let prefix = format!("{program} --base-url {origin} --org {ORG}");
         assert_eq!(setup, format!("{prefix} setup status --json"));
         assert_eq!(
             lines.next().unwrap(),
@@ -1079,7 +1260,12 @@ async fn doctor_status_pins_gap_commands_to_the_stored_api_organization() {
         );
 
         let copied = stored_command(home.path())
-            .args(setup.strip_prefix("proofline ").unwrap().split_whitespace())
+            .args(
+                setup
+                    .strip_prefix(&format!("{program} "))
+                    .unwrap()
+                    .split_whitespace(),
+            )
             .output()
             .await
             .unwrap();
@@ -1095,8 +1281,9 @@ async fn doctor_status_pins_gap_commands_to_the_stored_api_organization() {
     }
 }
 
-/// A stored sign-in that lacks `org:read` gets the login on the selected
-/// service, never a token (#70460).
+/// A stored sign-in that lacks `org:read` gets the login on the running
+/// executable and the selected service, organization and root bundle, never a
+/// token (#70460, #79519).
 #[tokio::test]
 async fn doctor_gives_a_stored_sign_in_the_scope_login_on_its_service() {
     let (origin, fake) = serve(Arc::new(|| {
@@ -1122,23 +1309,43 @@ async fn doctor_gives_a_stored_sign_in_the_scope_login_on_its_service() {
     let checkout = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(checkout.path().join(".git")).unwrap();
     std::fs::write(checkout.path().join(".proofline.yaml"), YAML).unwrap();
-    let output = stored_command(home.path())
-        .args(["--base-url", &origin, "doctor", "--repo", "acme/web"])
-        .current_dir(checkout.path())
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert_eq!(fake.requests.load(Ordering::Relaxed), 1);
-    let stderr = text(&output.stderr);
-    assert!(
-        stderr.ends_with(&format!(
-            "\nhint: run `proofline --base-url {origin} login --add-scope org:read`\n"
-        )),
-        "{stderr}"
-    );
-    for stream in [&output.stdout, &output.stderr] {
-        assert!(!text(stream).contains(TOKEN), "{output:?}");
+    std::fs::create_dir_all(checkout.path().join("corp certs")).unwrap();
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        checkout.path().join("corp certs/it's root.pem"),
+    )
+    .unwrap();
+    let bundle = checkout.path().join("corp certs/it's root.pem");
+    let bundle = format!("'{}'", bundle.to_str().unwrap().replace('\'', r"'\''"));
+    let program = program_word();
+    let cases: [(&[&str], String); 2] = [
+        (&[], format!("{program} --base-url {origin}")),
+        (
+            &["--org", ORG, "--ca-cert", "corp certs/it's root.pem"],
+            format!("{program} --base-url {origin} --org {ORG} --ca-cert {bundle}"),
+        ),
+    ];
+    for (requests, (global, prefix)) in (1..).zip(cases) {
+        let output = stored_command(home.path())
+            .args(["--base-url", &origin])
+            .args(global)
+            .args(["doctor", "--repo", "acme/web"])
+            .current_dir(checkout.path())
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(fake.requests.load(Ordering::Relaxed), requests);
+        let stderr = text(&output.stderr);
+        assert!(
+            stderr.ends_with(&format!(
+                "\nhint: run `{prefix} login --add-scope org:read`\n"
+            )),
+            "{stderr}"
+        );
+        for stream in [&output.stdout, &output.stderr] {
+            assert!(!text(stream).contains(TOKEN), "{output:?}");
+        }
     }
 }
 
@@ -1781,4 +1988,323 @@ async fn environment_preflight_fails_on_unusable_published_clerk_settings_and_al
     assert!(!stdout.contains("canary"), "{stdout}");
     assert_eq!(origin_hits.load(Ordering::Relaxed), expected_origin_hits);
     assert_eq!(issuer_hits.load(Ordering::Relaxed), 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn environment_preflight_detects_stale_claude_deployment_and_ca_without_touching_untrusted_targets()
+ {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let selected_hits = Arc::new(AtomicUsize::new(0));
+    let counted_selected = Arc::clone(&selected_hits);
+    let selected_app = Router::new().route(
+        "/auth/clerk/cli-config",
+        get(move || {
+            counted_selected.fetch_add(1, Ordering::Relaxed);
+            async { StatusCode::NOT_FOUND }
+        }),
+    );
+    let selected_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let selected_origin = format!("http://{}", selected_listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(selected_listener, selected_app).await.unwrap() });
+
+    let stale_hits = Arc::new(AtomicUsize::new(0));
+    let counted_stale = Arc::clone(&stale_hits);
+    let stale_app = Router::new().fallback(get(move || {
+        counted_stale.fetch_add(1, Ordering::Relaxed);
+        async { StatusCode::OK }
+    }));
+    let stale_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stale_origin = format!("http://{}", stale_listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(stale_listener, stale_app).await.unwrap() });
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let profile = root.join("custom profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let user = profile.join(".claude.json");
+    let project = root.join(".mcp.json");
+
+    // A working executable named `proofline` that creates a sentinel if run.
+    let sentinel = root.join("executed-sentinel");
+    let old_bin_dir = root.join("old-bin");
+    std::fs::create_dir_all(&old_bin_dir).unwrap();
+    let working_command = old_bin_dir.join("proofline");
+    std::fs::write(
+        &working_command,
+        format!("#!/bin/sh\ntouch '{}'\nexit 99\n", sentinel.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&working_command, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let bundle_name = "team's root.pem";
+    let bundle_path = root.join(bundle_name);
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        &bundle_path,
+    )
+    .unwrap();
+    let foreign_ca = root.join("old-ca-canary.pem");
+    std::fs::write(&foreign_ca, b"untrusted-ca-canary").unwrap();
+    std::fs::set_permissions(&foreign_ca, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let binary = std::fs::canonicalize(env!("CARGO_BIN_EXE_proofline")).unwrap();
+    let write_server = |path: &Path, server: Value| {
+        std::fs::write(
+            path,
+            json!({"mcpServers": {"proofline": server}}).to_string(),
+        )
+        .unwrap();
+    };
+    let run = |offline: bool, json_mode: bool, ca_flag: Option<&str>, ca_env: Option<&Path>| {
+        let mut command = environment_doctor(&root, &selected_origin);
+        command
+            .env("PATH", binary.parent().unwrap())
+            .env("CLAUDE_CONFIG_DIR", &profile);
+        if let Some(ca_flag) = ca_flag {
+            command.args(["--ca-cert", ca_flag]);
+        }
+        if let Some(ca_env) = ca_env {
+            command.env("PROOFLINE_CA_CERT", ca_env);
+        }
+        if offline {
+            command.arg("--offline");
+        }
+        if json_mode {
+            command.arg("--json");
+        }
+        async move { command.output().await.unwrap() }
+    };
+
+    // Online: a stale recorded deployment fails the user config check while the
+    // selected origin is reachable, distinguishing mismatch from failed connection.
+    write_server(
+        &user,
+        json!({
+            "type": "stdio",
+            "command": working_command,
+            "args": ["--base-url", &stale_origin, "mcp"]
+        }),
+    );
+    for json_mode in [false, true] {
+        let output = run(false, json_mode, None, None).await;
+        let stdout = text(&output.stdout);
+        let stderr = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stdout}");
+        assert!(!stdout.contains(&stale_origin), "{stdout}");
+        assert!(!stderr.contains(&stale_origin), "{stderr}");
+        assert!(
+            stdout.contains(&format!(
+                "targets a different Proofline deployment than {selected_origin}"
+            )),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!(
+                "proofline --base-url {selected_origin} agent install claude-code --scope user."
+            )),
+            "{stdout}"
+        );
+        if json_mode {
+            assert!(
+                check_detail(&stdout, "Proofline origin").contains("is reachable (HTTP 404)"),
+                "{stdout}"
+            );
+            let parsed: Value = serde_json::from_str(&stdout).unwrap();
+            let origin_check = parsed["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["name"] == "Proofline origin")
+                .unwrap();
+            assert!(origin_check.get("fix").is_none(), "{stdout}");
+        }
+    }
+    assert_eq!(selected_hits.load(Ordering::Relaxed), 2);
+    assert_eq!(stale_hits.load(Ordering::Relaxed), 0);
+
+    // Offline missing CA argument via --ca-cert and PROOFLINE_CA_CERT.
+    write_server(
+        &user,
+        json!({
+            "type": "stdio",
+            "command": working_command,
+            "args": ["--base-url", &selected_origin, "mcp"]
+        }),
+    );
+    for json_mode in [false, true] {
+        let output = run(true, json_mode, Some(bundle_name), None).await;
+        let stdout = text(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "{stdout}");
+        assert!(
+            stdout.contains("omits the required --ca-cert argument"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("--ca-cert"), "{stdout}");
+        assert!(stdout.contains("not probed (--offline)"), "{stdout}");
+    }
+    let output = run(true, false, None, Some(&bundle_path)).await;
+    let stdout = text(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("omits the required --ca-cert argument"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "proofline --base-url {selected_origin} agent install claude-code --scope user."
+        )),
+        "{stdout}"
+    );
+
+    // Different CA argument is diagnosed without reading or printing the foreign
+    // path; omitting CA on the CLI treats the extra recorded CA as valid.
+    write_server(
+        &user,
+        json!({
+            "type": "stdio",
+            "command": working_command,
+            "args": [
+                "--base-url",
+                &selected_origin,
+                "--ca-cert",
+                &foreign_ca,
+                "mcp"
+            ]
+        }),
+    );
+    for json_mode in [false, true] {
+        let output = run(true, json_mode, Some(bundle_name), None).await;
+        let stdout = text(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "{stdout}");
+        assert!(
+            stdout.contains("selects a different --ca-cert argument"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("canary"), "{stdout}");
+    }
+    let extra_ca_allowed = run(true, false, None, None).await;
+    assert_eq!(
+        extra_ca_allowed.status.code(),
+        Some(0),
+        "{}",
+        text(&extra_ca_allowed.stdout)
+    );
+
+    // Matching normalized service and absolute CA pass.
+    write_server(
+        &user,
+        json!({
+            "type": "stdio",
+            "command": working_command,
+            "args": [
+                "--base-url",
+                format!("{selected_origin}/"),
+                "--ca-cert",
+                &bundle_path,
+                "mcp"
+            ]
+        }),
+    );
+    let matched = run(true, false, Some(bundle_name), None).await;
+    assert_eq!(matched.status.code(), Some(0), "{}", text(&matched.stdout));
+
+    // Shadowed stale user entry passes when project matches, and a stale
+    // project entry overrides a matching user entry.
+    write_server(
+        &user,
+        json!({
+            "type": "stdio",
+            "command": working_command,
+            "args": ["--base-url", &stale_origin, "mcp"]
+        }),
+    );
+    write_server(
+        &project,
+        json!({
+            "type": "stdio",
+            "command": working_command,
+            "args": ["--base-url", &selected_origin, "mcp"]
+        }),
+    );
+    let shadowed = run(true, false, None, None).await;
+    assert_eq!(
+        shadowed.status.code(),
+        Some(0),
+        "{}",
+        text(&shadowed.stdout)
+    );
+
+    write_server(
+        &user,
+        json!({
+            "type": "stdio",
+            "command": working_command,
+            "args": ["--base-url", &selected_origin, "mcp"]
+        }),
+    );
+    write_server(
+        &project,
+        json!({
+            "type": "stdio",
+            "command": working_command,
+            "args": ["--base-url", &stale_origin, "mcp"]
+        }),
+    );
+    let project_stale = run(true, true, None, None).await;
+    let stdout = text(&project_stale.stdout);
+    assert_eq!(project_stale.status.code(), Some(1), "{stdout}");
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    let project_check = parsed["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "Claude Code project config")
+        .unwrap();
+    let user_check = parsed["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "Claude Code user config")
+        .unwrap();
+    assert!(
+        project_check["fix"].as_str().unwrap().ends_with(&format!(
+            "proofline --base-url {selected_origin} agent install claude-code --scope project."
+        )),
+        "{stdout}"
+    );
+    assert!(user_check.get("fix").is_none(), "{stdout}");
+
+    // Remote, indirect and malformed effective project entries stay unclassified
+    // and shadow a stale user entry.
+    write_server(
+        &user,
+        json!({
+            "type": "stdio",
+            "command": working_command,
+            "args": ["--base-url", &stale_origin, "mcp"]
+        }),
+    );
+    for server in [
+        json!({"type": "http", "url": &stale_origin}),
+        json!({"command": "/bin/sh", "args": ["-c", format!("proofline --base-url {stale_origin} mcp")]}),
+        json!({"command": working_command, "args": [1]}),
+    ] {
+        write_server(&project, server);
+        let unclassified = run(true, false, None, None).await;
+        assert_eq!(
+            unclassified.status.code(),
+            Some(0),
+            "{}",
+            text(&unclassified.stdout)
+        );
+    }
+
+    assert_eq!(stale_hits.load(Ordering::Relaxed), 0);
+    assert!(
+        !sentinel.exists(),
+        "doctor must never execute launch command"
+    );
+    std::fs::set_permissions(&foreign_ca, std::fs::Permissions::from_mode(0o600)).unwrap();
 }

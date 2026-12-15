@@ -22,7 +22,7 @@ const ENDED: &str = "The browser sign-in that approved this agent has ended; sig
 const RENEWED: &str = "fixture-renewed";
 /// The scopes `proofline init` asks for; a stored sign-in holding them all is reused.
 const SETUP_SCOPES: &str =
-    "reviews:read findings:read guidance:read reviews:request setup:write org:configure";
+    "reviews:read findings:read guidance:read reviews:request setup:write org:read org:configure";
 
 /// One answer to a `tools/call`: an HTTP failure, or a tool result.
 #[derive(Clone)]
@@ -254,7 +254,7 @@ async fn an_installed_organization_gets_the_brief_and_exit_zero() {
         format!("  {prefix}reviews candidates "),
         format!("  {prefix}review --repo OWNER/REPO --pr N "),
         format!(
-            "PROOFLINE_TOKEN takes precedence over a stored sign-in: replace it with a token that also grants org:read, or unset it and sign in:\n          {prefix}login --add-scope org:read "
+            "PROOFLINE_TOKEN takes precedence over a stored sign-in. If it lacks org:read, replace it or unset it before signing in.\n          {prefix}login --add-scope org:read "
         ),
         format!(
             "org:read in the browser\n  Rung 2  Repository YAML\n          {prefix}config get "
@@ -531,7 +531,7 @@ async fn a_terminal_gets_the_ladder_and_brief_adds_the_pointer() {
     for command in [
         format!("{target}setup status "),
         format!(
-            "Rungs 2 to 4 need org:read. PROOFLINE_TOKEN takes precedence over a stored sign-in: replace it with a token that also grants org:read, or unset it and sign in:\n          {target}login --add-scope org:read "
+            "Rungs 2 to 4 need org:read. PROOFLINE_TOKEN takes precedence over a stored sign-in. If it lacks org:read, replace it or unset it before signing in.\n          {target}login --add-scope org:read "
         ),
         format!("Rung 2  Repository YAML\n          {target}config get --explain "),
         format!("{target}config get --explain --repo OWNER/REPO "),
@@ -1148,7 +1148,46 @@ async fn unreadable_claude_configuration_reports_its_fix_and_lets_init_sign_in()
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_fresh_setup_sign_in_gets_the_org_read_step_before_every_optional_rung() {
+async fn unreadable_claude_configuration_and_stale_deployment_let_init_sign_in() {
+    let stale = serde_json::json!({
+        "mcpServers": {
+            "proofline": {
+                "type": "stdio",
+                "command": program(),
+                "args": ["--base-url", "https://stale-canary.invalid", "mcp"]
+            }
+        }
+    })
+    .to_string();
+    let output = absolute_path_init(None, Some(stale.as_bytes())).await;
+    let diagnostics = stderr(&output);
+    assert!(
+        diagnostics.contains("Claude Code project config: "),
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics.contains("targets a different Proofline deployment than "),
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics.contains("omits the required --ca-cert argument"),
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics.contains("agent install claude-code --scope project."),
+        "{diagnostics}"
+    );
+    assert!(!diagnostics.contains("canary"), "{diagnostics}");
+    assert!(
+        diagnostics.find("CLI setup continues").expect(&diagnostics)
+            < diagnostics.find(APPROVAL).expect(&diagnostics)
+    );
+    ladder(&output);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn one_setup_sign_in_covers_every_optional_rung() {
     // An older deployment without Clerk discovery signs in through the device flow.
     let challenges = Arc::new(Mutex::new(Vec::new()));
     let (origin, _) = serve_with(device_routes(ORG, &challenges), vec![installed()]).await;
@@ -1181,22 +1220,8 @@ async fn a_fresh_setup_sign_in_gets_the_org_read_step_before_every_optional_rung
         first_review.contains(&format!("{prefix}review --repo OWNER/REPO --pr N ")),
         "{ladder}"
     );
-    assert!(!first_review.contains("login --add-scope"), "{ladder}");
-    // The org:read step comes before Rung 2, so Slack or cloud evidence can
-    // follow it with the YAML rung skipped.
+    assert!(!ladder.contains("login"), "{ladder}");
     let mut lines = optional.lines();
-    assert_eq!(
-        lines.next(),
-        Some("  Rungs 2 to 4 need org:read, which this sign-in lacks:")
-    );
-    assert!(
-        lines
-            .next()
-            .unwrap_or_default()
-            .trim_start()
-            .starts_with(&format!("{prefix}login --add-scope org:read ")),
-        "{ladder}"
-    );
     assert_eq!(lines.next(), Some("  Rung 2  Repository YAML"));
     for subcommand in [
         "config get --explain --repo OWNER/REPO",
@@ -1219,6 +1244,42 @@ async fn a_fresh_setup_sign_in_gets_the_org_read_step_before_every_optional_rung
                 .starts_with(&format!("  {rung}  {prefix}connections list ")),
             "{ladder}"
         );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn older_setup_sign_ins_upgrade_once_and_keep_other_scopes() {
+    for missing in ["org:read", "org:configure"] {
+        let challenges = Arc::new(Mutex::new(Vec::new()));
+        let (origin, _) = serve_with(device_routes(ORG, &challenges), vec![installed()]).await;
+        let home = tempfile::tempdir().unwrap();
+        let mut held = SETUP_SCOPES
+            .split_whitespace()
+            .filter(|&scope| scope != missing)
+            .collect::<Vec<_>>();
+        held.push("scans:request");
+        store_sign_in_with(home.path(), &origin, ORG, &held.join(" "));
+        let mut command = init_command(&origin, home.path());
+        command.args(["--org", ORG]);
+        let output = run_init(command).await;
+        let diagnostic = stderr(&output);
+        assert!(output.status.success(), "{diagnostic}");
+        assert!(
+            diagnostic.contains(&format!("The stored sign-in lacks {missing}.")),
+            "{diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("rerun `proofline init`"),
+            "{diagnostic}"
+        );
+        assert!(!ladder(&output).contains("login"));
+        let challenges = challenges.lock().unwrap();
+        let [challenge] = challenges.as_slice() else {
+            panic!("expected one upgrade");
+        };
+        held.push(missing);
+        assert_eq!(challenge["scopes"], json!(held));
     }
 }
 
@@ -1426,6 +1487,7 @@ async fn a_named_organization_reuses_the_stored_grant_the_server_confirms() {
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn reuses_the_confirmed_stored_grant(other: &'static str, named: &str, entry: Value) {
     let challenges = Arc::new(Mutex::new(Vec::new()));
     let listed = with_data(json!({"organizations": [
@@ -1525,6 +1587,18 @@ async fn an_explicit_selector_resumes_without_confirming_the_named_organization(
         let output = run_init(command).await;
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
         assert!(challenges.lock().unwrap().is_empty());
+        let ladder = ladder(&output);
+        assert_eq!(
+            ladder.contains("PROOFLINE_TOKEN takes precedence"),
+            token.is_some(),
+            "{ladder}"
+        );
+        assert_eq!(
+            ladder.contains("login --add-scope"),
+            token.is_some(),
+            "{ladder}"
+        );
+        assert!(!ladder.contains("org:configure"), "{ladder}");
         let calls = calls.lock().unwrap();
         let [status] = calls.as_slice() else {
             panic!("expected only a setup status read");
@@ -1661,4 +1735,207 @@ async fn a_request_made_during_the_wait_turns_the_instruction_to_the_owner() {
     assert!(missing < pending, "{stderr}");
     // The same address is printed again under the owner's instruction.
     assert_eq!(stderr.lines().filter(|line| *line == INSTALL).count(), 2);
+}
+
+/// When no current setup grant serves `setup status` or `setup candidates`,
+/// recovery commands keep the running executable, selected deployment,
+/// requested organization and explicit CA bundle without duplicating `--org`,
+/// leaking tokens, or calling Proofline before a credential is selected.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn setup_read_sign_in_repairs_keep_the_deployment_executable_and_ca_bundle() {
+    const OTHER_ORG: &str = "0190f3a0-0000-7000-8000-000000000002";
+    const API_TOKEN: &str = "pld_CLERK_API_SECRET_CANARY";
+    const MCP_TOKEN: &str = "pld_CLERK_MCP_SECRET_CANARY";
+    const READS: [&[&str]; 2] = [&["setup", "status"], &["setup", "candidates"]];
+
+    let home = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(home.path()).unwrap();
+    let bin_dir = root.join("cli bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let bin_path = bin_dir.join("proofline");
+    if std::fs::hard_link(env!("CARGO_BIN_EXE_proofline"), &bin_path).is_err() {
+        std::fs::copy(env!("CARGO_BIN_EXE_proofline"), &bin_path).unwrap();
+    }
+    let quoted_program = format!("'{}'", bin_path.display());
+
+    let ca_dir = root.join("corp certs");
+    std::fs::create_dir_all(&ca_dir).unwrap();
+    let ca_path = ca_dir.join("root bundle.pem");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
+        &ca_path,
+    )
+    .unwrap();
+    let quoted_ca = format!("'{}'", ca_path.display());
+
+    let (origin, calls) = serve(vec![installed()]).await;
+    let service_prefix = format!("{quoted_program} --base-url {origin} --ca-cert {quoted_ca} ");
+    let credentials_file = root.join("proofline/credentials.json");
+    std::fs::create_dir_all(credentials_file.parent().unwrap()).unwrap();
+    let run = |args: &[&str], org: Option<&str>, ca_env: bool| {
+        let mut command = tokio::process::Command::new(&bin_path);
+        command.args(["--base-url", &origin]);
+        if let Some(org) = org {
+            command.args(["--org", org]);
+        }
+        command.arg("--ca-cert").arg(&ca_path).args(args);
+        isolate(&mut command, &root);
+        command.env_remove("PROOFLINE_TOKEN");
+        command.env_remove("PROOFLINE_ORGANIZATION_ID");
+        command.env_remove("PROOFLINE_CA_CERT");
+        if ca_env {
+            command.env("PROOFLINE_CA_CERT", &ca_path);
+        }
+        run_init(command)
+    };
+
+    // 1. Clerk API-only sign-in (with and without --org) and mismatched MCP grant.
+    for (slot, stored_org, stored_token, requested, named) in [
+        ("clerk-api", ORG, API_TOKEN, None, "ORGANIZATION_ID"),
+        ("clerk-api", ORG, API_TOKEN, Some(ORG), ORG),
+        ("clerk-mcp", OTHER_ORG, MCP_TOKEN, Some(ORG), ORG),
+    ] {
+        let stored = json!({
+            format!("{origin}#{slot}"): {
+                "token": stored_token,
+                "organization_id": stored_org,
+                "scope": null,
+                "expires_at": proofline_cli::device::now() + 3600
+            }
+        })
+        .to_string();
+        std::fs::write(&credentials_file, &stored).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&credentials_file, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let expected = format!("{service_prefix}login --mcp --org {named}");
+        for read in READS {
+            let output = run(read, requested, false).await;
+            assert_eq!(output.status.code(), Some(1), "{slot} {read:?}");
+            assert!(output.stdout.is_empty());
+            let error = stderr(&output);
+            assert!(
+                error.contains(&format!("run `{expected}`")),
+                "expected `{expected}` in: {error}"
+            );
+            assert_eq!(error.matches("--org ").count(), 1, "{error}");
+            assert!(!error.contains(&format!("--org {OTHER_ORG}`")), "{error}");
+            assert!(!error.contains(stored_token), "{error}");
+        }
+        assert_eq!(std::fs::read_to_string(&credentials_file).unwrap(), stored);
+    }
+
+    // Expired Clerk MCP grant without a refresh token names the same deployment login.
+    let expired_mcp = json!({
+        format!("{origin}#clerk-mcp"): {
+            "token": MCP_TOKEN,
+            "organization_id": ORG,
+            "scope": null,
+            "expires_at": 1
+        }
+    })
+    .to_string();
+    std::fs::write(&credentials_file, &expired_mcp).unwrap();
+    let expected_expired = format!("{service_prefix}login --mcp --org {ORG}");
+    for read in READS {
+        let output = run(read, Some(ORG), false).await;
+        assert_eq!(output.status.code(), Some(1), "expired {read:?}");
+        let error = stderr(&output);
+        assert!(
+            error.contains(&format!("run `{expected_expired}` again")),
+            "expected `{expected_expired}` in: {error}"
+        );
+        assert_eq!(error.matches("--org ").count(), 1, "{error}");
+        assert!(!error.contains(MCP_TOKEN), "{error}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&credentials_file).unwrap(),
+        expired_mcp
+    );
+
+    // 2. Missing credentials: setup init hint keeps executable, origin, org and CA.
+    std::fs::remove_file(&credentials_file).unwrap();
+    for (requested, init_command) in [
+        (
+            Some(ORG),
+            format!("{quoted_program} --base-url {origin} --org {ORG} --ca-cert {quoted_ca} init"),
+        ),
+        (
+            None,
+            format!("{quoted_program} --base-url {origin} --ca-cert {quoted_ca} init"),
+        ),
+    ] {
+        for read in READS {
+            let output = run(read, requested, false).await;
+            assert_eq!(output.status.code(), Some(1), "{requested:?} {read:?}");
+            assert!(output.stdout.is_empty());
+            let error = stderr(&output);
+            assert!(
+                error.contains(&format!("hint: run `{init_command}`\n")),
+                "expected `{init_command}` in: {error}"
+            );
+            assert_eq!(
+                error.matches("--org ").count(),
+                usize::from(requested.is_some()),
+                "{error}"
+            );
+        }
+    }
+    // Same CA selected by PROOFLINE_CA_CERT stays in the environment instead.
+    let output = run(READS[0], Some(ORG), true).await;
+    assert_eq!(output.status.code(), Some(1));
+    let error = stderr(&output);
+    let env_ca_init = format!("{quoted_program} --base-url {origin} --org {ORG} init");
+    assert!(
+        error.contains(&format!("hint: run `{env_ca_init}`\n")),
+        "expected `{env_ca_init}` in: {error}"
+    );
+    assert!(!error.contains("--ca-cert"), "{error}");
+
+    // None of the credential failures made an outbound request.
+    assert!(calls.lock().unwrap().is_empty());
+
+    // 3. Refused reads (HTTP 401, NOT_AUTHORIZED, NOT_AUTHENTICATED) keep the
+    //    same setup init target and never print the bearer token.
+    for (answer, marker) in [
+        (Answer::Http(StatusCode::UNAUTHORIZED), "to sign in again"),
+        (
+            tool_error("NOT_AUTHORIZED", "setup:write is required", false),
+            "If a required scope is missing, run `",
+        ),
+        (tool_error("NOT_AUTHENTICATED", ENDED, false), ENDED),
+    ] {
+        let (refuse_origin, refuse_calls) = serve(vec![answer]).await;
+        let expected_init = format!(
+            "{quoted_program} --base-url {refuse_origin} --org {ORG} --ca-cert {quoted_ca} init"
+        );
+        for read in READS {
+            let mut command = tokio::process::Command::new(&bin_path);
+            command
+                .args(["--base-url", &refuse_origin, "--org", ORG])
+                .arg("--ca-cert")
+                .arg(&ca_path)
+                .args(read);
+            isolate(&mut command, &root);
+            command.env("PROOFLINE_TOKEN", TOKEN);
+            command.env_remove("PROOFLINE_ORGANIZATION_ID");
+            command.env_remove("PROOFLINE_CA_CERT");
+            let output = run_init(command).await;
+            assert_eq!(output.status.code(), Some(1), "{read:?} {marker}");
+            let error = stderr(&output);
+            assert!(error.contains(marker), "{error}");
+            assert!(
+                error.contains(&expected_init),
+                "expected `{expected_init}` in: {error}"
+            );
+            assert_eq!(error.matches("--org ").count(), 1, "{error}");
+            assert!(!error.contains(TOKEN), "{error}");
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(TOKEN));
+        }
+        assert_eq!(refuse_calls.lock().unwrap().len(), 2);
+    }
 }

@@ -30,6 +30,8 @@ use crate::origin::Origin;
 
 #[cfg(unix)]
 mod file;
+#[cfg(target_os = "macos")]
+mod macos;
 
 const SERVICE: &str = "proofline";
 
@@ -220,6 +222,14 @@ enum KeychainFailure {
 
 impl From<Error> for KeychainFailure {
     fn from(error: Error) -> Self {
+        #[cfg(target_os = "macos")]
+        if let Some(unreachable) = macos::keychain_unreachable(&error) {
+            return if unreachable {
+                Self::Unreachable(error.to_string())
+            } else {
+                Self::Refused(error.to_string())
+            };
+        }
         match error {
             // The Secret Service reports a missing or silent session bus as a
             // platform failure, and a locked collection as no storage access.
@@ -255,6 +265,29 @@ fn platform_store() -> keyring_core::Result<Arc<CredentialStore>> {
 /// Opens the keychain. Opening the Linux Secret Service connects to the
 /// session bus, so this runs inside [`blocking`].
 type OpenKeychain = dyn Fn() -> keyring_core::Result<Arc<CredentialStore>> + Send + Sync;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Legacy,
+    DeveloperId,
+}
+
+impl Layout {
+    fn account(self, origin: &Origin) -> String {
+        match self {
+            Self::Legacy => Records::key(origin),
+            Self::DeveloperId => format!("{}#developer-id-sign-ins", origin.as_key()),
+        }
+    }
+
+    fn accounts(self, origin: &Origin) -> Vec<String> {
+        let mut keys = Records::keychain_keys(origin);
+        if self == Self::DeveloperId {
+            keys.push(self.account(origin));
+        }
+        keys
+    }
+}
 
 /// Every sign-in the keychain holds for one console origin, in one record.
 /// Each sign-in is still chosen on its own: no lookup falls back to another.
@@ -303,21 +336,58 @@ impl Records {
     /// The origin's record as the keychain holds it now, or `None` for one
     /// that does not parse. An origin without a record may still have the
     /// entries of an earlier release, which [`Self::adopt`] moves into one.
-    fn fetch(store: &CredentialStore, origin: &Origin) -> keyring_core::Result<Option<Self>> {
+    fn fetch(
+        store: &CredentialStore,
+        origin: &Origin,
+        layout: Layout,
+    ) -> keyring_core::Result<Option<Self>> {
         match store
-            .build(SERVICE, &Self::key(origin), None)?
+            .build(SERVICE, &layout.account(origin), None)?
             .get_password()
         {
             Ok(raw) => Ok(serde_json::from_str(&raw).ok()),
-            Err(Error::NoEntry) => Self::adopt(store, origin).map(Some),
+            Err(Error::NoEntry) => Self::adopt(store, origin, layout),
             Err(error) => Err(error),
         }
+    }
+
+    fn adopt(
+        store: &CredentialStore,
+        origin: &Origin,
+        layout: Layout,
+    ) -> keyring_core::Result<Option<Self>> {
+        if layout == Layout::DeveloperId {
+            match store
+                .build(SERVICE, &Self::key(origin), None)?
+                .get_password()
+            {
+                Ok(raw) => {
+                    let Ok(records) = serde_json::from_str::<Self>(&raw) else {
+                        return Ok(None);
+                    };
+                    // Creating a fresh native item gives it the verified creator's
+                    // designated requirement. Updating the old item keeps its ACL.
+                    store
+                        .build(SERVICE, &layout.account(origin), None)?
+                        .set_password(&raw)?;
+                    delete_keys(store, &Self::keychain_keys(origin))?;
+                    return Ok(Some(records));
+                }
+                Err(Error::NoEntry) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Self::adopt_slots(store, origin, layout).map(Some)
     }
 
     /// Moves the sign-ins an earlier release filed under one entry each into
     /// the origin's record, so only the first run after an update reads them.
     /// An entry that does not parse holds no usable sign-in and goes too.
-    fn adopt(store: &CredentialStore, origin: &Origin) -> keyring_core::Result<Self> {
+    fn adopt_slots(
+        store: &CredentialStore,
+        origin: &Origin,
+        layout: Layout,
+    ) -> keyring_core::Result<Self> {
         let mut records = Self::default();
         let mut found = false;
         for slot in Slot::ALL {
@@ -334,7 +404,7 @@ impl Records {
             }
         }
         if found {
-            records.put(store, origin)?;
+            records.put(store, origin, layout)?;
             delete_keys(store, &Slot::keys(origin))?;
         }
         Ok(records)
@@ -342,11 +412,16 @@ impl Records {
 
     /// Writes the record. Once it holds no sign-in, removes it instead, with
     /// any entry a still-running earlier release has filed since [`Self::adopt`].
-    fn put(&self, store: &CredentialStore, origin: &Origin) -> keyring_core::Result<()> {
+    fn put(
+        &self,
+        store: &CredentialStore,
+        origin: &Origin,
+        layout: Layout,
+    ) -> keyring_core::Result<()> {
         if *self == Self::default() {
-            return delete_keys(store, &Self::keychain_keys(origin)).map(drop);
+            return delete_keys(store, &layout.accounts(origin)).map(drop);
         }
-        let entry = store.build(SERVICE, &Self::key(origin), None)?;
+        let entry = store.build(SERVICE, &layout.account(origin), None)?;
         let raw = serde_json::to_string(self)
             .map_err(|_| Error::Invalid("record".to_owned(), "not serializable".to_owned()))?;
         entry.set_password(&raw)
@@ -367,6 +442,7 @@ enum Kept {
 /// file.
 struct Stores {
     keychain: Arc<OpenKeychain>,
+    layout: fn() -> keyring_core::Result<Layout>,
     #[cfg(unix)]
     file: Box<dyn Fn() -> Result<file::CredentialFile, CredentialError> + Send + Sync>,
     /// The keychain's answer for each origin this process asked about. The
@@ -380,6 +456,10 @@ impl Stores {
     fn platform() -> &'static Self {
         static PLATFORM: LazyLock<Stores> = LazyLock::new(|| Stores {
             keychain: Arc::new(platform_store),
+            #[cfg(target_os = "macos")]
+            layout: macos::layout,
+            #[cfg(not(target_os = "macos"))]
+            layout: || Ok(Layout::Legacy),
             #[cfg(unix)]
             file: Box::new(file::CredentialFile::for_user),
             kept: tokio::sync::Mutex::default(),
@@ -391,20 +471,26 @@ impl Stores {
     async fn with_keychain<T: Send + 'static>(
         &self,
         origin: &Origin,
-        call: impl FnOnce(&CredentialStore) -> keyring_core::Result<T> + Send + 'static,
+        call: impl FnOnce(&CredentialStore, Layout) -> keyring_core::Result<T> + Send + 'static,
     ) -> keyring_core::Result<T> {
         let open = Arc::clone(&self.keychain);
+        let layout = self.layout;
         #[cfg(unix)]
-        let recovery = (self.file)().ok().map(|file| (file, origin.clone()));
+        let (file, origin) = ((self.file)(), origin.clone());
         #[cfg(not(unix))]
         let _ = origin;
         blocking(move || {
+            let layout = layout()?;
             let store = open()?;
             #[cfg(unix)]
-            if let Some((file, origin)) = recovery {
-                file.recover(&origin, store.as_ref())?;
+            match file {
+                Ok(file) => return file.with_keychain(&origin, store.as_ref(), layout, call),
+                Err(error) if layout == Layout::DeveloperId => {
+                    return Err(Error::NoStorageAccess(Box::new(error)));
+                }
+                Err(_) => {}
             }
-            call(store.as_ref())
+            call(store.as_ref(), layout)
         })
         .await
     }
@@ -425,7 +511,9 @@ impl Stores {
         }
         let subject = origin.clone();
         let answer = match self
-            .with_keychain(origin, move |store| Records::fetch(store, &subject))
+            .with_keychain(origin, move |store, layout| {
+                Records::fetch(store, &subject, layout)
+            })
             .await
         {
             Ok(Some(records)) => Kept::Records(Arc::new(records)),
@@ -449,12 +537,12 @@ impl Stores {
         let mut kept = self.kept.lock().await;
         let subject = origin.clone();
         let result = self
-            .with_keychain(origin, move |store| {
-                let current = Records::fetch(store, &subject)?;
+            .with_keychain(origin, move |store, layout| {
+                let current = Records::fetch(store, &subject, layout)?;
                 let mut records = current.clone().unwrap_or_default();
                 let outcome = change(&mut records);
                 if current.as_ref() != Some(&records) {
-                    records.put(store, &subject)?;
+                    records.put(store, &subject, layout)?;
                 }
                 Ok((records, outcome))
             })
@@ -592,20 +680,30 @@ pub(crate) async fn mcp_credential(
     token: Option<SecretString>,
     org: Option<Uuid>,
 ) -> anyhow::Result<Credential> {
+    mcp_credential_with_prefix(origin, token, org, "proofline ").await
+}
+
+async fn mcp_credential_with_prefix(
+    origin: &Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    prefix: &str,
+) -> anyhow::Result<Credential> {
     if token.is_some() {
         return Ok(load(origin, token, org).await?);
     }
     let stores = Stores::platform();
-    let (credential, from_clerk) = stored_mcp(stores, origin, org, "proofline ").await?;
+    let (credential, from_clerk) = stored_mcp(stores, origin, org, prefix).await?;
     if from_clerk && expired_at(credential.expires_at, device::now()) {
-        return Ok(load_slot(
+        let (stored, source) = stored_for_with_prefix(
             stores,
             origin,
             Slot::Clerk(Resource::Mcp),
-            None,
             Some(credential.organization_id),
+            prefix,
         )
-        .await?);
+        .await?;
+        return Ok(stored.into_credential(source).0);
     }
     Ok(credential)
 }
@@ -614,18 +712,29 @@ pub(crate) async fn mcp_credential(
 /// grant `init` stored, so the commands it prints need no MCP sign-in beside a
 /// Clerk API sign-in. Only an unexpired grant holding `setup:write` for `org`,
 /// or for its own organization when none is named, is selected; any other
-/// case, and an explicit token, resolves as [`mcp_credential`] does.
+/// case, and an explicit token, resolves as [`mcp_credential`] does, using the
+/// bridge's deployment prefix (`program`, `origin`, and explicit `ca_cert`) in
+/// recovery commands without duplicating `--org`.
 pub(crate) async fn setup_read_credential(
     origin: &Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
+    program: &str,
+    ca_cert: Option<&std::path::Path>,
 ) -> anyhow::Result<Credential> {
     if token.is_none()
         && let Some(grant) = setup_grant(Stores::platform(), origin, org).await?
     {
         return Ok(grant);
     }
-    mcp_credential(origin, token, org).await
+    let prefix = mcp_prefix(program, origin, ca_cert);
+    mcp_credential_with_prefix(origin, token, org, &prefix).await
+}
+
+/// The command prefix the MCP bridge and setup reads share for `login --mcp`
+/// recovery messages. Omits `--org` because callers append `--org <target>`.
+fn mcp_prefix(program: &str, origin: &Origin, ca_cert: Option<&std::path::Path>) -> String {
+    crate::setup::program_prefix(program, Some(origin), None, ca_cert)
 }
 
 async fn setup_grant(
@@ -681,7 +790,7 @@ pub(crate) async fn mcp_token(
     }
     // A Clerk MCP sign-in is renewed by its own command: a plain
     // `proofline login` would store an API sign-in, which the bridge does not use.
-    let prefix = crate::setup::program_prefix(program, Some(origin), None, ca_cert);
+    let prefix = mcp_prefix(program, origin, ca_cert);
     let (credential, from_clerk) = stored_mcp(Stores::platform(), origin, org, &prefix).await?;
     let command = if from_clerk {
         format!("{prefix}login --mcp --org {}", credential.organization_id)
@@ -925,6 +1034,16 @@ async fn stored_for(
     slot: Slot,
     organization: Option<Uuid>,
 ) -> Result<(Stored, Source), CredentialError> {
+    stored_for_with_prefix(stores, origin, slot, organization, "proofline ").await
+}
+
+async fn stored_for_with_prefix(
+    stores: &Stores,
+    origin: &Origin,
+    slot: Slot,
+    organization: Option<Uuid>,
+    prefix: &str,
+) -> Result<(Stored, Source), CredentialError> {
     let remembered = stores.remembers(origin).await;
     let mut found = read(stores, origin, slot, Read::Once).await?;
     if let (Slot::Clerk(_), true, Some((stored, _))) = (slot, remembered, &found)
@@ -940,9 +1059,9 @@ async fn stored_for(
         && expired(&stored, device::now())
     {
         let renew = match resource {
-            Resource::Api => format!("proofline login --org {}", stored.organization_id),
+            Resource::Api => format!("{prefix}login --org {}", stored.organization_id),
             Resource::Mcp => format!(
-                "proofline login --mcp --org {}",
+                "{prefix}login --mcp --org {}",
                 organization.unwrap_or(stored.organization_id)
             ),
         };
@@ -1509,7 +1628,7 @@ mod organization_tests {
 mod resource_tests {
     use std::any::Any;
     use std::os::unix::fs::PermissionsExt as _;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use keyring_core::api::{CredentialApi, CredentialStoreApi};
     use keyring_core::{Entry, mock};
@@ -1540,6 +1659,7 @@ mod resource_tests {
     struct Counting {
         inner: Arc<CredentialStore>,
         reads: Arc<AtomicUsize>,
+        refuse_legacy: Arc<AtomicBool>,
     }
 
     impl CredentialStoreApi for Counting {
@@ -1561,6 +1681,9 @@ mod resource_tests {
             Ok(Entry::new_with_credential(Arc::new(Counted {
                 entry,
                 reads: Arc::clone(&self.reads),
+                refuse_legacy: user
+                    .ends_with("#sign-ins")
+                    .then(|| Arc::clone(&self.refuse_legacy)),
             })))
         }
 
@@ -1572,6 +1695,7 @@ mod resource_tests {
     struct Counted {
         entry: Entry,
         reads: Arc<AtomicUsize>,
+        refuse_legacy: Option<Arc<AtomicBool>>,
     }
 
     impl CredentialApi for Counted {
@@ -1581,6 +1705,15 @@ mod resource_tests {
 
         fn get_secret(&self) -> keyring_core::Result<Vec<u8>> {
             self.reads.fetch_add(1, Ordering::SeqCst);
+            if self
+                .refuse_legacy
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            {
+                return Err(Error::NoStorageAccess(Box::new(std::io::Error::other(
+                    "legacy item approval refused",
+                ))));
+            }
             self.entry.get_secret()
         }
 
@@ -1607,19 +1740,23 @@ mod resource_tests {
         root: tempfile::TempDir,
         keychain: Arc<CredentialStore>,
         reads: Arc<AtomicUsize>,
+        refuse_legacy: Arc<AtomicBool>,
     }
 
     impl Fixture {
         fn new() -> Self {
             let reads = Arc::new(AtomicUsize::new(0));
+            let refuse_legacy = Arc::new(AtomicBool::new(false));
             let keychain: Arc<CredentialStore> = Arc::new(Counting {
                 inner: mock::Store::new().unwrap(),
                 reads: Arc::clone(&reads),
+                refuse_legacy: Arc::clone(&refuse_legacy),
             });
             Self {
                 root: tempfile::tempdir().unwrap(),
                 keychain,
                 reads,
+                refuse_legacy,
             }
         }
 
@@ -1661,6 +1798,7 @@ mod resource_tests {
             let store = Arc::clone(&self.keychain);
             let directory = self.root.path().join("proofline");
             Stores {
+                layout: || Ok(Layout::Legacy),
                 keychain: Arc::new(move || match keychain {
                     Keychain::Answers => Ok(Arc::clone(&store)),
                     Keychain::Unreachable => Err(Error::PlatformFailure(failure())),
@@ -2117,6 +2255,71 @@ mod resource_tests {
                 assert!(fixture.entry(&key).is_none(), "{key}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn the_signed_layout_moves_an_approved_record_but_never_a_refused_one() {
+        let fixture = Fixture::new();
+        let origin = origin("signed.example");
+        let old_key = Records::key(&origin);
+        let new_key = Layout::DeveloperId.account(&origin);
+        let new_process = || Stores {
+            layout: || Ok(Layout::DeveloperId),
+            ..fixture.stores(Keychain::Answers)
+        };
+        let mut credentials = serde_json::Map::new();
+        let later = device::now() + 3600;
+        for (slot, token) in [
+            ("device", "device"),
+            ("clerk_api", "api"),
+            ("clerk_mcp", "mcp"),
+        ] {
+            let stored = Stored::from(&credential(token, "reviews:read", later));
+            credentials.insert(slot.to_owned(), serde_json::to_value(stored).unwrap());
+        }
+        credentials.insert("unknown".to_owned(), serde_json::Value::Bool(true));
+        let original = serde_json::to_string(&credentials).unwrap();
+        fixture
+            .keychain
+            .build(SERVICE, &old_key, None)
+            .unwrap()
+            .set_password(&original)
+            .unwrap();
+
+        fixture.refuse_legacy.store(true, Ordering::SeqCst);
+        let refused = new_process();
+        assert!(matches!(
+            refused.kept(&origin, Read::Once).await,
+            Kept::Failed(KeychainFailure::Refused(_))
+        ));
+        assert!(matches!(
+            refused.kept(&origin, Read::Once).await,
+            Kept::Failed(KeychainFailure::Refused(_))
+        ));
+        assert_eq!(fixture.reads(), 2); // missing destination, then one refusal
+        assert!(fixture.entry(&new_key).is_none());
+        fixture.refuse_legacy.store(false, Ordering::SeqCst);
+        assert_eq!(fixture.entry(&old_key).as_deref(), Some(original.as_str()));
+
+        let approved = new_process();
+        assert!(matches!(
+            approved.kept(&origin, Read::Once).await,
+            Kept::Records(_)
+        ));
+        assert_eq!(fixture.entry(&new_key).as_deref(), Some(original.as_str()));
+        assert!(fixture.entry(&old_key).is_none());
+
+        // The next bridges need neither a legacy read nor a second read.
+        fixture.reads();
+        let (one, two) = (new_process(), new_process());
+        let expected = (Some("api".to_owned()), Some("mcp".to_owned()));
+        assert_eq!(
+            tokio::join!(every_lookup(&one, &origin), every_lookup(&two, &origin)),
+            (expected.clone(), expected)
+        );
+        assert_eq!(fixture.reads(), 2);
+        assert!(remove_in(&one, &origin).await.unwrap().proofline);
+        assert!(fixture.entry(&new_key).is_none());
     }
 
     #[tokio::test]
