@@ -1296,17 +1296,35 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                 Some(name) => Some(api.review_repository_by_name(name).await?),
                 None => args.repository_id,
             };
-            // One repository without a search or cursor is the bounded
-            // lookup the setup chat's `find_reviews` makes; a search or a
-            // cursor pages the listing.
-            let found = match repository {
-                Some(repository) if args.search.is_none() && args.cursor.is_none() => {
-                    api.find_repository_reviews(repository, args.pr, args.head_sha.as_deref())
-                        .await?
-                }
-                repository => {
-                    api.list_page(repository, args.search.as_deref(), args.cursor.as_deref())
-                        .await?
+            // One repository without a search, cursor or `--all` is the
+            // bounded lookup the setup chat's `find_reviews` makes; a search,
+            // a cursor or `--all` pages the listing.
+            let found = if args.all {
+                let first = api
+                    .list_page(repository, args.search.as_deref(), None)
+                    .await?;
+                let api = &api;
+                let search = args.search.as_deref();
+                tools::follow(
+                    first,
+                    "review list",
+                    args.max_pages,
+                    None,
+                    |cursor| async move {
+                        Ok(api.list_page(repository, search, cursor.as_deref()).await?)
+                    },
+                )
+                .await?
+            } else {
+                match repository {
+                    Some(repository) if args.search.is_none() && args.cursor.is_none() => {
+                        api.find_repository_reviews(repository, args.pr, args.head_sha.as_deref())
+                            .await?
+                    }
+                    repository => {
+                        api.list_page(repository, args.search.as_deref(), args.cursor.as_deref())
+                            .await?
+                    }
                 }
             };
             tools::read(&found, args.json, render::reviews)
@@ -1428,8 +1446,28 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             let runs =
                 pull_request_runs(&api, &args.repository, args.pr, args.cursor.as_deref()).await?;
-            tools::read(&runs.raw, args.json, |document| {
-                render::history(document, runs.provider.change_request())
+            let change = runs.provider.change_request();
+            let document = if args.all {
+                let api = &api;
+                let repository = &args.repository;
+                let pr = args.pr;
+                tools::follow(
+                    runs.raw,
+                    "pull request history",
+                    args.max_pages,
+                    None,
+                    |cursor| async move {
+                        let runs =
+                            pull_request_runs(api, repository, pr, cursor.as_deref()).await?;
+                        Ok(runs.raw)
+                    },
+                )
+                .await?
+            } else {
+                runs.raw
+            };
+            tools::read(&document, args.json, |document| {
+                render::history(document, change)
             })
         }
         Command::Doctor(args) => {
@@ -4758,6 +4796,45 @@ mod tests {
             let parsed =
                 Cli::try_parse_from(std::iter::once("proofline").chain(args.iter().copied()));
             assert!(parsed.is_ok(), "{args:?}: {parsed:?}");
+        }
+    }
+
+    /// `--all` parses on every paged listing, refuses `--cursor` and the
+    /// bounded lookups, and `--max-pages` needs `--all`.
+    #[test]
+    fn all_flags_parse_on_paged_listings_only() {
+        for args in [
+            &["reviews", "--all"][..],
+            &["reviews", "--all", "--search", "type:scan"],
+            &["reviews", "--all", "--max-pages", "2"],
+            &["history", "--pr", "7", "--all"],
+            &["history", "--pr", "7", "--all", "--max-pages", "2"],
+            &["rules", "list", "--all"],
+            &["learnings", "list", "--all"],
+        ] {
+            let parsed =
+                Cli::try_parse_from(std::iter::once("proofline").chain(args.iter().copied()));
+            assert!(parsed.is_ok(), "{args:?}: {parsed:?}");
+        }
+        for args in [
+            &["reviews", "--all", "--cursor", "c"][..],
+            &["reviews", "--all", "--pr", "7"],
+            &["reviews", "--all", "--repo", "acme/web"],
+            &[
+                "reviews",
+                "--all",
+                "--head-sha",
+                "0123456789abcdef0123456789abcdef01234567",
+            ],
+            &["reviews", "candidates", "--all"],
+            &["history", "--pr", "7", "--all", "--cursor", "c"],
+            &["rules", "list", "--all", "--cursor", "c"],
+            &["learnings", "list", "--all", "--cursor", "c"],
+            &["reviews", "--max-pages", "2"],
+        ] {
+            let parsed =
+                Cli::try_parse_from(std::iter::once("proofline").chain(args.iter().copied()));
+            assert!(parsed.is_err(), "{args:?} parsed: {parsed:?}");
         }
     }
 

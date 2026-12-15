@@ -1413,6 +1413,19 @@ pub(crate) enum RulesCommand {
         /// The preceding page's `next_cursor`.
         #[arg(long)]
         cursor: Option<String>,
+        /// Follow `next_cursor` until the listing ends; `--limit` caps the total,
+        /// not one page; a page trimmed to that cap cannot be resumed, so
+        /// narrow the filters instead.
+        #[arg(long, conflicts_with = "cursor")]
+        all: bool,
+        /// Maximum pages `--all` reads; keeps `next_cursor` and sets `truncated` when more remain.
+        #[arg(
+            long,
+            requires = "all",
+            value_name = "PAGES",
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        max_pages: Option<u32>,
         /// Print the JSON page instead of the table. Output that is not a
         /// terminal is always JSON.
         #[arg(long)]
@@ -1451,6 +1464,68 @@ fn readable(
     Ok(Verdict::Done)
 }
 
+/// One page of a `rules list` read: the owner whose rules answered and the
+/// document.
+async fn rules_page(
+    origin: &Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    enterprise: Option<Uuid>,
+    inherited: bool,
+    parameters: &[(&str, &str)],
+    base_query: &[(&str, &str)],
+    cursor: Option<&str>,
+) -> anyhow::Result<(RuleOwner, Value)> {
+    let mut query = base_query.to_vec();
+    if let Some(cursor) = cursor {
+        query.push(("cursor", cursor));
+    }
+    let (owner, document) = if let Some(enterprise) = enterprise {
+        let enterprise = enterprise.to_string();
+        let mut parameters = parameters.to_vec();
+        parameters.push(("enterprise", &enterprise));
+        let document = enterprise_document(
+            origin.clone(),
+            token,
+            org,
+            command,
+            &parameters,
+            &query,
+            None,
+        )
+        .await?;
+        (RuleOwner::Enterprise, document)
+    } else if inherited {
+        let document = organization_document(
+            origin.clone(),
+            token,
+            org,
+            command,
+            "inherited_enterprise",
+            parameters,
+            &query,
+            None,
+        )
+        .await?;
+        (RuleOwner::Inherited, document)
+    } else {
+        let document = organization_document(
+            origin.clone(),
+            token,
+            org,
+            command,
+            "organization",
+            parameters,
+            &query,
+            None,
+        )
+        .await?;
+        (RuleOwner::Organization, document)
+    };
+    Ok((owner, document))
+}
+
 pub(crate) async fn read_rules(
     origin: Origin,
     token: Option<SecretString>,
@@ -1459,24 +1534,32 @@ pub(crate) async fn read_rules(
     style: Style,
 ) -> anyhow::Result<Verdict> {
     let mut parameters = Vec::new();
-    let mut query = Vec::new();
+    let mut base_query = Vec::new();
     let limit_value;
-    let (command, enterprise, inherited, json) = match &command {
+    let (command, enterprise, inherited, json, all, max_pages, limit, cursor) = match &command {
         RulesCommand::List {
             enterprise,
             inherited,
             limit,
             cursor,
             json,
+            all,
+            max_pages,
         } => {
             if let Some(limit) = limit {
                 limit_value = limit.to_string();
-                query.push(("limit", limit_value.as_str()));
+                base_query.push(("limit", limit_value.as_str()));
             }
-            if let Some(cursor) = cursor {
-                query.push(("cursor", cursor.as_str()));
-            }
-            ("rules list", enterprise, *inherited, *json)
+            (
+                "rules list",
+                *enterprise,
+                *inherited,
+                *json,
+                *all,
+                *max_pages,
+                limit.map(usize::from),
+                cursor.clone(),
+            )
         }
         RulesCommand::Get {
             enterprise,
@@ -1488,45 +1571,74 @@ pub(crate) async fn read_rules(
                 "supply a rule name"
             );
             parameters.push(("name", name.as_str()));
-            ("rules get", enterprise, false, *json)
+            (
+                "rules get",
+                *enterprise,
+                false,
+                *json,
+                false,
+                None,
+                None,
+                None,
+            )
         }
     };
-    let (owner, document) = if let Some(enterprise) = enterprise {
-        let enterprise = enterprise.to_string();
-        parameters.push(("enterprise", &enterprise));
-        let document =
-            enterprise_document(origin, token, org, command, &parameters, &query, None).await?;
-        (RuleOwner::Enterprise, document)
-    } else if inherited {
-        let document = organization_document(
-            origin,
-            token,
+    let (owner, document) = if all {
+        let (owner, first) = rules_page(
+            &origin,
+            token.clone(),
             org,
             command,
-            "inherited_enterprise",
+            enterprise,
+            inherited,
             &parameters,
-            &query,
+            &base_query,
             None,
         )
         .await?;
-        if document.get("enterprise_name").is_some_and(Value::is_null) {
-            eprintln!("This organization has no accepted enterprise link.");
-        }
-        (RuleOwner::Inherited, document)
+        let document = tools::follow(first, "rule list", max_pages, limit, |cursor| {
+            let origin = origin.clone();
+            let token = token.clone();
+            let parameters = parameters.as_slice();
+            let base_query = base_query.as_slice();
+            async move {
+                let (_, document) = rules_page(
+                    &origin,
+                    token,
+                    org,
+                    command,
+                    enterprise,
+                    inherited,
+                    parameters,
+                    base_query,
+                    cursor.as_deref(),
+                )
+                .await?;
+                Ok(document)
+            }
+        })
+        .await?;
+        (owner, document)
     } else {
-        let document = organization_document(
-            origin,
-            token,
+        rules_page(
+            &origin,
+            token.clone(),
             org,
             command,
-            "organization",
+            enterprise,
+            inherited,
             &parameters,
-            &query,
-            None,
+            &base_query,
+            cursor.as_deref(),
         )
-        .await?;
-        (RuleOwner::Organization, document)
+        .await?
     };
+    if inherited
+        && enterprise.is_none()
+        && document.get("enterprise_name").is_some_and(Value::is_null)
+    {
+        eprintln!("This organization has no accepted enterprise link.");
+    }
     if tools::prints_json(json, std::io::stdout().is_terminal()) {
         return tools::json(&document);
     }
@@ -1584,6 +1696,21 @@ pub(crate) enum LearningsCommand {
         /// The preceding page's `next_cursor`.
         #[arg(long)]
         cursor: Option<String>,
+        /// Follow `next_cursor` until the listing ends and print every page
+        /// together. `--limit` then caps the total learnings in the result,
+        /// not one page; a page trimmed to that cap cannot be resumed, so
+        /// narrow the filters instead. Cannot be combined with `--cursor`.
+        #[arg(long, conflicts_with = "cursor")]
+        all: bool,
+        /// Most pages `--all` reads before it stops. The last document keeps
+        /// `next_cursor` and sets `truncated` when more remain. Defaults to 50.
+        #[arg(
+            long,
+            requires = "all",
+            value_name = "PAGES",
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        max_pages: Option<u32>,
         /// Print the JSON page instead of the table. Output that is not a
         /// terminal is always JSON.
         #[arg(long)]
@@ -1621,29 +1748,54 @@ pub(crate) async fn learnings(
             status,
             cursor,
             json,
+            all,
+            max_pages,
         } => {
             let repository = repository.map(|id| id.to_string());
-            let limit = limit.map(|limit| limit.to_string());
-            let query: Vec<(&str, &str)> = [
+            let limit_value = limit.map(|limit| limit.to_string());
+            let base_query: Vec<(&str, &str)> = [
                 ("repository_id", repository.as_deref()),
-                ("limit", limit.as_deref()),
+                ("limit", limit_value.as_deref()),
                 ("status", status.map(LearningStatus::wire)),
-                ("cursor", cursor.as_deref()),
             ]
             .into_iter()
             .filter_map(|(name, value)| Some((name, value?)))
             .collect();
-            let document = organization_document(
-                origin,
-                token,
-                org,
-                "learnings list",
-                "organization",
-                &[],
-                &query,
-                None,
-            )
-            .await?;
+            let fetch = |cursor: Option<String>| {
+                let origin = origin.clone();
+                let token = token.clone();
+                let base_query = base_query.clone();
+                async move {
+                    let mut query = base_query;
+                    if let Some(cursor) = cursor.as_deref() {
+                        query.push(("cursor", cursor));
+                    }
+                    organization_document(
+                        origin,
+                        token,
+                        org,
+                        "learnings list",
+                        "organization",
+                        &[],
+                        &query,
+                        None,
+                    )
+                    .await
+                }
+            };
+            let document = if all {
+                let first = fetch(cursor.clone()).await?;
+                tools::follow(
+                    first,
+                    "learning list",
+                    max_pages,
+                    limit.map(usize::from),
+                    fetch,
+                )
+                .await?
+            } else {
+                fetch(cursor.clone()).await?
+            };
             return tools::read(&document, json, render::learnings);
         }
     };

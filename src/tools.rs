@@ -68,6 +68,19 @@ pub(crate) struct HistoryArgs {
     /// earlier page of the same pull request's history returned.
     #[arg(long)]
     pub cursor: Option<String>,
+    /// Follow `next_cursor` until the pull request's history ends and print
+    /// every run together. Cannot be combined with `--cursor`.
+    #[arg(long, conflicts_with = "cursor")]
+    pub all: bool,
+    /// Most pages `--all` reads before it stops. The last document keeps
+    /// `next_cursor` and sets `truncated` when more remain. Defaults to 50.
+    #[arg(
+        long,
+        requires = "all",
+        value_name = "PAGES",
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    pub max_pages: Option<u32>,
     /// Print the JSON document instead of the table. Output that is not a
     /// terminal is always JSON.
     #[arg(long)]
@@ -165,6 +178,111 @@ pub(crate) fn read(
         writeln!(out, "{line}")?;
     }
     Ok(Verdict::Done)
+}
+
+/// Pages `--all` reads before it stops when `--max-pages` does not say.
+const DEFAULT_MAX_PAGES: u32 = 50;
+
+/// Follow a listing's `next_cursor` from `first` to its last page, merging
+/// every page's `items` into the first page's document. `fetch` sends each
+/// later page with the same filters and only a new cursor. `limit` caps the
+/// total records. Stopping at `max_pages` or at a page boundary under `limit`
+/// keeps the lossless `next_cursor`; trimming a page that overshoots `limit`
+/// drops records the cursor would skip, so it names no continuation. Either
+/// early stop sets `truncated`, and a completed listing takes its last page's
+/// flag instead of the first page's. A repeated cursor fails, because
+/// following it would loop forever. An empty page with a cursor continues
+/// the listing.
+pub(crate) async fn follow<F, Fut>(
+    first: serde_json::Value,
+    what: &str,
+    max_pages: Option<u32>,
+    limit: Option<usize>,
+    mut fetch: F,
+) -> anyhow::Result<serde_json::Value>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: Future<Output = anyhow::Result<serde_json::Value>>,
+{
+    let max_pages = max_pages.map_or(DEFAULT_MAX_PAGES as usize, |pages| pages as usize);
+    let mut document = first;
+    let mut items = page_items(&document, what, 1)?.clone();
+    let mut stopped_early = false;
+    let mut sliced = false;
+    let mut seen = std::collections::HashSet::new();
+    let mut pages = 1;
+    while let Some(cursor) = document
+        .get("next_cursor")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+    {
+        if limit.is_some_and(|limit| items.len() >= limit) {
+            stopped_early = true;
+            break;
+        }
+        if pages >= max_pages {
+            stopped_early = true;
+            break;
+        }
+        if !seen.insert(cursor.clone()) {
+            bail!(
+                "the {what} returned the cursor {} again after page {pages}; following it would never end",
+                crate::text::one_line(&cursor)
+            );
+        }
+        pages += 1;
+        document = fetch(Some(cursor.clone()))
+            .await
+            .map_err(|error| page_error(error, pages, &cursor))?;
+        items.extend(page_items(&document, what, pages)?.iter().cloned());
+    }
+    if let Some(limit) = limit.filter(|&limit| items.len() > limit) {
+        items.truncate(limit);
+        stopped_early = true;
+        sliced = true;
+    }
+    // A completed listing takes the last page's own flag; an early stop cut
+    // this result short whatever that page said.
+    let truncated = stopped_early || document["truncated"].as_bool().unwrap_or(false);
+    // A trimmed page dropped records its cursor would skip, so it names no
+    // continuation; a page-boundary stop keeps its lossless one.
+    if sliced {
+        document["next_cursor"] = serde_json::Value::Null;
+    }
+    document["items"] = serde_json::Value::Array(items);
+    document["truncated"] = serde_json::Value::Bool(truncated);
+    Ok(document)
+}
+
+fn page_items<'a>(
+    document: &'a serde_json::Value,
+    what: &str,
+    page: usize,
+) -> anyhow::Result<&'a Vec<serde_json::Value>> {
+    document
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .with_context(|| format!("page {page} of the {what} has no items array"))
+}
+
+/// `error` names the page that failed and the cursor that resumes from it. A
+/// 401 that carries no hint of its own offers a new sign-in.
+fn page_error(error: anyhow::Error, page: usize, cursor: &str) -> anyhow::Error {
+    let hinted = error
+        .chain()
+        .any(|cause| cause.downcast_ref::<crate::Hinted>().is_some());
+    let unauthorized = error
+        .chain()
+        .any(|cause| cause.downcast_ref::<ApiError>().and_then(ApiError::status) == Some(401));
+    let error = error.context(format!(
+        "page {page} failed; resume with --cursor {}",
+        crate::text::one_line(cursor)
+    ));
+    if unauthorized && !hinted {
+        crate::hint_after(error, "run `proofline login` to sign in again")
+    } else {
+        error
+    }
 }
 
 pub(crate) async fn rerun(api: &Api, args: &RerunArgs) -> anyhow::Result<Verdict> {
@@ -357,6 +475,20 @@ pub(crate) struct ListArgs {
     /// JSON. Keep the same repository and search filters.
     #[arg(long)]
     pub cursor: Option<String>,
+    /// Follow `next_cursor` until the listing ends and print every page
+    /// together. Cannot be combined with `--cursor`, `--repo`, `--pr` or
+    /// `--head-sha`, which read a bounded list without a next page.
+    #[arg(long, conflicts_with_all = ["cursor", "repo", "pr", "head_sha"])]
+    pub all: bool,
+    /// Most pages `--all` reads before it stops. The last document keeps
+    /// `next_cursor` and sets `truncated` when more remain. Defaults to 50.
+    #[arg(
+        long,
+        requires = "all",
+        value_name = "PAGES",
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    pub max_pages: Option<u32>,
     /// Only runs of this pull request in the selected repository: at most the 20
     /// newest, each with its console link, and `truncated` when more match.
     #[arg(long, requires = "review_repository", conflicts_with_all = ["search", "cursor"])]
@@ -462,7 +594,9 @@ pub(crate) async fn session(api: &Api, command: SessionCommand) -> anyhow::Resul
 
 #[cfg(test)]
 mod tests {
-    use super::prints_json;
+    use serde_json::{Value, json};
+
+    use super::{follow, prints_json};
 
     #[test]
     fn json_on_request_or_when_stdout_is_not_a_terminal() {
@@ -470,5 +604,258 @@ mod tests {
         assert!(prints_json(true, true));
         assert!(prints_json(false, false));
         assert!(prints_json(true, false));
+    }
+
+    fn page(ids: &[&str], next: Option<&str>) -> Value {
+        // As the API documents it: `truncated` names more records on this
+        // page than it holds, so a page with a cursor is truncated.
+        json!({
+            "items": ids.iter().map(|id| json!({"id": id})).collect::<Vec<_>>(),
+            "next_cursor": next,
+            "truncated": next.is_some(),
+            "filters": {"kept": true},
+        })
+    }
+
+    fn ids(document: &Value) -> Vec<String> {
+        document["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn follow_merges_every_page_and_stops_only_on_a_null_cursor() {
+        let mut cursors = Vec::new();
+        let document = follow(
+            page(&["a", "b"], Some("one")),
+            "list",
+            None,
+            None,
+            |cursor| {
+                let cursor = cursor.unwrap();
+                cursors.push(cursor.clone());
+                async move {
+                    Ok(match cursor.as_str() {
+                        "one" => page(&["b", "c"], Some("two")),
+                        // An empty page with a cursor continues the listing.
+                        "two" => page(&[], Some("three")),
+                        _ => page(&["d"], None),
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(cursors, ["one", "two", "three"]);
+        assert_eq!(ids(&document), ["a", "b", "b", "c", "d"]);
+        assert_eq!(document["next_cursor"], Value::Null);
+        // Pages 1..n reported truncated: true; the last page's false wins.
+        assert_eq!(document["truncated"], false);
+        assert_eq!(document["filters"]["kept"], true);
+    }
+
+    #[tokio::test]
+    async fn follow_stops_at_max_pages_and_marks_the_result_truncated() {
+        let document = follow(
+            page(&["a"], Some("one")),
+            "list",
+            Some(2),
+            None,
+            |cursor| async move {
+                Ok(match cursor.unwrap().as_str() {
+                    "one" => page(&["b"], Some("two")),
+                    _ => page(&["c"], Some("three")),
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ids(&document), ["a", "b"]);
+        assert_eq!(document["next_cursor"], "two");
+        assert_eq!(document["truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn follow_limit_caps_total_records_including_mid_page() {
+        let first = follow(
+            page(&["a", "b"], Some("one")),
+            "list",
+            None,
+            Some(2),
+            |_cursor| async { panic!("no page past the limit") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ids(&first), ["a", "b"]);
+        assert_eq!(first["next_cursor"], "one");
+        assert_eq!(first["truncated"], true);
+
+        // A page that overshoots the record cap is cut, dropping records a
+        // cursor would skip, so it names no continuation.
+        let sliced = follow(
+            page(&["a", "b", "c"], Some("one")),
+            "list",
+            None,
+            Some(2),
+            |_cursor| async { panic!("no page past the limit") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ids(&sliced), ["a", "b"]);
+        assert_eq!(sliced["next_cursor"], Value::Null);
+        assert_eq!(sliced["truncated"], true);
+
+        let zero = follow(
+            page(&["a"], Some("one")),
+            "list",
+            None,
+            Some(0),
+            |_cursor| async { panic!("no page past the limit") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ids(&zero), Vec::<String>::new());
+        assert_eq!(zero["next_cursor"], Value::Null);
+        assert_eq!(zero["truncated"], true);
+
+        let whole = follow(
+            page(&["a", "b"], Some("one")),
+            "list",
+            None,
+            Some(2),
+            |_cursor| async { panic!("no page past the limit") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(whole["truncated"], true);
+
+        let one = follow(page(&["a"], None), "list", None, Some(5), |_cursor| async {
+            panic!("no page past the limit")
+        })
+        .await
+        .unwrap();
+        assert_eq!(ids(&one), ["a"]);
+        assert_eq!(one["truncated"], false);
+        assert_eq!(one["next_cursor"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn follow_refuses_a_repeated_cursor() {
+        let error = follow(
+            page(&["a"], Some("one")),
+            "list",
+            None,
+            None,
+            |_cursor| async { Ok(page(&["b"], Some("one"))) },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("cursor one again"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn follow_names_the_failed_page_and_its_resume_cursor() {
+        let error = follow(
+            page(&["a"], Some("one")),
+            "list",
+            None,
+            None,
+            |cursor| async move {
+                if cursor.as_deref() == Some("one") {
+                    anyhow::bail!("the server refused")
+                }
+                Ok(page(&["b"], None))
+            },
+        )
+        .await
+        .unwrap_err();
+        let present = crate::present(&error).0;
+        assert!(
+            present.contains("page 2 failed; resume with --cursor one"),
+            "{present}"
+        );
+    }
+
+    #[tokio::test]
+    async fn follow_keeps_a_final_page_true_and_clears_a_stale_false() {
+        let page_with = |truncated: bool, next: Option<&str>| {
+            json!({
+                "items": [{"id": "a"}],
+                "next_cursor": next,
+                "truncated": truncated,
+            })
+        };
+        let ended_true = follow(
+            page_with(true, Some("one")),
+            "list",
+            None,
+            None,
+            |_cursor| async { Ok(page_with(true, None)) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ended_true["truncated"], true);
+        assert_eq!(ended_true["next_cursor"], Value::Null);
+
+        let ended_false = follow(
+            page_with(false, Some("one")),
+            "list",
+            None,
+            None,
+            |_cursor| async { Ok(page_with(false, None)) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ended_false["truncated"], false);
+    }
+
+    fn unauthorized() -> anyhow::Error {
+        anyhow::Error::new(crate::api::ApiError::Problem {
+            origin: "https://proofline.example".to_owned(),
+            status: 401,
+            detail: "authentication required".to_owned(),
+            code: None,
+            problem_type: None,
+            configuration: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn follow_finds_a_wrapped_401_and_keeps_an_existing_hint() {
+        let wrapped = follow(page(&["a"], Some("one")), "list", None, None, |_cursor| {
+            async {
+                // A later-page failure can arrive beneath a context layer.
+                Err(unauthorized().context("the organization read failed"))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            crate::present(&wrapped).1.as_deref(),
+            Some("run `proofline login` to sign in again")
+        );
+
+        let already_hinted = follow(
+            page(&["a"], Some("one")),
+            "list",
+            None,
+            None,
+            |_cursor| async {
+                Err(crate::hinted(
+                    unauthorized(),
+                    "the rules read failed",
+                    "run `proofline login --add-scope org:read`",
+                ))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            crate::present(&already_hinted).1.as_deref(),
+            Some("run `proofline login --add-scope org:read`")
+        );
     }
 }
