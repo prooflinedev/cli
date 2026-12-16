@@ -242,6 +242,9 @@ pub(crate) enum McpPolicy {
     Admits,
     /// Names the list that excludes Proofline.
     Blocks(&'static str),
+    /// Names why the documents on this device may not be the settings Claude
+    /// Code applies.
+    Unverified(&'static str),
 }
 
 #[derive(serde::Deserialize)]
@@ -286,7 +289,8 @@ fn command_match(rules: &[ServerRule], entry: Option<&ClaudeEntry>) -> Option<bo
 /// Applies Claude Code's rules: a denylist match always blocks, an absent
 /// allowlist admits every server, and an allowlist with command rules admits a
 /// stdio server only through one of them. Returns the location of the document
-/// that decides.
+/// that decides. Where Claude Code's documentation does not settle which
+/// settings apply, the answer is that, not a guess.
 pub(crate) fn claude_mcp_policy(
     settings: &ManagedSettings,
     entry: Option<&ClaudeEntry>,
@@ -296,6 +300,9 @@ pub(crate) fn claude_mcp_policy(
         Ok(None) => return (settings.missing(), McpPolicy::Absent),
         Err(refused) => return (refused.location, McpPolicy::Unreadable(refused.reason)),
     };
+    if let Some((location, reason)) = lists.doubt {
+        return (location.to_owned(), McpPolicy::Unverified(reason));
+    }
     let names_proofline = |rule: &ServerRule| rule.name.as_deref() == Some("proofline");
     let mut unverified = None;
     for (location, denied) in &lists.denied {
@@ -353,7 +360,8 @@ struct InstallEnvironment<'a> {
     codex_home: Option<&'a OsStr>,
     claude_profile: Option<&'a Path>,
     managed: &'a Path,
-    managed_settings: &'a ManagedSettings,
+    /// Read only when a warning needs it.
+    managed_settings: &'a dyn Fn() -> ManagedSettings,
 }
 
 /// The sign-in the coding agent's server would use, as the install message
@@ -429,7 +437,7 @@ pub(crate) async fn run(
                 codex_home: codex_home.as_deref(),
                 claude_profile: claude_profile.as_deref(),
                 managed: managed_mcp_path(),
-                managed_settings: &ManagedSettings::on_this_device(),
+                managed_settings: &ManagedSettings::on_this_device,
             },
             &args,
             &config::Launch {
@@ -612,25 +620,25 @@ fn sign_in_hint(program: &str, origin: &Origin, ca_cert: Option<&Path>, sign_in:
 }
 
 fn warn_proposed(
-    policy: Option<&ManagedSettings>,
+    policy: Option<&dyn Fn() -> ManagedSettings>,
     snippet: &str,
     diagnostics: &mut impl Write,
 ) -> Result<(), InstallError> {
     if let Some(settings) = policy {
         let entry = config::claude_entry(snippet.as_bytes())?;
-        warn_policy(settings, &entry, diagnostics)?;
+        warn_policy(&settings(), &entry, diagnostics)?;
     }
     Ok(())
 }
 
 fn existing(
     target: &Path,
-    policy: Option<&ManagedSettings>,
+    policy: Option<&dyn Fn() -> ManagedSettings>,
     entry: Option<&ClaudeEntry>,
     diagnostics: &mut impl Write,
 ) -> Result<Outcome, InstallError> {
     if let (Some(settings), Some(entry)) = (policy, entry) {
-        warn_policy(settings, entry, diagnostics)?;
+        warn_policy(&settings(), entry, diagnostics)?;
     }
     writeln!(
         diagnostics,
@@ -647,6 +655,14 @@ pub(crate) fn policy_fix(list: &str) -> &'static str {
     } else {
         "Ask your administrator to add the exact executable and ordered arguments to allowedMcpServers if it contains serverCommand rules. Otherwise, ask them to allow the server name proofline."
     }
+}
+
+/// Says what stands between the documents on this device and an answer, and
+/// where Claude Code shows the settings it applies.
+pub(crate) fn unverified_policy(location: &str, reason: &str) -> String {
+    format!(
+        "Could not verify the proofline server against {location}: {reason}. Run /status in Claude Code to see the managed settings it applies."
+    )
 }
 
 /// A policy change can unblock the server without a new registration.
@@ -668,7 +684,9 @@ fn warn_policy(
         McpPolicy::Unreadable(reason) => format!(
             "Could not read the Claude Code MCP policy in {location}: {reason}. Run proofline doctor --env after your administrator fixes it."
         ),
+        McpPolicy::Unverified(reason) => unverified_policy(&location, reason),
     };
-    writeln!(diagnostics, "{warning}")
+    // The location can hold a file name or a user name.
+    writeln!(diagnostics, "{}", crate::text::one_line(&warning))
         .map_err(|error| InstallError::console("report the managed MCP policy", error))
 }

@@ -76,7 +76,7 @@ fn invoke_with(
             codex_home: codex_home.map(Path::as_os_str),
             claude_profile: None,
             managed: &home.join("managed-mcp.json"),
-            managed_settings: &ManagedSettings::in_files(&home.join("managed-settings.json")),
+            managed_settings: &|| ManagedSettings::in_files(&home.join("managed-settings.json")),
         },
         &InstallArgs {
             client,
@@ -1054,6 +1054,64 @@ fn install_warns_when_the_managed_policy_blocks_proofline_and_still_writes() {
     .unwrap();
     let result = confirmed(codex.path(), Client::Codex);
     assert!(!result.diagnostics.contains("deniedMcpServers"));
+}
+
+#[test]
+fn install_reads_the_managed_policy_only_to_warn_about_claude_code() {
+    let reads = std::cell::Cell::new(0);
+    let run = |client, print, quiet| {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("managed-settings.json"),
+            br#"{"policyHelper": {"path": "/opt/policy"}}"#,
+        )
+        .unwrap();
+        let mut diagnostics = Vec::new();
+        install(
+            &InstallEnvironment {
+                home: dir.path(),
+                printed_ca_cert: None,
+                codex_home: None,
+                claude_profile: None,
+                managed: &dir.path().join("managed-mcp.json"),
+                managed_settings: &|| {
+                    reads.set(reads.get() + 1);
+                    ManagedSettings::in_files(&dir.path().join("managed-settings.json"))
+                },
+            },
+            &InstallArgs {
+                client,
+                scope: Scope::User,
+                print,
+                yes: true,
+                if_present: false,
+                quiet,
+            },
+            &Launch {
+                origin: &origin(),
+                ca_cert: None,
+            },
+            &|| SignIn::Device,
+            &mut Cursor::new(b""),
+            &mut Vec::new(),
+            &mut diagnostics,
+        )
+        .unwrap();
+        String::from_utf8(diagnostics).unwrap()
+    };
+    run(Client::Codex, false, false);
+    run(Client::ClaudeCode, true, false);
+    run(Client::ClaudeCode, false, true);
+    assert_eq!(reads.get(), 0);
+
+    let warned = run(Client::ClaudeCode, false, false);
+    assert_eq!(reads.get(), 1);
+    assert!(
+        warned.contains("Could not verify the proofline server against")
+            && warned.contains("policyHelper")
+            && warned.contains("/status"),
+        "{warned}"
+    );
 }
 
 #[test]

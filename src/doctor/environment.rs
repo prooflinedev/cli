@@ -321,6 +321,10 @@ fn mcp_policy(settings: &ManagedSettings, entry: Option<&ClaudeEntry>) -> Check 
             format!("{location}: {reason}"),
             "Ask your administrator to make the managed settings readable JSON with allowedMcpServers and deniedMcpServers as lists of server rules.",
         ),
+        // Nothing on this device can clear it, so it is not a problem to fix.
+        agent::McpPolicy::Unverified(reason) => {
+            Check::new(NAME, agent::unverified_policy(&location, reason))
+        }
     }
 }
 
@@ -947,6 +951,23 @@ mod tests {
 
         std::fs::write(&settings, b"[").unwrap();
         assert!(mcp_policy(&settings, None).fix.is_some());
+        // A helper program computes the settings, so the lists here decide
+        // nothing, and nothing on this device can clear that.
+        std::fs::write(
+            &settings,
+            br#"{"policyHelper":{"path":"/opt/policy"},"allowedMcpServers":[{"serverName":"github"}]}"#,
+        )
+        .unwrap();
+        let unverified = mcp_policy(&settings, None);
+        assert!(unverified.fix.is_none());
+        assert!(
+            unverified
+                .detail
+                .contains("Could not verify the proofline server against")
+                && unverified.detail.contains("/status"),
+            "{}",
+            unverified.detail
+        );
         std::fs::write(
             &settings,
             br#"{"allowedMcpServers":[{"serverName":"proofline"}]}"#,
