@@ -1,6 +1,9 @@
 //! Local refusals before any patch bytes leave the checkout.
 
-use crate::git::{LocalChanges, PatchPaths};
+use crate::{
+    git::{LocalChanges, PatchPaths},
+    text,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PreflightError {
@@ -20,6 +23,16 @@ pub(crate) enum PreflightError {
         line: usize,
         coordinate: &'static str,
         kind: &'static str,
+    },
+    #[error(
+        "local patch contains {kind} U+{codepoint:04X} at {path:?}:{line} ({coordinate}); remove it before upload"
+    )]
+    StealthUnicode {
+        path: String,
+        line: usize,
+        coordinate: &'static str,
+        kind: text::StealthKind,
+        codepoint: u32,
     },
     #[error("could not map the local patch to file paths and lines; no review was requested")]
     InvalidPatch,
@@ -43,6 +56,7 @@ pub(crate) fn check(changes: &LocalChanges, allowed: &[String]) -> Result<(), Pr
     for (patch_line, line) in changes.patch.lines().enumerate() {
         if line.starts_with("diff --git ") {
             let file = paths.next().ok_or(PreflightError::InvalidPatch)?;
+            new_path_stealth(file, patch_line + 1)?;
             environment_paths(file, allowed)?;
             current = Some(file);
             hunk = None;
@@ -58,6 +72,7 @@ pub(crate) fn check(changes: &LocalChanges, allowed: &[String]) -> Result<(), Pr
                 "patch line",
                 line,
                 allowed,
+                false,
             )?;
             hunk = Some(hunk_lines(line)?);
         } else if let Some(lines) = &mut hunk {
@@ -84,6 +99,24 @@ fn environment_paths(file: &PatchPaths, allowed: &[String]) -> Result<(), Prefli
         }
     }
     Ok(())
+}
+
+/// A new path reaches the remote with the patch. Old-only paths are deletions
+/// and must remain removable even when they contain a hidden character.
+fn new_path_stealth(file: &PatchPaths, patch_line: usize) -> Result<(), PreflightError> {
+    let Some(path) = file.new.as_deref() else {
+        return Ok(());
+    };
+    let Some((kind, character)) = text::stealth(path) else {
+        return Ok(());
+    };
+    Err(PreflightError::StealthUnicode {
+        path: text::one_line(path),
+        line: patch_line,
+        coordinate: "path",
+        kind,
+        codepoint: character as u32,
+    })
 }
 
 fn hunk_lines(line: &str) -> Result<Lines, PreflightError> {
@@ -118,10 +151,24 @@ fn inspect_hunk(
     allowed: &[String],
 ) -> Result<(), PreflightError> {
     if let Some(text) = line.strip_prefix('+') {
-        inspect(file.new.as_deref(), lines.new, "new line", text, allowed)?;
+        inspect(
+            file.new.as_deref(),
+            lines.new,
+            "new line",
+            text,
+            allowed,
+            true,
+        )?;
         lines.new = next_line(lines.new)?;
     } else if let Some(text) = line.strip_prefix('-') {
-        inspect(file.old.as_deref(), lines.old, "base line", text, allowed)?;
+        inspect(
+            file.old.as_deref(),
+            lines.old,
+            "base line",
+            text,
+            allowed,
+            false,
+        )?;
         lines.old = next_line(lines.old)?;
     } else if let Some(text) = line.strip_prefix(' ') {
         inspect(
@@ -130,6 +177,7 @@ fn inspect_hunk(
             "new line",
             text,
             allowed,
+            false,
         )?;
         lines.old = next_line(lines.old)?;
         lines.new = next_line(lines.new)?;
@@ -149,6 +197,7 @@ fn inspect(
     coordinate: &'static str,
     text: &str,
     allowed: &[String],
+    inspect_stealth: bool,
 ) -> Result<(), PreflightError> {
     let path = path.ok_or(PreflightError::InvalidPatch)?;
     if !is_allowed(path, allowed)
@@ -159,6 +208,15 @@ fn inspect(
             line,
             coordinate,
             kind,
+        });
+    }
+    if inspect_stealth && let Some((kind, character)) = text::stealth(text) {
+        return Err(PreflightError::StealthUnicode {
+            path: text::one_line(path),
+            line,
+            coordinate,
+            kind,
+            codepoint: character as u32,
         });
     }
     Ok(())

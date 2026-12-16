@@ -1173,6 +1173,62 @@ async fn local_path_refuses_directory_glob_and_traversal_before_http() {
 }
 
 #[tokio::test]
+async fn added_hidden_unicode_refuses_before_http_without_echoing_it() {
+    for (hidden, diagnostic) in [
+        ("\u{202e}", "bidirectional control U+202E"),
+        ("\u{e0049}", "Unicode tag U+E0049"),
+        ("\u{200b}", "zero-width character U+200B"),
+        ("\u{e0100}\u{e0101}", "variation-selector run U+E0100"),
+    ] {
+        let checkout = Checkout::new(&[("rules.md", "base\n")]).await;
+        checkout
+            .write("rules.md", &format!("keep this rule{hidden}\n"))
+            .await;
+        let server = Server::start(true).await;
+        let output = checkout.review(&server, &[], &[]).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(diagnostic), "{stderr}");
+        assert!(!stderr.contains(hidden), "{stderr}");
+        server.assert_no_requests();
+        server.close().await;
+    }
+}
+
+#[tokio::test]
+async fn removing_hidden_unicode_is_not_blocked() {
+    let checkout = Checkout::new(&[("rules.md", "keep this rule\u{e0049}\n")]).await;
+    checkout.write("rules.md", "keep this rule\n").await;
+    let server = Server::start(true).await;
+    let output = checkout.review(&server, &[], &[]).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(server.fixture.uploads.lock().unwrap().len(), 1);
+    server.close().await;
+}
+
+#[tokio::test]
+async fn hidden_unicode_in_a_new_path_refuses_before_http() {
+    let checkout = Checkout::new(&[]).await;
+    let path = "rules\u{e0049}.md";
+    checkout.write(path, "ordinary text\n").await;
+    let server = Server::start(true).await;
+    let output = checkout
+        .review(&server, &[], &["--include-untracked"])
+        .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("Unicode tag U+E0049"), "{stderr}");
+    assert!(stderr.contains("rules<U+E0049>.md"), "{stderr}");
+    assert!(!stderr.contains(path), "{stderr}");
+    server.assert_no_requests();
+    server.close().await;
+}
+
+#[tokio::test]
 async fn local_path_keeps_secret_preflight_and_can_select_a_deleted_file() {
     let checkout = Checkout::new(&[("selected.txt", "base\n"), ("other.txt", "base\n")]).await;
     let server = Server::start(true).await;
