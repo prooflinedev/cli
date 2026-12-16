@@ -449,6 +449,91 @@ async fn a_stalled_psql_is_stopped_at_the_deadline_and_nothing_is_written_or_upl
     }
 }
 
+#[tokio::test]
+async fn a_process_psql_leaves_holding_its_error_output_does_not_outlast_the_deadline() {
+    // A wrapper that starts something in the background, such as an SSH
+    // tunnel, which keeps psql's standard error open after psql exits.
+    let answering = tempfile::tempdir().unwrap();
+    let answers = fake_psql(
+        answering.path(),
+        &format!("sleep 30 </dev/null >/dev/null &\nprintf '%s\\n' '{DOCUMENT}'"),
+    );
+    let answers = answers.to_str().unwrap();
+    let (origin, received) = proofline(vec![(StatusCode::ACCEPTED, accepted(true))]).await;
+    let capture = [
+        "postgres-catalog",
+        "capture",
+        "--psql",
+        answers,
+        "--timeout",
+        "2",
+    ];
+    let upload = [
+        "postgres-catalog",
+        "upload",
+        "--binding",
+        BINDING,
+        "--psql",
+        answers,
+        "--timeout",
+        "2",
+    ];
+    for (name, origin, args) in [
+        ("capture", None, &capture[..]),
+        ("upload", Some(&*origin), &upload[..]),
+    ] {
+        let started = std::time::Instant::now();
+        let output = cli(origin, &[], args).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(15),
+            "{name} waited {:?}",
+            started.elapsed()
+        );
+        assert!(output.status.success(), "{name}: {}", text(&output.stderr));
+    }
+    let output = cli(None, &[], &capture).await;
+    assert_eq!(text(&output.stdout), format!("{DOCUMENT}\n"));
+    assert_eq!(received.lock().unwrap().len(), 1);
+
+    // A psql that fails reports its exit status and the error output read by
+    // the deadline, without a password the cut left unrecognisable.
+    let failing = tempfile::tempdir().unwrap();
+    let password = "s3cret-catalog-password";
+    let failing = fake_psql(
+        failing.path(),
+        "printf 'FATAL: could not connect\\n' >&2\n\
+         (printf 'retrying as %.6s' \"$PGPASSWORD\" >&2; exec sleep 30) </dev/null >/dev/null &\n\
+         exit 2",
+    );
+    let started = std::time::Instant::now();
+    let output = cli(
+        None,
+        &[("PGPASSWORD", password)],
+        &[
+            "postgres-catalog",
+            "capture",
+            "--psql",
+            failing.to_str().unwrap(),
+            "--timeout",
+            "2",
+        ],
+    )
+    .await;
+    let stderr = text(&output.stderr);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "waited {:?}",
+        started.elapsed()
+    );
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("exit status: 2"), "{stderr}");
+    assert!(stderr.contains("FATAL: could not connect"), "{stderr}");
+    assert!(stderr.contains("retrying as"), "{stderr}");
+    assert!(stderr.contains("error output is cut off"), "{stderr}");
+    assert!(!stderr.contains("s3cret"), "{stderr}");
+    assert!(output.stdout.is_empty());
+}
+
 /// A database on the PostgreSQL server at `DATABASE_URL`, with the fixture's
 /// reader role, dropped with the role when the test ends.
 struct Fixture {
