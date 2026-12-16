@@ -16,8 +16,8 @@ use tempfile::TempDir;
 
 use super::config::{ClaudeEntry, Launch};
 use super::{
-    Client, InstallArgs, InstallEnvironment, InstallError, McpPolicy, Outcome, Scope, SignIn,
-    ca_cert_argument, claude_mcp_policy, install, sign_in_hint,
+    Client, InstallArgs, InstallEnvironment, InstallError, ManagedSettings, McpPolicy, Outcome,
+    Scope, SignIn, ca_cert_argument, install, sign_in_hint,
 };
 use crate::origin::Origin;
 use crate::{Cli, Command as CliCommand};
@@ -76,7 +76,7 @@ fn invoke_with(
             codex_home: codex_home.map(Path::as_os_str),
             claude_profile: None,
             managed: &home.join("managed-mcp.json"),
-            managed_settings: &home.join("managed-settings.json"),
+            managed_settings: &ManagedSettings::in_files(&home.join("managed-settings.json")),
         },
         &InstallArgs {
             client,
@@ -942,6 +942,10 @@ fn managed_policy_returns_a_copyable_entry_without_writing_the_user_config() {
     );
     assert_eq!(fs::read(&managed).unwrap(), b"{}");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+fn claude_mcp_policy(path: &Path, entry: Option<&ClaudeEntry>) -> McpPolicy {
+    super::claude_mcp_policy(&ManagedSettings::in_files(path), entry).1
 }
 
 fn policy(settings: &Value) -> McpPolicy {

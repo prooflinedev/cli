@@ -14,7 +14,7 @@ use anyhow::Context as _;
 use hyper_util::client::proxy::matcher::Matcher;
 use serde::Serialize;
 
-use crate::agent::ClaudeEntry;
+use crate::agent::{ClaudeEntry, ManagedSettings};
 use crate::origin::Origin;
 use crate::{Verdict, agent, text::one_line, tls};
 
@@ -146,7 +146,7 @@ fn claude_checks(
     project: &Path,
     user: &Path,
     managed: &Path,
-    settings: &Path,
+    settings: &ManagedSettings,
     target: &LaunchTarget<'_>,
 ) -> [Check; 4] {
     let project_entry = agent::claude_registration(project);
@@ -298,10 +298,10 @@ fn registration(
     }
 }
 
-fn mcp_policy(path: &Path, entry: Option<&ClaudeEntry>) -> Check {
+fn mcp_policy(settings: &ManagedSettings, entry: Option<&ClaudeEntry>) -> Check {
     const NAME: &str = "Claude Code managed MCP policy";
-    let location = path.display();
-    match agent::claude_mcp_policy(path, entry) {
+    let (location, policy) = agent::claude_mcp_policy(settings, entry);
+    match policy {
         agent::McpPolicy::Absent => Check::new(NAME, format!("{location} is absent")),
         agent::McpPolicy::Admits => {
             Check::new(NAME, format!("{location} admits the proofline server"))
@@ -455,7 +455,7 @@ pub(crate) async fn inspect(
         &project,
         &user,
         agent::managed_mcp_path(),
-        agent::managed_settings_path(),
+        &ManagedSettings::on_this_device(),
         &target,
     ));
     let read = |name: &str| std::env::var(name).ok();
@@ -766,6 +766,22 @@ mod tests {
 
     const INSTALL: &str = "/opt/proofline --base-url https://private.example --ca-cert 'team root.pem' agent install claude-code";
     const CLAUDE: Purpose = Purpose::Claude { probe: false };
+
+    /// These tests describe a device whose only managed settings are files.
+    fn mcp_policy(settings: &Path, entry: Option<&ClaudeEntry>) -> Check {
+        super::mcp_policy(&ManagedSettings::in_files(settings), entry)
+    }
+
+    fn claude_checks(
+        project: &Path,
+        user: &Path,
+        managed: &Path,
+        settings: &Path,
+        target: &LaunchTarget<'_>,
+    ) -> [Check; 4] {
+        let settings = ManagedSettings::in_files(settings);
+        super::claude_checks(project, user, managed, &settings, target)
+    }
 
     #[test]
     fn proxy_urls_are_checked_in_both_cases_without_disclosing_credentials() {
