@@ -496,6 +496,7 @@ mod tests {
                 companion_repository: None,
             }],
             rule_refs: Vec::new(),
+            latest_validation: None,
         }
     }
 

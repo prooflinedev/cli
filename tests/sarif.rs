@@ -998,6 +998,128 @@ async fn sarif_keeps_partial_findings_and_names_every_gap_with_exit_two() {
 }
 
 #[tokio::test]
+async fn sarif_projects_recorded_lifecycle_and_decisions() {
+    let schema = schema();
+    let mut expected_states = Vec::new();
+    // Each recorded lifecycle maps to the SARIF baseline state, and an
+    // unrecognised one is omitted rather than reported as new or unchanged.
+    for (lifecycle, state) in [
+        ("NEW", Some("new")),
+        ("REINTRODUCED", Some("new")),
+        ("UNCHANGED", Some("unchanged")),
+        ("RESOLVED", Some("absent")),
+        ("ACTIVE", None),
+        ("", None),
+    ] {
+        let mut recorded = finding(1, "SERIOUS", Vec::new());
+        recorded["lifecycle_state"] = json!(lifecycle);
+        let console = Console::new(review(vec![recorded]));
+        let origin = serve(console).await;
+        let output = export(&origin).await;
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let document = report(&output, &schema);
+        let result = &document["runs"][0]["results"][0];
+        assert_eq!(
+            result.get("baselineState").and_then(Value::as_str),
+            state,
+            "{lifecycle}"
+        );
+        assert_eq!(result.get("suppressions"), None, "{lifecycle}");
+    }
+    // A recorded decision that ends the finding suppresses the result, names
+    // who decided it and where, and never emits the UUIDv7 as a SARIF guid.
+    for (decision, actor, source, label) in [
+        (
+            "DISMISSED",
+            Some("Ada Lovelace"),
+            Some("UI"),
+            "Dismissed by Ada Lovelace in the Proofline app",
+        ),
+        (
+            "ACCEPTED_RISK",
+            Some("ada-login"),
+            Some("GITHUB_COMMENT"),
+            "Accepted risk by ada-login in a GitHub comment",
+        ),
+        (
+            "ALREADY_COVERED",
+            None,
+            Some("PROOFLINE"),
+            "Already covered by Proofline",
+        ),
+        ("DISMISSED", None, None, "Dismissed"),
+        // A blank profile name falls back to the login; a login is the second label.
+        (
+            "DISMISSED",
+            Some("  "),
+            Some("UI"),
+            "Dismissed by ada-login in the Proofline app",
+        ),
+    ] {
+        let mut recorded = finding(1, "SERIOUS", Vec::new());
+        let mut validation = json!({
+            "validation": decision,
+            "source": source,
+            "recorded_at": "2026-12-15T00:00:00Z",
+        });
+        if let Some(actor) = actor {
+            validation["actor_name"] = json!(actor);
+            validation["actor_login"] = json!("ada-login");
+        }
+        recorded["latest_validation"] = validation;
+        let console = Console::new(review(vec![recorded]));
+        let origin = serve(console).await;
+        let output = export(&origin).await;
+        assert_eq!(output.status.code(), Some(0), "{decision}: {output:?}");
+        let document = report(&output, &schema);
+        let result = &document["runs"][0]["results"][0];
+        let suppressions = result["suppressions"].as_array().unwrap();
+        assert_eq!(suppressions.len(), 1, "{decision}");
+        assert_eq!(suppressions[0]["kind"], "external", "{decision}");
+        assert_eq!(suppressions[0]["status"], "accepted", "{decision}");
+        assert_eq!(suppressions[0]["justification"], label, "{decision}");
+        assert!(suppressions[0].get("guid").is_none(), "{decision}");
+        // A decision never hides the recorded lifecycle.
+        assert_eq!(
+            result["properties"]["lifecycleState"], "ACTIVE",
+            "{decision}"
+        );
+        expected_states.push(decision);
+    }
+    assert_eq!(expected_states.len(), 5);
+    // A decision that does not end the finding, or one this CLI does not
+    // know, suppresses nothing.
+    for decision in ["CONFIRMED", "FIXED", "UNRECOGNISED", ""] {
+        let mut recorded = finding(1, "SERIOUS", Vec::new());
+        recorded["latest_validation"] = json!({
+            "validation": decision,
+            "source": "UI",
+            "recorded_at": "2026-12-15T00:00:00Z",
+        });
+        let console = Console::new(review(vec![recorded]));
+        let origin = serve(console).await;
+        let output = export(&origin).await;
+        assert_eq!(output.status.code(), Some(0), "{decision}: {output:?}");
+        let document = report(&output, &schema);
+        let result = &document["runs"][0]["results"][0];
+        assert!(result.get("suppressions").is_none(), "{decision}");
+    }
+    // A null decision is no decision.
+    let mut recorded = finding(1, "SERIOUS", Vec::new());
+    recorded["latest_validation"] = Value::Null;
+    let console = Console::new(review(vec![recorded]));
+    let origin = serve(console).await;
+    let output = export(&origin).await;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let document = report(&output, &schema);
+    assert!(
+        document["runs"][0]["results"][0]
+            .get("suppressions")
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn sarif_authentication_and_scope_refusals_emit_no_result_or_fallback() {
     for (status, organization, token) in [
         (StatusCode::UNAUTHORIZED, ORG, TOKEN),
