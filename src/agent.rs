@@ -256,28 +256,34 @@ struct ServerRule {
 }
 
 impl ServerRule {
-    /// An entry is a rule when it is an object with exactly one key, a server
-    /// name, a command or a URL, whose value has that key's type. Claude Code
-    /// strips any other entry and enforces the rest.
+    /// An entry is a rule when it holds exactly one of a server name, a
+    /// command and a URL, whose value has that key's type. Claude Code strips
+    /// any other entry and enforces the rest. It keeps a rule that has another
+    /// key beside it, as Claude Code 2.1.348 does with a `comment`.
     fn parse(entry: &serde_json::Value) -> Option<Self> {
-        let mut keys = entry.as_object()?.iter();
-        let (Some((key, value)), None) = (keys.next(), keys.next()) else {
+        const NAME: &str = "serverName";
+        const COMMAND: &str = "serverCommand";
+        let entry = entry.as_object()?;
+        let mut keys = [NAME, COMMAND, "serverUrl"]
+            .into_iter()
+            .filter(|key| entry.contains_key(*key));
+        let (Some(key), None) = (keys.next(), keys.next()) else {
             return None;
         };
-        match key.as_str() {
-            "serverName" => value.as_str().map(|name| Self {
+        let value = entry.get(key)?;
+        match key {
+            NAME => value.as_str().map(|name| Self {
                 name: Some(name.to_owned()),
                 command: None,
             }),
-            "serverCommand" => Vec::deserialize(value).ok().map(|command| Self {
+            COMMAND => Vec::deserialize(value).ok().map(|command| Self {
                 name: None,
                 command: Some(command),
             }),
-            "serverUrl" => value.is_string().then_some(Self {
+            _ => value.is_string().then_some(Self {
                 name: None,
                 command: None,
             }),
-            _ => None,
         }
     }
 }

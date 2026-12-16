@@ -731,7 +731,7 @@ mod tests {
         let blocked = McpPolicy::Blocks;
         let at = |policy| ("file".to_owned(), policy);
         for (settings, policy) in [
-            // An entry holds exactly one key: two make it invalid, so it
+            // An entry holds one of the three keys: two make it invalid, so it
             // matches nothing.
             (
                 json!({"allowedMcpServers": [{"serverName": "proofline", "serverCommand": ["/opt/proofline", "mcp"]}]}),
@@ -745,14 +745,15 @@ mod tests {
                 json!({"deniedMcpServers": [{"serverName": "proofline", "serverCommand": ["npx"]}]}),
                 McpPolicy::Admits,
             ),
-            // Any other key beside a rule makes the entry invalid too.
+            // Another key beside one rule leaves it a rule, as Claude Code
+            // 2.1.348 showed on Linux, Windows and macOS.
             (
-                json!({"deniedMcpServers": [{"serverName": "proofline", "note": "approved"}]}),
-                McpPolicy::Admits,
+                json!({"deniedMcpServers": [{"serverName": "proofline", "comment": "approved"}]}),
+                blocked("deniedMcpServers"),
             ),
             (
                 json!({"allowedMcpServers": [{"serverName": "proofline", "comment": "approved"}]}),
-                blocked("allowedMcpServers"),
+                McpPolicy::Admits,
             ),
             // Entries of the wrong shape or type match nothing.
             (
