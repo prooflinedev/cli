@@ -128,10 +128,25 @@ async fn serve(summary_head: &str, detail: Value) -> (String, Console) {
     (origin, console)
 }
 
+/// The variables that point Git at a repository other than the one in the
+/// working directory. Git sets them for a hook, so a child that inherits them
+/// there would read and write the caller's repository.
+const GIT_ENVIRONMENT: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
 /// Runs the real binary. With `path`, the command finds Git there; without
 /// it, `PATH` is empty, so a command that needs Git or a checkout fails.
 async fn findings(origin: &str, directory: &Path, path: Option<&str>, args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
+    for name in GIT_ENVIRONMENT {
+        command.env_remove(name);
+    }
     command
         .args(["--base-url", origin, "--org", ORG, "findings"])
         .args(args)
@@ -353,16 +368,99 @@ impl Checkout {
     }
 
     fn git(&self, args: &[&str]) -> String {
-        let output = std::process::Command::new("git")
-            .args(args)
-            .current_dir(self.root())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", self.directory.path().join("gitconfig"))
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "git {args:?}: {}", stderr(&output));
-        String::from_utf8(output.stdout).unwrap()
+        git_in(&self.root(), &self.directory.path().join("gitconfig"), args)
     }
+}
+
+/// Runs Git in `directory` with no inherited repository variables and with
+/// only the empty `config` file for its settings.
+fn git_in(directory: &Path, config: &Path, args: &[&str]) -> String {
+    let mut command = std::process::Command::new("git");
+    for name in GIT_ENVIRONMENT {
+        command.env_remove(name);
+    }
+    let output = command
+        .args(args)
+        .current_dir(directory)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", config)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {}", stderr(&output));
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// The child half of `a_caller_repository_in_the_environment_is_left_alone`.
+/// Run alone it builds the fixture and reads the checkout's head the way the
+/// other tests do, so a parent that points Git at another repository sees
+/// whether either helper honors that.
+#[tokio::test]
+#[ignore = "run as a child process by a_caller_repository_in_the_environment_is_left_alone"]
+async fn fixture_in_a_hook_environment() {
+    let checkout = Checkout::new();
+    let path = std::env::var("PATH").unwrap();
+    let (origin, _) = serve(&checkout.head, detail(Some(&checkout.head))).await;
+    let output = findings(
+        &origin,
+        &checkout.root(),
+        Some(&path),
+        &["--repo", "acme/app"],
+    )
+    .await;
+    assert_printed(&output);
+}
+
+/// Git sets `GIT_DIR` and `GIT_WORK_TREE` for a hook, and a test run there
+/// must not commit to the repository that is running the hook. The variables
+/// are set on a child process, because they would race with the other tests
+/// if set on this one.
+#[test]
+fn a_caller_repository_in_the_environment_is_left_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("gitconfig");
+    std::fs::write(&config, "").unwrap();
+    let caller = directory.path().join("caller");
+    std::fs::create_dir_all(&caller).unwrap();
+    git_in(&caller, &config, &["init", "-q", "-b", "main"]);
+    let unborn = |caller: &Path| {
+        let mut command = std::process::Command::new("git");
+        for name in GIT_ENVIRONMENT {
+            command.env_remove(name);
+        }
+        let status = command
+            .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+            .current_dir(caller)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .output()
+            .unwrap()
+            .status;
+        !status.success()
+    };
+    assert!(unborn(&caller), "the caller's repository starts empty");
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "fixture_in_a_hook_environment",
+            "--test-threads=1",
+        ])
+        .env("GIT_DIR", caller.join(".git"))
+        .env("GIT_WORK_TREE", &caller)
+        .output()
+        .unwrap();
+
+    assert!(
+        unborn(&caller),
+        "the fixture committed to the caller's repository"
+    );
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr(&output)
+    );
 }
 
 #[tokio::test]

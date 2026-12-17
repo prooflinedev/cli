@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use keyring_core::{CredentialStore, Error};
 use sha2::{Digest as _, Sha256};
 
-use super::{CredentialError, Origin, Records, Resource, Slot, Stored, delete_keys};
+use super::{CredentialError, Layout, Origin, Resource, Slot, Stored, delete_keys};
 
 const NAME: &str = "credentials.json";
 /// A sign-in is a few hundred bytes; this bounds a file that is not ours.
@@ -102,8 +102,8 @@ impl CredentialFile {
     }
 
     fn pending_cleanup(&self, origin: &Origin) -> PathBuf {
-        let hash = Sha256::digest(origin.as_key().as_bytes());
-        self.directory.join(format!("pending-keychain-{hash:x}"))
+        let hash = hex::encode(Sha256::digest(origin.as_key().as_bytes()));
+        self.directory.join(format!("pending-keychain-{hash}"))
     }
 
     fn lock_directory(&self) -> Result<File, CredentialError> {
@@ -114,15 +114,23 @@ impl CredentialFile {
 
     /// Two commands can see the same receipt. Recheck under the directory
     /// lock so the second cannot delete a fresh login after the first recovered.
-    pub(super) fn recover(
+    pub(super) fn with_keychain<T>(
         &self,
         origin: &Origin,
         store: &CredentialStore,
-    ) -> keyring_core::Result<()> {
+        layout: Layout,
+        call: impl FnOnce(&CredentialStore, Layout) -> keyring_core::Result<T>,
+    ) -> keyring_core::Result<T> {
         let marker = self.pending_cleanup(origin);
         let refused = |error| Error::NoStorageAccess(Box::new(error));
-        if !marker.try_exists().map_err(refused)? {
-            return Ok(());
+        if layout == Layout::DeveloperId {
+            // Serialize migration with signed readers, writes and logout across
+            // processes. A second bridge must see the new item before it tries
+            // the old one.
+            self.private_directory()
+                .map_err(|error| Error::NoStorageAccess(Box::new(error)))?;
+        } else if !marker.try_exists().map_err(refused)? {
+            return call(store, layout);
         }
         let directory = self
             .lock_directory()
@@ -131,10 +139,16 @@ impl CredentialFile {
         owner_only(&self.directory, &metadata)
             .map_err(|error| Error::NoStorageAccess(Box::new(error)))?;
         if marker.try_exists().map_err(refused)? {
-            delete_keys(store, &Records::keychain_keys(origin))?;
+            // A source build must not consume the receipt and leave behind
+            // the signed item that the offline sign-in superseded.
+            #[cfg(target_os = "macos")]
+            let cleanup = Layout::DeveloperId;
+            #[cfg(not(target_os = "macos"))]
+            let cleanup = layout;
+            delete_keys(store, &cleanup.accounts(origin))?;
             std::fs::remove_file(marker).map_err(refused)?;
         }
-        Ok(())
+        call(store, layout)
     }
 
     fn for_write(&self) -> Result<Entries, CredentialError> {
@@ -293,6 +307,19 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let file = CredentialFile::in_directory(root.path().join("proofline"));
         (root, file)
+    }
+
+    /// A marker left by an earlier release must keep its name.
+    #[test]
+    fn names_the_pending_cleanup_marker_by_the_sha256_of_the_origin() {
+        let (_root, file) = file();
+        let origin = Origin::parse("https://a.example").unwrap();
+        assert_eq!(
+            file.pending_cleanup(&origin),
+            file.directory.join(
+                "pending-keychain-38612c965a9c4c35d713439919804ad960eb54d0ad41b4362ffd85343d4bbb4f"
+            )
+        );
     }
 
     #[test]

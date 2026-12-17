@@ -377,11 +377,10 @@ pub(crate) struct ListArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ReviewsCommand {
-    /// List the open pull requests a first review can run on, at most 20,
-    /// with each one's repository, number, title and head SHA.
+    /// List up to 20 open GitHub pull requests or GitLab merge requests
+    /// eligible for a first review.
     Candidates {
-        /// Only pull requests whose title, repository or author contains
-        /// this text, or whose number it is.
+        /// Search by title, path, author login or number.
         #[arg(long)]
         search: Option<String>,
         /// Print the JSON document instead of the table. Output that is not

@@ -55,7 +55,18 @@ jobs:
           persist-credentials: false
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install --no-install-recommends --yes musl-tools
-      - env:
+      - if: endsWith(matrix.target, '-apple-darwin') && github.event_name == 'workflow_dispatch' && !inputs.publish
+        run: bash scripts/check-macos-keychain.sh
+      - if: endsWith(matrix.target, '-apple-darwin') && (github.event_name == 'push' || inputs.publish)
+        env:
+          TARGET: ${{ matrix.target }}
+          PROOFLINE_MACOS_TEAM_ID: ${{ vars.PROOFLINE_MACOS_TEAM_ID }}
+        run: |
+          [[ "$PROOFLINE_MACOS_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]
+          rustup target add "$TARGET"
+          cargo build --release --locked --target "$TARGET"
+      - if: "!endsWith(matrix.target, '-apple-darwin') || !(github.event_name == 'push' || inputs.publish)"
+        env:
           TARGET: ${{ matrix.target }}
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
@@ -67,6 +78,7 @@ jobs:
       - env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.version.outputs.version }}
+          SIGN_MACOS: ${{ github.event_name == 'push' || inputs.publish }}
         run: |
           binary=proofline
           if [[ "$TARGET" == *windows* ]]; then binary=proofline.exe; fi
@@ -81,6 +93,63 @@ jobs:
               "target/$TARGET/release/proofline" agent install claude-code --print > /dev/null
             fi
           fi
+          if [[ "$TARGET" != *-apple-darwin || "$SIGN_MACOS" != true ]]; then
+            python3 scripts/archive.py "$TARGET"
+          fi
+      - if: endsWith(matrix.target, '-apple-darwin') && (github.event_name == 'push' || inputs.publish)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-cli-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/proofline
+          if-no-files-found: error
+      - if: "!endsWith(matrix.target, '-apple-darwin') || !(github.event_name == 'push' || inputs.publish)"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-${{ matrix.target }}
+          path: artifacts/*.tar.gz
+          if-no-files-found: error
+  macos-signing:
+    if: github.event_name == 'push' || inputs.publish
+    needs: [version, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    environment: macos-signing
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-cli-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release
+      - env:
+          TARGET: ${{ matrix.target }}
+        run: chmod 755 "target/$TARGET/release/proofline"
+      - env:
+          TARGET: ${{ matrix.target }}
+          PROOFLINE_MACOS_TEAM_ID: ${{ vars.PROOFLINE_MACOS_TEAM_ID }}
+          MACOS_DEVELOPER_ID_P12: ${{ secrets.MACOS_DEVELOPER_ID_P12 }}
+          MACOS_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_P12_PASSWORD }}
+          MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        run: bash scripts/sign-macos.sh "$TARGET"
+      - env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          test "$("target/$TARGET/release/proofline" --version)" = "proofline $VERSION"
           python3 scripts/archive.py "$TARGET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -89,7 +158,7 @@ jobs:
           if-no-files-found: error
   publish:
     if: github.event_name == 'push' || inputs.publish
-    needs: [version, build]
+    needs: [version, build, macos-signing]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release

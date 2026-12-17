@@ -64,15 +64,20 @@ struct Published {
 impl Config {
     /// Reads the run's choice from the environment.
     pub fn from_environment() -> anyhow::Result<Self> {
+        Self::from_variables(|name| std::env::var(name).ok())
+    }
+
+    /// Reads the run's choice from the variables `read` returns, as
+    /// [`Self::from_environment`] does; `doctor --env` checks the same choice.
+    pub(crate) fn from_variables(read: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
         let variable = |name| {
-            std::env::var(name)
-                .ok()
+            read(name)
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
         };
         let explicit = Self::read(variable(ISSUER_VARIABLE), variable(CLIENT_ID_VARIABLE))?;
         Ok(explicit.unwrap_or_else(|| {
-            if std::env::var_os(DISCOVERY_VARIABLE).is_some_and(|value| value == "1") {
+            if read(DISCOVERY_VARIABLE).is_some_and(|value| value == "1") {
                 Self::Deployment
             } else {
                 Self::Default
@@ -107,21 +112,19 @@ impl Config {
     /// no Clerk settings or does not make Clerk its default. An opted-in run
     /// never falls back; a deployment without settings refuses it.
     pub async fn for_sign_in(self, http: &Http) -> anyhow::Result<Option<Settings>> {
-        let default = matches!(self, Self::Default);
-        self.settings(http, |published| !default || published.default)
-            .await
+        self.settings(http, Published::selected_for_sign_in).await
     }
 
     /// The settings that renew a kept sign-in, whichever sign-in is the
     /// deployment's default now.
     async fn for_renewal(self, http: &Http) -> anyhow::Result<Option<Settings>> {
-        self.settings(http, |_| true).await
+        self.settings(http, |_, _| true).await
     }
 
     async fn settings(
         self,
         http: &Http,
-        usable: impl FnOnce(&Published) -> bool,
+        usable: impl FnOnce(&Published, bool) -> bool,
     ) -> anyhow::Result<Option<Settings>> {
         let required = match self {
             Self::Explicit(settings) => return Ok(Some(settings)),
@@ -135,7 +138,7 @@ impl Config {
             )
         })?;
         match published {
-            Some(published) => Ok(usable(&published).then_some(published.settings)),
+            Some(published) => Ok(usable(&published, required).then_some(published.settings)),
             None if required => anyhow::bail!(
                 "{} publishes no Clerk sign-in settings at /auth/clerk/cli-config (HTTP 404); unset {DISCOVERY_VARIABLE} to use its own sign-in",
                 http.origin()
@@ -146,16 +149,12 @@ impl Config {
 }
 
 impl Published {
+    fn selected_for_sign_in(&self, required: bool) -> bool {
+        required || self.default
+    }
+
     /// `None` when the deployment answers HTTP 404: it has no Clerk sign-in.
     async fn read(http: &Http) -> anyhow::Result<Option<Self>> {
-        #[derive(serde::Deserialize)]
-        struct Response {
-            issuer: String,
-            client_id: String,
-            #[serde(default)]
-            default: bool,
-        }
-
         let url = http.origin().join(["auth", "clerk", "cli-config"]);
         let (reply, _) = http.send(http.get(url)).await?;
         if reply.status == reqwest::StatusCode::NOT_FOUND {
@@ -164,22 +163,47 @@ impl Published {
         if !reply.status.is_success() {
             return Err(http.problem(&reply).into());
         }
-        let response: Response = serde_json::from_slice(&reply.body)?;
+        Self::parse(&reply.body).map(Some)
+    }
+
+    /// Reads a `/auth/clerk/cli-config` answer under the rules sign-in uses.
+    fn parse(body: &[u8]) -> anyhow::Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct Response {
+            issuer: String,
+            client_id: String,
+            #[serde(default)]
+            default: bool,
+        }
+
+        let response: Response = serde_json::from_slice(body)?;
         let issuer = Origin::parse(&response.issuer)
             .map_err(|_| anyhow::anyhow!("issuer must be a Clerk origin"))?;
         let client_id = response.client_id.trim();
         anyhow::ensure!(!client_id.is_empty(), "client_id is empty");
-        Ok(Some(Self {
+        Ok(Self {
             settings: Settings {
                 issuer,
                 client_id: client_id.to_owned(),
             },
             default: response.default,
-        }))
+        })
     }
 }
 
+/// The published issuer a new sign-in would use, or `None` for device sign-in.
+pub(crate) fn published_issuer(body: &[u8], required: bool) -> anyhow::Result<Option<Origin>> {
+    let published = Published::parse(body)?;
+    Ok(published
+        .selected_for_sign_in(required)
+        .then_some(published.settings.issuer))
+}
+
 impl Settings {
+    pub(crate) const fn issuer(&self) -> &Origin {
+        &self.issuer
+    }
+
     /// What renews a sign-in these settings issued with `refresh_token`.
     pub(crate) fn renewal(&self, refresh_token: SecretString) -> Renewal {
         Renewal {

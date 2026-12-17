@@ -9,14 +9,14 @@ use anyhow::bail;
 use clap::Args;
 use uuid::Uuid;
 
-use crate::api::{Api, ApiError};
+use crate::api::{Api, ApiError, PRIVATE_BETA_GUIDANCE};
 use crate::model::{ScanRequest, ScanResponse};
 use crate::{OutputArgs, OutputFormat, RepositoryArgs, Verdict, git, say, show, text, tools};
 
 #[derive(Debug, Args)]
 pub(crate) struct ScanArgs {
-    /// Branch, tag or other ref. GitHub resolves it once, when the request
-    /// arrives, and the review records that commit.
+    /// Branch, tag or other ref to resolve once. For GitLab, name the
+    /// project's default branch.
     #[arg(
         long = "ref",
         value_name = "REF",
@@ -24,7 +24,7 @@ pub(crate) struct ScanArgs {
         required_unless_present = "commit"
     )]
     git_ref: Option<String>,
-    /// Exact full SHA to review; never a branch.
+    /// Exact full SHA to review on GitHub.
     #[arg(long, value_name = "SHA")]
     commit: Option<String>,
     /// Credits the whole review may spend. Required, so a review never spends
@@ -73,8 +73,7 @@ fn scan_sign_in(error: impl Into<anyhow::Error>) -> anyhow::Error {
 }
 
 /// The whole-repository review request's 403, explained by the cause its problem `code` names.
-/// Only a refusal without a known code is the sign-in's: signing in again
-/// cannot raise the organization's limit or grant GitHub write access.
+/// Signing in again cannot raise the organization's limit or grant a provider role.
 fn scan_refused(error: ApiError) -> anyhow::Error {
     // A server that predates `private_beta_required` sends this refusal
     // without a code, and only this detail tells it from a scope failure.
@@ -83,7 +82,7 @@ fn scan_refused(error: ApiError) -> anyhow::Error {
         || matches!(&error, ApiError::Problem { detail, .. } if detail == LEGACY_PRIVATE_BETA_REASON)
     {
         return anyhow::anyhow!(
-            "Whole-repository reviews are part of the Scheduled scans private beta. An organization administrator can request access in Settings → Organization → Private beta."
+            "Whole-repository reviews are part of the Scheduled scans private beta. {PRIVATE_BETA_GUIDANCE}"
         );
     }
     match error.code() {
@@ -92,6 +91,11 @@ fn scan_refused(error: ApiError) -> anyhow::Error {
         ),
         Some("repository_write_access_required") => {
             anyhow::anyhow!("{error}. Ask a repository administrator on GitHub for write access.")
+        }
+        // The GitLab Owner refusal has no problem code. Keep the role
+        // requirement visible without suggesting a broader token.
+        None if matches!(&error, ApiError::Problem { detail, .. } if detail.contains("GitLab")) => {
+            error.into()
         }
         _ => scan_sign_in(error),
     }
@@ -218,15 +222,22 @@ const fn uncertain(error: &ApiError) -> bool {
 fn resolved(response: &ScanResponse, request: &ScanRequest) -> anyhow::Result<Uuid> {
     match (response.outcome.as_str(), response.review_id) {
         ("CREATED" | "EXISTING", Some(review_id)) => Ok(review_id),
-        ("CREATED" | "EXISTING", None) => bail!(
+        ("CREATED", None) => bail!(
             "the server reported a whole-repository review but named no review for resolution {}",
             response.resolution_id
         ),
-        ("REPOSITORY_UNAVAILABLE", _) => bail!(
-            "GitHub could not resolve the request, so no whole-repository review started and nothing was spent (resolution {}). Repeating request {} returns this same answer; omit --request-id to ask again",
-            response.resolution_id,
-            request.request_id
-        ),
+        ("REPOSITORY_UNAVAILABLE", _) | ("EXISTING", None) => {
+            let provider = match response.provider.as_deref() {
+                Some("gitlab") => "GitLab",
+                Some("github") | None => "GitHub",
+                Some(_) => "The source provider",
+            };
+            bail!(
+                "{provider} could not resolve the request, so no whole-repository review started and nothing was spent (resolution {}). Repeating request {} returns this same answer. To ask again, omit --request-id",
+                response.resolution_id,
+                request.request_id
+            )
+        }
         (other, _) => bail!(
             "the server answered with the unknown whole-repository review outcome {}; update this CLI with `proofline update`",
             text::one_line(other)

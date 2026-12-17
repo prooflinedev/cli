@@ -132,7 +132,8 @@ impl Selection {
 
 #[derive(Debug, Args)]
 pub(crate) struct HookArgs {
-    /// Source provider. Defaults to GitLab on gitlab.com and GitHub on other hosts.
+    /// Source provider. Hosts starting with `gitlab.` default to GitLab.
+    /// Other hosts default to GitHub. Set gitlab for a custom GitLab hostname.
     #[arg(long, env = "PROOFLINE_SOURCE_PROVIDER")]
     source_provider: Option<crate::SourceProvider>,
     #[command(subcommand)]

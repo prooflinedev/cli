@@ -255,7 +255,8 @@ fn line(diagnostic: &Diagnostic, notice: bool, style: Style) -> String {
 
 /// What the checkout's provider calls a proposed change: the selected
 /// provider's noun, else the one for the host of a host-qualified `--repo` or
-/// of the remote in local git. Without either, the noun is the neutral "change".
+/// of the remote in local git. Without either, or on a host that settles no
+/// provider before sign-in, the noun is the neutral "change".
 async fn change_noun(args: &RepositoryArgs) -> &'static str {
     let host = if args.source_provider.is_some() {
         Some(String::new())
@@ -267,9 +268,8 @@ async fn change_noun(args: &RepositoryArgs) -> &'static str {
             .ok()
             .map(|remote| remote.host)
     };
-    host.map_or("change", |host| {
-        SourceProvider::for_host(args.source_provider, &host).change_request()
-    })
+    host.and_then(|host| SourceProvider::for_host(args.source_provider, &host))
+        .map_or("change", SourceProvider::change_request)
 }
 
 /// Print `report`, which names no file only when the checkout has none; that
@@ -351,15 +351,50 @@ pub(crate) async fn run(
     };
     let using_env_token = token.is_some();
     let api = crate::connect(http, token, org).await?;
-    let (name, url) = validation_url(&api, &args.repository).await?;
-    let validation = api
-        .validate_repository_file(url, &yaml)
-        .await
-        .map_err(|error| validation_refusal(error, &name, api.origin(), using_env_token))?;
+    let validation = match validation_target(&api, &args.repository).await? {
+        Target::Settled(name, url) => (name, api.validate_repository_file(url, &yaml).await),
+        // Validation asks under each provider in turn, so it needs no scope
+        // beyond its own and a GitHub host still costs one request.
+        Target::Unsettled(url, remote) => {
+            let mut answer = None;
+            for provider in SourceProvider::ASK_ORDER {
+                let mut url = url.clone();
+                url.query_pairs_mut()
+                    .append_pair("provider", provider.as_str())
+                    .append_pair("host", &remote.host)
+                    .append_pair("full_name", &remote.full_name);
+                match api.validate_repository_file(url, &yaml).await {
+                    Err(error) if error.status() == Some(404) => {}
+                    settled => {
+                        answer = Some(settled);
+                        break;
+                    }
+                }
+            }
+            let Some(answer) = answer else {
+                return Err(crate::unregistered(&api, &remote));
+            };
+            (remote.full_name, answer)
+        }
+    };
+    let (name, validation) = validation;
+    let validation = validation.map_err(|error| {
+        // Login selects by origin, so name the organization the caller chose.
+        let program = crate::init::current_program();
+        let prefix = crate::setup::program_prefix(&program, Some(api.origin()), org, ca_cert);
+        validation_refusal(error, &name, &prefix, using_env_token)
+    })?;
     print(&report(file, validation)?, args.json, style, "change")
 }
 
-async fn validation_url(api: &Api, args: &RepositoryArgs) -> anyhow::Result<(String, url::Url)> {
+/// Where a file is validated: one address, or for a remote whose host settles
+/// no provider, the address still missing its repository selector.
+enum Target {
+    Settled(String, url::Url),
+    Unsettled(url::Url, crate::git::RemoteRepository),
+}
+
+async fn validation_target(api: &Api, args: &RepositoryArgs) -> anyhow::Result<Target> {
     let org = api.organization_id().to_string();
     if let Some(id) = args
         .repo
@@ -373,7 +408,8 @@ async fn validation_url(api: &Api, args: &RepositoryArgs) -> anyhow::Result<(Str
             "POST",
             &[("org_id", &org), ("repo_id", &id)],
         )?;
-        return Ok((id, api.origin().join(segments.iter().map(String::as_str))));
+        let url = api.origin().join(segments.iter().map(String::as_str));
+        return Ok(Target::Settled(id, url));
     }
     let segments =
         crate::config::bound_route("doctor", "repository_name", "POST", &[("org_id", &org)])?;
@@ -386,7 +422,8 @@ async fn validation_url(api: &Api, args: &RepositoryArgs) -> anyhow::Result<(Str
     };
     let name = match selector {
         RepositorySelector::Name(name) => name,
-        RepositorySelector::Remote(provider, remote) => {
+        RepositorySelector::Remote(None, remote) => return Ok(Target::Unsettled(url, remote)),
+        RepositorySelector::Remote(Some(provider), remote) => {
             url.query_pairs_mut()
                 .append_pair("provider", provider.as_str())
                 .append_pair("host", &remote.host);
@@ -394,13 +431,13 @@ async fn validation_url(api: &Api, args: &RepositoryArgs) -> anyhow::Result<(Str
         }
     };
     url.query_pairs_mut().append_pair("full_name", &name);
-    Ok((name, url))
+    Ok(Target::Settled(name, url))
 }
 
 fn validation_refusal(
     error: ApiError,
     name: &str,
-    origin: &Origin,
+    prefix: &str,
     using_env_token: bool,
 ) -> anyhow::Error {
     let ApiError::Problem {
@@ -425,7 +462,7 @@ fn validation_refusal(
                 || (code.is_none() && detail == "this API token needs the org:read scope") =>
         {
             Some(crate::config::scope_recovery(
-                origin,
+                prefix,
                 using_env_token,
                 "org:read",
             ))
@@ -488,16 +525,21 @@ async fn status(
     let gaps = status
         .get("gaps")
         .context("Proofline sent a setup status without a gap list")?;
+    let program = crate::init::current_program();
+    let service = crate::setup::program_prefix(&program, Some(&origin), None, ca_cert);
     let mut stdout = std::io::stdout().lock();
     if gaps.as_array().is_some_and(Vec::is_empty) {
+        // The v2 status records no provider, so the sentence names an import
+        // in words that fit a GitHub repository import and a GitLab project
+        // import alike.
         writeln!(
             stdout,
-            "No setup gaps were reported. This view does not show waits such as the GitHub repository import. Run `{service}setup status --org {org}` for details."
+            "No setup gaps were reported. This view does not show waits such as an import still running. Run `{service}setup status --org {org}` for details."
         )?;
     } else {
         let layout = crate::setup::Layout::for_stdout();
         // A follow-up can use a different stored sign-in than the API read.
-        let prefix = crate::setup::program_prefix("proofline", Some(&origin), Some(org), ca_cert);
+        let prefix = crate::setup::program_prefix(&program, Some(&origin), Some(org), ca_cert);
         for line in crate::setup::gap_list_lines(gaps, &prefix, layout)? {
             writeln!(stdout, "{line}")?;
         }
@@ -569,7 +611,7 @@ mod tests {
             FileValidation::Refused(serde_json::json!({
                 "status": 422,
                 "errors": [
-                    {"key": "review.depth", "line": 3, "reason": "unknown variant `deepest`"},
+                    {"key": "strictness", "line": 3, "reason": "must be LOW, DEFAULT or HIGH"},
                     {"key": "", "reason": "the file is not a mapping"},
                 ],
                 "notices": [{"key": "legacy", "line": 9, "reason": "does nothing"}],
@@ -585,7 +627,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                ".proofline.yaml:3: review.depth: unknown variant `deepest`",
+                ".proofline.yaml:3: strictness: must be LOW, DEFAULT or HIGH",
                 ".proofline.yaml: the file is not a mapping",
             ]
         );

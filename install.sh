@@ -15,7 +15,7 @@
 set -eu
 
 PROOFLINE_CLI=https://proofline.sh/cli
-PROOFLINE_INSTALLER_VERSION=0.42.5
+PROOFLINE_INSTALLER_VERSION=0.43.3
 
 say() {
   printf 'proofline install: %s\n' "$*" >&2
@@ -105,16 +105,16 @@ main() {
           fi
           if [ "$#" -eq 4 ]; then
             if [ "$3" != --organization ] || [ -z "$4" ]; then
-              refuse "--org ID expects --organization github/LOGIN"
+              refuse "--org ID expects --organization github/LOGIN or gitlab/GROUP_PATH"
             fi
           fi
           ;;
-        *) refuse "--setup takes [--org ID [--organization github/LOGIN]]" ;;
+        *) refuse "--setup takes [--org ID [--organization github/LOGIN|gitlab/GROUP_PATH]]" ;;
       esac
       ;;
     --help)
       [ "$#" -eq 1 ] || refuse "--help takes no arguments"
-      say "usage: curl -fsSL https://proofline.sh/cli | sh -s -- [--setup [--org ID [--organization github/LOGIN]]]"
+      say "usage: curl -fsSL https://proofline.sh/cli | sh -s -- [--setup [--org ID [--organization github/LOGIN|gitlab/GROUP_PATH]]]"
       say "--setup registers MCP in whichever of Claude Code, Cursor and Codex this machine has, then runs proofline init to sign in and install the GitHub App; it needs git"
       return
       ;;

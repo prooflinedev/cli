@@ -15,13 +15,22 @@ fn archive(name: &str, kind: tar::EntryType, content: &[u8]) -> Vec<u8> {
     builder.into_inner().unwrap().finish().unwrap()
 }
 
+/// A published vector pins the digest's hex form across `sha2` releases.
+#[test]
+fn verify_accepts_only_the_known_sha256_of_the_download() {
+    let sums =
+        b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  release.tar.gz\n";
+    verify(b"abc", sums, "release.tar.gz").unwrap();
+    assert!(verify(b"abd", sums, "release.tar.gz").is_err());
+}
+
 #[test]
 fn integrity_and_archive_refusals_preserve_installed_binary() {
     let directory = tempfile::tempdir().unwrap();
     let destination = directory.path().join("proofline");
     fs::write(&destination, b"old binary").unwrap();
     let good = archive("proofline", tar::EntryType::Regular, b"new binary");
-    let digest = format!("{:x}", Sha256::digest(&good));
+    let digest = hex::encode(Sha256::digest(&good));
     let sums = format!("{digest}  release.tar.gz\n");
     verify(&good, sums.as_bytes(), "release.tar.gz").unwrap();
     for invalid in [
