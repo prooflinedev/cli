@@ -1,6 +1,6 @@
 //! Local refusals before any patch bytes leave the checkout.
 
-use crate::git::{LocalChanges, PatchPaths};
+use crate::git::{GitError, LocalChanges, PatchPaths};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PreflightError {
@@ -29,6 +29,14 @@ pub(crate) enum PreflightError {
 struct Lines {
     old: usize,
     new: usize,
+}
+
+/// Checks the patch a whole-patch refusal kept, so a credential in it is named
+/// before the refusal's own reason. `Ok` leaves that reason to report.
+pub(crate) fn check_refused(error: &GitError, allowed: &[String]) -> Result<(), PreflightError> {
+    error
+        .refused()
+        .map_or(Ok(()), |changes| check(changes, allowed))
 }
 
 pub(crate) fn check(changes: &LocalChanges, allowed: &[String]) -> Result<(), PreflightError> {

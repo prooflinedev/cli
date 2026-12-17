@@ -26,11 +26,11 @@ pub enum GitError {
     )]
     NoBase(String),
     #[error("the local changes include text that is not UTF-8, which Proofline cannot review")]
-    NotUtf8,
+    NotUtf8(Refused),
     #[error("the local changes make a {0} MiB patch; Proofline reviews patches up to 5 MiB")]
-    TooLarge(usize),
+    TooLarge(usize, Refused),
     #[error("the local changes include {0} files; Proofline reviews patches up to 3,000 files")]
-    TooManyFiles(usize),
+    TooManyFiles(usize, Refused),
     #[error("could not read the local patch's Git path metadata; no review was requested")]
     InvalidDiff,
     #[error("{0:?} names no commit in this checkout")]
@@ -51,6 +51,29 @@ pub enum GitError {
     InvalidLocalPath(String),
     #[error("{0:?} is not a regular tracked file at commit {1}; no review was requested")]
     NotTrackedFile(String, String),
+}
+
+impl GitError {
+    /// The patch a whole-patch refusal kept, so the secret preflight can still
+    /// read it. Nothing refused is ever uploaded.
+    pub(crate) fn refused(&self) -> Option<&LocalChanges> {
+        match self {
+            Self::NotUtf8(refused)
+            | Self::TooLarge(_, refused)
+            | Self::TooManyFiles(_, refused) => Some(&refused.0),
+            _ => None,
+        }
+    }
+}
+
+/// A refused patch as text, with each byte that is not UTF-8 read as U+FFFD,
+/// so its lines and paths keep their places. Its debug form omits the patch.
+pub struct Refused(Box<LocalChanges>);
+
+impl std::fmt::Debug for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Refused(..)")
+    }
 }
 
 /// Two exact commits of a pushed change: the head, and the base it is
@@ -433,27 +456,41 @@ async fn diff(
     args.push("--");
     args.extend(path);
     let output = git_in(root, index, &args).await?;
-    let (paths, patch) = diff_paths(&output)?;
-    if patch.len() > MAX_PATCH_BYTES {
-        return Err(GitError::TooLarge(patch.len().div_ceil(1 << 20)));
-    }
-    if paths.len() > MAX_PATCH_FILES {
-        return Err(GitError::TooManyFiles(paths.len()));
-    }
-    let patch = String::from_utf8(patch.to_vec()).map_err(|_| GitError::NotUtf8)?;
-    if paths.len()
-        != patch
-            .lines()
-            .filter(|line| line.starts_with("diff --git "))
-            .count()
-    {
+    read_diff(base_commit_sha, &output, (MAX_PATCH_BYTES, MAX_PATCH_FILES))
+}
+
+/// The changes in `--raw -z --patch` output, refused as a whole over
+/// `max_bytes` or `max_files`, or when any of it is not UTF-8.
+fn read_diff(
+    base_commit_sha: String,
+    output: &[u8],
+    (max_bytes, max_files): (usize, usize),
+) -> Result<LocalChanges, GitError> {
+    let (paths, patch) = diff_paths(output)?;
+    // Paths are read lossily too, and the metadata holds nothing but them
+    // and ASCII, so one check covers both.
+    let utf8 = std::str::from_utf8(output).is_ok();
+    let (bytes, files) = (patch.len(), paths.len());
+    let changes = LocalChanges {
+        base_commit_sha,
+        patch: String::from_utf8_lossy(patch).into_owned(),
+        paths,
+    };
+    if files != changes.files() {
         return Err(GitError::InvalidDiff);
     }
-    Ok(LocalChanges {
-        base_commit_sha,
-        patch,
-        paths,
-    })
+    // Each refusal keeps the patch, so a credential in it is still named.
+    if bytes > max_bytes {
+        let refused = Refused(Box::new(changes));
+        return Err(GitError::TooLarge(bytes.div_ceil(1 << 20), refused));
+    }
+    if files > max_files {
+        return Err(GitError::TooManyFiles(files, Refused(Box::new(changes))));
+    }
+    if !utf8 {
+        return Err(GitError::NotUtf8(Refused(Box::new(changes))));
+    }
+    Ok(changes)
 }
 
 /// Separates `--raw -z --patch` metadata from the unchanged text patch.
@@ -513,7 +550,7 @@ fn diff_path(output: &mut &[u8]) -> Result<String, GitError> {
     if path.is_empty() {
         return Err(GitError::InvalidDiff);
     }
-    String::from_utf8(path.to_vec()).map_err(|_| GitError::NotUtf8)
+    Ok(String::from_utf8_lossy(path).into_owned())
 }
 
 /// A Git configuration value as Git reads it in `dir`, or `None` when unset.
@@ -736,6 +773,110 @@ mod tests {
                 ),
                 "{unknown}"
             );
+        }
+    }
+
+    /// Runs git with `input` on stdin and returns its trimmed stdout.
+    fn run_with(dir: &Path, args: &[&str], input: &[u8]) -> String {
+        use std::io::Write;
+        let mut child = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    /// A patch refused for text or a path that is not UTF-8 keeps both as
+    /// lossy text with the same lines, for the secret preflight, and never
+    /// prints them in its debug form.
+    #[tokio::test]
+    async fn a_refused_patch_keeps_lossy_text_and_paths_for_the_preflight() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        run(dir, &["init", "-q", "-b", "main"]);
+        run(dir, &["config", "user.email", "dev@example.com"]);
+        run(dir, &["config", "user.name", "dev"]);
+        run(dir, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let base = run(dir, &["rev-parse", "HEAD"]).trim().to_owned();
+        let token = format!("ghp_{}", "P".repeat(36));
+        let blob = run_with(
+            dir,
+            &["hash-object", "-w", "--stdin"],
+            &[b"caf\xe9\n".as_slice(), token.as_bytes(), b"\n"].concat(),
+        );
+        // The index takes the path's raw bytes, so no file system has to.
+        run_with(
+            dir,
+            &["update-index", "--index-info"],
+            &[
+                format!("100644 blob {blob}\t").as_bytes(),
+                b"m\xe9nu.txt\n".as_slice(),
+            ]
+            .concat(),
+        );
+        let tree = run(dir, &["write-tree"]).trim().to_owned();
+        let head = run_with(dir, &["commit-tree", &tree, "-p", &base, "-m", "menu"], b"");
+
+        let error = range_changes(dir, &base, &head).await.unwrap_err();
+        assert!(matches!(error, GitError::NotUtf8(_)), "{error:?}");
+        let changes = error.refused().unwrap();
+        assert_eq!(changes.base_commit_sha, base);
+        assert_eq!(changes.paths.len(), 1);
+        assert_eq!(changes.paths[0].new.as_deref(), Some("m\u{FFFD}nu.txt"));
+        assert_eq!(changes.files(), 1);
+        assert!(
+            changes
+                .patch
+                .contains(&format!("@@ -0,0 +1,2 @@\n+caf\u{FFFD}\n+{token}\n")),
+            "{}",
+            changes.patch
+        );
+        assert!(!format!("{error:?}").contains(&token));
+    }
+
+    /// The size and file-count refusals keep the patch too, so the preflight
+    /// still names its credential. Small limits stand in for 5 MiB and
+    /// 3,000 files.
+    #[test]
+    fn size_refusals_keep_the_credential_for_the_preflight() {
+        let token = format!("ghp_{}", "L".repeat(36));
+        let section = |path: &str, line: &str| {
+            format!(
+                "diff --git a/{path} b/{path}\nnew file mode 100644\n\
+                 --- /dev/null\n+++ b/{path}\n@@ -0,0 +1,2 @@\n+public\n+{line}\n"
+            )
+        };
+        let output = [
+            ":000000 100644 0000000 1111111 A\0first.txt\0",
+            ":000000 100644 0000000 2222222 A\0settings.py\0\0",
+            &section("first.txt", "text"),
+            &section("settings.py", &token),
+        ]
+        .concat();
+        let base = "a".repeat(40);
+        let read = |limits| read_diff(base.clone(), output.as_bytes(), limits);
+        assert_eq!(read((usize::MAX, usize::MAX)).unwrap().files(), 2);
+        for (limits, refusal) in [
+            ((64, usize::MAX), "1 MiB patch"),
+            ((usize::MAX, 1), "include 2 files"),
+        ] {
+            let error = read(limits).unwrap_err();
+            assert!(error.to_string().contains(refusal), "{error}");
+            let credential = crate::preflight::check_refused(&error, &[])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                credential.contains("a GitHub token at \"settings.py\":2 (new line)"),
+                "{credential}"
+            );
+            assert!(!format!("{error:?}").contains(&token));
         }
     }
 

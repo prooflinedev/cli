@@ -617,6 +617,42 @@ async fn local_selection_uploads_only_selected_bytes_and_refuses_before_http() {
         .await;
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("3,000 files"));
+    // The file-count refusal doesn't hide a credential among the files.
+    checkout
+        .write("generated/7.txt", &format!("public text\n{github}\n"))
+        .await;
+    let output = checkout
+        .review(&server, &[], &["--include-untracked"])
+        .await;
+    assert_refusal(&output, "\"generated/7.txt\":2 (new line)", &github);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("3,000 files"));
+    server.assert_no_requests();
+    assert_eq!(checkout.index().await, index);
+    server.close().await;
+}
+
+/// A patch refused for text that is not UTF-8 still has its credentials
+/// named first, at exact lines; an exact override leaves only the refusal.
+#[tokio::test]
+async fn a_patch_that_is_not_utf8_names_its_credential_before_http() {
+    let github = format!("ghp_{}", "U".repeat(36));
+    let checkout = Checkout::new(&[("settings.py", "base\n")]).await;
+    tokio::fs::write(
+        checkout.root().join("settings.py"),
+        [b"caf\xe9\n".as_slice(), format!("{github}\n").as_bytes()].concat(),
+    )
+    .await
+    .unwrap();
+    let index = checkout.index().await;
+    let server = Server::start(true).await;
+    let output = checkout.review(&server, &[], &[]).await;
+    assert_refusal(&output, "\"settings.py\":2 (new line)", &github);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("not UTF-8"));
+    let output = checkout.review(&server, &["settings.py"], &[]).await;
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("not UTF-8"), "{stderr}");
+    assert!(!stderr.contains(&github), "{stderr}");
     server.assert_no_requests();
     assert_eq!(checkout.index().await, index);
     server.close().await;
