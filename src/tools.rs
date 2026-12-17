@@ -134,11 +134,7 @@ pub(crate) struct ExportArgs {
 }
 
 pub(crate) fn json(value: &serde_json::Value) -> anyhow::Result<Verdict> {
-    writeln!(
-        std::io::stdout().lock(),
-        "{}",
-        serde_json::to_string_pretty(value)?
-    )?;
+    writeln!(std::io::stdout().lock(), "{}", pretty(value)?)?;
     Ok(Verdict::Done)
 }
 
@@ -165,6 +161,17 @@ pub(crate) fn read(
         writeln!(out, "{line}")?;
     }
     Ok(Verdict::Done)
+}
+
+/// `value` as indented JSON to print or save, with the terminal controls its
+/// strings hold escaped (see [`crate::text::json_safe`]).
+pub(crate) fn pretty(value: &impl serde::Serialize) -> serde_json::Result<String> {
+    serde_json::to_string_pretty(value).map(|json| crate::text::json_safe(&json))
+}
+
+/// As [`pretty`], on one line.
+pub(crate) fn compact(value: &impl serde::Serialize) -> serde_json::Result<String> {
+    serde_json::to_string(value).map(|json| crate::text::json_safe(&json))
 }
 
 pub(crate) async fn rerun(api: &Api, args: &RerunArgs) -> anyhow::Result<Verdict> {
