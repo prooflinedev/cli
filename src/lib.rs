@@ -15,8 +15,10 @@ mod deploy;
 pub mod device;
 mod doctor;
 mod editor;
+mod environments;
 pub mod git;
 mod github_actions;
+mod gitlab_ci;
 mod hooks;
 mod init;
 mod mcp;
@@ -217,7 +219,15 @@ const COMMAND_GROUPS: [(&str, &[&str]); 5] = [
     (
         "Reviews",
         &[
-            "review", "findings", "reviews", "history", "rerun", "stop", "ci", "hooks",
+            "review",
+            "findings",
+            "walkthrough",
+            "reviews",
+            "history",
+            "rerun",
+            "stop",
+            "ci",
+            "hooks",
         ],
     ),
     (
@@ -230,12 +240,13 @@ const COMMAND_GROUPS: [(&str, &[&str]); 5] = [
             "connections",
             "connect",
             "disconnect",
+            "env",
             "notifications",
             "follows",
             "secret",
         ],
     ),
-    ("Tools", &["agent", "mcp", "update", "completions", "help"]),
+    ("Tools", &["agent", "update", "completions", "help"]),
     (
         "Private beta & advanced",
         &[
@@ -347,11 +358,16 @@ enum Command {
     /// Needs an `org:read` grant.
     #[command(subcommand)]
     Repos(repositories::Command),
-    /// Propose verifying a recorded cloud connection.
+    /// Propose registering or verifying a read-only cloud connection.
     ///
-    /// Needs an `org:configure` grant.
+    /// Needs an `org:configure` grant (`org:read` for `--installer`).
     #[command(subcommand)]
     Connect(connections::ConnectCommand),
+    /// Manage Kian environments: list, propose creation/bindings, and poll inventory sync status.
+    ///
+    /// Needs an `org:read` grant (`org:configure` for `create` and `bind`).
+    #[command(subcommand)]
+    Env(environments::Command),
     /// Ask an administrator to approve removal of a recorded connection.
     Disconnect(connections::DisconnectArgs),
     /// Read and change your own notification choices in the organization.
@@ -363,17 +379,16 @@ enum Command {
     /// Read fix context and verify fixes at an explicitly pushed commit.
     ///
     /// Fixes (`fix context`, `fix verify` and `fix status`) are in private
-    /// beta (`beta-fixes`). An organization administrator can request access
-    /// in Settings → Organization → Private beta in the Proofline console.
-    #[command(subcommand)]
+    /// beta (`beta-fixes`).
+    #[command(subcommand, after_long_help = api::PRIVATE_BETA_GUIDANCE)]
     Fix(fixes::FixCommand),
     /// Store secrets that configuration refers to by name.
     #[command(subcommand)]
     Secret(secret::Command),
     /// List one page of reviews, retaining its continuation cursor.
     ///
-    /// `reviews candidates` lists the open pull requests a first review can
-    /// run on.
+    /// `reviews candidates` lists open GitHub pull requests and GitLab
+    /// merge requests eligible for a first review.
     #[command(args_conflicts_with_subcommands = true)]
     Reviews {
         #[command(flatten)]
@@ -400,10 +415,8 @@ enum Command {
     Run(tools::RunArgs),
     /// Preview, start or inspect a vendor coding-agent session.
     ///
-    /// Vendor fix sessions are in private beta (`beta-fixes`). An organization
-    /// administrator can request access in Settings → Organization → Private
-    /// beta in the Proofline console.
-    #[command(subcommand)]
+    /// Vendor fix sessions are in private beta (`beta-fixes`).
+    #[command(subcommand, after_long_help = api::PRIVATE_BETA_GUIDANCE)]
     Session(tools::SessionCommand),
     /// Retired: read wiki pages from an older Proofline server.
     ///
@@ -415,14 +428,24 @@ enum Command {
     Wiki(knowledge::WikiCommand),
     /// Ask about code or investigate a question about a linked environment.
     ///
-    /// Environment investigations are in private beta. An organization
-    /// administrator asks for access on the Private beta page of the
-    /// organization's settings in the Proofline console.
+    /// Environment investigations are in private beta.
+    #[command(after_long_help = api::PRIVATE_BETA_GUIDANCE)]
     Ask(knowledge::AskArgs),
     /// Read an environment's published architecture document.
     Architecture {
         environment_id: Uuid,
         /// Print the JSON tool result instead of the document text. Output
+        /// that is not a terminal is always JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read a review's stored walkthrough: its parts in reading order with
+    /// the code each sentence cites.
+    Walkthrough {
+        /// The review, as `proofline reviews` lists it.
+        #[arg(long, value_name = "ID")]
+        review: Uuid,
+        /// Print the JSON tool result instead of the walkthrough text. Output
         /// that is not a terminal is always JSON.
         #[arg(long)]
         json: bool,
@@ -444,8 +467,11 @@ enum Command {
         /// Print the address instead of opening a browser.
         #[arg(long)]
         print: bool,
-        /// GitHub organization slug. Use --org with an organization ID for any provider.
-        #[arg(long)]
+        #[arg(
+            long,
+            value_name = "SLUG|gitlab/GROUP_PATH",
+            help = "GitHub organization slug or GitLab group path (for example, gitlab/team/cloud). Use --org with an organization ID for any provider"
+        )]
         organization: Option<String>,
         #[command(subcommand)]
         command: Option<setup::Command>,
@@ -463,21 +489,20 @@ enum Command {
     /// Check a finding or a fix pull request again, or list its re-checks.
     ///
     /// Finding and fix re-checks, including `--list`, are in the Fixes private
-    /// beta (`beta-fixes`). An organization administrator can request access
-    /// in Settings → Organization → Private beta in the Proofline console.
+    /// beta (`beta-fixes`).
     ///
     /// Every organization can re-check evidence in the console.
+    #[command(after_long_help = api::PRIVATE_BETA_GUIDANCE)]
     Recheck(tools::RecheckArgs),
     /// Request a whole-repository review at one ref or commit, within a credit
     /// budget.
     ///
     /// Whole-repository reviews are part of the Scheduled scans private beta.
-    /// An organization administrator can request access in Settings →
-    /// Organization → Private beta in the Proofline console.
     ///
     /// GitHub resolves a ref once and the review records the exact commit.
     /// You can also give the full commit SHA. Proofline reads the repository's
     /// files at that commit. File analysis is currently unavailable.
+    #[command(after_long_help = api::PRIVATE_BETA_GUIDANCE)]
     Scan(scan::ScanArgs),
     /// List the recorded runs of a pull request.
     History(tools::HistoryArgs),
@@ -498,15 +523,13 @@ enum Command {
     Doctor(doctor::DoctorArgs),
     /// Read a bounded, untrusted finding fix prompt as JSON.
     ///
-    /// Fix prompts are in private beta (`beta-fixes`). An organization
-    /// administrator can request access in Settings → Organization → Private
-    /// beta in the Proofline console.
+    /// Fix prompts are in private beta (`beta-fixes`).
+    #[command(after_long_help = api::PRIVATE_BETA_GUIDANCE)]
     FixPrompt { finding_id: Uuid },
     /// Export one page of analytics as CSV or NDJSON.
     ///
-    /// Analytics exports are in private beta (`beta-pr-automation`). An
-    /// organization administrator can request access in Settings →
-    /// Organization → Private beta in the Proofline console.
+    /// Analytics exports are in private beta (`beta-pr-automation`).
+    #[command(after_long_help = api::PRIVATE_BETA_GUIDANCE)]
     Export(tools::ExportArgs),
     /// Print a shell completion script to standard output.
     ///
@@ -585,17 +608,16 @@ enum Command {
     Stop(StopArgs),
     /// Show the findings of the latest review of a commit or pull request.
     Findings(FindingsArgs),
-    /// Forward a coding agent's stdio messages to this console's MCP server.
+    /// Retired local MCP bridge; exits with the hosted server's address.
+    #[command(hide = true)]
     Mcp,
     /// Commands for a CI job.
     #[command(subcommand)]
     Ci(CiCommand),
     /// Upload coverage reports produced by your CI.
     ///
-    /// Coverage uploads are in private beta (`beta-pr-automation`). An
-    /// organization administrator can request access in Settings →
-    /// Organization → Private beta in the Proofline console.
-    #[command(subcommand)]
+    /// Coverage uploads are in private beta (`beta-pr-automation`).
+    #[command(subcommand, after_long_help = api::PRIVATE_BETA_GUIDANCE)]
     Coverage(coverage::Command),
     /// Capture a PostgreSQL catalog snapshot in CI and upload it.
     ///
@@ -620,16 +642,17 @@ enum CiCommand {
     /// job that grants `id-token: write` exchanges its OIDC token for a one-hour
     /// token that reads its repository's reviews, and needs no organization ID.
     /// Such a job on a `pull_request` event that finds no review after two
-    /// minutes asks once for a withheld review of its head.
+    /// minutes asks once for a withheld review of its head. A GitLab CI job
+    /// that declares an `id_tokens` entry named `PROOFLINE_ID_TOKEN`, with
+    /// this console's `/ci` URL as its `aud`, exchanges that token the same
+    /// way, and a merge request pipeline asks for the review.
     Review(CiReviewArgs),
     /// Wait for Proofline to record a check of the deploys of the commit
     /// under test and exit by what the checks recorded.
     ///
-    /// Verify is in private beta. An organization administrator
-    /// asks for access on the Private beta page of the organization's
-    /// settings in the Proofline console. Until then, Proofline records no
-    /// checks for the organization's deploys: they read UNVERIFIED and the
-    /// command exits 2.
+    /// Verify is in private beta. Until the organization is admitted,
+    /// Proofline records no checks for its deploys. They read UNVERIFIED
+    /// and the command exits 2.
     ///
     /// It reads the deploys of the commit in the repository, keeps those that
     /// `--github-environment`, `--environment-id`, `--aws-run`, `--task`,
@@ -674,14 +697,15 @@ enum CiCommand {
     ///   4  Proofline or, during credential renewal, GitHub's OIDC issuer
     ///      could not be reached or failed transiently on the first read
     ///      or on five reads in a row
-    #[command(verbatim_doc_comment)]
+    #[command(verbatim_doc_comment, after_long_help = api::PRIVATE_BETA_GUIDANCE)]
     Deploy(deploy::CiDeployArgs),
 }
 
 #[derive(Debug, Args)]
 struct CiReviewArgs {
     /// Full commit SHA under test. Defaults to `COMMIT_SHA`, then the pull
-    /// request's head on a GitHub Actions pull-request event, then `GITHUB_SHA`.
+    /// request's head on a GitHub Actions pull-request event, then `GITHUB_SHA`,
+    /// then a GitLab CI job's merge request head or `CI_COMMIT_SHA`.
     #[arg(long, value_name = "SHA")]
     commit: Option<String>,
     /// Also write the review as SARIF 2.1.0 to this file.
@@ -735,7 +759,7 @@ struct LoginArgs {
     #[arg(
         long,
         value_name = "github/LOGIN|gitlab/GROUP_PATH",
-        help = "The organization to sign in to, as github/LOGIN or gitlab/GROUP_PATH. The approval then grants only that organization, whichever one the browser last used"
+        help = "Limit sign-in to this GitHub organization or GitLab group. With Clerk, this uses the default review scopes unless you specify scopes. For MCP, use --org ORGANIZATION_ID instead"
     )]
     organization: Option<String>,
 }
@@ -745,8 +769,9 @@ struct RepositoryArgs {
     /// Connected repository name or clone URL. Defaults to the checkout's remote.
     #[arg(long, value_name = "NAME_OR_URL")]
     repo: Option<String>,
-    /// Source provider. Hosts starting with `gitlab.` default to GitLab.
-    /// Other hosts default to GitHub. Set gitlab for a custom GitLab hostname.
+    /// Source provider. `github.com` is GitHub and hosts starting with
+    /// `gitlab.` are GitLab. For another host the CLI uses the provider your
+    /// organization registers the repository under.
     #[arg(long, env = "PROOFLINE_SOURCE_PROVIDER")]
     source_provider: Option<SourceProvider>,
     /// Git remote that names the repository.
@@ -762,6 +787,10 @@ enum SourceProvider {
 }
 
 impl SourceProvider {
+    /// The order a host that settles no provider is asked about: GitHub
+    /// first, which earlier versions assumed for every such host.
+    const ASK_ORDER: [Self; 3] = [Self::Github, Self::Gitlab, Self::Git];
+
     const fn as_str(self) -> &'static str {
         match self {
             Self::Github => "github",
@@ -770,13 +799,17 @@ impl SourceProvider {
         }
     }
 
-    /// The provider of a remote on `host`: the one `--source-provider`
-    /// chose, else the default for the normalized remote hostname.
-    fn for_host(chosen: Option<Self>, host: &str) -> Self {
+    /// The provider of a remote on `host` when the checkout alone settles
+    /// it: the one `--source-provider` chose, else GitHub for github.com and
+    /// GitLab for a `gitlab.` hostname. Any other normalized hostname can be
+    /// a self-managed GitLab, an Enterprise Server or a plain Git server, so
+    /// only the organization's registration tells ([`remote_source`]).
+    fn for_host(chosen: Option<Self>, host: &str) -> Option<Self> {
         match (chosen, host) {
-            (Some(provider), _) => provider,
-            (None, host) if host.starts_with("gitlab.") => Self::Gitlab,
-            (None, _) => Self::Github,
+            (Some(provider), _) => Some(provider),
+            (None, "github.com") => Some(Self::Github),
+            (None, host) if host.starts_with("gitlab.") => Some(Self::Gitlab),
+            (None, _) => None,
         }
     }
 
@@ -823,19 +856,10 @@ impl SourceProvider {
 }
 
 enum RepositorySelector {
+    /// A bare name, whose messages take GitHub's nouns.
     Name(String),
-    Remote(SourceProvider, git::RemoteRepository),
-}
-
-impl RepositorySelector {
-    /// The provider whose nouns the command's messages use. A bare name
-    /// defaults to GitHub.
-    const fn provider(&self) -> SourceProvider {
-        match self {
-            Self::Name(_) => SourceProvider::Github,
-            Self::Remote(provider, _) => *provider,
-        }
-    }
+    /// A remote and the provider its host or `--source-provider` settles.
+    Remote(Option<SourceProvider>, git::RemoteRepository),
 }
 
 #[derive(Debug, Args)]
@@ -1104,7 +1128,16 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
     if let Err(error) = tls::trust(cli.ca_cert.as_deref()) {
         if matches!(cli.command, Command::Init(_)) {
             // Trust is loaded before init can run its interactive sign-in preflight.
-            init::preflight_hint()?;
+            let origin = Origin::parse(&cli.base_url).ok();
+            let ca_cert = setup::explicit_ca_cert(
+                cli.ca_cert.as_deref(),
+                std::env::var_os("PROOFLINE_CA_CERT").as_deref(),
+            );
+            init::preflight_hint(
+                &init::current_program(),
+                origin.as_ref(),
+                ca_cert.as_deref(),
+            );
         }
         return Err(error.into());
     }
@@ -1170,7 +1203,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                     (!stored).then_some(organization),
                     follow_ca.as_deref(),
                 );
-                command.print_result(&result, verdict, &prefix, color.stdout())
+                command.print_result(&result, verdict, &prefix, organization, color.stdout())
             } else {
                 write!(std::io::stdout().lock(), "{}", setup::GUIDE)?;
                 Ok(Verdict::Done)
@@ -1181,13 +1214,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             organization,
             command: None,
         } => {
-            let url = match (organization.as_deref(), cli.org) {
-                (Some(slug), _) => {
-                    origin.join(["orgs", "github", slug, "settings", "installation"])
-                }
-                (None, Some(id)) => origin.join(["orgs", "by-id", &id.to_string(), "setup"]),
-                (None, None) => origin.join(["orgs"]),
-            };
+            let url = setup::browser_url(&origin, organization.as_deref(), cli.org);
             writeln!(std::io::stdout().lock(), "{url}")?;
             clerk_pkce::try_open_browser(url.as_str(), print);
             Ok(Verdict::Done)
@@ -1202,7 +1229,12 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         Command::Repos(command) => {
             repositories::run(origin, token, cli.org, command, color.stdout()).await
         }
-        Command::Connect(command) => connections::verify(origin, token, cli.org, command).await,
+        Command::Connect(command) => {
+            connections::verify(origin, token, cli.org, follow_ca.as_deref(), command).await
+        }
+        Command::Env(command) => {
+            environments::run(origin, token, cli.org, command, color.stdout()).await
+        }
         Command::Disconnect(args) => {
             connections::disconnect(origin, token, cli.org, args, color.stdout()).await
         }
@@ -1247,6 +1279,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                 origin,
                 token,
                 cli.org,
+                follow_ca.as_deref(),
                 command.request()?,
                 (
                     |value, style| render::open_fixable_findings(value, pr, style),
@@ -1256,7 +1289,16 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             )
             .await
         }
-        Command::Fix(command) => knowledge::run(origin, token, cli.org, command.request()?).await,
+        Command::Fix(command) => {
+            knowledge::run(
+                origin,
+                token,
+                cli.org,
+                follow_ca.as_deref(),
+                command.request()?,
+            )
+            .await
+        }
         Command::Wiki(command) => {
             let (view, json) = command.view();
             let request = command.request()?;
@@ -1264,12 +1306,23 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                 origin,
                 token,
                 cli.org,
+                follow_ca.as_deref(),
                 request,
                 (view, json, color.stdout()),
             )
             .await
         }
-        Command::Ask(args) => knowledge::ask(origin, token, cli.org, args, color.stdout()).await,
+        Command::Ask(args) => {
+            knowledge::ask(
+                origin,
+                token,
+                cli.org,
+                follow_ca.as_deref(),
+                args,
+                color.stdout(),
+            )
+            .await
+        }
         Command::Architecture {
             environment_id,
             json,
@@ -1278,6 +1331,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                 origin,
                 token,
                 cli.org,
+                follow_ca.as_deref(),
                 (
                     "get_architecture_document",
                     serde_json::json!({"environment_id": environment_id}),
@@ -1286,7 +1340,28 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             )
             .await
         }
-        Command::Plan(command) => knowledge::run(origin, token, cli.org, command.request()).await,
+        Command::Walkthrough { review, json } => {
+            knowledge::walkthrough::read(
+                origin,
+                token,
+                cli.org,
+                follow_ca.as_deref(),
+                review,
+                json,
+                color.stdout(),
+            )
+            .await
+        }
+        Command::Plan(command) => {
+            knowledge::run(
+                origin,
+                token,
+                cli.org,
+                follow_ca.as_deref(),
+                command.request(),
+            )
+            .await
+        }
         Command::Reviews {
             command: Some(tools::ReviewsCommand::Candidates { search, json }),
             ..
@@ -1362,9 +1437,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             tools::session(&api, command).await
         }
-        Command::Agent(args) => agent::run(args, origin, cli.ca_cert, follow_ca)
-            .await
-            .map(|()| Verdict::Done),
+        Command::Agent(args) => agent::run(args, origin).await.map(|()| Verdict::Done),
         Command::Init(args) => init::run(Http::new(origin)?, token, cli.org, &args).await,
         Command::Login(mut args) => {
             let http = Http::new(origin)?;
@@ -1479,29 +1552,23 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             findings(&api, &args).await
         }
-        Command::Mcp => {
-            let http = Http::new(origin)?;
-            let program = init::program(
-                std::env::current_exe().ok().as_deref(),
-                std::env::var_os("PATH").as_deref(),
-            );
-            let sign_in = credentials::mcp_token(
-                http.origin(),
-                token,
-                cli.org,
-                &program,
-                follow_ca.as_deref(),
-            )
-            .await?;
-            mcp::run(&http, sign_in).await?;
-            Ok(Verdict::Done)
-        }
+        Command::Mcp => Err(mcp_retired(&origin, &init::current_program())),
         Command::Ci(CiCommand::Review(args)) => {
             let commit = ci_commit(args.commit.as_deref())?;
             let http = Http::new(origin)?;
             let event = std::env::var(github_actions::EVENT_NAME).unwrap_or_default();
             let issuer = github_actions::Issuer::from_environment();
-            let result = ci_job(http, token, issuer, &event, cli.org, &args, &commit, color).await;
+            let gitlab = match &token {
+                None => gitlab_ci::Issuer::from_environment(http.origin())?,
+                Some(_) => None,
+            };
+            let result = match gitlab {
+                Some(issuer) => {
+                    let asks = gitlab_ci::merge_request_pipeline();
+                    gitlab_job(http, issuer, asks, cli.org, &args, &commit, color).await
+                }
+                None => ci_job(http, token, issuer, &event, cli.org, &args, &commit, color).await,
+            };
             ci_ending(result)
         }
         Command::Ci(CiCommand::Deploy(mut args)) => {
@@ -1908,19 +1975,24 @@ fn choose_organization(
     }
 }
 
-/// Signs in through Clerk. With `--scope` (and for `init`), the Clerk token is
-/// exchanged for a Proofline token limited to those scopes and then dropped;
-/// without it, the Clerk token is kept for the selected resource.
+/// Only the API token exchange can restrict a Clerk sign-in to a named
+/// organization. It resolves the selector among the authorized connections.
 async fn clerk_login(
     http: &Http,
     clerk: &clerk_sign_in::Settings,
     args: &LoginArgs,
     org: Option<Uuid>,
 ) -> anyhow::Result<Credential> {
+    if args.mcp && args.organization.is_some() {
+        bail!(
+            "Clerk cannot restrict an MCP sign-in by name. Replace --organization with --org ORGANIZATION_ID for MCP, or omit --mcp for a scoped API sign-in"
+        );
+    }
+    let scoped = args.scoped || args.organization.is_some();
     // A Clerk token names no organization, and the stored credential records
     // the one its commands act in. Without --org, an API sign-in asks which
     // organizations it can act in once it holds the token.
-    if !args.scoped && args.mcp && org.is_none() {
+    if args.mcp && org.is_none() {
         bail!(
             "a Clerk sign-in without --scope does not say which organization it acts in; pass --org with the organization ID"
         );
@@ -1936,7 +2008,7 @@ async fn clerk_login(
                 http.origin(),
                 clerk,
                 !args.no_browser,
-                if args.scoped {
+                if scoped {
                     clerk_sign_in::approved_scopes(&args.scopes)
                 } else {
                     &[]
@@ -1947,7 +2019,7 @@ async fn clerk_login(
             Resource::Api,
         )
     };
-    let (credential, kept) = if !args.scoped {
+    let (credential, kept) = if !scoped {
         // Only the organization list names the organization; --org skips it.
         let (organization_id, organization_name) = if let Some(org) = org {
             (org, None)
@@ -2095,12 +2167,12 @@ struct StatusReport {
     server: StatusServer,
     /// Present only when the sign-in may hold the browser-delegated setup grants.
     setup: Option<StatusSetup>,
-    /// The command that renews this sign-in, when it needs one.
+    /// The command that renews this sign-in for its scopes, when it needs one.
     #[serde(skip)]
-    renew: String,
-    /// The sign-in command for its scopes, which a piped expiry line names.
+    login: String,
+    /// The sentence that renews an ended setup delegation.
     #[serde(skip)]
-    login: &'static str,
+    renew_delegation: String,
     /// The gap list on a terminal; on a pipe, the delegation and gap lines.
     #[serde(skip)]
     setup_lines: Vec<String>,
@@ -2205,13 +2277,16 @@ async fn status(
                 )?;
                 writeln!(stdout)?;
             } else {
-                writeln!(stdout, "{}", signed_out_lines(http.origin()).join("\n"))?;
+                let program = init::current_program();
+                let lines = signed_out_lines(&program, http.origin(), org, ca_cert);
+                writeln!(stdout, "{}", lines.join("\n"))?;
             }
             return Ok(Verdict::Blocked);
         }
         Err(error) => return Err(error),
     };
-    let (report, result) = status_report(&http, loaded, view, ca_cert).await;
+    let program = init::current_program();
+    let (report, result) = status_report(&http, loaded, view, &program, ca_cert).await;
     let mut stdout = std::io::stdout().lock();
     match view {
         StatusView::Json => {
@@ -2225,12 +2300,45 @@ async fn status(
     Ok(Verdict::Done)
 }
 
-/// What `status` prints without a sign-in.
-fn signed_out_lines(origin: &Origin) -> [String; 2] {
+/// What `status` prints without a sign-in. Both commands start with
+/// `program` and keep the service, the requested `organization` and an
+/// explicit `ca_cert`, so a copied one signs in where `status` looked.
+fn signed_out_lines(
+    program: &str,
+    origin: &Origin,
+    organization: Option<Uuid>,
+    ca_cert: Option<&std::path::Path>,
+) -> [String; 2] {
+    let prefix = setup::program_prefix(program, Some(origin), organization, ca_cert);
     [
         format!("Not signed in to {origin}."),
-        "Run `proofline init` to sign in and set up an organization, or `proofline login` to sign in to one that is set up. A personal token in PROOFLINE_TOKEN also works.".to_owned(),
+        format!(
+            "Run `{prefix}init` to sign in and set up an organization, or `{prefix}login` to sign in to one that is set up. A personal token in PROOFLINE_TOKEN also works."
+        ),
     ]
+}
+
+/// How `status` tells a person to renew a sign-in with `login`. A stored
+/// sign-in cannot replace `PROOFLINE_TOKEN`, so with one set the repair
+/// replaces or unsets it first, without naming its value.
+fn sign_in_repair(login: &str, environment: bool) -> String {
+    if environment {
+        format!(
+            "PROOFLINE_TOKEN takes precedence over a stored sign-in; replace it with a working token, or unset it and run `{login}`"
+        )
+    } else {
+        format!("run `{login}`")
+    }
+}
+
+/// How `status` tells a person to renew the ended setup delegation with
+/// `init`, which signs in through the browser only without `PROOFLINE_TOKEN`.
+fn delegation_repair(init: &str, environment: bool) -> String {
+    if environment {
+        format!("Unset PROOFLINE_TOKEN, then run `{init}` and approve it in the browser")
+    } else {
+        format!("Run `{init}` and approve it in the browser")
+    }
 }
 
 /// Probes the server with the loaded sign-in and, when it may hold the
@@ -2239,6 +2347,7 @@ async fn status_report(
     http: &Http,
     loaded: credentials::ApiCredential,
     view: StatusView,
+    program: &str,
     ca_cert: Option<&std::path::Path>,
 ) -> (StatusReport, Result<(), ApiError>) {
     let credentials::ApiCredential {
@@ -2259,11 +2368,14 @@ async fn status_report(
     // A stored sign-in names its scopes; an environment token may hold any.
     let has_setup_grant = holds("setup:write") || holds("org:configure");
     let delegates = scopes.is_none() || has_setup_grant;
-    let login = if has_setup_grant {
-        config::LOGIN
-    } else {
-        "proofline login"
-    };
+    // Each repair reaches this service and organization with the running
+    // CLI. `init` requests the setup scopes again; a Clerk sign-in, which
+    // records no scopes, renews through `login`.
+    let prefix =
+        setup::program_prefix(program, Some(http.origin()), Some(organization_id), ca_cert);
+    let login = format!("{prefix}{}", if has_setup_grant { "init" } else { "login" });
+    let environment = credential.source == Source::Environment;
+    let renew_delegation = delegation_repair(&format!("{prefix}init"), environment);
     let expired = credential
         .expires_at
         .is_some_and(|expires_at| expires_at <= device::now());
@@ -2276,12 +2388,6 @@ async fn status_report(
     } else {
         (api.review_filters().await.map(drop), "reviews")
     };
-    let renew = match &result {
-        Err(error) if error.status() == Some(401) && from_clerk => {
-            format!("proofline login --org {organization_id}")
-        }
-        _ => login.to_owned(),
-    };
     let server = StatusServer {
         probe,
         reachable: result
@@ -2293,7 +2399,18 @@ async fn status_report(
     };
     let mut setup_lines = Vec::new();
     let setup = if result.is_ok() && !from_clerk && delegates {
-        Some(setup_diagnostics(&api, http, &credential, view, ca_cert, &mut setup_lines).await)
+        Some(
+            setup_diagnostics(
+                &api,
+                http,
+                &credential,
+                view,
+                ca_cert,
+                &renew_delegation,
+                &mut setup_lines,
+            )
+            .await,
+        )
     } else {
         None
     };
@@ -2317,8 +2434,8 @@ async fn status_report(
         expired,
         server,
         setup,
-        renew,
         login,
+        renew_delegation,
         setup_lines,
     };
     (report, result)
@@ -2370,7 +2487,10 @@ fn status_lines(report: &StatusReport) -> Vec<String> {
         fields.push((
             "Expires",
             if report.expired {
-                format!("expired; run `{}`", report.renew)
+                format!(
+                    "expired; {}",
+                    sign_in_repair(&report.login, report.credential.source == "environment")
+                )
             } else {
                 time_left(expires_at.saturating_sub(device::now()))
             },
@@ -2382,8 +2502,8 @@ fn status_lines(report: &StatusReport) -> Vec<String> {
         match (&server.error, server.http_status) {
             (None, _) => format!("accepted the token for {}", server.probe_label()),
             (Some(_), Some(401)) => format!(
-                "the token is expired, revoked or malformed; run `{}`",
-                report.renew
+                "the token is expired, revoked or malformed; {}",
+                sign_in_repair(&report.login, report.credential.source == "environment")
             ),
             (Some(error), _) => error.clone(),
         },
@@ -2402,8 +2522,8 @@ fn status_lines(report: &StatusReport) -> Vec<String> {
                     format!("delegated for {granted}")
                 } else {
                     format!(
-                        "delegation ended for {granted} because the approving browser sign-in ended; review access still works. Run `{}` and approve it in the browser",
-                        config::LOGIN
+                        "delegation ended for {granted} because the approving browser sign-in ended; review access still works. {}",
+                        report.renew_delegation
                     )
                 },
             ));
@@ -2452,7 +2572,10 @@ fn piped_status_lines(report: &StatusReport) -> Vec<String> {
     }
     if let Some(expires_at) = report.expires_at {
         lines.push(if report.expired {
-            format!("expires: expired; run `{}`", report.login)
+            format!(
+                "expires: expired; {}",
+                sign_in_repair(&report.login, report.credential.source == "environment")
+            )
         } else {
             format!(
                 "expires: in {} hours",
@@ -2464,8 +2587,8 @@ fn piped_status_lines(report: &StatusReport) -> Vec<String> {
     lines.push(match (&server.error, server.http_status) {
         (None, _) => format!("server: accepted the token for {}", server.probe_label()),
         (Some(_), Some(401)) => format!(
-            "server: the token is expired, revoked or malformed; run `{}`",
-            report.renew
+            "server: the token is expired, revoked or malformed; {}",
+            sign_in_repair(&report.login, report.credential.source == "environment")
         ),
         (Some(error), _) => format!("server: {error}"),
     });
@@ -2482,6 +2605,7 @@ async fn setup_diagnostics(
     credential: &Credential,
     view: StatusView,
     ca_cert: Option<&std::path::Path>,
+    renew_delegation: &str,
     lines: &mut Vec<String>,
 ) -> StatusSetup {
     let pipe = view == StatusView::Pipe;
@@ -2507,8 +2631,7 @@ async fn setup_diagnostics(
             format!("setup delegation: active for {scopes}")
         } else {
             format!(
-                "setup delegation: ended for {scopes} because the approving browser sign-in ended; review access still works. Run `{}` and approve it in the browser",
-                config::LOGIN
+                "setup delegation: ended for {scopes} because the approving browser sign-in ended; review access still works. {renew_delegation}"
             )
         });
     }
@@ -2531,6 +2654,7 @@ async fn setup_diagnostics(
                 let gaps = setup::status_command_lines(
                     setup::status_data(&result),
                     &setup::program_prefix(&program, Some(http.origin()), target, ca_cert),
+                    credential.organization_id,
                     layout,
                 )?
                 .context("the server returned no setup gap list")?;
@@ -2574,6 +2698,40 @@ async fn repository_selector(args: &RepositoryArgs) -> anyhow::Result<Repository
     };
     let provider = SourceProvider::for_host(args.source_provider, &remote.host);
     Ok(RepositorySelector::Remote(provider, remote))
+}
+
+/// Resolves `remote` under the provider the selector settled. Without one,
+/// asks the server under each provider in turn, since the organization
+/// registers the remote's host under exactly one.
+async fn remote_source(
+    api: &Api,
+    settled: Option<SourceProvider>,
+    remote: &git::RemoteRepository,
+    read: RepositoryRead,
+) -> anyhow::Result<(String, Uuid, SourceProvider)> {
+    if let Some(provider) = settled {
+        let (name, id) = api.resolve_source(provider.as_str(), remote, read).await?;
+        return Ok((name, id, provider));
+    }
+    for provider in SourceProvider::ASK_ORDER {
+        match api.resolve_source(provider.as_str(), remote, read).await {
+            Ok((name, id)) => return Ok((name, id, provider)),
+            Err(error) if error.status() == Some(404) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(unregistered(api, remote))
+}
+
+/// Why a remote whose host settles no provider could not be used: no
+/// provider the server was asked about has it.
+fn unregistered(api: &Api, remote: &git::RemoteRepository) -> anyhow::Error {
+    anyhow::anyhow!(
+        "organization {} registers no repository {} on {} that this token can read, under GitHub, GitLab or plain Git; check the remote and the token's repositories, or name the provider with --source-provider or PROOFLINE_SOURCE_PROVIDER",
+        api.organization_id(),
+        remote.full_name,
+        remote.host
+    )
 }
 
 /// The one candidate whose name is `name`, ignoring case, with the name as
@@ -2623,19 +2781,18 @@ async fn locate_repository(
     args: &RepositoryArgs,
     read: RepositoryRead,
 ) -> anyhow::Result<(String, Uuid, SourceProvider)> {
-    let selector = repository_selector(args).await?;
-    let provider = selector.provider();
-    let (name, id) = match selector {
+    let name = match repository_selector(args).await? {
         RepositorySelector::Remote(provider, remote) => {
-            api.resolve_source(provider.as_str(), &remote, read).await?
+            return remote_source(api, provider, &remote, read).await;
         }
-        RepositorySelector::Name(name) => match read {
-            RepositoryRead::Connected => connected(api, name, api.repository_names().await?)?,
-            RepositoryRead::Scan => connected(api, name, api.scan_repository_names().await?)?,
-            RepositoryRead::History => reviewed(api, &name, api.review_filters().await?)?,
-        },
+        RepositorySelector::Name(name) => name,
     };
-    Ok((name, id, provider))
+    let (name, id) = match read {
+        RepositoryRead::Connected => connected(api, name, api.repository_names().await?)?,
+        RepositoryRead::Scan => connected(api, name, api.scan_repository_names().await?)?,
+        RepositoryRead::History => reviewed(api, &name, api.review_filters().await?)?,
+    };
+    Ok((name, id, SourceProvider::Github))
 }
 
 fn connected(api: &Api, name: String, names: RepositoryNames) -> anyhow::Result<(String, Uuid)> {
@@ -2688,14 +2845,12 @@ async fn pull_request_runs(
     number: u64,
     cursor: Option<&str>,
 ) -> anyhow::Result<PullRequestRuns> {
-    let selector = repository_selector(args).await?;
-    let provider = selector.provider();
-    let (full_name, repository_id) = match selector {
+    let (full_name, repository_id, provider) = match repository_selector(args).await? {
         RepositorySelector::Remote(provider, remote) => {
-            api.resolve_source(provider.as_str(), &remote, RepositoryRead::History)
-                .await?
+            remote_source(api, provider, &remote, RepositoryRead::History).await?
         }
         RepositorySelector::Name(name) => {
+            let provider = SourceProvider::Github;
             let (raw, filters) = api
                 .pull_request_reviews(route_name(&name), number, cursor)
                 .await?;
@@ -2715,7 +2870,7 @@ async fn pull_request_runs(
                     scoped: false,
                 });
             }
-            (full_name, repository_id)
+            (full_name, repository_id, provider)
         }
     };
     let raw = api
@@ -3256,9 +3411,20 @@ fn say_not_complete(ended: Outcome, style: Style) {
     say(&format!("{} {detail}", style.paint(Sgr::Yellow, prefix)));
 }
 
+/// The refusal of the retired `proofline mcp` stdio bridge, which names the
+/// hosted endpoint and the command that replaces an agent's entry for it.
+fn mcp_retired(origin: &Origin, program: &str) -> anyhow::Error {
+    let prefix = setup::program_prefix(program, Some(origin), None, None);
+    anyhow::anyhow!(
+        "`proofline mcp` is retired. Coding agents connect to Proofline's hosted MCP server at {}/mcp and sign in through the browser. Run `{prefix}agent install CLIENT`, where CLIENT is claude-code, codex, cursor, gemini or kiro, to replace the agent's proofline entry.",
+        origin.as_key()
+    )
+}
+
 /// The commit a CI job tests: `--commit`, else the runner's `COMMIT_SHA`
 /// (Cloud Build), else the GitHub Actions job's commit: the pull request's head
-/// on a pull-request event, `GITHUB_SHA` otherwise. Only a full SHA is
+/// on a pull-request event, `GITHUB_SHA` otherwise. A GitLab CI job tests its
+/// merge request's source head, or `CI_COMMIT_SHA`. Only a full SHA is
 /// accepted, never a ref.
 fn ci_commit(flag: Option<&str>) -> anyhow::Result<String> {
     let cloud_build = std::env::var("COMMIT_SHA")
@@ -3268,7 +3434,10 @@ fn ci_commit(flag: Option<&str>) -> anyhow::Result<String> {
         (Some(raw), _) => raw.to_owned(),
         (None, Some(raw)) => raw,
         (None, None) => github_actions::commit_under_test()?
-            .context("name the commit under test with --commit, COMMIT_SHA or GITHUB_SHA")?,
+            .or_else(gitlab_ci::commit_under_test)
+            .context(
+                "name the commit under test with --commit, COMMIT_SHA, GITHUB_SHA or CI_COMMIT_SHA",
+            )?,
     };
     Ok(git::commit_sha(&raw)?)
 }
@@ -3318,6 +3487,23 @@ async fn ci_job(
         }
         (token, _) => (connect(http, token, org).await?, None),
     };
+    ci_review(&api, args, commit, request.as_ref(), color).await
+}
+
+/// `ci review` in a GitLab CI job without `PROOFLINE_TOKEN`: the job's ID
+/// token is the credential, and a merge request pipeline (`asks`) may ask
+/// for a review itself.
+async fn gitlab_job(
+    http: Http,
+    issuer: gitlab_ci::Issuer,
+    asks: bool,
+    org: Option<Uuid>,
+    args: &CiReviewArgs,
+    commit: &str,
+    color: Color,
+) -> anyhow::Result<Verdict> {
+    let api = gitlab_ci::api(http.clone(), &issuer, org).await?;
+    let request = github_actions::ReviewRequest::for_merge_request(asks, http, issuer);
     ci_review(&api, args, commit, request.as_ref(), color).await
 }
 
@@ -3728,19 +3914,31 @@ mod tests {
 
     const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
 
-    /// The provider of a remote on gitlab.com, on an Enterprise Server host,
-    /// on github.com, and of a plain Git server chosen with
-    /// `--source-provider git`.
+    /// The provider of a remote on gitlab.com, on an Enterprise Server host
+    /// chosen with `--source-provider github`, on github.com, and of a plain
+    /// Git server chosen with `--source-provider git`.
     fn providers() -> [(&'static str, SourceProvider); 4] {
+        let on = |chosen, host| SourceProvider::for_host(chosen, host).unwrap();
         [
-            ("gitlab.com", SourceProvider::for_host(None, "gitlab.com")),
-            ("ghe", SourceProvider::for_host(None, "github.example.com")),
-            ("github.com", SourceProvider::for_host(None, "github.com")),
+            ("gitlab.com", on(None, "gitlab.com")),
             (
-                "git",
-                SourceProvider::for_host(Some(SourceProvider::Git), "git.example.com"),
+                "ghe",
+                on(Some(SourceProvider::Github), "github.example.com"),
             ),
+            ("github.com", on(None, "github.com")),
+            ("git", on(Some(SourceProvider::Git), "git.example.com")),
         ]
+    }
+
+    #[test]
+    fn only_a_recognized_host_settles_its_provider() {
+        let settled = |host| SourceProvider::for_host(None, host).map(SourceProvider::as_str);
+        assert_eq!(settled("github.com"), Some("github"));
+        assert_eq!(settled("gitlab.com"), Some("gitlab"));
+        assert_eq!(settled("gitlab.example.test"), Some("gitlab"));
+        // A self-managed GitLab and an Enterprise Server host look alike.
+        assert_eq!(settled("code.example.test"), None);
+        assert_eq!(settled("github.example.com"), None);
     }
 
     #[tokio::test]
@@ -3771,6 +3969,7 @@ mod tests {
                 "github",
             ),
         ] {
+            let provider = Some(provider);
             let selector = repository_selector(&RepositoryArgs {
                 repo: Some(url.to_owned()),
                 source_provider: chosen,
@@ -3781,7 +3980,7 @@ mod tests {
             let RepositorySelector::Remote(source, remote) = selector else {
                 panic!("expected a remote")
             };
-            assert_eq!(source.as_str(), provider);
+            assert_eq!(source.map(SourceProvider::as_str), provider);
             assert_eq!(remote.host, host);
             assert_eq!(remote.full_name, "team/sub/api");
         }
@@ -3855,16 +4054,6 @@ mod tests {
         assert_eq!(said[1], ["No runs recorded for this pull request."]);
         assert_eq!(said[2], ["No runs recorded for this pull request."]);
         assert_eq!(said[3], ["No runs recorded for this change."]);
-    }
-
-    #[test]
-    fn a_bare_repository_name_takes_githubs_nouns() {
-        assert_eq!(
-            RepositorySelector::Name("acme/api".to_owned())
-                .provider()
-                .change_request(),
-            "pull request"
-        );
     }
 
     #[test]
@@ -4085,7 +4274,34 @@ mod tests {
         let issued = Arc::new(Mutex::new(0_u32));
         let exchanged = Arc::new(Mutex::new(0_u32));
         let reads = Arc::new(Mutex::new(0_u32));
+        let lifetime = match exchange {
+            Exchange::Grants(lifetime) | Exchange::ThenAnswers(lifetime, _) => lifetime,
+        };
         let app = Router::new()
+            // A GitLab CI job's exchange and its review request.
+            .route(
+                "/api/v1/ci/gitlab/credentials",
+                post(move || async move {
+                    let now = i64::try_from(device::now()).unwrap();
+                    Json(json!({
+                        "organization_id": ORG,
+                        "repository_id": REPOSITORY,
+                        "token": "plj_gitlab-job",
+                        "expires_at": rfc3339(now + lifetime),
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/ci/gitlab/review",
+                post(|| async {
+                    Json(json!({
+                        "review_id": REQUESTED,
+                        "run_number": 1,
+                        "existing": false,
+                        "automatic_reviews_paused": false,
+                    }))
+                }),
+            )
             .route(
                 "/github/token",
                 get(move || {
@@ -4320,6 +4536,91 @@ mod tests {
                 assert!(last >= Duration::from_secs(180), "{case}: {last:?}");
                 assert_eq!(issued, usize::from(!stored_token), "{case}");
             }
+        }
+        ticker.abort();
+    }
+
+    /// A GitLab CI job's ID token is its credential for the whole run: each
+    /// renewal exchanges that token again, and a merge request pipeline asks
+    /// once with it, two minutes in. Any other pipeline asks for nothing.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_gitlab_merge_request_pipeline_asks_once_with_its_id_token() {
+        use base64::Engine as _;
+
+        // As above, a 10 ms ticker bounds each jump of the paused clock.
+        let ticker = tokio::spawn(async {
+            for _ in 0..1_000_000 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        for (asks, verdict) in [(true, Verdict::Done), (false, Verdict::Unavailable)] {
+            let start = tokio::time::Instant::now();
+            // A one-minute credential is renewed while the job waits.
+            let (origin, received) = console(start, Grant::Completes, Exchange::Grants(60)).await;
+            let origin = Origin::parse(&origin).unwrap();
+            let encode =
+                |part: String| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(part);
+            let id_token = format!(
+                "{}.{}.signature",
+                encode("{}".to_owned()),
+                encode(json!({ "aud": origin.join(["ci"]).as_str() }).to_string()),
+            );
+            let issuer = gitlab_ci::Issuer::new(&id_token, &origin).unwrap();
+            let args = CiReviewArgs {
+                commit: None,
+                sarif: None,
+                annotations: false,
+                json: false,
+                timeout: 3,
+                fail_on: None,
+                repository: RepositoryArgs {
+                    repo: Some("acme/app".to_owned()),
+                    source_provider: None,
+                    remote: "origin".to_owned(),
+                },
+            };
+            let http = Http::new(origin).unwrap();
+            let ended = gitlab_job(http, issuer, asks, None, &args, HEAD, Color::Never)
+                .await
+                .unwrap();
+            assert_eq!(ended, verdict, "asks {asks}");
+
+            let received = received.lock().unwrap().clone();
+            let sent = |request: &str| -> Vec<_> {
+                received
+                    .iter()
+                    .filter(|(sent, ..)| sent == request)
+                    .cloned()
+                    .collect()
+            };
+            let exchanges = sent("POST /api/v1/ci/gitlab/credentials");
+            assert!(exchanges.len() > 1, "asks {asks}: {received:?}");
+            for (_, _, bearer, query) in &exchanges {
+                assert_eq!(*bearer, format!("Bearer {id_token}"), "asks {asks}");
+                assert_eq!(query, "", "asks {asks}");
+            }
+            let requests = sent("POST /api/v1/ci/gitlab/review");
+            if asks {
+                let [(_, at, bearer, query)] = requests.as_slice() else {
+                    panic!("{received:?}");
+                };
+                assert!(
+                    (REQUEST_AFTER..REQUEST_AFTER + Duration::from_secs(1)).contains(at),
+                    "{at:?}"
+                );
+                // The signed token is the whole request: no head, no query.
+                assert_eq!(*bearer, format!("Bearer {id_token}"));
+                assert_eq!(query, "");
+            } else {
+                assert!(requests.is_empty(), "{received:?}");
+                let last = received.iter().map(|(_, at, ..)| *at).max().unwrap();
+                assert!(last >= Duration::from_secs(180), "{last:?}");
+            }
+            // Nothing went to the GitHub Actions routes.
+            assert!(
+                received.iter().all(|(sent, ..)| !sent.contains("github")),
+                "{received:?}"
+            );
         }
         ticker.abort();
     }
@@ -4963,8 +5264,11 @@ mod tests {
                 }),
                 ..StatusSetup::default()
             }),
-            renew: "proofline login".to_owned(),
-            login: "proofline login",
+            login: "proofline --org 00000000-0000-0000-0000-000000000001 login".to_owned(),
+            renew_delegation: delegation_repair(
+                "proofline --org 00000000-0000-0000-0000-000000000001 init",
+                false,
+            ),
             setup_lines,
         }
     }
@@ -4991,18 +5295,20 @@ mod tests {
             ]
         );
 
-        // An expired token names the scope's sign-in, and a refused probe the renewal.
+        // An expired token and a refused probe both name the scope's sign-in.
         let mut refused = report(None, Vec::new());
         refused.expired = true;
-        refused.renew = "proofline login --org 00000000-0000-0000-0000-000000000001".to_owned();
         refused.server.accepted = false;
         refused.server.http_status = Some(401);
         refused.server.error = Some("unauthorized".to_owned());
         let lines = piped_status_lines(&refused);
-        assert_eq!(lines[4], "expires: expired; run `proofline login`");
+        assert_eq!(
+            lines[4],
+            "expires: expired; run `proofline --org 00000000-0000-0000-0000-000000000001 login`"
+        );
         assert_eq!(
             lines[5],
-            "server: the token is expired, revoked or malformed; run `proofline login --org 00000000-0000-0000-0000-000000000001`"
+            "server: the token is expired, revoked or malformed; run `proofline --org 00000000-0000-0000-0000-000000000001 login`"
         );
         refused.server.http_status = Some(503);
         assert_eq!(piped_status_lines(&refused)[5], "server: unauthorized");
@@ -5014,7 +5320,7 @@ mod tests {
             serde_json::json!(["reviews:read", "setup:write"])
         );
         assert_eq!(json["organization"]["name"], "Acme");
-        for text_only in ["renew", "login", "setup_lines"] {
+        for text_only in ["login", "renew_delegation", "setup_lines"] {
             assert!(json.get(text_only).is_none(), "{json}");
         }
     }
@@ -5123,9 +5429,86 @@ mod tests {
             signed_in_line(&origin, &credential, false),
             "Signed in to https://a.example for organization 00000000-0000-0000-0000-000000000001 with reviews:read scans:request."
         );
-        let [first, second] = signed_out_lines(&origin);
+        let [first, second] = signed_out_lines("proofline", &origin, None, None);
         assert_eq!(first, "Not signed in to https://a.example.");
-        assert!(second.contains("`proofline init`") && second.contains("`proofline login`"));
+        assert!(
+            second.contains("`proofline --base-url https://a.example init`")
+                && second.contains("`proofline --base-url https://a.example login`"),
+            "{second}"
+        );
+        // The default service needs no option, and nothing repeats `--org`.
+        let default = Origin::parse("https://proofline.sh").unwrap();
+        let [_, second] = signed_out_lines("proofline", &default, None, None);
+        assert!(
+            second.starts_with("Run `proofline init` to sign in")
+                && second.contains("or `proofline login` to sign in"),
+            "{second}"
+        );
+        let [_, second] = signed_out_lines(
+            "'/opt/my bin/proofline'",
+            &origin,
+            Some(Uuid::from_u128(1)),
+            Some(std::path::Path::new("/etc/corp certs/root.pem")),
+        );
+        let prefix = "'/opt/my bin/proofline' --base-url https://a.example --org 00000000-0000-0000-0000-000000000001 --ca-cert '/etc/corp certs/root.pem' ";
+        assert!(
+            second.contains(&format!("`{prefix}init`"))
+                && second.contains(&format!("`{prefix}login`")),
+            "{second}"
+        );
+        assert_eq!(second.matches("--org").count(), 2, "{second}");
+    }
+
+    #[test]
+    fn status_repairs_replace_an_environment_token_before_signing_in() {
+        let mut expired = report(None, Vec::new());
+        expired.expired = true;
+        expired.server.accepted = false;
+        expired.server.http_status = Some(401);
+        expired.server.error = Some("unauthorized".to_owned());
+        expired.credential.source = "environment";
+        expired.renew_delegation = delegation_repair(
+            "proofline --org 00000000-0000-0000-0000-000000000001 init",
+            true,
+        );
+        expired.setup = Some(StatusSetup {
+            delegation: Some(StatusDelegation {
+                state: "ended",
+                scopes: vec!["setup:write".to_owned()],
+            }),
+            ..StatusSetup::default()
+        });
+        let replace = "PROOFLINE_TOKEN takes precedence over a stored sign-in; replace it with a working token, or unset it and run `proofline --org 00000000-0000-0000-0000-000000000001 login`";
+        let lines = status_lines(&expired);
+        assert_eq!(lines[4], format!("Expires:       expired; {replace}"));
+        assert_eq!(
+            lines[5],
+            format!("Server:        the token is expired, revoked or malformed; {replace}")
+        );
+        assert_eq!(
+            lines[6],
+            "Setup:         delegation ended for setup because the approving browser sign-in ended; review access still works. Unset PROOFLINE_TOKEN, then run `proofline --org 00000000-0000-0000-0000-000000000001 init` and approve it in the browser"
+        );
+        let piped = piped_status_lines(&expired);
+        assert_eq!(piped[4], format!("expires: expired; {replace}"));
+        assert_eq!(
+            piped[5],
+            format!("server: the token is expired, revoked or malformed; {replace}")
+        );
+
+        // A stored sign-in renews in place.
+        expired.credential.source = "keychain";
+        expired.renew_delegation = delegation_repair(
+            "proofline --org 00000000-0000-0000-0000-000000000001 init",
+            false,
+        );
+        let lines = status_lines(&expired);
+        assert!(lines[4].ends_with(
+            "expired; run `proofline --org 00000000-0000-0000-0000-000000000001 login`"
+        ));
+        assert!(lines[6].ends_with(
+            "review access still works. Run `proofline --org 00000000-0000-0000-0000-000000000001 init` and approve it in the browser"
+        ));
     }
 
     #[test]

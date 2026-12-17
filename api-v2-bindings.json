@@ -1343,6 +1343,70 @@
         "token_scope": "org:read"
       }
     ],
+    "env list": [
+      {
+        "method": "GET",
+        "operation_id": "list_environments",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/environments",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "env status": [
+      {
+        "method": "GET",
+        "operation_id": "get_environment_sync_status",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "env_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/environments/{env_id}/sync-status",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
     "follows list": [
       {
         "method": "GET",

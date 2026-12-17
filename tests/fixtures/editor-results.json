@@ -219,6 +219,7 @@
         "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
         "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
         "current_head": "ffffffffffffffffffffffffffffffffffffffff",
+        "source_provider": null,
         "subjects": [
           {
             "kind": "COMMIT",
@@ -489,6 +490,7 @@
         "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
         "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
         "current_head": null,
+        "source_provider": null,
         "subjects": [],
         "environment_coverage": "unknown",
         "incomplete": [
@@ -565,6 +567,7 @@
         "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
         "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
         "current_head": null,
+        "source_provider": null,
         "subjects": [],
         "environment_coverage": "not checked",
         "incomplete": [
@@ -596,6 +599,151 @@
         "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
         "head": null,
         "current_head": null,
+        "source_provider": null,
+        "subjects": [],
+        "environment_coverage": null,
+        "incomplete": [
+          "Review still running: no result yet.",
+          "Code assessment incomplete: CODE_ASSESSMENT_UNAVAILABLE"
+        ],
+        "items": []
+      }
+    },
+    {
+      "name": "head-changed-on-gitlab-com",
+      "review": {
+        "id": "0190f3a0-0000-7000-8000-000000000013",
+        "kind": "PULL_REQUEST",
+        "status": "RUNNING",
+        "assessment_count": 0,
+        "assessments": [],
+        "code_assessment": null,
+        "base_commit_sha": null,
+        "head_commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "open_items": null,
+        "pull_request_number": 12,
+        "repository_full_name": "acme/platform/api",
+        "run_number": 1,
+        "subjects": [],
+        "repository_url": "https://gitlab.com/acme/platform/api",
+        "source_provider": "gitlab",
+        "current_head_commit_sha": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+      },
+      "result": {
+        "schema": "proofline.editor-result.v1",
+        "outcome": null,
+        "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
+        "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "current_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "source_provider": "gitlab",
+        "subjects": [],
+        "environment_coverage": null,
+        "incomplete": [
+          "Review still running: no result yet.",
+          "Code assessment incomplete: CODE_ASSESSMENT_UNAVAILABLE"
+        ],
+        "items": []
+      }
+    },
+    {
+      "name": "head-changed-on-self-managed-gitlab",
+      "review": {
+        "id": "0190f3a0-0000-7000-8000-000000000013",
+        "kind": "PULL_REQUEST",
+        "status": "RUNNING",
+        "assessment_count": 0,
+        "assessments": [],
+        "code_assessment": null,
+        "base_commit_sha": null,
+        "head_commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "open_items": null,
+        "pull_request_number": 12,
+        "repository_full_name": "acme/platform/api",
+        "run_number": 1,
+        "subjects": [],
+        "repository_url": "https://code.example.test/acme/platform/api",
+        "source_provider": "gitlab",
+        "current_head_commit_sha": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+      },
+      "result": {
+        "schema": "proofline.editor-result.v1",
+        "outcome": null,
+        "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
+        "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "current_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "source_provider": "gitlab",
+        "subjects": [],
+        "environment_coverage": null,
+        "incomplete": [
+          "Review still running: no result yet.",
+          "Code assessment incomplete: CODE_ASSESSMENT_UNAVAILABLE"
+        ],
+        "items": []
+      }
+    },
+    {
+      "name": "head-changed-on-github-enterprise-server",
+      "review": {
+        "id": "0190f3a0-0000-7000-8000-000000000013",
+        "kind": "PULL_REQUEST",
+        "status": "RUNNING",
+        "assessment_count": 0,
+        "assessments": [],
+        "code_assessment": null,
+        "base_commit_sha": null,
+        "head_commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "open_items": null,
+        "pull_request_number": 12,
+        "repository_full_name": "acme/api",
+        "run_number": 1,
+        "subjects": [],
+        "repository_url": "https://ghe.example.test/acme/api",
+        "source_provider": "github",
+        "current_head_commit_sha": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+      },
+      "result": {
+        "schema": "proofline.editor-result.v1",
+        "outcome": null,
+        "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
+        "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "current_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "source_provider": "github",
+        "subjects": [],
+        "environment_coverage": null,
+        "incomplete": [
+          "Review still running: no result yet.",
+          "Code assessment incomplete: CODE_ASSESSMENT_UNAVAILABLE"
+        ],
+        "items": []
+      }
+    },
+    {
+      "name": "head-changed-on-plain-git",
+      "review": {
+        "id": "0190f3a0-0000-7000-8000-000000000013",
+        "kind": "PULL_REQUEST",
+        "status": "RUNNING",
+        "assessment_count": 0,
+        "assessments": [],
+        "code_assessment": null,
+        "base_commit_sha": null,
+        "head_commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "open_items": null,
+        "pull_request_number": 12,
+        "repository_full_name": "acme/api",
+        "run_number": 1,
+        "subjects": [],
+        "repository_url": null,
+        "source_provider": "git",
+        "current_head_commit_sha": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+      },
+      "result": {
+        "schema": "proofline.editor-result.v1",
+        "outcome": null,
+        "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
+        "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        "current_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "source_provider": "git",
         "subjects": [],
         "environment_coverage": null,
         "incomplete": [
@@ -628,6 +776,7 @@
         "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
         "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
         "current_head": null,
+        "source_provider": null,
         "subjects": [],
         "environment_coverage": null,
         "incomplete": [
@@ -694,6 +843,7 @@
         "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
         "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
         "current_head": null,
+        "source_provider": null,
         "subjects": [],
         "environment_coverage": null,
         "incomplete": [
@@ -794,6 +944,7 @@
         "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
         "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
         "current_head": null,
+        "source_provider": null,
         "subjects": [],
         "environment_coverage": null,
         "incomplete": [
@@ -846,6 +997,7 @@
         "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
         "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
         "current_head": null,
+        "source_provider": null,
         "subjects": [],
         "environment_coverage": null,
         "incomplete": [
@@ -879,6 +1031,7 @@
         "review_url": "https://app.proofline.sh/reviews/0190f3a0-0000-7000-8000-00000000r00",
         "head": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
         "current_head": null,
+        "source_provider": null,
         "subjects": [],
         "environment_coverage": null,
         "incomplete": [

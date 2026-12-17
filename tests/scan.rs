@@ -347,12 +347,10 @@ async fn private_beta_advice(origin: &str) {
     let output = cli(origin, &["--ref", "main", "--budget", "5"]).await;
     assert_eq!(output.status.code(), Some(1));
     let message = stderr(&output);
-    let expected = "Whole-repository reviews are part of the Scheduled scans private beta. An organization administrator can request access in Settings → Organization → Private beta.";
-    let advice_lines = message
-        .lines()
-        .filter(|line| line.contains(expected))
-        .count();
-    assert_eq!(advice_lines, 1, "{message}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let expected = "Whole-repository reviews are part of the Scheduled scans private beta. An organization administrator can open Settings → Workspace → General & Notifications → Private beta, select “Show features in private beta” and choose “Request access” for the feature.";
+    assert!(message.contains(expected), "{message}");
+    assert_eq!(message.matches("Settings").count(), 1, "{message}");
     assert!(!message.contains("Settings → Private beta"), "{message}");
     assert!(!message.contains("proofline login"), "{message}");
 }

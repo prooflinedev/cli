@@ -1,4 +1,5 @@
-//! Add one server while retaining the user's other configuration.
+//! Add one hosted MCP server while retaining the user's other configuration,
+//! replacing an installer-written entry for the retired stdio bridge.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -9,7 +10,7 @@ use serde::ser::SerializeMap as _;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Map, Value};
-use toml_edit::{Array, DocumentMut, InlineTable, Item, Table};
+use toml_edit::{DocumentMut, InlineTable, Item, Table};
 
 use super::{Client, InstallError};
 use crate::origin::Origin;
@@ -17,33 +18,36 @@ use crate::unique_json::UniqueJson;
 
 pub(super) enum Update {
     Existing(Option<ClaudeEntry>),
-    Change(Vec<u8>),
+    /// `legacy` is true when the change replaces an installer-written entry
+    /// for the retired `proofline mcp` stdio bridge.
+    Change {
+        bytes: Vec<u8>,
+        legacy: bool,
+    },
 }
 
 impl fmt::Debug for Update {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Existing(_) => formatter.write_str("Existing"),
-            Self::Change(bytes) => formatter
+            Self::Change { bytes, legacy } => formatter
                 .debug_struct("Change")
                 .field("bytes", &bytes.len())
+                .field("legacy", legacy)
                 .finish(),
         }
     }
 }
 
-/// What the registered server command reaches and trusts.
-pub(super) struct Launch<'a> {
-    pub(super) origin: &'a Origin,
-    /// The absolute path of a root bundle given by `--ca-cert` or
-    /// `PROOFLINE_CA_CERT`. The agent starts the server without this
-    /// shell's environment, so the entry names the file itself.
-    pub(super) ca_cert: Option<&'a str>,
+/// The hosted Streamable HTTP MCP endpoint of a Proofline deployment. The
+/// coding agent signs in to it with OAuth, so the entry holds no credential.
+pub(crate) fn endpoint(origin: &Origin) -> String {
+    format!("{}/mcp", origin.as_key())
 }
 
-pub(super) fn snippet(client: Client, launch: &Launch<'_>) -> Result<String, InstallError> {
-    match prepare(client, None, launch)? {
-        Update::Change(bytes) => {
+pub(super) fn snippet(client: Client, origin: &Origin) -> Result<String, InstallError> {
+    match prepare(client, None, origin)? {
+        Update::Change { bytes, .. } => {
             String::from_utf8(bytes).map_err(|_| InstallError::InvalidConfig(client))
         }
         Update::Existing(_) => Err(InstallError::InvalidConfig(client)),
@@ -53,63 +57,86 @@ pub(super) fn snippet(client: Client, launch: &Launch<'_>) -> Result<String, Ins
 pub(super) fn prepare(
     client: Client,
     original: Option<&[u8]>,
-    launch: &Launch<'_>,
+    origin: &Origin,
 ) -> Result<Update, InstallError> {
     match client {
-        Client::Codex => codex(original, launch),
+        Client::Codex => codex(original, origin),
         Client::ClaudeCode | Client::Cursor | Client::Gemini | Client::Kiro => {
-            json(client, original, launch)
+            json(client, original, origin)
         }
     }
 }
 
-fn arguments(launch: &Launch<'_>) -> Vec<String> {
-    let mut arguments = vec!["--base-url".to_owned(), launch.origin.as_key()];
-    if let Some(ca_cert) = launch.ca_cert {
-        arguments.extend(["--ca-cert".to_owned(), ca_cert.to_owned()]);
+/// Whether a stdio launch is one this installer wrote for the retired bridge:
+/// the Proofline executable with `--base-url ORIGIN`, an optional
+/// `--ca-cert PATH`, then `mcp`.
+fn is_legacy_launch(command: &str, args: &[String], running: Option<&Path>) -> bool {
+    legacy_origin(command, args, running).is_some()
+}
+
+fn legacy_origin(command: &str, args: &[String], running: Option<&Path>) -> Option<Origin> {
+    if !is_proofline_command(command, running) {
+        return None;
     }
-    arguments.push("mcp".to_owned());
-    arguments
+    let service = match args {
+        [flag, service, subcommand] if flag == "--base-url" && subcommand == "mcp" => service,
+        [flag, service, ca_flag, ca_cert, subcommand]
+            if flag == "--base-url"
+                && ca_flag == "--ca-cert"
+                && subcommand == "mcp"
+                && !ca_cert.is_empty()
+                && !ca_cert.contains("${") =>
+        {
+            service
+        }
+        _ => return None,
+    };
+    if service.contains("${") {
+        return None;
+    }
+    Origin::parse(service).ok()
 }
 
-fn executable() -> Result<String, InstallError> {
-    std::env::current_exe()
-        .map_err(InstallError::Executable)?
-        .into_os_string()
-        .into_string()
-        .map_err(|_| InstallError::ExecutableEncoding)
+fn running() -> Option<std::path::PathBuf> {
+    std::env::current_exe().ok()
 }
 
-fn codex(original: Option<&[u8]>, launch: &Launch<'_>) -> Result<Update, InstallError> {
+fn codex(original: Option<&[u8]>, origin: &Origin) -> Result<Update, InstallError> {
     let raw = std::str::from_utf8(original.unwrap_or_default())
         .map_err(|_| InstallError::InvalidConfig(Client::Codex))?;
     // TOML diagnostics quote private configuration lines. Keep them out of errors.
     let mut document: DocumentMut = raw
         .parse()
         .map_err(|_| InstallError::InvalidConfig(Client::Codex))?;
-    let mut args = Array::new();
-    for argument in arguments(launch) {
-        args.push(argument);
-    }
+    let url = endpoint(origin);
+    let mut legacy = false;
     match document.get_mut("mcp_servers") {
         None => {
             let mut servers = Table::new();
-            servers.insert("proofline", Item::Table(codex_server(args)?));
+            servers.set_implicit(true);
+            servers.insert("proofline", Item::Table(codex_server(&url)));
             document.insert("mcp_servers", Item::Table(servers));
         }
         Some(Item::Table(servers)) => {
-            if servers.contains_key("proofline") {
-                return Ok(Update::Existing(None));
+            if let Some(existing) = servers.get("proofline") {
+                if !codex_legacy(existing) {
+                    return Ok(Update::Existing(None));
+                }
+                legacy = true;
             }
-            servers.insert("proofline", Item::Table(codex_server(args)?));
+            servers.insert("proofline", Item::Table(codex_server(&url)));
         }
         Some(Item::Value(toml_edit::Value::InlineTable(servers))) => {
-            if servers.contains_key("proofline") {
-                return Ok(Update::Existing(None));
+            if let Some(existing) = servers.get("proofline") {
+                if !existing.as_inline_table().is_some_and(|server| {
+                    codex_launch_legacy(server.get("command"), server.get("args"))
+                }) {
+                    return Ok(Update::Existing(None));
+                }
+                legacy = true;
             }
             let mut server = InlineTable::new();
-            server.insert("command", executable()?.into());
-            server.insert("args", args.into());
+            server.insert("url", url.into());
             servers.insert("proofline", server.into());
         }
         Some(_) => {
@@ -119,14 +146,49 @@ fn codex(original: Option<&[u8]>, launch: &Launch<'_>) -> Result<Update, Install
             });
         }
     }
-    Ok(Update::Change(document.to_string().into_bytes()))
+    Ok(Update::Change {
+        bytes: document.to_string().into_bytes(),
+        legacy,
+    })
 }
 
-fn codex_server(args: Array) -> Result<Table, InstallError> {
+fn codex_legacy(existing: &Item) -> bool {
+    match existing {
+        Item::Table(server) => codex_launch_legacy(
+            server.get("command").and_then(Item::as_value),
+            server.get("args").and_then(Item::as_value),
+        ),
+        Item::Value(toml_edit::Value::InlineTable(server)) => {
+            codex_launch_legacy(server.get("command"), server.get("args"))
+        }
+        _ => false,
+    }
+}
+
+fn codex_launch_legacy(
+    command: Option<&toml_edit::Value>,
+    args: Option<&toml_edit::Value>,
+) -> bool {
+    let (Some(command), Some(args)) = (
+        command.and_then(toml_edit::Value::as_str),
+        args.and_then(toml_edit::Value::as_array),
+    ) else {
+        return false;
+    };
+    let Some(args) = args
+        .iter()
+        .map(|arg| arg.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    is_legacy_launch(command, &args, running().as_deref())
+}
+
+fn codex_server(url: &str) -> Table {
     let mut server = Table::new();
-    server.insert("command", toml_edit::value(executable()?));
-    server.insert("args", toml_edit::value(args));
-    Ok(server)
+    server.insert("url", toml_edit::value(url));
+    server
 }
 
 fn json_servers(
@@ -165,53 +227,66 @@ fn json_servers(
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) enum ClaudeEntry {
     Missing,
-    /// `command` is the executable a stdio entry launches, and `None` for a
-    /// remote entry or one without a string command.
     Present {
+        /// The executable a stdio entry launches, and `None` for a remote
+        /// entry or one without a string command.
         command: Option<String>,
         /// Omitted arguments mean an empty list. Malformed arguments are unknown.
         args: Option<Vec<String>>,
+        /// The URL of a remote entry, and `None` for a stdio entry.
+        url: Option<String>,
     },
 }
 
 impl ClaudeEntry {
-    /// Parses an installer-shaped Proofline stdio launch into its normalized
-    /// service origin and optional `--ca-cert` argument, matching [`arguments`].
-    /// Returns `None` for missing, remote, indirect, variable-expanded or
-    /// malformed launches without touching the filesystem or network.
-    pub(crate) fn installer_launch(
-        &self,
-        running: Option<&Path>,
-    ) -> Option<(Origin, Option<&str>)> {
+    /// The normalized service origin of an installer-written entry for the
+    /// retired `proofline mcp` stdio bridge. Returns `None` for missing,
+    /// remote, indirect, variable-expanded or malformed launches without
+    /// touching the filesystem or network.
+    pub(crate) fn legacy_origin(&self, running: Option<&Path>) -> Option<Origin> {
         let Self::Present {
             command: Some(command),
             args: Some(args),
+            ..
         } = self
         else {
             return None;
         };
-        if !is_proofline_command(command, running) {
-            return None;
+        legacy_origin(command, args, running)
+    }
+
+    /// Whether this entry starts the retired `proofline mcp` bridge: an
+    /// installer-written launch, or a hand-written one that runs the known
+    /// Proofline command or the running binary with only `mcp`, which the CLI
+    /// now refuses. Diagnostic only: the installer replaces just the entries
+    /// [`Self::legacy_origin`] recognizes, because a bare launch names no
+    /// deployment.
+    pub(crate) fn launches_retired_bridge(&self, running: Option<&Path>) -> bool {
+        if self.legacy_origin(running).is_some() {
+            return true;
         }
-        let (service, ca_cert) = match args.as_slice() {
-            [flag, service, subcommand] if flag == "--base-url" && subcommand == "mcp" => {
-                (service.as_str(), None)
-            }
-            [flag, service, ca_flag, ca_cert, subcommand]
-                if flag == "--base-url" && ca_flag == "--ca-cert" && subcommand == "mcp" =>
-            {
-                if ca_cert.is_empty() || ca_cert.contains("${") {
-                    return None;
-                }
-                (service.as_str(), Some(ca_cert.as_str()))
-            }
-            _ => return None,
+        let Self::Present {
+            command: Some(command),
+            args: Some(args),
+            ..
+        } = self
+        else {
+            return false;
         };
+        matches!(args.as_slice(), [subcommand] if subcommand == "mcp")
+            && is_proofline_command(command, running)
+    }
+
+    /// The deployment a remote entry's literal `ORIGIN/mcp` URL reaches.
+    pub(crate) fn hosted_origin(&self) -> Option<Origin> {
+        let Self::Present { url: Some(url), .. } = self else {
+            return None;
+        };
+        let service = url.strip_suffix("/mcp")?;
         if service.contains("${") {
             return None;
         }
-        let origin = Origin::parse(service).ok()?;
-        Some((origin, ca_cert))
+        Origin::parse(service).ok()
     }
 }
 
@@ -237,12 +312,60 @@ pub(super) fn claude_entry(bytes: &[u8]) -> Result<ClaudeEntry, InstallError> {
     let (_, _, servers) = json_servers(Client::ClaudeCode, Some(bytes))?;
     Ok(servers
         .proofline()
-        .map_or(ClaudeEntry::Missing, claude_server))
+        .map_or(ClaudeEntry::Missing, |(_, raw)| claude_server(raw)))
+}
+
+/// What Claude Code records for one project directory in the user
+/// `.claude.json`: its local-scope server and its answers about the
+/// project's `.mcp.json` servers.
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub(crate) struct ClaudeProject {
+    /// The local-scope `proofline` server.
+    pub(crate) entry: ClaudeEntry,
+    /// Whether `disabledMcpjsonServers` declines the project's `proofline` server.
+    pub(crate) declined: bool,
+}
+
+/// Reads `projects[<project>]`, keyed by the directory Claude Code starts in.
+pub(super) fn claude_project(bytes: &[u8], project: &Path) -> Result<ClaudeProject, InstallError> {
+    let shape = || InstallError::ConfigShape {
+        client: Client::ClaudeCode,
+        member: "projects",
+    };
+    let root: Map<String, Value> = serde_json::from_slice(bytes).map_err(|_| shape())?;
+    let record = match root.get("projects") {
+        None => None,
+        Some(Value::Object(projects)) => project.to_str().and_then(|key| projects.get(key)),
+        Some(_) => return Err(shape()),
+    };
+    let Some(record) = record else {
+        return Ok(ClaudeProject {
+            entry: ClaudeEntry::Missing,
+            declined: false,
+        });
+    };
+    let record = record.as_object().ok_or_else(shape)?;
+    let entry = match record.get("mcpServers") {
+        None => ClaudeEntry::Missing,
+        Some(Value::Object(servers)) => servers
+            .get("proofline")
+            .map_or(ClaudeEntry::Missing, claude_value),
+        Some(_) => return Err(shape()),
+    };
+    let declined = match record.get("disabledMcpjsonServers") {
+        None => false,
+        Some(Value::Array(names)) => names.iter().any(|name| name == "proofline"),
+        Some(_) => return Err(shape()),
+    };
+    Ok(ClaudeProject { entry, declined })
 }
 
 fn claude_server(raw: &RawValue) -> ClaudeEntry {
     // The raw value already parsed as JSON, so only a non-object yields no command.
-    let server: Value = serde_json::from_str(raw.get()).unwrap_or(Value::Null);
+    claude_value(&serde_json::from_str(raw.get()).unwrap_or(Value::Null))
+}
+
+fn claude_value(server: &Value) -> ClaudeEntry {
     let stdio = server
         .get("type")
         .is_none_or(|kind| kind.as_str() == Some("stdio"));
@@ -255,32 +378,50 @@ fn claude_server(raw: &RawValue) -> ClaudeEntry {
         || Some(Vec::new()),
         |value| Vec::<String>::deserialize(value).ok(),
     );
-    ClaudeEntry::Present { command, args }
+    // Cursor and Kiro name the endpoint `url`, and Gemini CLI `httpUrl`.
+    let url = ["url", "httpUrl"]
+        .into_iter()
+        .find_map(|key| server.get(key).and_then(Value::as_str))
+        .filter(|_| command.is_none())
+        .map(str::to_owned);
+    ClaudeEntry::Present { command, args, url }
 }
 
-fn json(
-    client: Client,
-    original: Option<&[u8]>,
-    launch: &Launch<'_>,
-) -> Result<Update, InstallError> {
-    let (mut document, position, mut servers) = json_servers(client, original)?;
-    if let Some(server) = servers.proofline() {
-        let entry = (client == Client::ClaudeCode).then(|| claude_server(server));
-        return Ok(Update::Existing(entry));
-    }
+/// The client's remote server entry: Claude Code needs the `http` type,
+/// Gemini CLI names a Streamable HTTP endpoint `httpUrl`, and Cursor and Kiro
+/// take a bare `url`.
+fn hosted_server(client: Client, url: String) -> Map<String, Value> {
     let mut server = Map::new();
-    if matches!(client, Client::Cursor | Client::ClaudeCode) {
-        server.insert("type".to_owned(), Value::String("stdio".to_owned()));
+    if client == Client::ClaudeCode {
+        server.insert("type".to_owned(), Value::String("http".to_owned()));
     }
-    server.insert("command".to_owned(), Value::String(executable()?));
-    server.insert(
-        "args".to_owned(),
-        Value::Array(arguments(launch).into_iter().map(Value::String).collect()),
-    );
-    servers.0.push((
-        "proofline".to_owned(),
-        to_raw_value(&Value::Object(server)).map_err(|_| InstallError::InvalidConfig(client))?,
-    ));
+    let key = if client == Client::Gemini {
+        "httpUrl"
+    } else {
+        "url"
+    };
+    server.insert(key.to_owned(), Value::String(url));
+    server
+}
+
+fn json(client: Client, original: Option<&[u8]>, origin: &Origin) -> Result<Update, InstallError> {
+    let (mut document, position, mut servers) = json_servers(client, original)?;
+    let mut legacy = None;
+    if let Some((index, raw)) = servers.proofline() {
+        let entry = claude_server(raw);
+        if entry.legacy_origin(running().as_deref()).is_none() {
+            return Ok(Update::Existing(
+                (client == Client::ClaudeCode).then_some(entry),
+            ));
+        }
+        legacy = Some(index);
+    }
+    let server = to_raw_value(&Value::Object(hosted_server(client, endpoint(origin))))
+        .map_err(|_| InstallError::InvalidConfig(client))?;
+    match legacy {
+        Some(index) => servers.0[index].1 = server,
+        None => servers.0.push(("proofline".to_owned(), server)),
+    }
     let value = to_raw_value(&servers).map_err(|_| InstallError::InvalidConfig(client))?;
     match position {
         Some(index) => document.0[index].1 = value,
@@ -289,17 +430,20 @@ fn json(
     let mut bytes =
         serde_json::to_vec_pretty(&document).map_err(|_| InstallError::InvalidConfig(client))?;
     bytes.push(b'\n');
-    Ok(Update::Change(bytes))
+    Ok(Update::Change {
+        bytes,
+        legacy: legacy.is_some(),
+    })
 }
 
 struct RawObject(Vec<(String, Box<RawValue>)>);
 
 impl RawObject {
-    fn proofline(&self) -> Option<&RawValue> {
+    fn proofline(&self) -> Option<(usize, &RawValue)> {
         self.0
             .iter()
-            .find(|(key, _)| key == "proofline")
-            .map(|(_, raw)| raw.as_ref())
+            .position(|(key, _)| key == "proofline")
+            .map(|index| (index, self.0[index].1.as_ref()))
     }
 }
 
@@ -351,40 +495,87 @@ impl<'de> Visitor<'de> for RawObjectVisitor {
 mod tests {
     use super::*;
 
-    #[test]
-    fn claude_installer_launch_round_trips_generated_entries_and_normalizes_origins() {
-        let running = std::env::current_exe().unwrap();
-        let origin = Origin::parse("https://private.example:8443").unwrap();
-        for ca_cert in [None, Some("/etc/ssl/team root.pem")] {
-            let rendered = snippet(
-                Client::ClaudeCode,
-                &Launch {
-                    origin: &origin,
-                    ca_cert,
-                },
-            )
-            .unwrap();
-            let entry = claude_entry(rendered.as_bytes()).unwrap();
-            assert_eq!(
-                entry.installer_launch(Some(&running)),
-                Some((origin.clone(), ca_cert))
-            );
-        }
+    const LEGACY: &str = r#"{"mcpServers":{"other":{"command":"x"},"proofline":{"type":"stdio","command":"/opt/bin/proofline","args":["--base-url","https://old.example","--ca-cert","/etc/ssl/root.pem","mcp"]}},"theme":"dark"}"#;
 
-        let normalized = claude_entry(
-            br#"{"mcpServers":{"proofline":{"command":"/opt/proofline","args":["--base-url","HTTPS://PRIVATE.EXAMPLE:443/","mcp"]}}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            normalized.installer_launch(None),
-            Some((Origin::parse("https://private.example").unwrap(), None))
-        );
+    fn change(update: Update) -> (String, bool) {
+        match update {
+            Update::Change { bytes, legacy } => (String::from_utf8(bytes).unwrap(), legacy),
+            Update::Existing(_) => panic!("expected a change"),
+        }
     }
 
     #[test]
-    fn claude_installer_launch_leaves_remote_indirect_and_malformed_entries_unclassified() {
-        let cases = [
-            r#"{"mcpServers":{}}"#,
+    fn each_client_gets_the_hosted_endpoint_of_a_custom_deployment() {
+        let origin = Origin::parse("https://private.example:8443/").unwrap();
+        let url = "https://private.example:8443/mcp";
+        let json = |client| {
+            serde_json::from_str::<Value>(&snippet(client, &origin).unwrap()).unwrap()["mcpServers"]
+                ["proofline"]
+                .clone()
+        };
+        assert_eq!(
+            json(Client::ClaudeCode),
+            serde_json::json!({"type": "http", "url": url})
+        );
+        assert_eq!(json(Client::Cursor), serde_json::json!({"url": url}));
+        assert_eq!(json(Client::Kiro), serde_json::json!({"url": url}));
+        assert_eq!(json(Client::Gemini), serde_json::json!({"httpUrl": url}));
+        assert_eq!(
+            snippet(Client::Codex, &origin).unwrap(),
+            format!("[mcp_servers.proofline]\nurl = \"{url}\"\n")
+        );
+        let entry = claude_entry(snippet(Client::ClaudeCode, &origin).unwrap().as_bytes()).unwrap();
+        assert_eq!(entry.hosted_origin(), Some(origin));
+        assert_eq!(entry.legacy_origin(None), None);
+    }
+
+    #[test]
+    fn a_legacy_stdio_entry_is_replaced_in_place_and_other_entries_stay() {
+        let origin = Origin::parse("https://proofline.sh").unwrap();
+        let (bytes, legacy) =
+            change(prepare(Client::ClaudeCode, Some(LEGACY.as_bytes()), &origin).unwrap());
+        assert!(legacy);
+        let value: Value = serde_json::from_str(&bytes).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"mcpServers": {"other": {"command": "x"}, "proofline": {"type": "http", "url": "https://proofline.sh/mcp"}}, "theme": "dark"})
+        );
+        let keys: Vec<_> = value["mcpServers"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["other", "proofline"]);
+
+        let gemini = LEGACY.replace(r#""type":"stdio","#, "");
+        let (bytes, legacy) =
+            change(prepare(Client::Gemini, Some(gemini.as_bytes()), &origin).unwrap());
+        assert!(legacy);
+        assert_eq!(
+            serde_json::from_str::<Value>(&bytes).unwrap()["mcpServers"]["proofline"],
+            serde_json::json!({"httpUrl": "https://proofline.sh/mcp"})
+        );
+
+        let codex = "[mcp_servers.proofline]\ncommand = \"/opt/bin/proofline\"\nargs = [\"--base-url\", \"https://old.example\", \"mcp\"]\n\n[other]\nkey = 1\n";
+        let (bytes, legacy) =
+            change(prepare(Client::Codex, Some(codex.as_bytes()), &origin).unwrap());
+        assert!(legacy);
+        assert_eq!(
+            bytes,
+            "[mcp_servers.proofline]\nurl = \"https://proofline.sh/mcp\"\n\n[other]\nkey = 1\n"
+        );
+        let inline = "mcp_servers = { proofline = { command = \"proofline\", args = [\"--base-url\", \"https://old.example\", \"mcp\"] } }\n";
+        let (bytes, legacy) =
+            change(prepare(Client::Codex, Some(inline.as_bytes()), &origin).unwrap());
+        assert!(legacy);
+        assert!(
+            bytes.contains("url = \"https://proofline.sh/mcp\""),
+            "{bytes}"
+        );
+        assert!(!bytes.contains("command"), "{bytes}");
+    }
+
+    #[test]
+    fn a_hosted_hand_written_or_indirect_entry_stays_unchanged() {
+        let origin = Origin::parse("https://proofline.sh").unwrap();
+        let json_cases = [
+            r#"{"mcpServers":{"proofline":{"type":"http","url":"https://other.example/mcp"}}}"#,
             r#"{"mcpServers":{"proofline":{"type":"http","url":"https://old.example","command":"proofline","args":["--base-url","https://old.example","mcp"]}}}"#,
             r#"{"mcpServers":{"proofline":{"command":"/bin/sh","args":["-c","proofline --base-url https://old.example mcp"]}}}"#,
             r#"{"mcpServers":{"proofline":{"command":"/usr/bin/env","args":["proofline","--base-url","https://old.example","mcp"]}}}"#,
@@ -396,17 +587,119 @@ mod tests {
             r#"{"mcpServers":{"proofline":{"command":"proofline","args":"mcp"}}}"#,
             r#"{"mcpServers":{"proofline":{"command":"proofline","args":[1]}}}"#,
             r#"{"mcpServers":{"proofline":{"command":"proofline","args":["--base-url","not-an-origin","mcp"]}}}"#,
-            r#"{"mcpServers":{"proofline":{"command":"proofline","args":["--base-url","http://remote.example","mcp"]}}}"#,
-            r#"{"mcpServers":{"proofline":{"command":"proofline","args":["--base-url","https://user:secret@old.example","mcp"]}}}"#,
             r#"{"mcpServers":{"proofline":{"command":"proofline","args":["--base-url","${PROOFLINE_BASE_URL}","mcp"]}}}"#,
             r#"{"mcpServers":{"proofline":{"command":"proofline","args":["--base-url","https://old.example","--ca-cert","${CA}","mcp"]}}}"#,
-            r#"{"mcpServers":{"proofline":{"command":"proofline","args":["--base-url","https://old.example","--ca-cert","","mcp"]}}}"#,
             r#"{"mcpServers":{"proofline":{"command":"proofline","args":["--base-url","https://old.example","--org","1","mcp"]}}}"#,
             r#"{"mcpServers":{"proofline":[]}}"#,
         ];
-        for raw in cases {
-            let entry = claude_entry(raw.as_bytes()).unwrap();
-            assert_eq!(entry.installer_launch(None), None, "{raw}");
+        for raw in json_cases {
+            assert!(
+                matches!(
+                    prepare(Client::ClaudeCode, Some(raw.as_bytes()), &origin).unwrap(),
+                    Update::Existing(Some(_))
+                ),
+                "{raw}"
+            );
+            assert_eq!(
+                claude_entry(raw.as_bytes()).unwrap().legacy_origin(None),
+                None,
+                "{raw}"
+            );
+        }
+        // The installer never rewrites a bare launch, which names no deployment.
+        assert!(matches!(
+            prepare(
+                Client::ClaudeCode,
+                Some(br#"{"mcpServers":{"proofline":{"command":"proofline","args":["mcp"]}}}"#),
+                &origin
+            )
+            .unwrap(),
+            Update::Existing(Some(_))
+        ));
+        for raw in [
+            "[mcp_servers.proofline]\nurl = \"https://other.example/mcp\"\n",
+            "[mcp_servers.proofline]\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"proofline mcp\"]\n",
+        ] {
+            assert!(
+                matches!(
+                    prepare(Client::Codex, Some(raw.as_bytes()), &origin).unwrap(),
+                    Update::Existing(None)
+                ),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_origins_normalize_and_hosted_origins_need_a_literal_mcp_url() {
+        let normalized = claude_entry(
+            br#"{"mcpServers":{"proofline":{"command":"/opt/proofline","args":["--base-url","HTTPS://PRIVATE.EXAMPLE:443/","mcp"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            normalized.legacy_origin(None),
+            Some(Origin::parse("https://private.example").unwrap())
+        );
+        let running = std::env::current_exe().unwrap();
+        let renamed = claude_entry(
+            format!(
+                r#"{{"mcpServers":{{"proofline":{{"command":{},"args":["--base-url","https://old.example","mcp"]}}}}}}"#,
+                serde_json::to_string(running.to_str().unwrap()).unwrap()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(renamed.legacy_origin(Some(&running)).is_some());
+        for url in [
+            "https://other.example/",
+            "${PROOFLINE_BASE_URL}/mcp",
+            "https://other.example/x/mcp",
+        ] {
+            let raw =
+                format!(r#"{{"mcpServers":{{"proofline":{{"type":"http","url":"{url}"}}}}}}"#);
+            assert_eq!(
+                claude_entry(raw.as_bytes()).unwrap().hosted_origin(),
+                None,
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bare_mcp_launch_of_the_known_command_starts_the_retired_bridge() {
+        let running_path = std::env::current_exe().unwrap();
+        let running = serde_json::to_string(running_path.to_str().unwrap()).unwrap();
+        let entry = |server: &str| {
+            claude_entry(format!(r#"{{"mcpServers":{{"proofline":{server}}}}}"#).as_bytes())
+                .unwrap()
+        };
+        for server in [
+            r#"{"command":"proofline","args":["mcp"]}"#.to_owned(),
+            r#"{"type":"stdio","command":"/opt/bin/proofline","args":["mcp"]}"#.to_owned(),
+            format!(r#"{{"command":{running},"args":["mcp"]}}"#),
+            r#"{"command":"proofline","args":["--base-url","https://old.example","mcp"]}"#
+                .to_owned(),
+        ] {
+            assert!(
+                entry(&server).launches_retired_bridge(Some(&running_path)),
+                "{server}"
+            );
+        }
+        for server in [
+            r#"{"command":"/opt/proofline-wrapper","args":["mcp"]}"#,
+            r#"{"command":"${PROOFLINE_BIN}","args":["mcp"]}"#,
+            r#"{"command":"/usr/bin/env","args":["proofline","mcp"]}"#,
+            r#"{"command":"/bin/sh","args":["-c","proofline mcp"]}"#,
+            r#"{"command":"proofline","args":["${SUBCOMMAND}"]}"#,
+            r#"{"command":"proofline","args":["mcp","--verbose"]}"#,
+            r#"{"command":"proofline","args":"mcp"}"#,
+            r#"{"command":"proofline"}"#,
+            r#"{"type":"http","url":"https://proofline.sh/mcp","command":"proofline","args":["mcp"]}"#,
+        ] {
+            assert!(
+                !entry(server).launches_retired_bridge(Some(&running_path)),
+                "{server}"
+            );
         }
     }
 }

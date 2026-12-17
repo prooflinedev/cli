@@ -22,9 +22,6 @@ use crate::{
 
 pub(crate) const READ_REFUSAL_HELP: &str = "https://proofline.sh/help/ci-deploy-refused-read/";
 const SAME_RUN: &str = "Proofline records the landing of a run's deploy only after the run completes. Read it from a separate workflow";
-/// Printed with a reading that has no Verify result. The response does not say
-/// why it has none, so the line names the private beta as one cause.
-const PRIVATE_BETA: &str = "Verify is in private beta. If this organization has not joined it, an organization administrator can request access on the Private beta page of the organization's settings.";
 const SELECT_DEPLOY: &str = "Proofline recorded deploys of this commit in more than one Proofline environment. Select the intended deploy with --github-environment, --environment-id, --aws-run, --deployment or --run";
 
 /// How many reads in a row may fail in transport, time out or get a 5xx
@@ -557,7 +554,7 @@ async fn wait_with_output(
                 );
             }
             if let Some(note) = private_beta_note(&readings, &read.deploys) {
-                say(note);
+                say(&note);
             }
             say(&ended);
             return Ok(verdict);
@@ -882,16 +879,23 @@ fn has_recorded_verification(deploy: &CommitDeploy) -> bool {
 /// The private beta line, for a commit read where verification evidence is
 /// absent: either a selected deploy has no checks (`UNVERIFIED`), or no deploy
 /// matched and none of the commit's recorded deploys holds a recorded
-/// checkpoint. When another deploy on the commit already has recorded
-/// verification and the job's filters excluded it, omitting the note avoids
-/// suggesting that joining the beta can fix a selector mismatch.
-fn private_beta_note(readings: &[Reading], deploys: &[CommitDeploy]) -> Option<&'static str> {
+/// checkpoint. The response does not say why it has none, so the line names
+/// the private beta conditionally as one cause. When another deploy on the
+/// commit already has recorded verification and the job's filters excluded it,
+/// omitting the note avoids suggesting that joining the beta can fix a
+/// selector mismatch.
+fn private_beta_note(readings: &[Reading], deploys: &[CommitDeploy]) -> Option<String> {
     let absent = if readings.is_empty() {
         !deploys.iter().any(has_recorded_verification)
     } else {
         readings.contains(&Reading::Unverified)
     };
-    absent.then_some(PRIVATE_BETA)
+    absent.then(|| {
+        format!(
+            "Verify is in private beta. If this organization has not joined it, {}",
+            crate::api::private_beta_request_for("Verify")
+        )
+    })
 }
 
 /// The readings of a deploy that can no longer record the named check.
@@ -1368,31 +1372,32 @@ mod tests {
     /// deploy on the commit already has a recorded checkpoint gets none.
     #[test]
     fn only_a_commit_without_checks_names_the_private_beta() {
+        const EXPECTED_NOTE: &str = "Verify is in private beta. If this organization has not joined it, an organization administrator can open Settings → Workspace → General & Notifications → Private beta, select “Show features in private beta” and choose “Request access” for Verify.";
+        const BREADCRUMB: &str = "Settings → Workspace → General & Notifications → Private beta";
+
         let verified_json = deploy("deploy:api", &[1], &["HEALTHY"], &[]);
         let mut unverified_json = deploy("deploy:api", &[1], &[], &[]);
         unverified_json["state"] = json!("UNVERIFIED");
         let parsed = |value: &Value| serde_json::from_value::<CommitDeploy>(value.clone()).unwrap();
 
-        assert_eq!(private_beta_note(&[], &[]), Some(PRIVATE_BETA));
-        assert_eq!(
+        for note in [
+            private_beta_note(&[], &[]),
             private_beta_note(&[], &[parsed(&unverified_json)]),
-            Some(PRIVATE_BETA)
-        );
-        assert_eq!(private_beta_note(&[], &[parsed(&verified_json)]), None);
-        assert_eq!(
             private_beta_note(
                 &[Reading::Unverified],
-                &[parsed(&verified_json), parsed(&unverified_json)]
+                &[parsed(&verified_json), parsed(&unverified_json)],
             ),
-            Some(PRIVATE_BETA)
-        );
-        assert_eq!(
             private_beta_note(
                 &[Reading::NoRegression, Reading::Unverified],
-                &[parsed(&verified_json), parsed(&unverified_json)]
+                &[parsed(&verified_json), parsed(&unverified_json)],
             ),
-            Some(PRIVATE_BETA)
-        );
+        ] {
+            let note = note.expect("expected conditional Verify private beta note");
+            assert_eq!(note, EXPECTED_NOTE);
+            assert_eq!(note.matches(BREADCRUMB).count(), 1, "{note}");
+            assert!(!note.contains("Private beta page"), "{note}");
+        }
+        assert_eq!(private_beta_note(&[], &[parsed(&verified_json)]), None);
         for verified in [
             Reading::NoRegression,
             Reading::Regressed,

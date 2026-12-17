@@ -1,13 +1,12 @@
 //! Diagnostics for Claude Code's Proofline stdio server. `doctor --env`
-//! refuses any problem and, unless `--offline`, makes one TLS request each to
-//! the Proofline origin and the Clerk issuer with the client sign-in uses;
-//! `init` runs the local checks before sign-in and stops only on the trust and
-//! proxy problems that would break the CLI's own sign-in, since PATH and
-//! Claude MCP registration matter only to Claude Code.
+//! refuses any problem and, unless `--offline`, probes the Proofline origin
+//! and any Clerk issuer a new sign-in would use, once each.
+//! `init` runs the local checks before sign-in and stops on trust, proxy or
+//! Clerk configuration problems. PATH and MCP registration affect only Claude Code.
 
 use std::ffi::OsStr;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -17,6 +16,8 @@ use serde::Serialize;
 use crate::agent::ClaudeEntry;
 use crate::origin::Origin;
 use crate::{Verdict, agent, text::one_line, tls};
+
+mod claude;
 
 #[derive(Serialize)]
 struct Check {
@@ -36,8 +37,7 @@ pub(crate) enum Purpose {
     /// `doctor --env`: every problem blocks Claude Code's stdio checks.
     /// `probe` is false under `--offline`.
     Claude { probe: bool },
-    /// `init` before sign-in: only problems that break the CLI's own
-    /// connection block.
+    /// `init` before sign-in: only problems that prevent CLI sign-in block.
     SignIn,
 }
 
@@ -107,119 +107,241 @@ fn path_check(binary: &Path) -> Check {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EffectiveScope {
+    Local,
     Project,
     User,
+    Plugin,
     Managed,
+}
+
+impl EffectiveScope {
+    /// An enabled plugin runs its own HTTP server beside a manual entry.
+    const fn allows_parallel_plugin(self) -> bool {
+        matches!(self, Self::Local | Self::Project | Self::User)
+    }
+
+    const fn check(self) -> &'static str {
+        match self {
+            Self::Local => "Claude Code local config",
+            Self::Project => "Claude Code project config",
+            Self::User => "Claude Code user config",
+            Self::Plugin => "Claude Code plugin",
+            Self::Managed => "Claude Code managed config",
+        }
+    }
 }
 
 struct LaunchTarget<'a> {
     binary: Option<&'a Path>,
     origin: Option<&'a Origin>,
-    ca_cert: Option<&'a Path>,
     install: Option<&'a str>,
+}
+
+/// The files Claude Code reads its MCP servers from when it starts in `cwd`.
+struct ClaudeFiles {
+    cwd: PathBuf,
+    /// The user `.claude.json`, which also holds the local scope.
+    user: PathBuf,
+    /// The user `settings.json`.
+    user_settings: PathBuf,
+    managed: PathBuf,
+    managed_settings: PathBuf,
+    /// The plugin's server URL after Claude Code expands its variable.
+    plugin_url: String,
+}
+
+/// Which registration Claude Code uses, and what the other checks need to
+/// know about it.
+struct Resolution<'a> {
+    effective: Option<EffectiveScope>,
+    /// The settings file that declines the project's server.
+    declined: Option<&'a Path>,
+    /// Whether the Proofline plugin is enabled, which makes another install
+    /// a duplicate.
+    plugin: bool,
+    /// Whether a managed MCP file exists, readable or not. Claude Code then
+    /// starts only its servers, and the installer declines every scope.
+    exclusive: bool,
+    cwd: &'a Path,
 }
 
 fn launch_mismatch(entry: &ClaudeEntry, target: &LaunchTarget<'_>) -> Option<String> {
     let origin = target.origin?;
-    let (recorded_origin, recorded_ca) = entry.installer_launch(target.binary)?;
-    let wrong_service = recorded_origin != *origin;
-    let ca_issue = target.ca_cert.and_then(|expected| match recorded_ca {
-        None => Some("omits the required --ca-cert argument"),
-        Some(recorded) if Path::new(recorded) != expected => {
-            Some("selects a different --ca-cert argument")
-        }
-        Some(_) => None,
-    });
-    match (wrong_service, ca_issue) {
-        (true, Some(ca_issue)) => Some(format!(
-            "which targets a different Proofline deployment than {origin} and {ca_issue}"
-        )),
-        (true, None) => Some(format!(
-            "which targets a different Proofline deployment than {origin}"
-        )),
-        (false, Some(ca_issue)) => Some(format!("which {ca_issue}")),
-        (false, None) => None,
-    }
+    let recorded = entry.hosted_origin()?;
+    (recorded != *origin)
+        .then(|| format!("which targets a different Proofline deployment than {origin}"))
 }
 
-fn claude_checks(
-    project: &Path,
-    user: &Path,
-    managed: &Path,
-    settings: &Path,
-    target: &LaunchTarget<'_>,
-) -> [Check; 4] {
-    let project_entry = agent::claude_registration(project);
-    let user_entry = agent::claude_registration(user);
-    let managed_entry = agent::claude_registration(managed);
-    // A managed file is exclusive. A project entry overrides the whole user
-    // entry. Never look through an unreadable or malformed higher scope.
-    let (effective, entry) = match &managed_entry {
-        Ok(None) => match &project_entry {
-            Ok(None | Some(ClaudeEntry::Missing)) => (
-                matches!(user_entry, Ok(Some(ClaudeEntry::Present { .. })))
-                    .then_some(EffectiveScope::User),
-                user_entry.as_ref().ok().and_then(Option::as_ref),
-            ),
-            Ok(entry) => (Some(EffectiveScope::Project), entry.as_ref()),
-            Err(_) => (None, None),
-        },
-        Ok(entry) => (
-            matches!(entry, Some(ClaudeEntry::Present { .. })).then_some(EffectiveScope::Managed),
-            entry.as_ref(),
-        ),
-        Err(_) => (None, None),
+/// A managed file is exclusive. Otherwise the local scope overrides the
+/// project, which overrides the user scope. The plugin is the default
+/// when there is no manual entry. Never look through an unreadable or
+/// malformed higher scope.
+fn effective_scope(
+    managed: &anyhow::Result<Option<ClaudeEntry>>,
+    scopes: [(EffectiveScope, &anyhow::Result<Option<ClaudeEntry>>); 3],
+    declined: bool,
+    plugin: bool,
+) -> Option<EffectiveScope> {
+    match managed {
+        Ok(None) => {}
+        Ok(Some(ClaudeEntry::Present { .. })) => return Some(EffectiveScope::Managed),
+        Ok(Some(ClaudeEntry::Missing)) | Err(_) => return None,
+    }
+    for (scope, entry) in scopes {
+        match entry {
+            Err(_) => return None,
+            Ok(Some(ClaudeEntry::Present { .. }))
+                if !(declined && scope == EffectiveScope::Project) =>
+            {
+                return Some(scope);
+            }
+            Ok(_) => {}
+        }
+    }
+    plugin.then_some(EffectiveScope::Plugin)
+}
+
+fn claude_checks(files: &ClaudeFiles, target: &LaunchTarget<'_>) -> ([Check; 6], bool) {
+    let project = files.cwd.join(".mcp.json");
+    let project_entry = agent::claude_registration(&project);
+    let user_entry = agent::claude_registration(&files.user);
+    let managed_entry = agent::claude_registration(&files.managed);
+    let (local_entry, recorded_decline) = match agent::claude_project(&files.user, &files.cwd) {
+        Ok(Some(record)) => (Ok(Some(record.entry)), record.declined),
+        Ok(None) => (Ok(None), false),
+        Err(error) => (Err(error), false),
     };
-    [
+    let project_settings = files.cwd.join(".claude");
+    let settings = claude::settings(&[
+        files.user_settings.clone(),
+        project_settings.join("settings.json"),
+        project_settings.join("settings.local.json"),
+    ]);
+    let declined = if recorded_decline {
+        Some(files.user.as_path())
+    } else {
+        settings
+            .as_ref()
+            .ok()
+            .and_then(|settings| settings.declined.as_deref())
+    };
+    let plugin_enabled = settings
+        .as_ref()
+        .is_ok_and(|settings| matches!(settings.plugin, Some((_, true))));
+    let plugin_entry = ClaudeEntry::Present {
+        command: None,
+        args: Some(Vec::new()),
+        url: Some(files.plugin_url.clone()),
+    };
+    let effective = effective_scope(
+        &managed_entry,
+        [
+            (EffectiveScope::Local, &local_entry),
+            (EffectiveScope::Project, &project_entry),
+            (EffectiveScope::User, &user_entry),
+        ],
+        declined.is_some(),
+        plugin_enabled,
+    );
+    let entry = match effective {
+        None => None,
+        Some(EffectiveScope::Plugin) => Some(&plugin_entry),
+        Some(scope) => match scope {
+            EffectiveScope::Local => &local_entry,
+            EffectiveScope::Project => &project_entry,
+            EffectiveScope::User => &user_entry,
+            _ => &managed_entry,
+        }
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref),
+    };
+    let resolution = Resolution {
+        effective,
+        declined,
+        plugin: plugin_enabled,
+        exclusive: !matches!(managed_entry, Ok(None)),
+        cwd: &files.cwd,
+    };
+    // Either server can require Node's CA, even when the selected entry uses stdio.
+    let remote = matches!(entry, Some(ClaudeEntry::Present { url: Some(_), .. }))
+        || (plugin_enabled && effective.is_some_and(EffectiveScope::allows_parallel_plugin));
+    let checks = [
         registration(
-            "Claude Code project config",
-            project,
-            Some("project"),
+            EffectiveScope::Project,
+            &project,
             target,
-            effective == Some(EffectiveScope::Project),
+            &resolution,
             &project_entry,
         ),
         registration(
-            "Claude Code user config",
-            user,
-            Some("user"),
+            EffectiveScope::User,
+            &files.user,
             target,
-            effective == Some(EffectiveScope::User),
+            &resolution,
             &user_entry,
         ),
         registration(
-            "Claude Code managed config",
-            managed,
-            None,
+            EffectiveScope::Managed,
+            &files.managed,
             target,
-            effective == Some(EffectiveScope::Managed),
+            &resolution,
             &managed_entry,
         ),
-        mcp_policy(settings, entry),
+        mcp_policy(&files.managed_settings, entry),
+        registration(
+            EffectiveScope::Local,
+            &files.user,
+            target,
+            &resolution,
+            &local_entry,
+        ),
+        plugin(
+            &settings,
+            &files.managed_settings,
+            &plugin_entry,
+            target,
+            effective,
+        ),
     ]
-    .map(Check::claude_only)
+    .map(Check::claude_only);
+    (checks, remote)
 }
 
 fn registration(
-    name: &'static str,
+    scope: EffectiveScope,
     path: &Path,
-    scope: Option<&str>,
     target: &LaunchTarget<'_>,
-    effective: bool,
+    resolution: &Resolution<'_>,
     entry: &anyhow::Result<Option<ClaudeEntry>>,
 ) -> Check {
-    let location = path.display();
+    let name = scope.check();
+    let effective = resolution.effective == Some(scope);
+    let install_scope = match scope {
+        EffectiveScope::Project => Some("project"),
+        EffectiveScope::User => Some("user"),
+        _ => None,
+    };
+    let managed = scope == EffectiveScope::Managed;
+    let shadowed = resolution.exclusive && !managed;
+    let offer = !resolution.plugin && !shadowed && install_scope.is_some();
+    let location = if scope == EffectiveScope::Local {
+        format!("{} for {}", path.display(), resolution.cwd.display())
+    } else {
+        path.display().to_string()
+    };
     let advice = |readonly: bool, stale: bool| {
         let Some(cmd) = target.install else {
             return "Correct --base-url and rerun the check before installing.".to_owned();
         };
-        match scope {
-            None if stale => format!(
+        match install_scope {
+            None if managed && stale => format!(
                 "Ask your administrator to replace the proofline entry in the managed configuration with the one {cmd} --print shows."
             ),
-            None => format!(
+            None if managed => format!(
                 "Run {cmd} --print and ask your administrator to add the entry to the managed configuration."
             ),
+            None => "Run claude mcp remove proofline --scope local in this directory, then rerun this check.".to_owned(),
             Some(_) if readonly && stale => format!(
                 "Ask the file owner to replace the proofline entry with the one {cmd} --print shows."
             ),
@@ -233,12 +355,21 @@ fn registration(
     let registered_entry = match entry {
         Ok(Some(registered)) => registered,
         Ok(None) => {
-            let detail = if scope.is_some() {
+            let detail = if offer {
                 format!("{location} is absent. {}", advice(false, false))
             } else {
                 format!("{location} is absent")
             };
             return Check::new(name, detail);
+        }
+        Err(error) if managed => {
+            let fix = target.install.map_or_else(
+                || "Ask your administrator to make the managed configuration readable JSON with an mcpServers object.".to_owned(),
+                |cmd| format!(
+                    "Ask your administrator to make the managed configuration readable JSON with an mcpServers object that holds the proofline entry {cmd} --print shows."
+                ),
+            );
+            return Check::problem(name, format!("{location}: {error}"), fix);
         }
         Err(error) => {
             return Check::problem(
@@ -248,7 +379,6 @@ fn registration(
             );
         }
     };
-    let managed = scope.is_none();
     let readonly = path
         .metadata()
         .is_ok_and(|meta| meta.permissions().readonly());
@@ -263,13 +393,50 @@ fn registration(
         ClaudeEntry::Missing => (false, None),
         ClaudeEntry::Present { command, .. } => (true, command.as_deref()),
     };
-    let entry = if registered {
+    let entry = if effective && scope == EffectiveScope::Local {
+        "contains the effective local Proofline entry"
+    } else if registered {
         "contains a Proofline entry"
     } else {
         "has no Proofline entry"
     };
     let detail = format!("{location} is {access} and {entry}");
+    // Claude Code ignores this entry, and the installer declines to replace it.
+    if registered && shadowed {
+        return Check::new(
+            name,
+            format!("{detail}, which the managed configuration overrides"),
+        );
+    }
     if registered {
+        if scope == EffectiveScope::Project
+            && let Some(file) = resolution.declined
+        {
+            let file = file.display();
+            return Check::problem(
+                name,
+                format!("{detail}, which disabledMcpjsonServers in {file} declines"),
+                format!(
+                    "Remove proofline from disabledMcpjsonServers in {file}, then restart Claude Code."
+                ),
+            );
+        }
+        if registered_entry.launches_retired_bridge(target.binary) {
+            // The installer replaces only an entry it wrote. A hand-written
+            // bare `mcp` launch names no deployment, so it is removed first.
+            let installer_written = registered_entry.legacy_origin(target.binary).is_some();
+            let fix = match (install_scope, target.install) {
+                (Some(scope), Some(cmd)) if installer_written && !readonly => {
+                    format!("Run {cmd} --scope {scope} to replace it with the hosted MCP server.")
+                }
+                _ => advice(readonly, true),
+            };
+            return Check::problem(
+                name,
+                format!("{detail}, which starts the retired proofline mcp bridge"),
+                fix,
+            );
+        }
         // Claude Code launches an absolute command as is, and the installer
         // keeps an existing entry, so a moved binary needs this repair.
         if let Some(command) = command.filter(|command| {
@@ -293,9 +460,107 @@ fn registration(
         Check::new(name, detail)
     } else if managed {
         Check::problem(name, detail, advice(readonly, false))
-    } else {
+    } else if offer {
         Check::new(name, format!("{detail}. {}", advice(readonly, false)))
+    } else {
+        Check::new(name, detail)
     }
+}
+
+/// The Proofline plugin's registration. Its server, `plugin:proofline:proofline`,
+/// starts beside any `proofline` entry of another scope.
+fn plugin(
+    settings: &Result<claude::Settings, (PathBuf, String)>,
+    managed_settings: &Path,
+    entry: &ClaudeEntry,
+    target: &LaunchTarget<'_>,
+    effective: Option<EffectiveScope>,
+) -> Check {
+    let name = EffectiveScope::Plugin.check();
+    let plugin = claude::PLUGIN;
+    let settings = match settings {
+        Ok(settings) => settings,
+        Err((path, reason)) => {
+            return Check::problem(
+                name,
+                format!("{}: {reason}", path.display()),
+                "Check that the Claude Code settings file is readable JSON.",
+            );
+        }
+    };
+    let file = match &settings.plugin {
+        Some((file, true)) => file.display(),
+        Some((file, false)) => {
+            return Check::new(name, format!("{plugin} is disabled in {}", file.display()));
+        }
+        None => return Check::new(name, format!("{plugin} is not enabled")),
+    };
+    let Some(origin) = entry.hosted_origin() else {
+        return Check::problem(
+            name,
+            format!("{plugin} is enabled in {file}, but PROOFLINE_BASE_URL is invalid"),
+            "Set PROOFLINE_BASE_URL to the Proofline origin in the shell that starts Claude Code.",
+        );
+    };
+    let detail = format!("{plugin} is enabled in {file} and its server URL is {origin}/mcp");
+    let policy = managed_settings.display();
+    let marketplace = claude::MARKETPLACE;
+    match claude::marketplaces(managed_settings) {
+        claude::Marketplaces::Unrestricted | claude::Marketplaces::Admits => {}
+        claude::Marketplaces::Excludes => {
+            return Check::problem(
+                name,
+                format!(
+                    "{detail}, but strictKnownMarketplaces in {policy} excludes its marketplace {marketplace}"
+                ),
+                format!(
+                    r#"Ask your administrator to add {{"source": "github", "repo": "{marketplace}"}} to strictKnownMarketplaces."#
+                ),
+            );
+        }
+        claude::Marketplaces::Unverified => {
+            return Check::problem(
+                name,
+                format!(
+                    "{detail}. Could not verify its marketplace {marketplace} against the hostPattern rules of strictKnownMarketplaces in {policy}"
+                ),
+                format!(
+                    "Ask your administrator whether strictKnownMarketplaces admits the GitHub repository {marketplace}."
+                ),
+            );
+        }
+        claude::Marketplaces::Unreadable(reason) => {
+            return Check::problem(
+                name,
+                format!("{policy}: {reason}"),
+                "Ask your administrator to make the managed settings readable JSON with strictKnownMarketplaces as a list of marketplace sources.",
+            );
+        }
+    }
+    // The policy row checks the selected manual entry. The plugin also
+    // starts its own server unless managed-mcp.json is exclusive.
+    let beside_manual = effective.is_some_and(EffectiveScope::allows_parallel_plugin);
+    if beside_manual
+        && let agent::McpPolicy::Blocks(list) =
+            agent::claude_mcp_policy(managed_settings, Some(entry))
+    {
+        return Check::problem(
+            name,
+            format!("{detail}, but {list} in {policy} blocks the plugin server"),
+            agent::policy_fix(list, Some(entry)),
+        );
+    }
+    if (beside_manual || effective == Some(EffectiveScope::Plugin))
+        && let Some(reason) = launch_mismatch(entry, target)
+        && let Some(origin) = target.origin
+    {
+        return Check::problem(
+            name,
+            format!("{detail}, {reason}"),
+            format!("Set PROOFLINE_BASE_URL to {origin} in the shell that starts Claude Code."),
+        );
+    }
+    Check::new(name, detail)
 }
 
 fn mcp_policy(path: &Path, entry: Option<&ClaudeEntry>) -> Check {
@@ -309,12 +574,12 @@ fn mcp_policy(path: &Path, entry: Option<&ClaudeEntry>) -> Check {
         agent::McpPolicy::Blocks(list) => Check::problem(
             NAME,
             format!("{location} excludes the proofline server through {list}"),
-            agent::policy_fix(list),
+            agent::policy_fix(list, entry),
         ),
-        agent::McpPolicy::UnknownCommand => Check::problem(
+        agent::McpPolicy::Unverified => Check::problem(
             NAME,
-            format!("Could not verify the Claude Code proofline command against {location}"),
-            "Check the proofline stdio entry and ask your administrator to compare its executable and ordered arguments with the serverCommand rules.",
+            format!("Could not verify the Claude Code proofline entry against {location}"),
+            "Ask your administrator to compare the proofline entry's URL or command with the serverUrl and serverCommand rules.",
         ),
         agent::McpPolicy::Unreadable(reason) => Check::problem(
             NAME,
@@ -422,7 +687,13 @@ pub(crate) async fn inspect(
     let home = std::env::home_dir().context("could not find the user home directory")?;
     let profile = agent::claude_config_dir();
     let user = agent::claude_user_path(&home, profile.as_deref())?;
-    let project = std::env::current_dir()?.join(".mcp.json");
+    let cwd = std::env::current_dir()?;
+    let user_settings = std::path::absolute(
+        profile
+            .clone()
+            .unwrap_or_else(|| home.join(".claude"))
+            .join("settings.json"),
+    )?;
     let mut checks = vec![
         path_check(&binary).claude_only(),
         Check::new(
@@ -433,31 +704,26 @@ pub(crate) async fn inspect(
             ),
         ),
     ];
-    let expected_ca = explicit_ca
-        .filter(|path| !path.as_os_str().is_empty())
-        .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.to_owned()));
     let install = origin.map(|origin| {
         let program = crate::init::program(Some(&binary), std::env::var_os("PATH").as_deref());
-        let bundle = crate::setup::explicit_ca_cert(
-            explicit_ca,
-            std::env::var_os("PROOFLINE_CA_CERT").as_deref(),
-        );
-        let prefix = crate::setup::program_prefix(&program, Some(origin), None, bundle.as_deref());
+        let prefix = crate::setup::program_prefix(&program, Some(origin), None, None);
         format!("{prefix}agent install claude-code")
     });
     let target = LaunchTarget {
         binary: Some(&binary),
         origin,
-        ca_cert: expected_ca.as_deref(),
         install: install.as_deref(),
     };
-    checks.extend(claude_checks(
-        &project,
-        &user,
-        agent::managed_mcp_path(),
-        agent::managed_settings_path(),
-        &target,
-    ));
+    let files = ClaudeFiles {
+        cwd,
+        user,
+        user_settings,
+        managed: agent::managed_mcp_path().to_owned(),
+        managed_settings: agent::managed_settings_path().to_owned(),
+        plugin_url: claude::plugin_url(std::env::var("PROOFLINE_BASE_URL").ok().as_deref()),
+    };
+    let (claude, remote) = claude_checks(&files, &target);
+    checks.extend(claude);
     let read = |name: &str| std::env::var(name).ok();
     checks.push(proxy(["HTTPS_PROXY", "https_proxy"], &read));
     // NO_PROXY waits for the issuer the origin may publish; init's preflight
@@ -484,8 +750,15 @@ pub(crate) async fn inspect(
         }
         checks.push(check);
     }
+    if remote && let Some(check) = node_trust(&ca_settings) {
+        checks.push(check);
+    }
+    let trust = Trust {
+        settings: &ca_settings,
+        remote,
+    };
+    let clerk = clerk_choice(&read);
     if let Purpose::Claude { probe } = purpose {
-        let clerk = clerk_choice(&read);
         let skipped = if !probe {
             Some("not probed (--offline)")
         } else if ca_problem {
@@ -499,7 +772,7 @@ pub(crate) async fn inspect(
                 // roots sign-in trusts.
                 tls::trust(explicit_ca)?;
                 let client = probe_client()?;
-                reachability(&client, origin, &clerk, &ca_settings).await
+                reachability(&client, origin, &clerk, &trust).await
             }
             (reason, _) => {
                 let reason = reason.unwrap_or("not probed: --base-url is not a valid origin");
@@ -516,8 +789,38 @@ pub(crate) async fn inspect(
         };
         checks.insert(no_proxy_at, no_proxy(&read, [origin, issuer.as_ref()]));
         checks.extend(probed);
+    } else if let ClerkChoice::Invalid(problem) = clerk {
+        checks.push(clerk_problem(&problem));
     }
     report(&checks, json, purpose, &mut out)
+}
+
+const NODE_CA: &str = "NODE_EXTRA_CA_CERTS";
+
+/// The CA settings in use and whether Claude Code connects to a hosted
+/// server through Node, which trusts extra CAs only from `NODE_EXTRA_CA_CERTS`.
+struct Trust<'a> {
+    settings: &'a [&'a str],
+    remote: bool,
+}
+
+/// A remote entry's corporate CA set only where Claude Code's Node runtime
+/// never reads it.
+fn node_trust(ca_settings: &[&str]) -> Option<Check> {
+    if ca_settings.is_empty() || ca_settings.contains(&NODE_CA) {
+        return None;
+    }
+    let check = Check::problem(
+        "Claude Code CA trust",
+        format!(
+            "Claude Code connects to the remote proofline entry itself and trusts extra CAs only from {NODE_CA}, not {}",
+            ca_settings.join(" or ")
+        ),
+        format!(
+            "Export {NODE_CA} with the path of the PEM file holding your corporate root CA in the shell that starts Claude Code, then rerun proofline doctor --env."
+        ),
+    );
+    Some(check.claude_only())
 }
 
 const ORIGIN_CHECK: &str = "Proofline origin";
@@ -577,7 +880,7 @@ fn classify(error: &reqwest::Error) -> Reach {
     Reach::Unreachable(innermost.to_string())
 }
 
-fn reach_check(name: &'static str, origin: &Origin, reach: &Reach, ca_settings: &[&str]) -> Check {
+fn reach_check(name: &'static str, origin: &Origin, reach: &Reach, trust: &Trust<'_>) -> Check {
     match reach {
         Reach::Answered(response) => {
             // A localhost origin may use plain HTTP.
@@ -595,13 +898,20 @@ fn reach_check(name: &'static str, origin: &Origin, reach: &Reach, ca_settings: 
             )
         }
         Reach::Untrusted(reason) => {
-            let fix = if ca_settings.is_empty() {
-                "A TLS-inspecting proxy may be re-signing the connection. Export SSL_CERT_FILE with the path of a PEM file holding your corporate root CA, or pass --ca-cert FILE, then rerun proofline doctor --env.".to_owned()
-            } else {
-                format!(
+            // The probe also trusts NODE_EXTRA_CA_CERTS, so a remote entry's
+            // advice repairs both Claude Code and this check.
+            let fix = match (trust.remote, trust.settings) {
+                (true, settings) if settings.contains(&NODE_CA) => format!(
+                    "Add the corporate root CA that signs this connection to the PEM file named by {NODE_CA}, then rerun proofline doctor --env."
+                ),
+                (true, _) => format!(
+                    "A TLS-inspecting proxy may be re-signing the connection. Export {NODE_CA} with the path of a PEM file holding your corporate root CA in the shell that starts Claude Code, then rerun proofline doctor --env."
+                ),
+                (false, []) => "A TLS-inspecting proxy may be re-signing the connection. Export SSL_CERT_FILE with the path of a PEM file holding your corporate root CA, or pass --ca-cert FILE, then rerun proofline doctor --env.".to_owned(),
+                (false, settings) => format!(
                     "Add the corporate root CA that signs this connection to the PEM file named by {}, then rerun proofline doctor --env.",
-                    ca_settings.join(" or ")
-                )
+                    settings.join(" or ")
+                ),
             };
             Check::problem(
                 name,
@@ -651,17 +961,16 @@ fn clerk_problem(reason: &str) -> Check {
     )
 }
 
-/// Probes the origin through `/auth/clerk/cli-config`, whose answer names
-/// the issuer a sign-in or renewal uses when `PROOFLINE_CLERK_ISSUER` does
-/// not, then probes the issuer sign-in selects, which it also returns.
+/// Probes the origin through `/auth/clerk/cli-config`, then probes and
+/// returns the issuer a new sign-in selects, if any.
 async fn reachability(
     client: &reqwest::Client,
     origin: &Origin,
     clerk: &ClerkChoice,
-    ca_settings: &[&str],
+    trust: &Trust<'_>,
 ) -> ([Check; 2], Option<Origin>) {
     let reached = reach(client, origin.join(["auth", "clerk", "cli-config"])).await;
-    let origin_check = reach_check(ORIGIN_CHECK, origin, &reached, ca_settings);
+    let origin_check = reach_check(ORIGIN_CHECK, origin, &reached, trust);
     let issuer = match clerk {
         // Sign-in stops here; no other issuer stands in.
         ClerkChoice::Invalid(reason) => Err(clerk_problem(reason)),
@@ -671,7 +980,7 @@ async fn reachability(
     match issuer {
         Ok(issuer) => {
             let reached = reach(client, issuer.join([])).await;
-            let issuer_check = reach_check(ISSUER_CHECK, &issuer, &reached, ca_settings);
+            let issuer_check = reach_check(ISSUER_CHECK, &issuer, &reached, trust);
             ([origin_check, issuer_check], Some(issuer))
         }
         Err(issuer_check) => ([origin_check, issuer_check], None),
@@ -723,11 +1032,17 @@ async fn published(reached: Reach, required: bool) -> Result<Origin, Check> {
             "Check that --base-url names a working Proofline deployment and that no proxy interrupts /auth/clerk/cli-config, then rerun proofline doctor --env.",
         ));
     };
-    crate::clerk_sign_in::published_issuer(&body).map_err(|_| {
+    let issuer = crate::clerk_sign_in::published_issuer(&body, required).map_err(|_| {
         Check::problem(
             ISSUER_CHECK,
             "not probed: the Proofline origin published no valid Clerk settings",
             "Check that --base-url names a working Proofline deployment publishing valid Clerk settings at /auth/clerk/cli-config and that no proxy rewrites the response, then rerun proofline doctor --env.",
+        )
+    })?;
+    issuer.ok_or_else(|| {
+        Check::new(
+            ISSUER_CHECK,
+            "not probed: the deployment uses Proofline device sign-in by default",
         )
     })
 }
@@ -766,6 +1081,10 @@ mod tests {
 
     const INSTALL: &str = "/opt/proofline --base-url https://private.example --ca-cert 'team root.pem' agent install claude-code";
     const CLAUDE: Purpose = Purpose::Claude { probe: false };
+    const STDIO: Trust<'static> = Trust {
+        settings: &[],
+        remote: false,
+    };
 
     #[test]
     fn proxy_urls_are_checked_in_both_cases_without_disclosing_credentials() {
@@ -856,8 +1175,30 @@ mod tests {
         LaunchTarget {
             binary: None,
             origin: None,
-            ca_cert: None,
             install,
+        }
+    }
+
+    /// Claude Code's files laid out in one directory, which is also the
+    /// directory it starts in.
+    fn files(directory: &Path) -> ClaudeFiles {
+        ClaudeFiles {
+            cwd: directory.to_owned(),
+            user: directory.join(".claude.json"),
+            user_settings: directory.join("settings.json"),
+            managed: directory.join("managed-mcp.json"),
+            managed_settings: directory.join("managed-settings.json"),
+            plugin_url: claude::plugin_url(None),
+        }
+    }
+
+    fn resolution(effective: Option<EffectiveScope>, cwd: &Path) -> Resolution<'_> {
+        Resolution {
+            effective,
+            declined: None,
+            plugin: false,
+            exclusive: false,
+            cwd,
         }
     }
 
@@ -865,11 +1206,10 @@ mod tests {
         let managed = directory.join("managed-mcp.json");
         std::fs::write(&managed, br#"{"mcpServers":{"other":{"command":"other"}}}"#).unwrap();
         registration(
-            "Claude Code managed config",
+            EffectiveScope::Managed,
             &managed,
-            None,
             &install_target(Some(INSTALL)),
-            false,
+            &resolution(None, directory),
             &agent::claude_registration(&managed),
         )
         .claude_only()
@@ -947,7 +1287,7 @@ mod tests {
         let managed = directory.path().join("managed-mcp.json");
         let settings = directory.path().join("managed-settings.json");
         let target = install_target(Some(INSTALL));
-        let checks = || claude_checks(&project, &user, &managed, &settings, &target);
+        let checks = || claude_checks(&files(directory.path()), &target).0;
         let write_server = |path: &Path, server: serde_json::Value| {
             let config = serde_json::json!({"mcpServers":{"proofline":server}});
             std::fs::write(path, config.to_string()).unwrap();
@@ -1016,8 +1356,18 @@ mod tests {
                 .detail
                 .contains("Could not verify")
         );
+        // Command rules never constrain a remote server.
+        user_entry(
+            directory.path(),
+            &serde_json::json!({"type":"http","url":"https://example.test/mcp"}),
+        );
+        let entry = agent::claude_registration(&user).unwrap();
+        assert!(
+            mcp_policy(&settings, entry.as_ref())
+                .detail
+                .contains("admits")
+        );
         for server in [
-            serde_json::json!({"type":"http","url":"https://example.test"}),
             serde_json::json!({"command":"proofline","args":[1]}),
             serde_json::json!({"command":"proofline","args":"mcp"}),
             serde_json::json!({"command":"proofline","args":["${PRIVATE}"]}),
@@ -1201,7 +1551,7 @@ mod tests {
             &client(Some(&ca_pem)),
             &origin,
             &ClerkChoice::Published { required: false },
-            &[],
+            &STDIO,
         )
         .await;
         assert_eq!(probed, Some(issuer.clone()));
@@ -1231,7 +1581,7 @@ mod tests {
             &client(None),
             &origin,
             &ClerkChoice::Published { required: false },
-            &[],
+            &STDIO,
         )
         .await;
         assert!(
@@ -1254,7 +1604,10 @@ mod tests {
             &client(None),
             &origin,
             &ClerkChoice::Explicit(origin.clone()),
-            &["--ca-cert"],
+            &Trust {
+                settings: &["--ca-cert"],
+                remote: false,
+            },
         )
         .await;
         assert!(
@@ -1278,7 +1631,7 @@ mod tests {
             &client(Some(&ca_pem)),
             &origin,
             &ClerkChoice::Published { required: false },
-            &[],
+            &STDIO,
         )
         .await;
         assert!(reached.fix.is_none(), "{}", reached.detail);
@@ -1291,7 +1644,7 @@ mod tests {
             &client(Some(&ca_pem)),
             &origin,
             &ClerkChoice::Published { required: true },
-            &[],
+            &STDIO,
         )
         .await;
         assert_eq!(
@@ -1306,6 +1659,50 @@ mod tests {
                 .unwrap()
                 .contains("unset PROOFLINE_CLERK_DISCOVERY")
         );
+    }
+
+    /// Claude Code connects to a remote entry through Node, which ignores
+    /// every CA setting but `NODE_EXTRA_CA_CERTS`; a stdio entry runs this CLI.
+    #[test]
+    fn a_remote_entry_needs_its_corporate_ca_in_node_extra_ca_certs() {
+        for settings in [
+            &["SSL_CERT_FILE"][..],
+            &["REQUESTS_CA_BUNDLE"],
+            &["--ca-cert"],
+        ] {
+            let check = node_trust(settings).unwrap();
+            assert!(check.detail.contains(settings[0]), "{}", check.detail);
+            assert!(check.fix.as_deref().unwrap().contains(NODE_CA));
+            assert!(check.blocks(CLAUDE) && !check.blocks(Purpose::SignIn));
+        }
+        assert!(node_trust(&[]).is_none());
+        assert!(node_trust(&["SSL_CERT_FILE", NODE_CA]).is_none());
+
+        let origin = Origin::parse("https://private.example").unwrap();
+        let untrusted = Reach::Untrusted("invalid peer certificate".into());
+        let fix = |settings: &[&str], remote| {
+            reach_check(
+                ORIGIN_CHECK,
+                &origin,
+                &untrusted,
+                &Trust { settings, remote },
+            )
+            .fix
+            .unwrap()
+        };
+        for settings in [&[][..], &["SSL_CERT_FILE"], &["--ca-cert"]] {
+            let remote = fix(settings, true);
+            assert!(remote.contains("Export NODE_EXTRA_CA_CERTS"), "{remote}");
+            assert!(!remote.contains("SSL_CERT_FILE") && !remote.contains("--ca-cert"));
+        }
+        let remote = fix(&["SSL_CERT_FILE", NODE_CA], true);
+        assert!(
+            remote.contains("the PEM file named by NODE_EXTRA_CA_CERTS,"),
+            "{remote}"
+        );
+        // The legacy stdio entry keeps the CLI's own advice.
+        assert!(fix(&[], false).contains("Export SSL_CERT_FILE"));
+        assert!(fix(&["SSL_CERT_FILE"], false).contains("the PEM file named by SSL_CERT_FILE,"));
     }
 
     /// Doctor selects the issuer as sign-in does: a refused pair fails the
@@ -1371,7 +1768,7 @@ mod tests {
                 &client(Some(&ca_pem)),
                 &origin,
                 &ClerkChoice::Invalid(reason),
-                &[],
+                &STDIO,
             )
             .await;
             assert!(reached.fix.is_none(), "{}", reached.detail);
@@ -1392,7 +1789,7 @@ mod tests {
             &client(Some(&ca_pem)),
             &origin,
             &ClerkChoice::Published { required: false },
-            &[],
+            &STDIO,
         )
         .await;
         assert_eq!(
@@ -1453,7 +1850,7 @@ mod tests {
                     &client(Some(&ca_pem)),
                     &origin,
                     &ClerkChoice::Published { required },
-                    &[],
+                    &STDIO,
                 )
                 .await;
                 assert!(origin_check.fix.is_none(), "{}", origin_check.detail);
@@ -1487,7 +1884,7 @@ mod tests {
                 &client(Some(&ca_pem)),
                 &truncated,
                 &ClerkChoice::Published { required },
-                &[],
+                &STDIO,
             )
             .await;
             assert!(origin_check.fix.is_none(), "{}", origin_check.detail);
@@ -1542,11 +1939,10 @@ mod tests {
         )
         .unwrap();
         registration(
-            "Claude Code user config",
+            EffectiveScope::User,
             &user,
-            Some("user"),
             &install_target(Some("proofline agent install claude-code")),
-            true,
+            &resolution(Some(EffectiveScope::User), directory),
             &agent::claude_registration(&user),
         )
         .claude_only()
@@ -1597,11 +1993,10 @@ mod tests {
         )
         .unwrap();
         let check = registration(
-            "Claude Code managed config",
+            EffectiveScope::Managed,
             &managed,
-            None,
             &install_target(Some(INSTALL)),
-            true,
+            &resolution(Some(EffectiveScope::Managed), directory.path()),
             &agent::claude_registration(&managed),
         );
         assert!(
@@ -1642,61 +2037,28 @@ mod tests {
     }
 
     #[test]
-    fn claude_launch_mismatch_diagnoses_service_and_ca_without_printing_raw_arguments() {
+    fn claude_hosted_mismatch_and_legacy_bridge_are_diagnosed_without_printing_raw_entries() {
         let directory = tempfile::tempdir().unwrap();
-        let project = directory.path().join(".mcp.json");
         let user = directory.path().join(".claude.json");
         let managed = directory.path().join("managed-mcp.json");
-        let settings = directory.path().join("managed-settings.json");
         let running = std::env::current_exe().unwrap();
         let target_origin = Origin::parse("https://private.example").unwrap();
-        let expected_ca = directory.path().join("corp root.pem");
-        let normalized_ca = directory.path().join("./corp root.pem");
-        let foreign_ca = directory.path().join("secret-ca-canary.pem");
-
-        let check_user = |args: serde_json::Value, ca_cert: Option<&Path>| {
-            write_claude_server(
-                &user,
-                &serde_json::json!({"type": "stdio", "command": running, "args": args}),
-            );
-            let target = LaunchTarget {
-                binary: Some(&running),
-                origin: Some(&target_origin),
-                ca_cert,
-                install: Some(INSTALL),
-            };
-            claude_checks(&project, &user, &managed, &settings, &target)
+        let target = LaunchTarget {
+            binary: Some(&running),
+            origin: Some(&target_origin),
+            install: Some(INSTALL),
+        };
+        let check_user = |server: serde_json::Value| {
+            write_claude_server(&user, &server);
+            claude_checks(&files(directory.path()), &target).0
         };
 
-        // Normalized matching service and CA pass, and an extra CA is allowed
-        // when the caller did not select one.
-        for (args, ca_cert) in [
-            (
-                serde_json::json!(["--base-url", "HTTPS://PRIVATE.EXAMPLE:443/", "mcp"]),
-                None,
-            ),
-            (
-                serde_json::json!([
-                    "--base-url",
-                    "https://private.example/",
-                    "--ca-cert",
-                    foreign_ca,
-                    "mcp"
-                ]),
-                None,
-            ),
-            (
-                serde_json::json!([
-                    "--base-url",
-                    "https://private.example",
-                    "--ca-cert",
-                    normalized_ca,
-                    "mcp"
-                ]),
-                Some(expected_ca.as_path()),
-            ),
+        // A normalized matching hosted URL passes.
+        for url in [
+            "https://private.example/mcp",
+            "HTTPS://PRIVATE.EXAMPLE:443/mcp",
         ] {
-            let checks = check_user(args, ca_cert);
+            let checks = check_user(serde_json::json!({"type": "http", "url": url}));
             assert!(checks[1].fix.is_none(), "{}", checks[1].detail);
             assert!(
                 checks[1].detail.ends_with("contains a Proofline entry"),
@@ -1705,71 +2067,49 @@ mod tests {
             );
         }
 
-        // Changed service, missing CA, different CA (including relative) and
-        // combined mismatches block only Claude checks without printing raw args.
-        let mismatch_cases = [
+        let stale =
+            serde_json::json!({"type": "http", "url": "https://old-canary.invalid:8443/mcp"});
+        let legacy = |args: serde_json::Value| serde_json::json!({"type": "stdio", "command": running, "args": args});
+        let cases = [
             (
-                serde_json::json!(["--base-url", "https://old-canary.invalid:8443", "mcp"]),
-                None,
+                stale,
                 "targets a different Proofline deployment than https://private.example",
+                "Remove the proofline entry from ",
+                format!("run {INSTALL} --scope user."),
             ),
             (
-                serde_json::json!(["--base-url", "https://private.example", "mcp"]),
-                Some(expected_ca.as_path()),
-                "omits the required --ca-cert argument",
-            ),
-            (
-                serde_json::json!([
+                legacy(serde_json::json!([
                     "--base-url",
                     "https://private.example",
-                    "--ca-cert",
-                    foreign_ca,
                     "mcp"
-                ]),
-                Some(expected_ca.as_path()),
-                "selects a different --ca-cert argument",
+                ])),
+                "starts the retired proofline mcp bridge",
+                "Run ",
+                format!("{INSTALL} --scope user to replace it with the hosted MCP server."),
             ),
             (
-                serde_json::json!([
-                    "--base-url",
-                    "https://private.example",
-                    "--ca-cert",
-                    "corp root.pem",
-                    "mcp"
-                ]),
-                Some(expected_ca.as_path()),
-                "selects a different --ca-cert argument",
-            ),
-            (
-                serde_json::json!(["--base-url", "https://old-canary.invalid", "mcp"]),
-                Some(expected_ca.as_path()),
-                "targets a different Proofline deployment than https://private.example and omits the required --ca-cert argument",
-            ),
-            (
-                serde_json::json!([
+                legacy(serde_json::json!([
                     "--base-url",
                     "https://old-canary.invalid",
                     "--ca-cert",
-                    foreign_ca,
+                    "/etc/secret-ca-canary.pem",
                     "mcp"
-                ]),
-                Some(expected_ca.as_path()),
-                "targets a different Proofline deployment than https://private.example and selects a different --ca-cert argument",
+                ])),
+                "starts the retired proofline mcp bridge",
+                "Run ",
+                format!("{INSTALL} --scope user to replace it with the hosted MCP server."),
             ),
         ];
-        for (args, ca_cert, expected_detail) in mismatch_cases {
-            let checks = check_user(args, ca_cert);
+        for (server, expected_detail, fix_start, fix_end) in cases {
+            let checks = check_user(server);
             assert!(
                 checks[1].detail.contains(expected_detail),
                 "{}",
                 checks[1].detail
             );
             let fix = checks[1].fix.as_deref().unwrap();
-            assert!(fix.starts_with("Remove the proofline entry from "), "{fix}");
-            assert!(
-                fix.ends_with(&format!("run {INSTALL} --scope user.")),
-                "{fix}"
-            );
+            assert!(fix.starts_with(fix_start), "{fix}");
+            assert!(fix.ends_with(&fix_end), "{fix}");
             for json in [false, true] {
                 let mut out = Vec::new();
                 assert_eq!(
@@ -1789,6 +2129,226 @@ mod tests {
             assert!(sign_in.contains("CLI setup continues"), "{sign_in}");
             assert!(!sign_in.contains("canary"), "{sign_in}");
         }
+
+        // A legacy managed entry is the administrator's to replace.
+        write_claude_server(
+            &managed,
+            &legacy(serde_json::json!([
+                "--base-url",
+                "https://private.example",
+                "mcp"
+            ])),
+        );
+        let checks = claude_checks(&files(directory.path()), &target).0;
+        assert!(
+            checks[2]
+                .detail
+                .contains("starts the retired proofline mcp bridge")
+        );
+        let fix = checks[2].fix.as_deref().unwrap();
+        assert!(
+            fix.starts_with("Ask your administrator to replace"),
+            "{fix}"
+        );
+        assert!(fix.contains(&format!("{INSTALL} --print")), "{fix}");
+    }
+
+    /// A bare `mcp` launch once started the bridge against the default
+    /// service, so this file treated it as a working entry. The CLI now
+    /// refuses `proofline mcp` (`mcp_retired` in `lib.rs`), so the entry is a
+    /// problem in every scope. The installer keeps it because it names no
+    /// deployment, so each fix removes it first.
+    #[test]
+    fn a_bare_mcp_launch_is_the_retired_bridge_in_every_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let files = files(directory.path());
+        let project = directory.path().join(".mcp.json");
+        let running = std::env::current_exe().unwrap();
+        let origin = Origin::parse("https://private.example").unwrap();
+        let target = LaunchTarget {
+            binary: Some(&running),
+            origin: Some(&origin),
+            install: Some(INSTALL),
+        };
+        let bare = |command: &str| serde_json::json!({"command": command, "args": ["mcp"], "env": {"PROOFLINE_TOKEN": "secret-canary"}});
+        let detail = "which starts the retired proofline mcp bridge";
+        let assert_blocked = |checks: &[Check; 6], index: usize, fix: &str| {
+            assert!(
+                checks[index].detail.contains(detail),
+                "{}",
+                checks[index].detail
+            );
+            assert_eq!(checks[index].fix.as_deref(), Some(fix));
+            for json in [false, true] {
+                let mut out = Vec::new();
+                assert_eq!(
+                    report(checks, json, CLAUDE, &mut out).unwrap(),
+                    Verdict::Blocked
+                );
+                let rendered = String::from_utf8(out).unwrap();
+                assert!(!rendered.contains("canary"), "{rendered}");
+                assert!(!rendered.contains("\"mcp\""), "{rendered}");
+            }
+            let mut sign_in = Vec::new();
+            assert_eq!(
+                report(checks, false, Purpose::SignIn, &mut sign_in).unwrap(),
+                Verdict::Done
+            );
+        };
+
+        // User scope, by name and by the running binary's path.
+        for command in ["proofline", running.to_str().unwrap()] {
+            write_claude_server(&files.user, &bare(command));
+            let checks = claude_checks(&files, &target).0;
+            assert_blocked(
+                &checks,
+                1,
+                &format!(
+                    "Remove the proofline entry from {}, then run {INSTALL} --scope user.",
+                    files.user.display()
+                ),
+            );
+        }
+
+        // Project scope overrides the user entry, and a read-only file goes
+        // to its owner.
+        write_claude_server(&project, &bare("/opt/bin/proofline"));
+        let checks = claude_checks(&files, &target).0;
+        assert_blocked(
+            &checks,
+            0,
+            &format!(
+                "Remove the proofline entry from {}, then run {INSTALL} --scope project.",
+                project.display()
+            ),
+        );
+        let mut permissions = project.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&project, permissions).unwrap();
+        let checks = claude_checks(&files, &target).0;
+        assert_blocked(
+            &checks,
+            0,
+            &format!(
+                "Ask the file owner to replace the proofline entry with the one {INSTALL} --print shows."
+            ),
+        );
+        std::fs::remove_file(&project).unwrap();
+
+        // Local scope.
+        let cwd = directory.path().to_str().unwrap();
+        write_json(
+            &files.user,
+            &serde_json::json!({"projects": {cwd: {"mcpServers": {"proofline": bare("proofline")}}}}),
+        );
+        let checks = claude_checks(&files, &target).0;
+        assert_blocked(
+            &checks,
+            4,
+            "Run claude mcp remove proofline --scope local in this directory, then rerun this check.",
+        );
+
+        // A managed entry is the administrator's to replace.
+        write_claude_server(&files.managed, &bare("proofline"));
+        let checks = claude_checks(&files, &target).0;
+        assert_blocked(
+            &checks,
+            2,
+            &format!(
+                "Ask your administrator to replace the proofline entry in the managed configuration with the one {INSTALL} --print shows."
+            ),
+        );
+    }
+
+    #[test]
+    fn an_exclusive_managed_file_offers_only_the_administrator_handoff() {
+        let directory = tempfile::tempdir().unwrap();
+        let files = files(directory.path());
+        let running = std::env::current_exe().unwrap();
+        let target_origin = Origin::parse("https://current.example").unwrap();
+        let target = LaunchTarget {
+            binary: Some(&running),
+            origin: Some(&target_origin),
+            install: Some(INSTALL),
+        };
+        let matching = serde_json::json!({"type": "http", "url": "https://current.example/mcp"});
+        let stale = serde_json::json!({"type": "http", "url": "https://stale-canary.invalid/mcp"});
+        // A hand-written retired bridge in the user scope.
+        write_claude_server(
+            &files.user,
+            &serde_json::json!({"command": "proofline", "args": ["mcp"]}),
+        );
+
+        let cases: [(&[u8], Option<&str>); 4] = [
+            (&[], None),
+            (
+                br#"{"mcpServers":{"other":{"command":"other"}}}"#,
+                Some("ask your administrator to add the entry"),
+            ),
+            (
+                &[],
+                Some("Ask your administrator to replace the proofline entry"),
+            ),
+            (
+                b"{",
+                Some("Ask your administrator to make the managed configuration readable JSON"),
+            ),
+        ];
+        for (index, (managed, expected)) in cases.into_iter().enumerate() {
+            match index {
+                0 => write_claude_server(&files.managed, &matching),
+                2 => write_claude_server(&files.managed, &stale),
+                _ => std::fs::write(&files.managed, managed).unwrap(),
+            }
+            let checks = claude_checks(&files, &target).0;
+            // The scope inventory stays, without local advice.
+            assert!(
+                checks[0].detail.ends_with(".mcp.json is absent"),
+                "{}",
+                checks[0].detail
+            );
+            assert!(
+                checks[1]
+                    .detail
+                    .ends_with("which the managed configuration overrides"),
+                "{}",
+                checks[1].detail
+            );
+            assert!(checks[0].fix.is_none() && checks[1].fix.is_none() && checks[4].fix.is_none());
+            assert_eq!(checks[2].fix.as_deref().map(|_| ()), expected.map(|_| ()));
+            for json in [false, true] {
+                let mut out = Vec::new();
+                report(&checks, json, CLAUDE, &mut out).unwrap();
+                let output = String::from_utf8(out).unwrap();
+                assert!(!output.contains("--scope"), "{output}");
+                assert!(!output.contains("Remove the proofline entry"), "{output}");
+                if let Some(expected) = expected {
+                    assert!(output.contains(expected), "{output}");
+                    assert!(output.contains(&format!("{INSTALL} --print")), "{output}");
+                }
+                if json {
+                    let body: serde_json::Value = serde_json::from_str(&output).unwrap();
+                    assert_eq!(body["checks"][2]["fix"].as_str(), checks[2].fix.as_deref());
+                }
+            }
+        }
+
+        // Without a managed file, local install guidance returns.
+        std::fs::remove_file(&files.managed).unwrap();
+        let checks = claude_checks(&files, &target).0;
+        assert!(
+            checks[0]
+                .detail
+                .ends_with(&format!("run {INSTALL} --scope project.")),
+            "{}",
+            checks[0].detail
+        );
+        assert!(
+            checks[1]
+                .fix
+                .as_deref()
+                .is_some_and(|fix| fix.contains("--scope user"))
+        );
     }
 
     #[test]
@@ -1797,37 +2357,27 @@ mod tests {
         let project = directory.path().join(".mcp.json");
         let user = directory.path().join(".claude.json");
         let managed = directory.path().join("managed-mcp.json");
-        let settings = directory.path().join("managed-settings.json");
         let running = std::env::current_exe().unwrap();
         let target_origin = Origin::parse("https://current.example").unwrap();
         let target = LaunchTarget {
             binary: Some(&running),
             origin: Some(&target_origin),
-            ca_cert: None,
             install: Some(INSTALL),
         };
-        let matching = serde_json::json!({
-            "type": "stdio",
-            "command": running,
-            "args": ["--base-url", "https://current.example", "mcp"]
-        });
-        let stale = serde_json::json!({
-            "type": "stdio",
-            "command": running,
-            "args": ["--base-url", "https://stale-canary.invalid", "mcp"]
-        });
+        let matching = serde_json::json!({"type": "http", "url": "https://current.example/mcp"});
+        let stale = serde_json::json!({"type": "http", "url": "https://stale-canary.invalid/mcp"});
 
         // A matching project entry shadows a stale user entry.
         write_claude_server(&user, &stale);
         write_claude_server(&project, &matching);
-        let checks = claude_checks(&project, &user, &managed, &settings, &target);
+        let checks = claude_checks(&files(directory.path()), &target).0;
         assert!(checks.iter().all(|check| check.fix.is_none()));
 
         // A stale project entry overrides a matching user entry and names the
         // project repair.
         write_claude_server(&user, &matching);
         write_claude_server(&project, &stale);
-        let checks = claude_checks(&project, &user, &managed, &settings, &target);
+        let checks = claude_checks(&files(directory.path()), &target).0;
         assert!(
             checks[0]
                 .detail
@@ -1847,7 +2397,7 @@ mod tests {
         // An unreadable project file shadows a stale user entry.
         write_claude_server(&user, &stale);
         std::fs::write(&project, b"{").unwrap();
-        let checks = claude_checks(&project, &user, &managed, &settings, &target);
+        let checks = claude_checks(&files(directory.path()), &target).0;
         assert!(checks[0].fix.is_some());
         assert!(checks[1].fix.is_none());
 
@@ -1855,12 +2405,12 @@ mod tests {
         write_claude_server(&project, &stale);
         write_claude_server(&user, &stale);
         write_claude_server(&managed, &matching);
-        let checks = claude_checks(&project, &user, &managed, &settings, &target);
+        let checks = claude_checks(&files(directory.path()), &target).0;
         assert!(checks.iter().all(|check| check.fix.is_none()));
 
         // A managed file without proofline still shadows stale project and user entries.
         std::fs::write(&managed, br#"{"mcpServers":{}}"#).unwrap();
-        let checks = claude_checks(&project, &user, &managed, &settings, &target);
+        let checks = claude_checks(&files(directory.path()), &target).0;
         assert!(checks[0].fix.is_none());
         assert!(checks[1].fix.is_none());
         assert!(checks[2].detail.contains("has no Proofline entry"));
@@ -1869,7 +2419,7 @@ mod tests {
         // A stale managed entry produces the administrator handoff and blocks
         // only Claude checks.
         write_claude_server(&managed, &stale);
-        let checks = claude_checks(&project, &user, &managed, &settings, &target);
+        let checks = claude_checks(&files(directory.path()), &target).0;
         assert!(checks[0].fix.is_none());
         assert!(checks[1].fix.is_none());
         assert!(
@@ -1898,19 +2448,14 @@ mod tests {
     }
 
     #[test]
-    fn claude_launch_leaves_remote_indirect_and_malformed_entries_unclassified() {
+    fn claude_launch_leaves_indirect_variable_and_malformed_entries_unclassified() {
         let directory = tempfile::tempdir().unwrap();
-        let project = directory.path().join(".mcp.json");
         let user = directory.path().join(".claude.json");
-        let managed = directory.path().join("managed-mcp.json");
-        let settings = directory.path().join("managed-settings.json");
         let running = std::env::current_exe().unwrap();
         let target_origin = Origin::parse("https://current.example").unwrap();
-        let expected_ca = directory.path().join("corp.pem");
         let target = LaunchTarget {
             binary: Some(&running),
             origin: Some(&target_origin),
-            ca_cert: Some(&expected_ca),
             install: Some(INSTALL),
         };
         let cases = [
@@ -1938,7 +2483,9 @@ mod tests {
             }),
             serde_json::json!({"command": running, "args": "mcp"}),
             serde_json::json!({"command": running, "args": [1]}),
-            serde_json::json!({"command": running, "args": ["mcp"]}),
+            serde_json::json!({"command": "wrapper", "args": ["mcp"]}),
+            serde_json::json!({"command": "${PROOFLINE_BIN}", "args": ["mcp"]}),
+            serde_json::json!({"command": "env", "args": ["proofline", "mcp"]}),
             serde_json::json!({"command": running, "args": ["--base-url", "not-a-url", "mcp"]}),
             serde_json::json!({
                 "command": running,
@@ -1952,10 +2499,12 @@ mod tests {
                 "command": running,
                 "args": ["--base-url", "https://old-canary.invalid", "--org", "1", "mcp"]
             }),
+            serde_json::json!({"type": "http", "url": "${PROOFLINE_BASE_URL}/mcp"}),
+            serde_json::json!({"type": "http", "url": "https://old-canary.invalid/other"}),
         ];
         for server in cases {
             write_claude_server(&user, &server);
-            let checks = claude_checks(&project, &user, &managed, &settings, &target);
+            let checks = claude_checks(&files(directory.path()), &target).0;
             assert!(checks[1].fix.is_none(), "{server}: {}", checks[1].detail);
             assert!(
                 checks[1].detail.ends_with("contains a Proofline entry"),
@@ -1964,21 +2513,458 @@ mod tests {
             );
         }
 
-        // An invalid target origin never classifies a valid launch as a mismatch.
+        // An invalid target origin never classifies a hosted entry as a mismatch.
         write_claude_server(
             &user,
-            &serde_json::json!({
-                "command": running,
-                "args": ["--base-url", "https://old-canary.invalid", "mcp"]
-            }),
+            &serde_json::json!({"type": "http", "url": "https://old-canary.invalid/mcp"}),
         );
         let invalid_target = LaunchTarget {
             binary: Some(&running),
             origin: None,
-            ca_cert: Some(&expected_ca),
             install: None,
         };
-        let checks = claude_checks(&project, &user, &managed, &settings, &invalid_target);
+        let checks = claude_checks(&files(directory.path()), &invalid_target).0;
         assert!(checks[1].fix.is_none(), "{}", checks[1].detail);
+    }
+
+    fn write_json(path: &Path, value: &serde_json::Value) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, value.to_string()).unwrap();
+    }
+
+    fn enable_plugin(path: &Path, enabled: bool) {
+        write_json(
+            path,
+            &serde_json::json!({"enabledPlugins": {"proofline@proofline": enabled}}),
+        );
+    }
+
+    #[test]
+    fn plugin_needs_node_trust_alongside_manual_stdio_unless_managed_is_exclusive() {
+        let directory = tempfile::tempdir().unwrap();
+        let files = files(directory.path());
+        let target = install_target(Some(INSTALL));
+        let stdio = serde_json::json!({"type":"stdio","command":"proofline"});
+        let origin = Origin::parse("https://proofline.sh").unwrap();
+        let remedy = || {
+            let trust = Trust {
+                settings: &["SSL_CERT_FILE"],
+                remote: claude_checks(&files, &target).1,
+            };
+            reach_check(
+                ORIGIN_CHECK,
+                &origin,
+                &Reach::Untrusted("invalid peer certificate".into()),
+                &trust,
+            )
+            .fix
+            .unwrap()
+        };
+        write_claude_server(&files.user, &stdio);
+        enable_plugin(&files.user_settings, false);
+        assert!(remedy().contains("SSL_CERT_FILE"));
+        enable_plugin(&files.user_settings, true);
+        assert!(remedy().contains("Export NODE_EXTRA_CA_CERTS"));
+        write_claude_server(&files.cwd.join(".mcp.json"), &stdio);
+        assert!(remedy().contains("Export NODE_EXTRA_CA_CERTS"));
+        write_claude_server(&files.managed, &stdio);
+        assert!(remedy().contains("SSL_CERT_FILE"));
+    }
+
+    #[test]
+    fn an_enabled_plugin_is_the_registration_and_meets_the_url_policy() {
+        let directory = tempfile::tempdir().unwrap();
+        let files_in = files;
+        let files = files_in(directory.path());
+        let target = install_target(Some(INSTALL));
+        enable_plugin(&files.user_settings, true);
+        let checks = claude_checks(&files, &target).0;
+        assert!(checks.iter().all(|check| check.fix.is_none()));
+        assert_eq!(
+            checks[5].detail,
+            format!(
+                "proofline@proofline is enabled in {} and its server URL is https://proofline.sh/mcp",
+                files.user_settings.display()
+            )
+        );
+        for check in &checks {
+            assert!(!check.detail.contains("agent install"), "{}", check.detail);
+        }
+
+        // Managed URL rules apply to the plugin's server.
+        let policy = |rules: serde_json::Value| {
+            write_json(&files.managed_settings, &rules);
+            claude_checks(&files, &target).0
+        };
+        let checks = policy(serde_json::json!({
+            "allowedMcpServers": [{"serverUrl": "https://proofline.sh/*"}]
+        }));
+        assert!(checks[3].detail.contains("admits"), "{}", checks[3].detail);
+        let checks = policy(serde_json::json!({
+            "allowedMcpServers": [{"serverUrl": "https://other.example/*"}]
+        }));
+        assert!(checks[3].detail.contains("through allowedMcpServers"));
+        assert!(checks[3].fix.as_deref().unwrap().contains("server URL"));
+        let checks = policy(serde_json::json!({
+            "deniedMcpServers": [{"serverUrl": "https://proofline.sh/mcp"}]
+        }));
+        assert!(checks[3].detail.contains("through deniedMcpServers"));
+        std::fs::remove_file(&files.managed_settings).unwrap();
+
+        // The plugin's server follows PROOFLINE_BASE_URL, not --base-url.
+        let origin = Origin::parse("https://private.example").unwrap();
+        let target = LaunchTarget {
+            binary: None,
+            origin: Some(&origin),
+            install: Some(INSTALL),
+        };
+        let checks = claude_checks(&files, &target).0;
+        assert!(checks[5].detail.ends_with(
+            "which targets a different Proofline deployment than https://private.example"
+        ));
+        assert_eq!(
+            checks[5].fix.as_deref(),
+            Some(
+                "Set PROOFLINE_BASE_URL to https://private.example in the shell that starts Claude Code."
+            )
+        );
+        let private = ClaudeFiles {
+            plugin_url: claude::plugin_url(Some("https://private.example")),
+            ..files_in(directory.path())
+        };
+        assert!(claude_checks(&private, &target).0[5].fix.is_none());
+
+        // The plugin starts its own server beside a matching manual entry in
+        // any scope, so its destination is checked apart from the entry.
+        let matching = serde_json::json!({"type": "http", "url": "https://private.example/mcp"});
+        let cwd = directory.path().to_str().unwrap();
+        let project = directory.path().join(".mcp.json");
+        for (scope, index) in [("user", 1), ("project", 0), ("local", 4)] {
+            match scope {
+                "user" => write_claude_server(&files.user, &matching),
+                "project" => write_claude_server(&project, &matching),
+                _ => write_json(
+                    &files.user,
+                    &serde_json::json!({"projects": {cwd: {"mcpServers": {"proofline": matching}}}}),
+                ),
+            }
+            let checks = claude_checks(&files, &target).0;
+            assert!(
+                checks[index].fix.is_none(),
+                "{scope}: {}",
+                checks[index].detail
+            );
+            assert!(
+                checks[5].detail.ends_with(
+                    "its server URL is https://proofline.sh/mcp, which targets a different Proofline deployment than https://private.example"
+                ),
+                "{scope}: {}",
+                checks[5].detail
+            );
+            assert_eq!(
+                checks[5].fix.as_deref(),
+                Some(
+                    "Set PROOFLINE_BASE_URL to https://private.example in the shell that starts Claude Code."
+                ),
+                "{scope}"
+            );
+            for json in [false, true] {
+                let mut out = Vec::new();
+                assert_eq!(
+                    report(&checks, json, CLAUDE, &mut out).unwrap(),
+                    Verdict::Blocked
+                );
+                let rendered = String::from_utf8(out).unwrap();
+                assert!(
+                    rendered.contains("PROOFLINE_BASE_URL to https://private.example"),
+                    "{rendered}"
+                );
+            }
+            let mut sign_in = Vec::new();
+            assert_eq!(
+                report(&checks, false, Purpose::SignIn, &mut sign_in).unwrap(),
+                Verdict::Done
+            );
+            let private_checks = claude_checks(&private, &target).0;
+            assert!(
+                private_checks.iter().all(|check| check.fix.is_none()),
+                "{scope}"
+            );
+            if scope == "project" {
+                std::fs::remove_file(&project).unwrap();
+            }
+        }
+
+        // An exclusive managed server starts alone, and a disabled plugin
+        // starts nothing, so neither checks the plugin's destination.
+        let managed = files.managed.clone();
+        write_claude_server(&managed, &matching);
+        let checks = claude_checks(&files, &target).0;
+        assert!(checks[5].fix.is_none(), "{}", checks[5].detail);
+        std::fs::remove_file(&managed).unwrap();
+        enable_plugin(&files.user_settings, false);
+        let checks = claude_checks(&files, &target).0;
+        assert!(checks[5].fix.is_none(), "{}", checks[5].detail);
+        enable_plugin(&files.user_settings, true);
+
+        // A user entry takes precedence for launch, but the plugin still has
+        // its own server URL for the administrator's rules.
+        write_claude_server(&files.user, &matching);
+        for list in ["allowedMcpServers", "deniedMcpServers"] {
+            let url = if list == "allowedMcpServers" {
+                "https://private.example/mcp"
+            } else {
+                "https://proofline.sh/mcp"
+            };
+            let checks = policy(serde_json::json!({list: [{"serverUrl": url}]}));
+            assert!(checks[3].detail.contains("admits"));
+            assert!(checks[5].detail.contains(list), "{}", checks[5].detail);
+            assert!(checks[5].fix.is_some());
+        }
+        std::fs::remove_file(&files.managed_settings).unwrap();
+
+        // Local settings override the user's choice, and installs are offered again.
+        std::fs::remove_file(&files.user).unwrap();
+        let local = directory.path().join(".claude/settings.local.json");
+        enable_plugin(&local, false);
+        let checks = claude_checks(&files, &target).0;
+        assert_eq!(
+            checks[5].detail,
+            format!("proofline@proofline is disabled in {}", local.display())
+        );
+        assert!(
+            checks[1].detail.contains("--scope user"),
+            "{}",
+            checks[1].detail
+        );
+
+        std::fs::write(&local, b"{").unwrap();
+        let checks = claude_checks(&files, &target).0;
+        assert!(checks[5].detail.starts_with(&local.display().to_string()));
+        assert!(checks[5].fix.is_some());
+    }
+
+    #[test]
+    fn plugin_does_not_echo_an_invalid_service_address() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut files = files(directory.path());
+        enable_plugin(&files.user_settings, true);
+        files.plugin_url = claude::plugin_url(Some("https://private.example/?key=canary"));
+        let checks = claude_checks(&files, &install_target(Some(INSTALL))).0;
+        assert!(!checks[5].detail.contains("canary"));
+        assert!(
+            checks[5]
+                .fix
+                .as_deref()
+                .unwrap()
+                .contains("PROOFLINE_BASE_URL")
+        );
+    }
+
+    #[test]
+    fn strict_known_marketplaces_must_admit_the_proofline_marketplace() {
+        let directory = tempfile::tempdir().unwrap();
+        let files = files(directory.path());
+        let target = install_target(Some(INSTALL));
+        let plugin_check = |sources: serde_json::Value| {
+            write_json(
+                &files.managed_settings,
+                &serde_json::json!({"strictKnownMarketplaces": sources}),
+            );
+            claude_checks(&files, &target).0.into_iter().nth(5).unwrap()
+        };
+        let excluded = serde_json::json!([{"source": "github", "repo": "other/plugins"}]);
+
+        // Without the plugin, the restriction blocks nothing.
+        assert!(plugin_check(excluded.clone()).fix.is_none());
+
+        enable_plugin(&files.user_settings, true);
+        for sources in [
+            excluded,
+            serde_json::json!([]),
+            serde_json::json!([{"source": "github", "repo": "prooflinedev/skills", "ref": "v1"}]),
+        ] {
+            let check = plugin_check(sources);
+            assert!(
+                check.detail.ends_with(&format!(
+                    "strictKnownMarketplaces in {} excludes its marketplace prooflinedev/skills",
+                    files.managed_settings.display()
+                )),
+                "{}",
+                check.detail
+            );
+            let fix = check.fix.unwrap();
+            assert!(fix.contains("strictKnownMarketplaces"), "{fix}");
+            assert!(fix.contains(r#""repo": "prooflinedev/skills""#), "{fix}");
+        }
+        let check = plugin_check(
+            serde_json::json!([{"source": "hostPattern", "hostPattern": "^github\\.com$"}]),
+        );
+        assert!(
+            check.detail.contains("Could not verify"),
+            "{}",
+            check.detail
+        );
+        assert!(check.fix.is_some());
+        let check = plugin_check(serde_json::json!({"source": "github"}));
+        assert!(check.detail.contains("not a list"), "{}", check.detail);
+        let check = plugin_check(serde_json::json!([
+            {"source": "github", "repo": "other/plugins"},
+            {"source": "github", "repo": "prooflinedev/skills"}
+        ]));
+        assert!(check.fix.is_none(), "{}", check.detail);
+    }
+
+    #[test]
+    fn the_local_scope_overrides_project_and_user_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let files = files(directory.path());
+        let origin = Origin::parse("https://current.example").unwrap();
+        let target = LaunchTarget {
+            binary: None,
+            origin: Some(&origin),
+            install: Some(INSTALL),
+        };
+        let matching = serde_json::json!({"type": "http", "url": "https://current.example/mcp"});
+        let stale = serde_json::json!({"type": "http", "url": "https://stale-canary.invalid/mcp"});
+        let cwd = directory.path().to_str().unwrap();
+        let write_user = |local: &serde_json::Value, user: &serde_json::Value| {
+            write_json(
+                &files.user,
+                &serde_json::json!({
+                    "mcpServers": {"proofline": user},
+                    "projects": {
+                        "/elsewhere": {"mcpServers": {"proofline": matching}},
+                        cwd: {"mcpServers": {"proofline": local}}
+                    }
+                }),
+            );
+        };
+        write_claude_server(&directory.path().join(".mcp.json"), &matching);
+
+        // A stale local entry overrides matching project and user entries.
+        write_user(&stale, &matching);
+        let checks = claude_checks(&files, &target).0;
+        assert_eq!(checks[4].name, "Claude Code local config");
+        assert!(
+            checks[4].detail.starts_with(&format!(
+                "{} for {cwd} is present and contains the effective local Proofline entry, which targets a different",
+                files.user.display()
+            )),
+            "{}",
+            checks[4].detail
+        );
+        assert_eq!(
+            checks[4].fix.as_deref(),
+            Some(
+                "Run claude mcp remove proofline --scope local in this directory, then rerun this check."
+            )
+        );
+        assert!(checks[..4].iter().all(|check| check.fix.is_none()));
+        write_json(
+            &files.managed_settings,
+            &serde_json::json!({"allowedMcpServers": [{"serverUrl": "https://current.example/*"}]}),
+        );
+        assert!(
+            claude_checks(&files, &target).0[3]
+                .detail
+                .contains("through allowedMcpServers")
+        );
+
+        // A matching local entry shadows stale project and user entries.
+        write_claude_server(&directory.path().join(".mcp.json"), &stale);
+        write_user(&matching, &stale);
+        let checks = claude_checks(&files, &target).0;
+        assert!(checks.iter().all(|check| check.fix.is_none()));
+        assert!(checks[3].detail.contains("admits"));
+        assert!(
+            checks[4].detail.contains("effective"),
+            "{}",
+            checks[4].detail
+        );
+
+        // Another project's local entry does not apply here.
+        write_json(
+            &files.user,
+            &serde_json::json!({"projects": {"/elsewhere": {"mcpServers": {"proofline": stale}}}}),
+        );
+        let checks = claude_checks(&files, &target).0;
+        assert!(
+            checks[4].detail.ends_with("has no Proofline entry"),
+            "{}",
+            checks[4].detail
+        );
+        assert!(checks[4].fix.is_none());
+        assert!(
+            checks[0].fix.is_some(),
+            "the stale project entry is effective"
+        );
+
+        write_json(&files.user, &serde_json::json!({"projects": {cwd: []}}));
+        assert!(claude_checks(&files, &target).0[4].fix.is_some());
+    }
+
+    #[test]
+    fn a_declined_project_server_is_a_problem_and_never_effective() {
+        let directory = tempfile::tempdir().unwrap();
+        let files = files(directory.path());
+        let origin = Origin::parse("https://current.example").unwrap();
+        let target = LaunchTarget {
+            binary: None,
+            origin: Some(&origin),
+            install: Some(INSTALL),
+        };
+        let cwd = directory.path().to_str().unwrap();
+        write_claude_server(
+            &directory.path().join(".mcp.json"),
+            &serde_json::json!({"type": "http", "url": "https://current.example/mcp"}),
+        );
+        let stale_user = serde_json::json!({
+            "mcpServers": {"proofline": {"type": "http", "url": "https://stale-canary.invalid/mcp"}}
+        });
+        write_json(&files.user, &stale_user);
+        assert!(
+            claude_checks(&files, &target)
+                .0
+                .iter()
+                .all(|check| check.fix.is_none())
+        );
+
+        let local_settings = directory.path().join(".claude/settings.local.json");
+        let mut recorded = stale_user.clone();
+        recorded["projects"] = serde_json::json!({cwd: {"disabledMcpjsonServers": ["proofline"]}});
+        let record = || write_json(&files.user, &recorded);
+        let settings = || {
+            write_json(&files.user, &stale_user);
+            write_json(
+                &local_settings,
+                &serde_json::json!({"disabledMcpjsonServers": ["proofline"]}),
+            );
+        };
+        let cases: [(&Path, &dyn Fn()); 2] = [(&files.user, &record), (&local_settings, &settings)];
+        for (declining, write) in cases {
+            write();
+            let checks = claude_checks(&files, &target).0;
+            let file = declining.display();
+            assert!(
+                checks[0]
+                    .detail
+                    .ends_with(&format!("which disabledMcpjsonServers in {file} declines")),
+                "{}",
+                checks[0].detail
+            );
+            assert_eq!(
+                checks[0].fix.as_deref().unwrap(),
+                format!(
+                    "Remove proofline from disabledMcpjsonServers in {file}, then restart Claude Code."
+                )
+            );
+            // Claude Code falls back to the stale user entry.
+            assert!(
+                checks[1].detail.contains("targets a different"),
+                "{}",
+                checks[1].detail
+            );
+        }
     }
 }

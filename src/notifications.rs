@@ -602,11 +602,41 @@ struct Email {
     routed: bool,
 }
 
+/// Whether the kind is sent only inside a private beta, so its inbox choice
+/// is never fixed on. Outside the beta the service keeps reporting a saved or
+/// inherited choice as on although it delivers nothing.
+fn follows_beta(kind: &str) -> bool {
+    matches!(
+        kind,
+        "LATENT_RISK_FOUND"
+            | "DEPLOY_REGRESSION"
+            | "INVESTIGATION_RESULT"
+            | "FIX_OFFERED"
+            | "FIX_RECHECK_FAILED"
+    )
+}
+
+impl Channels {
+    /// Whether the inbox choice delivers nothing now. A choice that is on and
+    /// unavailable is a fixed notice that always arrives, except for a kind
+    /// that follows a private beta, where it is a choice saved or inherited
+    /// before the kind stopped being sent.
+    fn inbox_unavailable(&self, kind: &str) -> bool {
+        !self.inbox.available && (!self.inbox.enabled || follows_beta(kind))
+    }
+
+    /// Whether the email choice delivers nothing now. No email choice is fixed
+    /// on, so one that is on and unavailable sends nothing.
+    const fn email_unavailable(&self) -> bool {
+        !self.email.available
+    }
+}
+
 impl ChannelChoice {
-    /// `on` or `off`, marked `set` when it is your own choice and
-    /// `unavailable` when you cannot turn it on now.
-    fn note(&self) -> &'static str {
-        match (self.chosen.is_some(), !self.available && !self.enabled) {
+    /// `on` or `off` as saved, marked `set` when it is your own choice and
+    /// `unavailable` when it delivers nothing now.
+    fn note(&self, unavailable: bool) -> &'static str {
+        match (self.chosen.is_some(), unavailable) {
             (true, true) => " (set) (unavailable)",
             (true, false) => " (set)",
             (false, true) => " (unavailable)",
@@ -618,10 +648,14 @@ impl ChannelChoice {
         if self.enabled { "on" } else { "off" }
     }
 
-    fn cell(&self, style: Style, width: usize) -> String {
-        let tone = if self.enabled { Sgr::Green } else { Sgr::Dim };
+    fn cell(&self, style: Style, width: usize, unavailable: bool) -> String {
+        let tone = if self.enabled && !unavailable {
+            Sgr::Green
+        } else {
+            Sgr::Dim
+        };
         let value = self.value();
-        let note = self.note();
+        let note = self.note(unavailable);
         let padding = width.saturating_sub(value.len() + note.len());
         format!(
             "{}{}{:padding$}",
@@ -659,27 +693,36 @@ fn settings(document: Value, style: Style) -> anyhow::Result<Vec<String>> {
     let rows: Vec<_> = settings
         .choices
         .iter()
-        .map(|(kind, channels)| (kind_label(kind), channels))
+        .map(|(kind, channels)| {
+            (
+                kind_label(kind),
+                channels,
+                channels.inbox_unavailable(kind),
+                channels.email_unavailable(),
+            )
+        })
         .collect();
     let kind_width = rows
         .iter()
-        .map(|(kind, _)| kind.chars().count())
+        .map(|(kind, ..)| kind.chars().count())
         .chain(["KIND".len()])
         .max()
         .unwrap_or_default();
     let inbox_width = rows
         .iter()
-        .map(|(_, channels)| channels.inbox.value().len() + channels.inbox.note().len())
+        .map(|(_, channels, inbox, _)| {
+            channels.inbox.value().len() + channels.inbox.note(*inbox).len()
+        })
         .chain(["INBOX".len()])
         .max()
         .unwrap_or_default();
     let header = format!("{:<kind_width$}  {:<inbox_width$}  EMAIL", "KIND", "INBOX");
     out.push(style.paint(Sgr::Bold, &header).to_string());
-    for (kind, channels) in rows {
+    for (kind, channels, inbox, email) in rows {
         out.push(format!(
             "{kind:<kind_width$}  {}  {}",
-            channels.inbox.cell(style, inbox_width),
-            channels.email.cell(style, 0)
+            channels.inbox.cell(style, inbox_width, inbox),
+            channels.email.cell(style, 0, email)
         ));
     }
     out.push(format!(
@@ -1026,6 +1069,84 @@ mod tests {
         assert_eq!(
             request.write.unwrap().body["change"]["kind"],
             "FIX_RECHECK_FAILED"
+        );
+    }
+
+    /// The settings table for these choices, without the email route.
+    fn choices(choices: &Value, style: Style) -> Vec<String> {
+        let document = json!({
+            "revision": "r3",
+            "email": {"address": null, "addresses": [], "routed": false},
+            "choices": choices
+        });
+        let mut lines = settings(document, style).unwrap();
+        lines.remove(0);
+        lines
+    }
+
+    #[test]
+    fn a_choice_saved_before_its_beta_ended_reads_on_and_unavailable() {
+        // What the service returns once the betas end: a saved or inherited
+        // choice stays on, and neither channel is available.
+        let personal =
+            json!({"enabled": true, "default": false, "available": false, "override": true});
+        let inherited =
+            json!({"enabled": true, "default": true, "available": false, "override": null});
+        let off = json!({"enabled": false, "default": false, "available": false, "override": null});
+        // DEPLOYMENT_GATE's inbox notice is fixed: on, and not yours to change.
+        let fixed = json!({"enabled": true, "default": true, "available": false, "override": null});
+        let free = json!({"enabled": true, "default": true, "available": true, "override": null});
+        let withdrawn = json!({
+            "DEPLOYMENT_GATE": {"INBOX": fixed, "EMAIL": off},
+            "DEPLOY_REGRESSION": {"INBOX": inherited, "EMAIL": personal},
+            "INVESTIGATION_RESULT": {"INBOX": personal, "EMAIL": off},
+            "LATENT_RISK_FOUND": {"INBOX": inherited, "EMAIL": personal},
+            "REVIEW_PUBLISHED": {"INBOX": free, "EMAIL": personal}
+        });
+        assert_eq!(
+            choices(&withdrawn, Style::default()),
+            [
+                "KIND                                         INBOX                   EMAIL",
+                "DEPLOYMENT_GATE                              on                      off (unavailable)",
+                "DEPLOY_REGRESSION (Deploy regressions)       on (unavailable)        on (set) (unavailable)",
+                "INVESTIGATION_RESULT (Alert investigations)  on (set) (unavailable)  off (unavailable)",
+                "LATENT_RISK_FOUND (New problems)             on (unavailable)        on (set) (unavailable)",
+                "REVIEW_PUBLISHED                             on                      on (set) (unavailable)",
+                "Revision: r3",
+            ]
+        );
+        let styled = choices(&withdrawn, crate::style::Color::Always.stdout());
+        assert_eq!(
+            styled[1],
+            "DEPLOYMENT_GATE                              \x1b[32mon\x1b[0m                      \x1b[2moff\x1b[0m\x1b[2m (unavailable)\x1b[0m"
+        );
+        assert_eq!(
+            styled[3],
+            "INVESTIGATION_RESULT (Alert investigations)  \x1b[2mon\x1b[0m\x1b[2m (set) (unavailable)\x1b[0m  \x1b[2moff\x1b[0m\x1b[2m (unavailable)\x1b[0m"
+        );
+
+        // The betas return: the same saved choices deliver again.
+        let personal =
+            json!({"enabled": true, "default": false, "available": true, "override": true});
+        let renewed = json!({
+            "DEPLOY_REGRESSION": {"INBOX": free, "EMAIL": personal},
+            "INVESTIGATION_RESULT": {"INBOX": personal, "EMAIL": personal},
+            "LATENT_RISK_FOUND": {"INBOX": free, "EMAIL": personal}
+        });
+        assert_eq!(
+            choices(&renewed, Style::default()),
+            [
+                "KIND                                         INBOX     EMAIL",
+                "DEPLOY_REGRESSION (Deploy regressions)       on        on (set)",
+                "INVESTIGATION_RESULT (Alert investigations)  on (set)  on (set)",
+                "LATENT_RISK_FOUND (New problems)             on        on (set)",
+                "Revision: r3",
+            ]
+        );
+        let styled = choices(&renewed, crate::style::Color::Always.stdout());
+        assert_eq!(
+            styled[2],
+            "INVESTIGATION_RESULT (Alert investigations)  \x1b[32mon\x1b[0m\x1b[2m (set)\x1b[0m  \x1b[32mon\x1b[0m\x1b[2m (set)\x1b[0m"
         );
     }
 
