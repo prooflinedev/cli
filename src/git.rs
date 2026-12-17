@@ -574,6 +574,33 @@ pub async fn push_urls(dir: &Path, remote: &str) -> Vec<String> {
     .unwrap_or_default()
 }
 
+/// The remote `git push` with no arguments pushes the current branch to:
+/// its `pushRemote`, then `remote.pushDefault`, then its upstream's remote,
+/// then `origin`.
+pub async fn push_remote(dir: &Path) -> String {
+    let branch = line_in(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .await
+        .ok()
+        .filter(|branch| !branch.is_empty());
+    let mut keys = Vec::new();
+    if let Some(branch) = &branch {
+        keys.push(format!("branch.{branch}.pushRemote"));
+    }
+    keys.push("remote.pushDefault".to_owned());
+    if let Some(branch) = &branch {
+        keys.push(format!("branch.{branch}.remote"));
+    }
+    for key in keys {
+        if let Ok(Some(remote)) = config(dir, &key).await
+            && !remote.is_empty()
+            && remote != "."
+        {
+            return remote;
+        }
+    }
+    "origin".to_owned()
+}
+
 /// Whether a tracking branch of `remote` has `commit`.
 pub async fn on_remote(dir: &Path, remote: &str, commit: &str) -> bool {
     let not_remote = format!("--remotes={remote}");
@@ -620,6 +647,35 @@ pub async fn unpushed_branches(dir: &Path, remote: &str, reviewed: &[String]) ->
         }
     }
     unpushed
+}
+
+/// The checkout's top-level directory.
+pub async fn top_level(dir: &Path) -> Result<String, GitError> {
+    line_in(dir, &["rev-parse", "--show-toplevel"]).await
+}
+
+/// The commands of Git's configuration-based hooks (`hook.NAME.command`, Git
+/// 2.54 and later) that run for `event`.
+pub async fn config_hook_commands(dir: &Path, event: &str) -> Vec<String> {
+    let Ok(events) = line_in(dir, &["config", "--get-regexp", r"^hook\..*\.event$"]).await else {
+        return Vec::new();
+    };
+    let mut commands = Vec::new();
+    for line in events.lines() {
+        let Some((key, value)) = line.split_once(' ') else {
+            continue;
+        };
+        if value != event {
+            continue;
+        }
+        let Some(name) = key.strip_suffix(".event") else {
+            continue;
+        };
+        if let Ok(Some(command)) = config(dir, &format!("{name}.command")).await {
+            commands.push(command);
+        }
+    }
+    commands
 }
 
 /// The full repository path of the remote.

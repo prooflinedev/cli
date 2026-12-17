@@ -1,11 +1,14 @@
 //! Git hooks that review a commit or a push as it leaves the checkout.
-//! `hooks install` writes one small script per hook. Git runs it, and it calls
+//! `hooks install` writes one small script per hook, or adds Proofline to the
+//! configuration of the hook manager that runs the hook. Either calls
 //! `hook run`, which reviews exactly what the commit or push adds and applies
 //! the developer's exit policy. A review that did not complete is printed as
 //! not reviewed, never as clean.
 
+mod managers;
+
 use std::io::IsTerminal as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
@@ -101,10 +104,24 @@ pub(crate) struct HooksArgs {
 
 #[derive(Debug, Subcommand)]
 enum HooksAction {
-    /// Write hook scripts into this repository's hooks directory.
-    Install(Selection),
+    /// Write hook scripts into this repository's hooks directory, or add
+    /// Proofline to the configuration of pre-commit, prek or lefthook when
+    /// one of them runs the hook.
+    Install(InstallArgs),
     /// Remove the hook scripts `hooks install` wrote.
     Uninstall(Selection),
+}
+
+#[derive(Debug, Args)]
+struct InstallArgs {
+    #[command(flatten)]
+    selection: Selection,
+    /// Write a hook manager's configuration change without asking.
+    #[arg(long, conflicts_with = "print")]
+    yes: bool,
+    /// Show a hook manager's configuration change and write nothing.
+    #[arg(long)]
+    print: bool,
 }
 
 /// Which hooks to act on; neither flag means both.
@@ -154,30 +171,156 @@ enum HookAction {
 
 pub(crate) async fn manage(args: HooksArgs) -> anyhow::Result<()> {
     let here = Path::new(".");
-    match args.action {
-        HooksAction::Install(selection) => {
-            // Husky, lefthook and shared hook directories own their scripts.
-            if let Some(path) = git::config(here, "core.hooksPath").await? {
-                for hook in selection.hooks() {
-                    say(&format!(
-                        "core.hooksPath is {}, so nothing was written. Add this line to its {} hook: {}",
-                        one_line(&path),
-                        hook.name(),
-                        hook.line()
-                    ));
+    let (selection, mode) = match &args.action {
+        HooksAction::Install(install) => (
+            &install.selection,
+            Some(if install.print {
+                managers::Mode::Print
+            } else if install.yes {
+                managers::Mode::Yes
+            } else {
+                managers::Mode::Ask
+            }),
+        ),
+        HooksAction::Uninstall(selection) => (selection, None),
+    };
+    let hooks = selection.hooks();
+    let dir = git::hooks_dir(here).await?;
+    if let Some(path) = git::config(here, "core.hooksPath").await? {
+        // Husky 9 points Git at `.husky/_`, whose runner `h` runs `.husky/NAME`,
+        // a plain script this CLI can write.
+        if dir.file_name().is_some_and(|name| name == "_")
+            && tokio::fs::try_exists(dir.join("h")).await.unwrap_or(false)
+            && let Some(husky) = dir.parent()
+        {
+            for hook in hooks {
+                if mode == Some(managers::Mode::Print) {
+                    print_script(husky, hook).await?;
+                } else if mode.is_some() {
+                    install(husky, hook).await?;
+                } else {
+                    uninstall(husky, hook).await?;
                 }
-                return Ok(());
             }
-            let dir = git::hooks_dir(here).await?;
-            for hook in selection.hooks() {
-                install(&dir, hook).await?;
-            }
+            return Ok(());
         }
-        HooksAction::Uninstall(selection) => {
-            let dir = git::hooks_dir(here).await?;
-            for hook in selection.hooks() {
-                uninstall(&dir, hook).await?;
+        if mode.is_some() {
+            // A shared hooks directory owns its scripts.
+            for hook in hooks {
+                say(&format!(
+                    "core.hooksPath is {}, so nothing was written. Add this line to its {} hook: {}",
+                    one_line(&path),
+                    hook.name(),
+                    hook.line()
+                ));
             }
+            return Ok(());
+        }
+    }
+    let mut managed: Vec<(managers::Tool, Option<String>, Vec<Hook>)> = Vec::new();
+    for hook in hooks {
+        match managers::owner(here, &dir, hook).await {
+            Some(tool) => {
+                let config = managers::installed_config(here, &dir, hook, tool).await;
+                match managed
+                    .iter_mut()
+                    .find(|(owner, file, _)| *owner == tool && *file == config)
+                {
+                    Some((_, _, owned)) => owned.push(hook),
+                    None => managed.push((tool, config, vec![hook])),
+                }
+            }
+            None if mode == Some(managers::Mode::Print) => print_script(&dir, hook).await?,
+            None if mode.is_some() => install(&dir, hook).await?,
+            None => uninstall(&dir, hook).await?,
+        }
+    }
+    for (tool, config, hooks) in managed {
+        let config = config.as_deref();
+        if let Some(mode) = mode {
+            for hook in managers::configure(here, &dir, tool, config, &hooks, mode).await? {
+                remove_beside_manager(&dir, hook, mode == managers::Mode::Print).await?;
+            }
+            continue;
+        }
+        for hook in &hooks {
+            remove_beside_manager(&dir, *hook, false).await?;
+        }
+        if let Some(note) = managers::uninstall_note(here, tool, config, &hooks).await {
+            say(&note);
+        }
+    }
+    Ok(())
+}
+
+/// Removes this CLI's own script where a hook manager still runs it beside
+/// its own entry: prek's Git config hooks leave `.git/hooks/NAME` running,
+/// and pre-commit runs the script it replaced, kept as `NAME.legacy`. Once
+/// the manager runs Proofline, either would review the change a second time.
+/// lefthook keeps the replaced script as `NAME.old` and puts it back when it
+/// is uninstalled. With `print`, nothing is removed.
+async fn remove_beside_manager(dir: &Path, hook: Hook, print: bool) -> anyhow::Result<()> {
+    for path in own_scripts_beside(dir, hook).await {
+        if print {
+            say(&format!(
+                "{} is Proofline's own {} hook, and would be removed.",
+                path.display(),
+                hook.name()
+            ));
+            continue;
+        }
+        tokio::fs::remove_file(&path)
+            .await
+            .with_context(|| format!("could not remove {}", path.display()))?;
+        say(&format!(
+            "Removed the {} hook at {}.",
+            hook.name(),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// This CLI's own scripts for `hook` that a hook manager may still run.
+async fn own_scripts_beside(dir: &Path, hook: Hook) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for path in [
+        dir.join(hook.name()),
+        dir.join(format!("{}.legacy", hook.name())),
+        dir.join(format!("{}.old", hook.name())),
+    ] {
+        if tokio::fs::read(&path)
+            .await
+            .is_ok_and(|existing| existing == hook.script().as_bytes())
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// `--print` writes nothing: it says what `install` would do.
+async fn print_script(dir: &Path, hook: Hook) -> anyhow::Result<()> {
+    let path = dir.join(hook.name());
+    let script = hook.script();
+    match tokio::fs::read(&path).await {
+        Ok(existing) if existing == script.as_bytes() => say(&format!(
+            "The {} hook at {} is already installed.",
+            hook.name(),
+            path.display()
+        )),
+        Ok(_) => say(&format!(
+            "{} already exists, so it would be left unchanged. Add this line to it: {}",
+            path.display(),
+            hook.line()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => say(&format!(
+            "{} was not written. To run Proofline, make it an executable script that contains:\n{}",
+            path.display(),
+            script.trim_end()
+        )),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", path.display()));
         }
     }
     Ok(())
@@ -650,11 +793,19 @@ pub(crate) async fn run(
     let pre_commit = pre_commit.as_ref();
     // The URL names the repository even when the push goes to a URL rather
     // than a remote. A hook manager's variables come first: without
-    // `pass_filenames: false`, its arguments are file names.
-    let remote = pre_commit
+    // `pass_filenames: false`, its arguments are file names. lefthook runs
+    // its commands through a shell, so the command it is given passes no
+    // arguments: a remote's name or URL there could run as shell. Without
+    // them, the remote is the one `git push` would use.
+    let remote = match pre_commit
         .and_then(|push| push.remote_name.as_ref())
         .or_else(|| args.first())
-        .map_or("origin", String::as_str);
+    {
+        Some(remote) => remote.clone(),
+        None if hook == Hook::PrePush => git::push_remote(here).await,
+        None => "origin".to_owned(),
+    };
+    let remote = remote.as_str();
     // lefthook passes no arguments, with or without `use_stdin`, and Git runs
     // the hook with no lines when the remote already has everything. Empty
     // input then hides a push only if the remote lacks HEAD.
