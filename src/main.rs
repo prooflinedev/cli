@@ -70,59 +70,10 @@ fn main() -> ExitCode {
         Ok(Verdict::ThresholdReached | Verdict::Regressed | Verdict::Refused) => ExitCode::from(3),
         Ok(Verdict::Blocked) => ExitCode::FAILURE,
         Err(error) => {
-            // A stdout write to a closed pipe, as in `proofline reviews --all
-            // | head`, ends the reader's output early; that is not the
-            // command's failure. Transport failures keep exit 1.
-            if is_broken_pipe(&error) {
-                return ExitCode::SUCCESS;
-            }
             let (what, hint) = proofline_cli::present(&error);
             report_error(stderr, &what, hint.as_deref());
             ExitCode::FAILURE
         }
-    }
-}
-
-/// Whether the error is a stdout write to a closed pipe. Only a failure whose
-/// root cause is `io::ErrorKind::BrokenPipe` and whose chain carries no API
-/// error counts: a network transport failure can also name a broken pipe, and
-/// must still fail the command.
-fn is_broken_pipe(error: &anyhow::Error) -> bool {
-    let root = error
-        .root_cause()
-        .downcast_ref::<io::Error>()
-        .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe);
-    root && !error.chain().any(|cause| {
-        cause
-            .downcast_ref::<proofline_cli::api::ApiError>()
-            .is_some()
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io;
-
-    use super::is_broken_pipe;
-
-    fn broken_pipe() -> io::Error {
-        io::Error::new(io::ErrorKind::BrokenPipe, "closed")
-    }
-
-    #[test]
-    fn broken_pipe_counts_only_when_it_is_the_root_failure() {
-        assert!(is_broken_pipe(&anyhow::Error::from(broken_pipe())));
-        let contextual = anyhow::Error::from(broken_pipe()).context("printing the page failed");
-        assert!(is_broken_pipe(&contextual));
-        let denied = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
-        assert!(!is_broken_pipe(&anyhow::Error::from(denied)));
-        let api = proofline_cli::api::ApiError::Transport {
-            origin: "https://proofline.example".to_owned(),
-            reason: "connection failed: broken pipe".to_owned(),
-        };
-        assert!(!is_broken_pipe(
-            &anyhow::Error::new(api).context("page 2 failed")
-        ));
     }
 }
 

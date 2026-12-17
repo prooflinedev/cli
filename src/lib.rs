@@ -1422,7 +1422,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                     }
                 }
             };
-            tools::read(&found, args.json, render::reviews)
+            tools::read_listing(&found, args.json, render::reviews)
         }
         Command::Routing { review_id, json } => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
@@ -1537,29 +1537,28 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         }
         Command::History(args) => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
-            let runs =
+            let mut runs =
                 pull_request_runs(&api, &args.repository, args.pr, args.cursor.as_deref()).await?;
             let change = runs.provider.change_request();
             let document = if args.all {
+                let first = std::mem::take(&mut runs.raw);
                 let api = &api;
-                let repository = &args.repository;
+                let runs = &runs;
                 let pr = args.pr;
                 tools::follow(
-                    runs.raw,
+                    first,
                     "pull request history",
                     args.max_pages,
                     None,
                     |cursor| async move {
-                        let runs =
-                            pull_request_runs(api, repository, pr, cursor.as_deref()).await?;
-                        Ok(runs.raw)
+                        history_continuation(api, runs, pr, cursor.as_deref()).await
                     },
                 )
                 .await?
             } else {
                 runs.raw
             };
-            tools::read(&document, args.json, |document| {
+            tools::read_listing(&document, args.json, |document| {
                 render::history(document, change)
             })
         }
@@ -2952,6 +2951,27 @@ async fn pull_request_runs(
         raw,
         scoped: true,
     })
+}
+
+/// Reads a later page of the same listing [`pull_request_runs`] resolved on
+/// its first page. It keeps the first page's repository, provider and route
+/// choice instead of resolving the selector again, so a changed remote or an
+/// ambiguous short name cannot switch repositories or send a scoped cursor to
+/// the unscoped route.
+async fn history_continuation(
+    api: &Api,
+    runs: &PullRequestRuns,
+    number: u64,
+    cursor: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    let name = route_name(&runs.full_name);
+    if runs.scoped {
+        Ok(api
+            .scoped_history(name, number, runs.repository_id, cursor)
+            .await?)
+    } else {
+        Ok(api.pull_request_reviews(name, number, cursor).await?.0)
+    }
 }
 
 async fn retained_run(api: &Api, args: &tools::RunArgs) -> anyhow::Result<serde_json::Value> {

@@ -180,6 +180,35 @@ pub(crate) fn read(
     Ok(Verdict::Done)
 }
 
+/// Whether the error is a stdout write to a closed pipe. Only a failure whose
+/// root cause is `io::ErrorKind::BrokenPipe` and whose chain carries no API
+/// error counts: a network transport failure can also name a broken pipe, and
+/// must still fail the command.
+pub(crate) fn is_broken_pipe(error: &anyhow::Error) -> bool {
+    let root = error
+        .root_cause()
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe);
+    root && !error
+        .chain()
+        .any(|cause| cause.downcast_ref::<ApiError>().is_some())
+}
+
+/// Prints a listing's document like [`read`], but ends the command with
+/// success when the reader closes its pipe early (`proofline reviews --all |
+/// head`). Only listings use this: another command's closed pipe, such as a
+/// review whose output is piped after `--fail-on`, is still a failure.
+pub(crate) fn read_listing(
+    document: &serde_json::Value,
+    json_flag: bool,
+    table: impl FnOnce(&serde_json::Value) -> anyhow::Result<Vec<String>>,
+) -> anyhow::Result<Verdict> {
+    match read(document, json_flag, table) {
+        Err(error) if is_broken_pipe(&error) => Ok(Verdict::Done),
+        other => other,
+    }
+}
+
 /// Pages `--all` reads before it stops when `--max-pages` does not say.
 const DEFAULT_MAX_PAGES: u32 = 50;
 
@@ -595,7 +624,28 @@ pub(crate) async fn session(api: &Api, command: SessionCommand) -> anyhow::Resul
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{follow, prints_json};
+    use super::{follow, is_broken_pipe, prints_json};
+    use crate::api::ApiError;
+
+    fn broken_pipe() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed")
+    }
+
+    #[test]
+    fn broken_pipe_counts_only_when_it_is_the_root_failure() {
+        assert!(is_broken_pipe(&anyhow::Error::from(broken_pipe())));
+        let contextual = anyhow::Error::from(broken_pipe()).context("printing the page failed");
+        assert!(is_broken_pipe(&contextual));
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(!is_broken_pipe(&anyhow::Error::from(denied)));
+        let api = ApiError::Transport {
+            origin: "https://proofline.example".to_owned(),
+            reason: "connection failed: broken pipe".to_owned(),
+        };
+        assert!(!is_broken_pipe(
+            &anyhow::Error::new(api).context("page 2 failed")
+        ));
+    }
 
     #[test]
     fn json_on_request_or_when_stdout_is_not_a_terminal() {
@@ -812,7 +862,7 @@ mod tests {
     }
 
     fn unauthorized() -> anyhow::Error {
-        anyhow::Error::new(crate::api::ApiError::Problem {
+        anyhow::Error::new(ApiError::Problem {
             origin: "https://proofline.example".to_owned(),
             status: 401,
             detail: "authentication required".to_owned(),

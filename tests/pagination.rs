@@ -739,6 +739,109 @@ async fn history_all_merges_pages_with_cursor_only_and_reports_a_later_failure()
 }
 
 #[tokio::test]
+async fn history_all_keeps_the_first_pages_route_for_an_ambiguous_name() {
+    let log: Log = Arc::default();
+    let state = StandIn {
+        log: Arc::clone(&log),
+    };
+    let other = "0190f3a0-0000-7000-8000-0000000000d2";
+    let route = format!("/api/v1/organizations/{ORG}/reviews/pr/repo/7");
+    let filters = json!({"repositories": [
+        {"id": REPOSITORY, "name": "owner/repo"},
+        {"id": other, "name": "other/repo"},
+    ]});
+    let app = Router::new()
+        .route(
+            &route,
+            get(
+                |State(state): State<StandIn>, uri: Uri, headers: HeaderMap| async move {
+                    log_requests(&state.log, &uri, &headers);
+                    let query = uri.query().unwrap_or_default();
+                    let run = |number: u64| {
+                        json!({
+                            "id": SELECTED_REVIEW,
+                            "repository_id": REPOSITORY,
+                            "kind": "PULL_REQUEST",
+                            "status": "COMPLETED",
+                            "pull_request_number": 7,
+                            "run_number": number,
+                        })
+                    };
+                    if !query.contains("repository=") {
+                        // The unscoped probe the CLI uses to resolve the name.
+                        return Json(json!({
+                            "items": [],
+                            "filters": filters,
+                            "truncated": false,
+                            "next_cursor": "ignored",
+                        }));
+                    }
+                    if query.contains("cursor=page-2") {
+                        Json(json!({
+                            "items": [run(1)],
+                            "filters": filters,
+                            "truncated": false,
+                            "next_cursor": null,
+                        }))
+                    } else {
+                        Json(json!({
+                            "items": [run(2)],
+                            "filters": filters,
+                            "truncated": true,
+                            "next_cursor": "page-2",
+                        }))
+                    }
+                },
+            ),
+        )
+        .with_state(state);
+    let origin = serve(app).await;
+    let output = cli(
+        &origin,
+        &[
+            "history",
+            "--repo",
+            "owner/repo",
+            "--pr",
+            "7",
+            "--all",
+            "--json",
+        ],
+    )
+    .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let runs: Vec<&Value> = document["items"].as_array().unwrap().iter().collect();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0]["run_number"], 2);
+    assert_eq!(runs[1]["run_number"], 1);
+    let requests = log.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(!requests[0].1.iter().any(|(name, _)| name == "repository"));
+    assert!(!requests[0].1.iter().any(|(name, _)| name == "cursor"));
+    for request in &requests[1..] {
+        assert_eq!(request.0, route);
+        assert!(
+            request
+                .1
+                .contains(&("repository".to_owned(), REPOSITORY.to_owned())),
+            "{:?}",
+            request.1
+        );
+    }
+    assert!(!requests[1].1.iter().any(|(name, _)| name == "cursor"));
+    assert!(
+        requests[2]
+            .1
+            .contains(&("cursor".to_owned(), "page-2".to_owned()))
+    );
+}
+
+#[tokio::test]
 async fn reviews_all_transport_failure_on_a_later_page_exits_one() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 

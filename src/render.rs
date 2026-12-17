@@ -1916,6 +1916,8 @@ struct Learnings {
     items: Vec<Learning>,
     #[serde(default)]
     next_cursor: Option<String>,
+    #[serde(default)]
+    truncated: bool,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -2146,7 +2148,7 @@ pub(crate) fn learnings(document: &serde_json::Value) -> anyhow::Result<Vec<Stri
         }
         out
     };
-    more(&mut out, page.next_cursor.as_deref(), false);
+    more(&mut out, page.next_cursor.as_deref(), page.truncated);
     Ok(out)
 }
 
@@ -3528,6 +3530,8 @@ struct RulePage {
     next_cursor: Option<String>,
     #[serde(default)]
     enterprise_name: Option<String>,
+    #[serde(default)]
+    truncated: bool,
 }
 
 impl StoredRule {
@@ -3577,7 +3581,7 @@ pub(crate) fn rules(
         lines[0] = header;
         lines
     };
-    more(&mut out, page.next_cursor.as_deref(), false);
+    more(&mut out, page.next_cursor.as_deref(), page.truncated);
     Ok(out)
 }
 
@@ -4297,6 +4301,23 @@ mod table_tests {
         .unwrap();
         assert!(styled[0].starts_with("\x1b[1mNAME"), "{styled:?}");
         assert!(styled[1].contains("  enterprise  "), "{styled:?}");
+    }
+
+    #[test]
+    fn rules_list_shows_a_truncation_notice_when_trimmed() {
+        let page = json!({
+            "items": [{"name": "migrations", "revision": 1, "markdown": "", "path_globs": [], "blocks_merge": false}],
+            "enterprise_name": null,
+            "next_cursor": null,
+            "truncated": true,
+        });
+        assert_eq!(
+            rules(&page, RuleOwner::Organization, Style::default())
+                .unwrap()
+                .last()
+                .unwrap(),
+            "More match than this list shows; narrow the filters."
+        );
     }
 
     #[test]
@@ -5060,6 +5081,22 @@ mod table_tests {
                 "proposed (REVIEW.md change not opened)       repo-1        l-5  Name owners.",
                 "More: --cursor next+page",
             ]
+        );
+    }
+
+    #[test]
+    fn learnings_list_shows_a_truncation_notice_when_trimmed() {
+        let page = json!({
+            "items": [
+                {"id": "l-1", "sentence": "Prefer bounded queries.", "scope": {"kind": "organization"},
+                 "status": "approved", "evidence": []}
+            ],
+            "next_cursor": null,
+            "truncated": true,
+        });
+        assert_eq!(
+            learnings(&page).unwrap().last().unwrap(),
+            "More match than this list shows; narrow the filters."
         );
     }
 
