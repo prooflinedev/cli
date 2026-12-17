@@ -1143,6 +1143,41 @@ async fn ssh_is_asked_about_the_remote_as_it_is_written() {
     );
 }
 
+// `ssh -G` runs the configuration's `Match exec` commands, which have no use
+// for the credentials the CLI reads from its environment.
+#[cfg(unix)]
+#[tokio::test]
+async fn ssh_is_not_given_proofline_tokens() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "WARNING", true).await;
+    let (path, calls) = ssh_alias_path(&checkout).await;
+    stage_a_change(&checkout).await;
+    checkout
+        .git(&[
+            "remote",
+            "set-url",
+            "origin",
+            "git@github-work:acme/web.git",
+        ])
+        .await;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env("PROOFLINE_ID_TOKEN", "id-token")
+        .env("PATH", &path)
+        .args(["--base-url", &origin, "--org", ORG])
+        .args(["hook", "run", "pre-commit"])
+        .stdin(std::process::Stdio::null());
+    checkout.environment(&mut command);
+    let output = command.output().await.unwrap();
+    assert_eq!(uploads.lock().unwrap().len(), 1, "{}", stderr(&output));
+    assert_eq!(
+        read(&calls.with_file_name("tokens")).as_deref(),
+        Some("none none\n")
+    );
+}
+
 // When neither the alias nor the host SSH resolves it to holds the
 // repository, the message names both, for commands and hooks alike. The
 // second lookup guesses the provider from the resolved host, so an alias

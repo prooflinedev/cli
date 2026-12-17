@@ -582,6 +582,10 @@ pub(crate) async fn ssh_host(remote: &SshRemote) -> Option<String> {
             user.as_ref()
                 .map_or_else(|| host.clone(), |user| format!("{user}@{host}")),
         )
+        // `Match exec` commands in the SSH configuration inherit this
+        // environment; they have no use for the CLI's credentials.
+        .env_remove("PROOFLINE_TOKEN")
+        .env_remove(crate::gitlab_ci::ID_TOKEN)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
