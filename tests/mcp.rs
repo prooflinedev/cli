@@ -1,6 +1,7 @@
 //! The retired `proofline mcp` stdio bridge refuses to start and names the
 //! hosted MCP endpoint of the selected deployment.
 
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 fn retired(args: &[&str]) -> (Option<i32>, String, String) {
@@ -68,8 +69,17 @@ fn the_retired_bridge_is_absent_from_top_level_help() {
 
 #[test]
 fn the_claude_code_plugin_connects_to_the_hosted_server_of_the_selected_deployment() {
-    let manifest: serde_json::Value =
-        serde_json::from_str(include_str!("../../agent-plugins/claude-code/.mcp.json")).unwrap();
+    // The plugin is a sibling of the CLI in the monorepo, outside the CLI's
+    // public export. The export also leaves out the distribution inventory,
+    // so its presence marks the checkout where the plugin must exist.
+    let clients = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    if !clients.join("distribution/cli.files").is_file() {
+        return;
+    }
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(clients.join("agent-plugins/claude-code/.mcp.json")).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         manifest,
         serde_json::json!({"mcpServers": {"proofline": {

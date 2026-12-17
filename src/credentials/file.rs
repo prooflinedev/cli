@@ -102,8 +102,8 @@ impl CredentialFile {
     }
 
     fn pending_cleanup(&self, origin: &Origin) -> PathBuf {
-        let hash = Sha256::digest(origin.as_key().as_bytes());
-        self.directory.join(format!("pending-keychain-{hash:x}"))
+        let hash = hex::encode(Sha256::digest(origin.as_key().as_bytes()));
+        self.directory.join(format!("pending-keychain-{hash}"))
     }
 
     fn lock_directory(&self) -> Result<File, CredentialError> {
@@ -307,6 +307,19 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let file = CredentialFile::in_directory(root.path().join("proofline"));
         (root, file)
+    }
+
+    /// A marker left by an earlier release must keep its name.
+    #[test]
+    fn names_the_pending_cleanup_marker_by_the_sha256_of_the_origin() {
+        let (_root, file) = file();
+        let origin = Origin::parse("https://a.example").unwrap();
+        assert_eq!(
+            file.pending_cleanup(&origin),
+            file.directory.join(
+                "pending-keychain-38612c965a9c4c35d713439919804ad960eb54d0ad41b4362ffd85343d4bbb4f"
+            )
+        );
     }
 
     #[test]

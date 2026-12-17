@@ -438,7 +438,7 @@ fn verify(archive: &[u8], sums: &[u8], name: &str) -> anyhow::Result<()> {
     {
         bail!("SHA256SUMS has an invalid or duplicate archive digest");
     }
-    if format!("{:x}", Sha256::digest(archive)) != expected.to_ascii_lowercase() {
+    if hex::encode(Sha256::digest(archive)) != expected.to_ascii_lowercase() {
         bail!("download does not match SHA256SUMS; nothing was installed");
     }
     Ok(())

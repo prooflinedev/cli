@@ -91,6 +91,14 @@ impl Issuer {
     /// without the token, or with one for another audience, is refused with
     /// the `id_tokens` entry to add. The token is never part of the message.
     pub fn from_environment(origin: &Origin) -> anyhow::Result<Option<Self>> {
+        Self::from_job(origin, variable)
+    }
+
+    /// [`Self::from_environment`] over the job variables `variable` reads.
+    pub(crate) fn from_job(
+        origin: &Origin,
+        variable: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Option<Self>> {
         let entry = format!(
             "add {} to the job, or set PROOFLINE_TOKEN",
             id_tokens_entry(origin)

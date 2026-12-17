@@ -22,6 +22,7 @@ mod gitlab_ci;
 mod hooks;
 mod init;
 mod mcp;
+mod memory;
 pub mod model;
 mod notifications;
 mod organization_name;
@@ -237,6 +238,7 @@ const COMMAND_GROUPS: [(&str, &[&str]); 5] = [
             "repos",
             "rules",
             "learnings",
+            "memory",
             "connections",
             "connect",
             "disconnect",
@@ -348,6 +350,11 @@ enum Command {
     /// Needs an `org:read` grant.
     #[command(subcommand)]
     Learnings(config::LearningsCommand),
+    /// Read the organization's Git memory: policy, decisions and observations.
+    ///
+    /// Needs an `org:read` grant and the Memory private beta.
+    #[command(subcommand)]
+    Memory(memory::Command),
     /// Read the organization's provider connections.
     ///
     /// Needs an `org:read` grant.
@@ -1223,6 +1230,9 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             config::read_rules(origin, token, cli.org, command, color.stdout()).await
         }
         Command::Learnings(command) => config::learnings(origin, token, cli.org, command).await,
+        Command::Memory(command) => {
+            memory::run(origin, token, cli.org, command, color.stdout()).await
+        }
         Command::Connections(command) => {
             connections::run(origin, token, cli.org, command, color.stdout()).await
         }
@@ -1583,13 +1593,21 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             let commit = ci_commit(args.commit.as_deref())?;
             args.timeout_minutes()?;
             let http = Http::new(origin)?;
-            let issuer = github_actions::Issuer::from_environment();
+            let credential = deploy::JobCredential::choose(
+                token,
+                http.origin(),
+                github_actions::Issuer::from_environment(),
+                gitlab_ci::variable,
+            )?;
             let result = async {
-                let api = match (token, issuer) {
-                    (None, Some(issuer)) => {
+                let api = match credential {
+                    deploy::JobCredential::GitLab(issuer) => {
+                        gitlab_ci::api(http, &issuer, cli.org).await?
+                    }
+                    deploy::JobCredential::GitHubActions(issuer) => {
                         github_actions::api(http, &issuer, cli.org, None).await?
                     }
-                    (token, _) => connect(http, token, cli.org).await?,
+                    deploy::JobCredential::Stored(token) => connect(http, token, cli.org).await?,
                 };
                 deploy::wait(&api, &args, &commit, reader_run).await
             }

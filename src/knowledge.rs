@@ -123,7 +123,7 @@ impl AskArgs {
             hasher.update(part);
         }
         hasher.update(day.to_be_bytes());
-        format!("{:x}", hasher.finalize())
+        hex::encode(hasher.finalize())
     }
 }
 
@@ -419,16 +419,19 @@ pub(crate) mod walkthrough {
             return None;
         }
         let segments = url.path_segments()?.collect::<Vec<_>>();
-        match segments.as_slice() {
-            [owner, repo, "issues" | "pull", number]
-                if !owner.is_empty()
-                    && !repo.is_empty()
-                    && number.parse::<u64>().is_ok_and(|n| n > 0) =>
-            {
-                Some(format!("{title}  {url}"))
+        let named = |names: &[&str]| names.iter().all(|name| !name.is_empty());
+        let numbered = |number: &str| number.parse::<u64>().is_ok_and(|n| n > 0);
+        let known = match segments.as_slice() {
+            // GitHub and Enterprise Server: owner/repo/issues|pull/N.
+            [owner, repo, "issues" | "pull", number] => named(&[owner, repo]) && numbered(number),
+            // GitLab, under any depth of groups:
+            // group/project/-/issues|merge_requests/N.
+            [project @ .., "-", "issues" | "merge_requests", number] => {
+                project.len() >= 2 && named(project) && numbered(number)
             }
-            _ => None,
-        }
+            _ => false,
+        };
+        known.then(|| format!("{title}  {url}"))
     }
 
     /// The terminal view: the pinned repository and head, the console link,
@@ -550,6 +553,17 @@ pub(crate) mod walkthrough {
             out.push(String::new());
             out.extend(destinations);
         }
+        let scorecard = &walkthrough["scorecard_explanation"];
+        if !truncated && let Some(text) = untrusted(&scorecard["text"]) {
+            out.push(String::new());
+            out.push(style.paint(Sgr::Bold, "Scorecard").to_string());
+            out.push(format!("  {text}"));
+            for finding in scorecard["findings"].as_array().into_iter().flatten() {
+                if let Some(claim) = untrusted(&finding["claim"]) {
+                    out.push(format!("  - {claim}"));
+                }
+            }
+        }
         let notice = match (has_unexplained, truncated) {
             (true, true) => "View the files and remaining parts in the console",
             (true, false) => "View the files in the console",
@@ -650,6 +664,26 @@ pub(crate) mod walkthrough {
                 ]
             );
             assert!(lines.iter().all(|line| !line.contains('\x1b')));
+        }
+
+        #[test]
+        fn absent_and_truncated_scorecards_keep_the_older_terminal_output() {
+            for truncated in [false, true] {
+                let mut record = stored(truncated);
+                let old = render(&result(record.clone()), Style::default()).unwrap();
+                record["scorecard_explanation"] = Value::Null;
+                assert_eq!(
+                    render(&result(record.clone()), Style::default()).unwrap(),
+                    old
+                );
+                if truncated {
+                    record["scorecard_explanation"] = json!({
+                        "text":{"untrusted_text":"A late finding."},
+                        "findings":[{"claim":{"untrusted_text":"The cache is stale."}}]
+                    });
+                    assert_eq!(render(&result(record), Style::default()).unwrap(), old);
+                }
+            }
         }
 
         #[test]

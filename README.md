@@ -248,9 +248,15 @@ Address Slow cache lookups.
     HEAD 4b825dc642cb6eb9a060e54bf8d69288fbee4904  src/cache.rs:14-16
 
 Slow cache lookups  https://git.example/acme/api/issues/5
+
+Scorecard
+  Readers can get stale data after an update.
+  - The update writes to the store without clearing the cache.
 ```
 
-If a citation lacks a commit, the command prints `(commit unavailable)`. Changes without explanations appear together at the end with any supplied descriptions. Follow the console link to see the files or read the remaining parts of a shortened walkthrough.
+If a citation lacks a commit, the command prints `(commit unavailable)`. Changes without explanations appear together after the numbered parts with any supplied descriptions. Follow the console link to see the files or read the remaining parts of a shortened walkthrough.
+
+When the service returns a complete walkthrough with a scorecard explanation, the terminal shows **Scorecard** after the parts and links. Each bullet gives the claim of a finding the explanation cites. With `--json` or piped output, the command prints the original tool document.
 
 If the review has no stored walkthrough, the command says so, prints the console link when available and exits 0.
 
@@ -286,6 +292,8 @@ At a terminal, `proofline review` and the installed Git hooks print the code res
 In GitHub Actions, `proofline ci review --annotations` prints unresolved findings as workflow annotations at verified cited lines. Findings without a verified head location appear on the job. The review link contains the full result.
 
 Verify is in private beta. An organization administrator can [request access](#request-private-beta-access). Until the organization is admitted, Proofline records no checks for the organization's deploys, and `proofline ci deploy` mentions the beta when it finds no checked deploy.
+
+Without `PROOFLINE_TOKEN`, `proofline ci deploy` reads with the job's identity: the GitHub Actions OIDC token in a job that grants `permissions: id-token: write`, or in a GitLab CI job on GitLab.com or a self-managed GitLab, the job's `PROOFLINE_ID_TOKEN`, declared as in [PostgreSQL catalog snapshots](#postgresql-catalog-snapshots). Either exchanges for a one-hour `reviews:read` credential restricted to the job's repository or project, which the wait renews. A GitLab CI job without that token, or with one for another origin, exits 1 and names the `id_tokens` entry to add. Elsewhere the command uses `PROOFLINE_TOKEN` or the stored sign-in. A GitLab job reads the deploys Proofline recorded for its commit, such as a CodePipeline or Amplify run selected with `--aws-run`.
 
 For a CodePipeline execution or Amplify job, run `proofline ci deploy --commit SHA --aws-run ID` in a later pipeline. Add `--environment-id UUID` to select its Proofline environment. The output names the AWS provider and run ID. Proofline records successful CodePipeline executions and failed, stopped or cancelled ones it ties to the ECS rollout that served the commit. A reader inside a still-running execution finds no matching deploy, waits until its timeout and exits 2. On a GitHub `workflow_run` event, an explicit `--aws-run` disables the default Actions run and attempt filters.
 
