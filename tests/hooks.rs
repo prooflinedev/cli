@@ -923,3 +923,190 @@ async fn the_pre_commit_framework_preserves_selection_policy_and_existing_config
     assert_eq!(blocked.status.code(), Some(1), "{blocked:?}");
     assert!(String::from_utf8_lossy(&blocked.stdout).contains("a finding at or above SERIOUS"));
 }
+
+#[tokio::test]
+async fn accepted_review_preserves_id_and_url_when_read_times_out() {
+    let checkout = Checkout::new().await;
+    tokio::fs::write(checkout.root().join("orders.rs"), "fn main() { retry() }\n")
+        .await
+        .unwrap();
+    checkout.git(&["add", "orders.rs"]).await;
+    checkout
+        .git(&["config", "proofline.hook.pre-commit.timeout", "1"])
+        .await;
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let origin = serve_reads(
+        Uploads::default(),
+        "COMPLETED",
+        0,
+        json!([]),
+        Some("COMPLETED"),
+        Some((reads.clone(), Vec::new())),
+    )
+    .await;
+
+    for (setting, expected_exit, expected_phrase) in [
+        ("warn", 0, "proceeds without a complete review"),
+        ("block", 1, "blocked this commit: no complete review"),
+    ] {
+        checkout
+            .git(&["config", "proofline.hook.pre-commit.onIncomplete", setting])
+            .await;
+        let output = checkout
+            .proofline(&origin, &["hook", "run", "pre-commit"], "")
+            .await;
+        let text = stderr(&output);
+        assert_eq!(output.status.code(), Some(expected_exit), "{text}");
+        assert!(text.contains("Proofline accepted a review"), "{text}");
+        assert!(text.contains(&format!("/reviews/{REVIEW}")), "{text}");
+        assert!(
+            text.contains(&format!("proofline findings --review {REVIEW}")),
+            "{text}"
+        );
+        assert!(text.contains(expected_phrase), "{text}");
+    }
+    assert!(reads.load(Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test]
+async fn accepted_review_preserves_id_on_http_500_while_pre_accept_failure_stays_unreviewed() {
+    let checkout = Checkout::new().await;
+    tokio::fs::write(checkout.root().join("orders.rs"), "fn main() { retry() }\n")
+        .await
+        .unwrap();
+    checkout.git(&["add", "orders.rs"]).await;
+
+    let accept_ok_read_500 = Router::new()
+        .route(
+            &format!("/api/v1/organizations/{ORG}/review-repository-source"),
+            get(|| async { Json(json!({ "repository_id": REPOSITORY })) }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/repositories/{REPOSITORY}/patch-reviews"),
+            post(|| async {
+                Json(json!({ "review_id": REVIEW, "existing": false, "patch_digest": "a".repeat(64) }))
+            }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews/{REVIEW}"),
+            get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_read_500 = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, accept_ok_read_500).await.unwrap() });
+
+    let output = checkout
+        .proofline(&origin_read_500, &["hook", "run", "pre-commit"], "")
+        .await;
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("Proofline accepted a review"), "{text}");
+    assert!(text.contains(&format!("/reviews/{REVIEW}")), "{text}");
+    assert!(
+        text.contains(&format!("proofline findings --review {REVIEW}")),
+        "{text}"
+    );
+    assert!(
+        text.contains("proceeds without a complete review"),
+        "{text}"
+    );
+
+    let accept_500 = Router::new()
+        .route(
+            &format!("/api/v1/organizations/{ORG}/review-repository-source"),
+            get(|| async { Json(json!({ "repository_id": REPOSITORY })) }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/repositories/{REPOSITORY}/patch-reviews"),
+            post(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_accept_500 = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, accept_500).await.unwrap() });
+
+    let output = checkout
+        .proofline(&origin_accept_500, &["hook", "run", "pre-commit"], "")
+        .await;
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("Proofline could not review"), "{text}");
+    assert!(!text.contains(REVIEW), "{text}");
+    assert!(!text.contains("findings --review"), "{text}");
+}
+
+#[tokio::test]
+async fn pre_push_preserves_accepted_unread_review_alongside_completed_branch() {
+    const SECOND_REVIEW: &str = "0190f3a0-0000-7000-8000-000000000099";
+    let checkout = Checkout::new().await;
+    let base = checkout.base.clone();
+    checkout.git(&["checkout", "-qb", "one"]).await;
+    let one = checkout.commit("one.rs", "fn one() {}\n").await;
+    checkout.git(&["checkout", "-qb", "two", "main"]).await;
+    let two = checkout.commit("two.rs", "fn two() {}\n").await;
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            &format!("/api/v1/organizations/{ORG}/review-repository-source"),
+            get(|| async { Json(json!({ "repository_id": REPOSITORY })) }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/repositories/{REPOSITORY}/patch-reviews"),
+            post(move || {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let id = if n == 0 { REVIEW } else { SECOND_REVIEW };
+                    Json(json!({ "review_id": id, "existing": false, "patch_digest": "a".repeat(64) }))
+                }
+            }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews/{REVIEW}"),
+            get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+        )
+        .route(
+            &format!("/api/v1/organizations/{ORG}/reviews/{SECOND_REVIEW}"),
+            get(|| async {
+                Json(json!({
+                    "id": SECOND_REVIEW,
+                    "kind": "PATCH",
+                    "status": "COMPLETED",
+                    "assessment_count": 0,
+                    "assessments": [],
+                    "code_assessment": {
+                        "id": "0190f3a0-0000-7000-8000-000000000066",
+                        "status": "COMPLETED",
+                        "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+                        "head_commit_sha": "89abcdef0123456789abcdef0123456789abcdef",
+                        "findings": [],
+                    },
+                }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let stdin = format!(
+        "refs/heads/one {one} refs/heads/one {base}\nrefs/heads/two {two} refs/heads/two {base}\n"
+    );
+    let output = checkout
+        .proofline(&origin, &["hook", "run", "pre-push", "origin"], &stdin)
+        .await;
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("Proofline accepted a review of one"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("proofline findings --review {REVIEW}")),
+        "{text}"
+    );
+    assert!(text.contains("Proofline reviewed two: COMPLETED"), "{text}");
+    assert!(
+        text.contains("proceeds without a complete review"),
+        "{text}"
+    );
+}
