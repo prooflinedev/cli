@@ -690,6 +690,8 @@ mod tests {
         let runs = |program: &str| ClaudeEntry::Present {
             command: Some(program.to_owned()),
             args: Some(vec!["mcp".to_owned()]),
+            url: None,
+            expands: false,
         };
         let at_file = |policy| ("file".to_owned(), policy);
         assert_eq!(
@@ -700,7 +702,95 @@ mod tests {
             decide(Some(&runs("/usr/bin/proofline"))),
             at_file(McpPolicy::Blocks("allowedMcpServers"))
         );
-        assert_eq!(decide(None), at_file(McpPolicy::UnknownCommand));
+        assert_eq!(decide(None), at_file(McpPolicy::Unverified));
+    }
+
+    #[test]
+    fn a_url_rule_is_compared_in_the_document_that_supplies_the_allowlist() {
+        let hosted = |url: &str, expands: bool| ClaudeEntry::Present {
+            command: None,
+            args: Some(Vec::new()),
+            url: Some(url.to_owned()),
+            expands,
+        };
+        let decide = |documents: Vec<Document>, entry: &ClaudeEntry, registration| {
+            let settings = ManagedSettings {
+                file: PathBuf::new(),
+                documents: Ok(documents),
+            };
+            claude_mcp_policy(&settings, Some(entry), registration)
+        };
+        let allow = |url: &str| json!({"allowedMcpServers": [{"serverUrl": url}]});
+        let at = |location: &str, policy| (location.to_owned(), policy);
+        let proofline = hosted("https://proofline.sh/mcp", false);
+        // The higher-ranked document's URL rules decide, whatever the file allows.
+        let ranked = || {
+            vec![
+                document("mdm", &allow("https://other.example/*")),
+                document("file", &allow("https://proofline.sh/*")),
+            ]
+        };
+        assert_eq!(
+            decide(ranked(), &proofline, Registration::User),
+            at("mdm", McpPolicy::Blocks("allowedMcpServers"))
+        );
+        assert_eq!(
+            decide(
+                vec![document("mdm", &allow("https://proofline.sh/*"))],
+                &proofline,
+                Registration::Plugin
+            ),
+            at("mdm", McpPolicy::Admits)
+        );
+        // Once a URL rule exists, a name rule no longer admits a hosted server.
+        let named = json!({"allowedMcpServers": [
+            {"serverName": "proofline"},
+            {"serverUrl": "https://other.example/*"}
+        ]});
+        assert_eq!(
+            decide(
+                vec![document("mdm", &named)],
+                &proofline,
+                Registration::User
+            ),
+            at("mdm", McpPolicy::Blocks("allowedMcpServers"))
+        );
+        // A denylist URL rule counts in every administrator document.
+        let denied = vec![
+            document("mdm", &json!({"model": "chosen"})),
+            document(
+                "file",
+                &json!({"deniedMcpServers": [{"serverUrl": "https://proofline.sh/mcp"}]}),
+            ),
+        ];
+        assert_eq!(
+            decide(denied, &proofline, Registration::User),
+            at("file", McpPolicy::Blocks("deniedMcpServers"))
+        );
+        // A managed entry skips the allowlist unless a value outside `env`
+        // uses a variable.
+        let other = || vec![document("mdm", &allow("https://other.example/*"))];
+        assert_eq!(
+            decide(other(), &proofline, Registration::Managed),
+            at("mdm", McpPolicy::Admits)
+        );
+        assert_eq!(
+            decide(
+                other(),
+                &hosted("https://proofline.sh/mcp", true),
+                Registration::Managed
+            ),
+            at("mdm", McpPolicy::Blocks("allowedMcpServers"))
+        );
+        // A variable in the URL leaves the match unknown.
+        assert_eq!(
+            decide(
+                other(),
+                &hosted("${PROOFLINE_BASE_URL}/mcp", true),
+                Registration::User
+            ),
+            at("mdm", McpPolicy::Unverified)
+        );
     }
 
     #[test]
@@ -829,12 +919,10 @@ mod tests {
                 )]
             };
             assert_eq!(decide(lock(), Registration::User), locked("mdm"), "{value}");
-            // The organization's own servers still start.
-            assert_eq!(
-                decide(lock(), Registration::Managed),
-                admits("mdm"),
-                "{value}"
-            );
+            // The organization's own servers and the plugin's server still start.
+            for registration in [Registration::Managed, Registration::Plugin] {
+                assert_eq!(decide(lock(), registration), admits("mdm"), "{value}");
+            }
         }
         for value in [
             json!(false),
@@ -903,7 +991,7 @@ mod tests {
         let helper =
             json!({"policyHelper": {"path": "/opt/policy"}, "deniedMcpServers": proofline});
         let unverified =
-            |location: &str, reason| (location.to_owned(), McpPolicy::Unverified(reason));
+            |location: &str, reason| (location.to_owned(), McpPolicy::Unsettled(reason));
         let blocked = |location: &str| (location.to_owned(), McpPolicy::Blocks("deniedMcpServers"));
         assert_eq!(
             decided(vec![document("mdm", &helper)]),
@@ -965,7 +1053,7 @@ mod tests {
         );
         assert_eq!(
             decide(json!({"Settings": {"deniedMcpServers": deny}, "deniedMcpServers": []})),
-            McpPolicy::Unverified(NESTED_TWICE)
+            McpPolicy::Unsettled(NESTED_TWICE)
         );
         // The lock to plugins decides too.
         assert_eq!(
@@ -977,7 +1065,7 @@ mod tests {
                 "Settings": {"strictPluginOnlyCustomization": true},
                 "strictPluginOnlyCustomization": false,
             })),
-            McpPolicy::Unverified(NESTED_TWICE)
+            McpPolicy::Unsettled(NESTED_TWICE)
         );
         // Another key that differs between the two places decides nothing.
         assert_eq!(
@@ -986,7 +1074,7 @@ mod tests {
         );
         assert_eq!(
             decide(json!({"Settings": json!({"deniedMcpServers": deny}).to_string()})),
-            McpPolicy::Unverified(NESTED_UNREAD)
+            McpPolicy::Unsettled(NESTED_UNREAD)
         );
         // A profile whose `Settings` holds nothing Claude Code applies sets no
         // policy, so the next document applies and its allowlist counts.
@@ -1135,7 +1223,7 @@ mod tests {
             for later in [json!("x"), json!(5), json!({"serverName": "proofline"})] {
                 assert_eq!(
                     decide(&json!({key: proofline}), &json!({key: later}), None),
-                    both(McpPolicy::Unverified(CLASHED)),
+                    both(McpPolicy::Unsettled(CLASHED)),
                     "{key}: {later}"
                 );
             }
@@ -1143,7 +1231,7 @@ mod tests {
         // An allowlist that is not a list may still be enforced as empty.
         assert_eq!(
             decide(&json!({ALLOWED: "x"}), &json!({ALLOWED: proofline}), None),
-            both(McpPolicy::Unverified(CLASHED))
+            both(McpPolicy::Unsettled(CLASHED))
         );
         // Both readings block.
         assert_eq!(

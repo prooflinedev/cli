@@ -1,4 +1,4 @@
-//! User and project configuration for the existing credential-free MCP launcher.
+//! User and project configuration for Proofline's hosted MCP server.
 
 mod config;
 mod policy;
@@ -16,7 +16,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde::Deserialize as _;
 
 use crate::origin::Origin;
-pub(crate) use config::ClaudeEntry;
+pub(crate) use config::{ClaudeEntry, ClaudeProject};
 pub(crate) use policy::ManagedSettings;
 
 #[derive(Debug, Args)]
@@ -43,7 +43,7 @@ struct InstallArgs {
     /// Install for the user, or in this project for Claude Code.
     #[arg(long, value_enum, default_value_t = Scope::User)]
     scope: Scope,
-    /// Print the credential-free server entry without writing any file.
+    /// Print the hosted server entry without writing any file.
     #[arg(long)]
     print: bool,
     /// Save the previewed entry without an interactive confirmation.
@@ -123,14 +123,6 @@ impl fmt::Display for Client {
 
 #[derive(Debug, thiserror::Error)]
 enum InstallError {
-    #[error("could not resolve the running Proofline executable: {0}")]
-    Executable(io::Error),
-    #[error("the running Proofline executable path is not UTF-8")]
-    ExecutableEncoding,
-    #[error(
-        "the --ca-cert path is not UTF-8; move the bundle to a UTF-8 path and run this command again"
-    )]
-    CaCertEncoding,
     #[error("--scope project is supported for Claude Code only")]
     ProjectClient,
     #[error("Claude Code uses the managed MCP configuration at {}. Ask your administrator to add the printed server entry there.", .0.display())]
@@ -222,7 +214,7 @@ pub(crate) fn managed_mcp_path() -> &'static Path {
 }
 
 /// The administrator's settings file, beside the managed MCP configuration.
-fn managed_settings_path() -> &'static Path {
+pub(crate) fn managed_settings_path() -> &'static Path {
     Path::new(if cfg!(target_os = "macos") {
         "/Library/Application Support/ClaudeCode/managed-settings.json"
     } else if cfg!(windows) {
@@ -239,20 +231,21 @@ pub(crate) enum McpPolicy {
     /// The reason never quotes the document, which may hold other private
     /// settings.
     Unreadable(String),
-    UnknownCommand,
+    /// A variable in the entry or a rule keeps the match unknown.
+    Unverified,
     Admits,
     /// Names the list that excludes Proofline.
     Blocks(&'static str),
     /// Names why the documents on this device may not be the settings Claude
     /// Code applies.
-    Unverified(&'static str),
+    Unsettled(&'static str),
 }
 
-/// One entry of `allowedMcpServers` or `deniedMcpServers`. A URL rule never
-/// matches a stdio server, so it keeps neither field.
+/// One entry of `allowedMcpServers` or `deniedMcpServers`.
 struct ServerRule {
     name: Option<String>,
     command: Option<Vec<String>>,
+    url: Option<String>,
 }
 
 impl ServerRule {
@@ -271,20 +264,92 @@ impl ServerRule {
             return None;
         };
         let value = entry.get(key)?;
+        let rule = Self {
+            name: None,
+            command: None,
+            url: None,
+        };
         match key {
             NAME => value.as_str().map(|name| Self {
                 name: Some(name.to_owned()),
-                command: None,
+                ..rule
             }),
             COMMAND => Vec::deserialize(value).ok().map(|command| Self {
-                name: None,
                 command: Some(command),
+                ..rule
             }),
-            _ => value.is_string().then_some(Self {
-                name: None,
-                command: None,
+            _ => value.as_str().map(|url| Self {
+                url: Some(url.to_owned()),
+                ..rule
             }),
         }
+    }
+
+    /// Whether the rule constrains this kind of server: a command rule a
+    /// stdio server, a URL rule a remote one.
+    const fn constrains(&self, remote: bool) -> bool {
+        if remote {
+            self.url.is_some()
+        } else {
+            self.command.is_some()
+        }
+    }
+}
+
+const fn is_remote(entry: Option<&ClaudeEntry>) -> bool {
+    matches!(entry, Some(ClaudeEntry::Present { url: Some(_), .. }))
+}
+
+/// Matches a `serverUrl` pattern, where `*` stands for any run of characters.
+fn url_pattern_matches(pattern: &str, url: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = url.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<_> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for part in middle {
+        match rest.split_once(part) {
+            Some((_, after)) => rest = after,
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
+fn url_match(rules: &[ServerRule], entry: Option<&ClaudeEntry>) -> Option<bool> {
+    let mut urls = rules
+        .iter()
+        .filter_map(|rule| rule.url.as_deref())
+        .peekable();
+    if urls.peek().is_none() {
+        return Some(false);
+    }
+    let Some(ClaudeEntry::Present { url: Some(url), .. }) = entry else {
+        return None;
+    };
+    if url.contains("${") {
+        return None;
+    }
+    let mut matched = Some(false);
+    for pattern in urls {
+        if pattern.contains("${") {
+            matched = None;
+        } else if url_pattern_matches(pattern, url) {
+            return Some(true);
+        }
+    }
+    matched
+}
+
+fn kind_match(rules: &[ServerRule], entry: Option<&ClaudeEntry>) -> Option<bool> {
+    if is_remote(entry) {
+        url_match(rules, entry)
+    } else {
+        command_match(rules, entry)
     }
 }
 
@@ -292,8 +357,10 @@ impl ServerRule {
 /// meets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Registration {
-    /// `~/.claude.json` or a project's `.mcp.json`, which users write.
+    /// A local, project or user entry, which users write.
     User,
+    /// The Proofline plugin's server, which a lock to plugins leaves running.
+    Plugin,
     /// `managed-mcp.json`, which the organization deploys.
     Managed,
 }
@@ -311,6 +378,7 @@ fn command_match(rules: &[ServerRule], entry: Option<&ClaudeEntry>) -> Option<bo
     let Some(ClaudeEntry::Present {
         command: Some(program),
         args: Some(args),
+        ..
     }) = entry
     else {
         return None;
@@ -335,12 +403,13 @@ const ENTRY_UNREAD: &str = "the managed MCP configuration could not be read, so 
 
 /// Applies Claude Code's rules: a denylist match always blocks, an absent
 /// allowlist admits every server, and an allowlist with command rules admits a
-/// stdio server only through one of them. A lock to plugins stops the servers
-/// that users register, and a server in `managed-mcp.json` that expands no
-/// variable outside `env` needs no allowlist entry. Returns the location of the
-/// document that decides. Where Claude Code's documentation does not settle
-/// which settings apply, or the managed entry is unknown, and the answer
-/// depends on it, the answer is that, not a guess.
+/// stdio server, or one with URL rules a remote server, only through one of
+/// them. A lock to plugins stops the servers that users register, and a
+/// server in `managed-mcp.json` that expands no variable outside `env` needs
+/// no allowlist entry. Returns the location of the document that decides.
+/// Where Claude Code's documentation does not settle which settings apply, or
+/// the managed entry is unknown, and the answer depends on it, the answer is
+/// that, not a guess.
 pub(crate) fn claude_mcp_policy(
     settings: &ManagedSettings,
     entry: Option<&ClaudeEntry>,
@@ -352,7 +421,7 @@ pub(crate) fn claude_mcp_policy(
         Err(refused) => return (refused.location, McpPolicy::Unreadable(refused.reason)),
     };
     if let Some((location, reason)) = lists.doubt {
-        return (location.to_owned(), McpPolicy::Unverified(reason));
+        return (location.to_owned(), McpPolicy::Unsettled(reason));
     }
     if let (Registration::User, Some(location)) = (registration, lists.plugins_only) {
         return (
@@ -363,21 +432,31 @@ pub(crate) fn claude_mcp_policy(
     // Whether the entry skips the allowlist, unknown for a managed file that
     // could not be read.
     let own = match (registration, entry) {
-        (Registration::User, _) => Some(false),
+        (Registration::User | Registration::Plugin, _) => Some(false),
         (Registration::Managed, None) => None,
-        (Registration::Managed, Some(entry)) => Some(matches!(entry, ClaudeEntry::Present {
-            command: Some(program),
-            args: Some(args),
-        } if !program.contains("${") && !args.iter().any(|arg| arg.contains("${")))),
+        (Registration::Managed, Some(entry)) => Some(matches!(
+            entry,
+            ClaudeEntry::Present {
+                command: Some(_),
+                args: Some(_),
+                expands: false,
+                ..
+            } | ClaudeEntry::Present {
+                url: Some(_),
+                expands: false,
+                ..
+            }
+        )),
     };
     let names_proofline = |rule: &ServerRule| rule.name.as_deref() == Some("proofline");
+    let remote = is_remote(entry);
     let mut unverified = None;
     // A list that two settings files set differently counts only if Claude
     // Code checks each file before it combines them.
     let mut clashed = None;
     for (location, denied, clash) in &lists.denied {
-        let denied_command = command_match(denied, entry);
-        if denied.iter().any(names_proofline) || denied_command == Some(true) {
+        let denied_kind = kind_match(denied, entry);
+        if denied.iter().any(names_proofline) || denied_kind == Some(true) {
             if !clash {
                 return (
                     (*location).to_owned(),
@@ -385,7 +464,7 @@ pub(crate) fn claude_mcp_policy(
                 );
             }
             clashed = clashed.or(Some(*location));
-        } else if denied_command.is_none() {
+        } else if denied_kind.is_none() {
             unverified = unverified.or(Some(*location));
         }
     }
@@ -403,8 +482,8 @@ pub(crate) fn claude_mcp_policy(
             );
         }
         Some((location, Some(rules), clash)) => {
-            let admitted = if rules.iter().any(|rule| rule.command.is_some()) {
-                command_match(rules, entry)
+            let admitted = if rules.iter().any(|rule| rule.constrains(remote)) {
+                kind_match(rules, entry)
             } else {
                 Some(rules.iter().any(names_proofline))
             };
@@ -417,10 +496,10 @@ pub(crate) fn claude_mcp_policy(
     };
     let (location, policy) = match (admitted, own, clashed, unverified) {
         (Some(false), Some(false), _, _) => (location, McpPolicy::Blocks("allowedMcpServers")),
-        (Some(false) | None, None, _, _) => (location, McpPolicy::Unverified(ENTRY_UNREAD)),
-        (None, _, _, _) => (location, McpPolicy::UnknownCommand),
-        (_, _, Some(clash), _) => (clash, McpPolicy::Unverified(policy::CLASHED)),
-        (_, _, None, Some(denying)) => (denying, McpPolicy::UnknownCommand),
+        (Some(false) | None, None, _, _) => (location, McpPolicy::Unsettled(ENTRY_UNREAD)),
+        (None, _, _, _) => (location, McpPolicy::Unverified),
+        (_, _, Some(clash), _) => (clash, McpPolicy::Unsettled(policy::CLASHED)),
+        (_, _, None, Some(denying)) => (denying, McpPolicy::Unverified),
         (_, _, None, None) => (location, McpPolicy::Admits),
     };
     (location.to_owned(), policy)
@@ -446,10 +525,14 @@ pub(crate) fn claude_registration(path: &Path) -> anyhow::Result<Option<ClaudeEn
     Ok(store::claude_registration(path)?)
 }
 
+/// Claude Code's record for the `project` directory in the user
+/// `.claude.json`, or `None` when the file is absent.
+pub(crate) fn claude_project(path: &Path, project: &Path) -> anyhow::Result<Option<ClaudeProject>> {
+    Ok(store::claude_project(path, project)?)
+}
+
 struct InstallEnvironment<'a> {
     home: &'a Path,
-    /// The root bundle a printed sign-in command names with `--ca-cert`.
-    printed_ca_cert: Option<&'a Path>,
     codex_home: Option<&'a OsStr>,
     claude_profile: Option<&'a Path>,
     managed: &'a Path,
@@ -457,87 +540,25 @@ struct InstallEnvironment<'a> {
     managed_settings: &'a dyn Fn() -> ManagedSettings,
 }
 
-/// The sign-in the coding agent's server would use, as the install message
-/// names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SignIn {
-    /// The MCP bridge already has a sign-in for the origin.
-    Stored,
-    /// None, and the deployment signs in through Clerk, whose MCP bridge
-    /// needs its own consent beyond an API sign-in.
-    Clerk,
-    /// None, and the deployment uses its device sign-in, or could not say.
-    Device,
-}
-
-/// How long the install waits for the deployment to say whether it signs in
-/// through Clerk before naming the device sign-in.
-const SIGN_IN_PROBE: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Whether a new sign-in to `origin` goes through Clerk, as `login` decides.
-/// The answer only chooses which commands to name, so a refusal or an
-/// unreachable deployment counts as no.
-async fn signs_in_through_clerk(origin: &Origin) -> bool {
-    let Ok(config) = crate::clerk_sign_in::Config::from_environment() else {
-        return false;
-    };
-    let Ok(http) = crate::api::Http::new(origin.clone()) else {
-        return false;
-    };
-    matches!(
-        tokio::time::timeout(SIGN_IN_PROBE, config.for_sign_in(&http)).await,
-        Ok(Ok(Some(_)))
-    )
-}
-
-/// `ca_cert` is the bundle `--ca-cert` or `PROOFLINE_CA_CERT` selected, which
-/// the registered server names as an absolute path. `printed_ca_cert` is the
-/// one a printed sign-in command repeats, given only on the command line.
-pub(crate) async fn run(
-    args: AgentArgs,
-    origin: Origin,
-    ca_cert: Option<PathBuf>,
-    printed_ca_cert: Option<PathBuf>,
-) -> anyhow::Result<()> {
+pub(crate) async fn run(args: AgentArgs, origin: Origin) -> anyhow::Result<()> {
     tokio::task::spawn_blocking(move || {
         let AgentCommand::Install(args) = args.command;
-        let ca_cert = ca_cert.map(ca_cert_argument).transpose()?;
         let home = std::env::home_dir().ok_or(InstallError::Home)?;
         let codex_home = std::env::var_os("CODEX_HOME");
         let claude_profile = claude_config_dir();
         let stdin = io::stdin();
         let stdout = io::stdout();
         let stderr = io::stderr();
-        let runtime = tokio::runtime::Handle::current();
-        let sign_in = || {
-            // The hint only chooses which sign-in to name, so an unreadable
-            // store names the commands rather than failing the saved install.
-            if runtime
-                .block_on(crate::credentials::has_mcp_sign_in(&origin))
-                .unwrap_or(false)
-            {
-                SignIn::Stored
-            } else if runtime.block_on(signs_in_through_clerk(&origin)) {
-                SignIn::Clerk
-            } else {
-                SignIn::Device
-            }
-        };
         install(
             &InstallEnvironment {
                 home: &home,
-                printed_ca_cert: printed_ca_cert.as_deref(),
                 codex_home: codex_home.as_deref(),
                 claude_profile: claude_profile.as_deref(),
                 managed: managed_mcp_path(),
                 managed_settings: &ManagedSettings::on_this_device,
             },
             &args,
-            &config::Launch {
-                origin: &origin,
-                ca_cert: ca_cert.as_deref(),
-            },
-            &sign_in,
+            &origin,
             &mut stdin.lock(),
             &mut stdout.lock(),
             &mut stderr.lock(),
@@ -548,36 +569,17 @@ pub(crate) async fn run(
     Ok(())
 }
 
-/// The entry `agent install claude-code --print` shows for `origin` and the
-/// bundle `ca_cert`, which an administrator adds to a managed configuration.
-pub(crate) fn printed_claude_entry(origin: &Origin, ca_cert: Option<&Path>) -> Option<ClaudeEntry> {
-    let ca_cert = ca_cert
-        .map(|path| ca_cert_argument(path.to_owned()))
-        .transpose()
-        .ok()?;
-    let launch = config::Launch {
-        origin,
-        ca_cert: ca_cert.as_deref(),
-    };
-    let snippet = config::snippet(Client::ClaudeCode, &launch).ok()?;
+/// The entry `agent install claude-code --print` shows for `origin`, which an
+/// administrator adds to a managed configuration.
+pub(crate) fn printed_claude_entry(origin: &Origin) -> Option<ClaudeEntry> {
+    let snippet = config::snippet(Client::ClaudeCode, origin).ok()?;
     config::claude_entry(snippet.as_bytes()).ok()
-}
-
-/// The bundle as the absolute path the agent's server process resolves from
-/// any working directory.
-fn ca_cert_argument(path: PathBuf) -> Result<String, InstallError> {
-    std::path::absolute(&path)
-        .unwrap_or(path)
-        .into_os_string()
-        .into_string()
-        .map_err(|_| InstallError::CaCertEncoding)
 }
 
 fn install(
     environment: &InstallEnvironment<'_>,
     args: &InstallArgs,
-    launch: &config::Launch<'_>,
-    sign_in: &dyn Fn() -> SignIn,
+    origin: &Origin,
     input: &mut impl BufRead,
     output: &mut impl Write,
     diagnostics: &mut impl Write,
@@ -586,7 +588,7 @@ fn install(
         return Err(InstallError::ProjectClient);
     }
     let home = environment.home;
-    let snippet = config::snippet(args.client, launch)?;
+    let snippet = config::snippet(args.client, origin)?;
     if args.print {
         output
             .write_all(snippet.as_bytes())
@@ -648,7 +650,7 @@ fn install(
     }
     let layout = store::Layout::new(home, args.client, args.scope, profile)?;
     let before = layout.read()?;
-    let bytes = match config::prepare(args.client, before.bytes(), launch)? {
+    let (bytes, legacy) = match config::prepare(args.client, before.bytes(), origin)? {
         config::Update::Existing(entry) => {
             return existing(
                 layout.target(),
@@ -658,18 +660,21 @@ fn install(
                 diagnostics,
             );
         }
-        config::Update::Change(bytes) => bytes,
+        config::Update::Change { bytes, legacy } => (bytes, legacy),
     };
     warn_proposed(policy, &snippet, Registration::User, diagnostics)?;
     layout.writable(&before)?;
     if !args.quiet {
-        writeln!(
-            diagnostics,
-            "Add this {0} server to {1}:\n{snippet}",
-            args.client,
-            layout.target().display()
-        )
-        .map_err(|error| InstallError::console("show the proposed server entry", error))?;
+        let (client, target) = (args.client, layout.target().display());
+        let action = if legacy {
+            format!(
+                "Replace the retired proofline stdio entry in {target} with this {client} server"
+            )
+        } else {
+            format!("Add this {client} server to {target}")
+        };
+        writeln!(diagnostics, "{action}:\n{snippet}")
+            .map_err(|error| InstallError::console("show the proposed server entry", error))?;
     }
     if !args.yes {
         write!(diagnostics, "Write this entry? [y/N] ")
@@ -690,8 +695,7 @@ fn install(
             return Ok(Outcome::Cancelled);
         }
     }
-    let origin = launch.origin;
-    match layout.save(&before, &bytes, launch)? {
+    match layout.save(&before, &bytes, origin)? {
         store::Saved::Existing(entry) => existing(
             layout.target(),
             policy,
@@ -710,12 +714,7 @@ fn install(
         }
         store::Saved::Installed => {
             let target = layout.target().display();
-            let sign_in = sign_in_hint(
-                &crate::init::current_program(),
-                origin,
-                environment.printed_ca_cert,
-                sign_in(),
-            );
+            let sign_in = sign_in_hint(args.client, origin);
             writeln!(diagnostics, "Added Proofline to {target}. {sign_in}")
                 .map_err(|error| InstallError::console("report the saved configuration", error))?;
             Ok(Outcome::Installed)
@@ -723,22 +722,22 @@ fn install(
     }
 }
 
-/// The sentence after a new registration that says which sign-in the coding
-/// agent uses, and when none is stored, which commands add it. Each command
-/// keeps this executable, a non-default origin and the explicit root bundle.
-fn sign_in_hint(program: &str, origin: &Origin, ca_cert: Option<&Path>, sign_in: SignIn) -> String {
-    let proofline = crate::setup::program_prefix(program, Some(origin), None, ca_cert);
-    // `init` asks for the administrator's setup scopes and replaces a sign-in
-    // without them, so a member signs in with `login`.
-    match sign_in {
-        SignIn::Stored => format!("The coding agent uses this CLI's sign-in to {origin}."),
-        SignIn::Device => format!(
-            "The coding agent uses this CLI's sign-in to {origin}, and none is stored yet. Run `{proofline}login` for review access, or `{proofline}init` if you are an administrator setting up the organization."
+/// The sentence after a new registration that says how the coding agent signs
+/// in to the hosted server, which asks for the person's browser consent.
+fn sign_in_hint(client: Client, origin: &Origin) -> String {
+    let url = config::endpoint(origin);
+    match client {
+        Client::ClaudeCode => format!(
+            "Claude Code connects to {url}; run /mcp in Claude Code and choose proofline to sign in."
         ),
-        // The MCP bridge refuses an API sign-in on Clerk, and `login --mcp`
-        // needs the organization that `login` chooses and `status` prints.
-        SignIn::Clerk => format!(
-            "The coding agent uses this CLI's MCP sign-in to {origin}, and none is stored yet. Run `{proofline}login` to choose your organization and `{proofline}status` to read its ID, then `{proofline}login --mcp --org ORGANIZATION_ID` to let the coding agent use it. If you are an administrator setting up the organization, run `{proofline}init` first."
+        Client::Codex => {
+            format!("Codex connects to {url}; run `codex mcp login proofline` to sign in.")
+        }
+        Client::Gemini => format!(
+            "Gemini CLI connects to {url}; run /mcp auth proofline in Gemini CLI to sign in."
+        ),
+        Client::Cursor | Client::Kiro => format!(
+            "{client} connects to {url} and opens your browser to sign in when it first uses Proofline."
         ),
     }
 }
@@ -775,13 +774,18 @@ fn existing(
     Ok(Outcome::Existing)
 }
 
-pub(crate) fn policy_fix(list: &str) -> &'static str {
+/// The administrator's repair for a list that excludes the entry: a remote
+/// entry is allowed by URL and a stdio entry by its exact command.
+pub(crate) fn policy_fix(list: &str, entry: Option<&ClaudeEntry>) -> &'static str {
     match list {
         "deniedMcpServers" => {
-            "Ask your administrator to remove the matching proofline name or command from deniedMcpServers in the managed settings."
+            "Ask your administrator to remove the matching proofline name, URL or command from deniedMcpServers in the managed settings."
         }
         "strictPluginOnlyCustomization" => {
-            "Ask your administrator to leave mcp out of strictPluginOnlyCustomization in the managed settings. While mcp is locked, Claude Code starts only the MCP servers that plugins or the organization provide."
+            "Ask your administrator to leave mcp out of strictPluginOnlyCustomization in the managed settings, or use the proofline@proofline plugin, whose server that lock leaves running."
+        }
+        _ if is_remote(entry) => {
+            "Ask your administrator to add the proofline server URL to allowedMcpServers if it contains serverUrl rules. Otherwise, ask them to allow the server name proofline."
         }
         _ => {
             "Ask your administrator to add the exact executable and ordered arguments to allowedMcpServers if it contains serverCommand rules. Otherwise, ask them to allow the server name proofline."
@@ -791,7 +795,7 @@ pub(crate) fn policy_fix(list: &str) -> &'static str {
 
 /// Says what stands between the documents on this device and an answer, and
 /// where Claude Code shows the settings it applies.
-pub(crate) fn unverified_policy(location: &str, reason: &str) -> String {
+pub(crate) fn unsettled_policy(location: &str, reason: &str) -> String {
     format!(
         "Could not verify the proofline server against {location}: {reason}. Run /status in Claude Code to see the managed settings it applies."
     )
@@ -809,15 +813,15 @@ fn warn_policy(
         McpPolicy::Absent | McpPolicy::Admits => return Ok(()),
         McpPolicy::Blocks(list) => format!(
             "{location} excludes the proofline server through {list}, so Claude Code will not start it. {}",
-            policy_fix(list)
+            policy_fix(list, Some(entry))
         ),
-        McpPolicy::UnknownCommand => format!(
-            "Could not verify the Claude Code proofline command against {location}. Ask your administrator to compare the stdio executable and ordered arguments with the serverCommand rules."
+        McpPolicy::Unverified => format!(
+            "Could not verify the Claude Code proofline entry against {location}. Ask your administrator to compare its URL or command with the serverUrl and serverCommand rules."
         ),
         McpPolicy::Unreadable(reason) => format!(
             "Could not read the Claude Code MCP policy in {location}: {reason}. Run proofline doctor --env after your administrator fixes it."
         ),
-        McpPolicy::Unverified(reason) => unverified_policy(&location, reason),
+        McpPolicy::Unsettled(reason) => unsettled_policy(&location, reason),
     };
     // The location can hold a file name or a user name.
     writeln!(diagnostics, "{}", crate::text::one_line(&warning))

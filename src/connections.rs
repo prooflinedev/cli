@@ -1,12 +1,13 @@
 //! Read provider connections and propose verification or removal through the public API.
 
 use std::io::{IsTerminal as _, Write as _};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::{
@@ -114,6 +115,15 @@ pub(crate) async fn list_document(
         None,
     )
     .await
+}
+
+/// The connection list document read with `credential` on `http`, as
+/// `init` reads it with the sign-in it already selected.
+pub(crate) async fn list_document_with(
+    http: &crate::api::Http,
+    credential: &crate::credentials::Credential,
+) -> anyhow::Result<Value> {
+    config::organization_read_with(http, credential, "connections list", "organization").await
 }
 
 #[derive(Debug, Args)]
@@ -369,6 +379,183 @@ fn table(rows: &[Row], style: Style) -> Vec<String> {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConnectCommand {
+    /// Propose registering a read-only AWS IAM role connection, or print its
+    /// installer trust parameters.
+    ///
+    /// Needs an `org:configure` grant (`org:read` for `--installer`). Uses
+    /// AWS IAM role assumption only; never accepts static access keys.
+    ///
+    /// Exit status:
+    ///   0  installer printed, or connection proposal applied. Verify access separately.
+    ///   2  the proposal waits for an administrator's browser approval (or `--wait` timed out)
+    ///   1  the request was refused, rejected, expired, or failed
+    #[command(verbatim_doc_comment)]
+    Aws {
+        /// Print the required read-only AWS IAM / CloudFormation trust
+        /// parameters without proposing a change.
+        #[arg(long)]
+        installer: bool,
+        /// Optional AWS read categories to omit from the role policy (repeatable).
+        #[arg(long = "omitted-read", value_name = "READ")]
+        omitted_reads: Vec<String>,
+        /// Reuse a previous request's UUID with the same inputs.
+        #[arg(long)]
+        idempotency_key: Option<Uuid>,
+        /// Follow the same proposal until it is applied, rejected or expired.
+        /// Wait up to SECONDS (default 300).
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            num_args = 0..=1,
+            default_missing_value = "300",
+            value_parser = clap::value_parser!(u64).range(1..=86_400)
+        )]
+        wait: Option<u64>,
+        /// Seconds between polls while `--wait` is active.
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            requires = "wait",
+            default_value_t = 5,
+            value_parser = clap::value_parser!(u64).range(1..=300)
+        )]
+        interval: u64,
+        /// Print the service's JSON document instead of the summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Propose registering a read-only Google Cloud Workload Identity
+    /// Federation connection, or print its installer trust parameters.
+    ///
+    /// Needs an `org:configure` grant (`org:read` for `--installer`). Uses
+    /// Workload Identity Federation / service-account impersonation only;
+    /// never accepts static service account private keys.
+    ///
+    /// Exit status:
+    ///   0  installer printed, or connection proposal applied. Verify access separately.
+    ///   2  the proposal waits for an administrator's browser approval (or `--wait` timed out)
+    ///   1  the request was refused, rejected, expired, or failed
+    #[command(verbatim_doc_comment)]
+    Gcp {
+        /// Print the required read-only GCP Workload Identity Federation trust
+        /// parameters without proposing a change.
+        #[arg(long)]
+        installer: bool,
+        /// Environment ID to associate with this Google Cloud connection.
+        #[arg(long, required_unless_present = "installer")]
+        environment_id: Option<Uuid>,
+        /// Google Cloud project ID (e.g. `acme-prod`).
+        #[arg(long, required_unless_present = "installer")]
+        project_id: Option<String>,
+        /// Numeric Google Cloud project number.
+        #[arg(long, required_unless_present = "installer")]
+        project_number: Option<String>,
+        /// Optional existing read-only service account email.
+        #[arg(long)]
+        service_account: Option<String>,
+        /// GCP evidence kind (e.g. `GCP_CLOUD_RUN`). Ignored when
+        /// `--cluster-name` and `--cluster-location` are passed for GKE.
+        #[arg(long, default_value = "GCP_CLOUD_RUN")]
+        kind: String,
+        /// Region or zone for the GCP evidence population (e.g. `us-central1`).
+        #[arg(long)]
+        location: Option<String>,
+        /// Service or workload name within the population scope (repeatable).
+        #[arg(long = "service", value_name = "NAME")]
+        services: Vec<String>,
+        /// GKE cluster location (zone or region) when registering a GKE cluster.
+        #[arg(long, requires = "cluster_name")]
+        cluster_location: Option<String>,
+        /// GKE cluster name when registering a GKE cluster.
+        #[arg(long, requires = "cluster_location")]
+        cluster_name: Option<String>,
+        /// Reuse a previous request's UUID with the same inputs.
+        #[arg(long)]
+        idempotency_key: Option<Uuid>,
+        /// Follow the same proposal until it is applied, rejected or expired.
+        /// Wait up to SECONDS (default 300).
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            num_args = 0..=1,
+            default_missing_value = "300",
+            value_parser = clap::value_parser!(u64).range(1..=86_400)
+        )]
+        wait: Option<u64>,
+        /// Seconds between polls while `--wait` is active.
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            requires = "wait",
+            default_value_t = 5,
+            value_parser = clap::value_parser!(u64).range(1..=300)
+        )]
+        interval: u64,
+        /// Print the service's JSON document instead of the summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Propose registering a read-only Azure federated identity connection, or
+    /// print its installer trust parameters.
+    ///
+    /// Needs an `org:configure` grant (`org:read` for `--installer`). Uses
+    /// Azure user-assigned managed identity federation only; never accepts
+    /// static client secrets.
+    ///
+    /// Exit status:
+    ///   0  installer printed, or connection proposal applied. Verify access separately.
+    ///   2  the proposal waits for an administrator's browser approval (or `--wait` timed out)
+    ///   1  the request was refused, rejected, expired, or failed
+    #[command(verbatim_doc_comment)]
+    Azure {
+        /// Print the required read-only Azure federated identity trust
+        /// parameters without proposing a change.
+        #[arg(long)]
+        installer: bool,
+        /// Environment ID to associate with this Azure connection.
+        #[arg(long, required_unless_present = "installer")]
+        environment_id: Option<Uuid>,
+        /// Microsoft Entra tenant UUID.
+        #[arg(long, required_unless_present = "installer")]
+        tenant_id: Option<Uuid>,
+        /// Azure subscription UUID.
+        #[arg(long, required_unless_present = "installer")]
+        subscription_id: Option<Uuid>,
+        /// Optional human-readable subscription display name.
+        #[arg(long)]
+        subscription_name: Option<String>,
+        /// User-assigned managed identity client UUID.
+        #[arg(long, required_unless_present = "installer")]
+        client_id: Option<Uuid>,
+        /// Full ARM resource ID of the user-assigned managed identity.
+        #[arg(long, required_unless_present = "installer")]
+        resource_id: Option<String>,
+        /// Reuse a previous request's UUID with the same inputs.
+        #[arg(long)]
+        idempotency_key: Option<Uuid>,
+        /// Follow the same proposal until it is applied, rejected or expired.
+        /// Wait up to SECONDS (default 300).
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            num_args = 0..=1,
+            default_missing_value = "300",
+            value_parser = clap::value_parser!(u64).range(1..=86_400)
+        )]
+        wait: Option<u64>,
+        /// Seconds between polls while `--wait` is active.
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            requires = "wait",
+            default_value_t = 5,
+            value_parser = clap::value_parser!(u64).range(1..=300)
+        )]
+        interval: u64,
+        /// Print the service's JSON document instead of the summary.
+        #[arg(long)]
+        json: bool,
+    },
     /// Propose verifying a recorded AWS, GCP or Azure connection.
     ///
     /// Needs an `org:configure` grant. Sends one request naming the provider and the connection ID that
@@ -439,21 +626,622 @@ struct Report {
     detail: Option<String>,
 }
 
-/// Send one `connect verify` request with the caller's or a new
-/// `Idempotency-Key`, and print the approval link or the result the service
-/// returns.
+/// Dispatch `proofline connect <aws|gcp|azure|verify>`.
 pub(crate) async fn verify(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
+    ca_cert: Option<&std::path::Path>,
     command: ConnectCommand,
 ) -> anyhow::Result<Verdict> {
-    let ConnectCommand::Verify {
-        connection_id,
-        provider,
-        idempotency_key,
-        json,
-    } = command;
+    match command {
+        ConnectCommand::Aws {
+            installer,
+            omitted_reads,
+            idempotency_key,
+            wait,
+            interval,
+            json,
+        } => {
+            if installer {
+                return print_installer(
+                    origin,
+                    token,
+                    org,
+                    Provider::Aws,
+                    "integration.aws.create",
+                    json,
+                )
+                .await;
+            }
+            let mut input = Map::new();
+            if !omitted_reads.is_empty() {
+                input.insert("omitted_reads".to_owned(), json!(omitted_reads));
+            }
+            let key = idempotency_key.unwrap_or_else(Uuid::now_v7);
+            let body = json!({
+                "operation": "integration.aws.create",
+                "request_id": key,
+                "input": Value::Object(input),
+            });
+            submit_proposal(
+                origin,
+                token,
+                org,
+                ca_cert,
+                "connect aws",
+                "Registering AWS connection",
+                "AWS",
+                body,
+                key,
+                wait,
+                interval,
+                json,
+            )
+            .await
+        }
+        ConnectCommand::Gcp {
+            installer,
+            environment_id,
+            project_id,
+            project_number,
+            service_account,
+            kind,
+            location,
+            services,
+            cluster_location,
+            cluster_name,
+            idempotency_key,
+            wait,
+            interval,
+            json,
+        } => {
+            let is_gke = cluster_name.is_some() || cluster_location.is_some();
+            let operation = if is_gke {
+                "integration.gcp.create"
+            } else {
+                "integration.gcp.evidence.create"
+            };
+            if installer {
+                return print_installer(origin, token, org, Provider::Gcp, operation, json).await;
+            }
+            let environment_id = environment_id
+                .context("--environment-id is required unless --installer is passed")?;
+            let project_id =
+                project_id.context("--project-id is required unless --installer is passed")?;
+            let project_number = project_number
+                .context("--project-number is required unless --installer is passed")?;
+            let mut input = Map::new();
+            input.insert("environment_id".to_owned(), json!(environment_id));
+            input.insert("project_id".to_owned(), json!(project_id));
+            input.insert("project_number".to_owned(), json!(project_number));
+            if let Some(account) = service_account {
+                input.insert("service_account".to_owned(), json!(account));
+            }
+            if is_gke {
+                input.insert(
+                    "cluster_location".to_owned(),
+                    json!(cluster_location.context("--cluster-location is required for GKE")?),
+                );
+                input.insert(
+                    "cluster_name".to_owned(),
+                    json!(cluster_name.context("--cluster-name is required for GKE")?),
+                );
+            } else {
+                let mut population = Map::new();
+                population.insert("kind".to_owned(), json!(kind));
+                if let Some(loc) = location {
+                    population.insert("location".to_owned(), json!(loc));
+                }
+                if !services.is_empty() {
+                    population.insert("services".to_owned(), json!(services));
+                }
+                input.insert("population".to_owned(), Value::Object(population));
+            }
+            let key = idempotency_key.unwrap_or_else(Uuid::now_v7);
+            let body = json!({
+                "operation": operation,
+                "request_id": key,
+                "input": Value::Object(input),
+            });
+            submit_proposal(
+                origin,
+                token,
+                org,
+                ca_cert,
+                "connect gcp",
+                "Registering Google Cloud connection",
+                &project_id,
+                body,
+                key,
+                wait,
+                interval,
+                json,
+            )
+            .await
+        }
+        ConnectCommand::Azure {
+            installer,
+            environment_id,
+            tenant_id,
+            subscription_id,
+            subscription_name,
+            client_id,
+            resource_id,
+            idempotency_key,
+            wait,
+            interval,
+            json,
+        } => {
+            if installer {
+                return print_installer(
+                    origin,
+                    token,
+                    org,
+                    Provider::Azure,
+                    "integration.azure.create",
+                    json,
+                )
+                .await;
+            }
+            let environment_id = environment_id
+                .context("--environment-id is required unless --installer is passed")?;
+            let tenant_id =
+                tenant_id.context("--tenant-id is required unless --installer is passed")?;
+            let subscription_id = subscription_id
+                .context("--subscription-id is required unless --installer is passed")?;
+            let client_id =
+                client_id.context("--client-id is required unless --installer is passed")?;
+            let resource_id =
+                resource_id.context("--resource-id is required unless --installer is passed")?;
+            let mut input = Map::new();
+            input.insert("environment_id".to_owned(), json!(environment_id));
+            input.insert("entra_tenant_id".to_owned(), json!(tenant_id));
+            input.insert("subscription_id".to_owned(), json!(subscription_id));
+            if let Some(name) = subscription_name {
+                input.insert("subscription_name".to_owned(), json!(name));
+            }
+            input.insert("managed_identity_client_id".to_owned(), json!(client_id));
+            input.insert(
+                "managed_identity_resource_id".to_owned(),
+                json!(resource_id),
+            );
+            let key = idempotency_key.unwrap_or_else(Uuid::now_v7);
+            let body = json!({
+                "operation": "integration.azure.create",
+                "request_id": key,
+                "input": Value::Object(input),
+            });
+            let label = subscription_id.to_string();
+            submit_proposal(
+                origin,
+                token,
+                org,
+                ca_cert,
+                "connect azure",
+                "Registering Azure connection",
+                &label,
+                body,
+                key,
+                wait,
+                interval,
+                json,
+            )
+            .await
+        }
+        ConnectCommand::Verify {
+            connection_id,
+            provider,
+            idempotency_key,
+            json,
+        } => {
+            verify_connection(
+                origin,
+                token,
+                org,
+                connection_id,
+                provider,
+                idempotency_key,
+                json,
+            )
+            .await
+        }
+    }
+}
+
+async fn print_installer(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    provider: Provider,
+    operation: &str,
+    json: bool,
+) -> anyhow::Result<Verdict> {
+    let document = config::organization_document(
+        origin,
+        token,
+        org,
+        "config describe",
+        "organization",
+        &[("operation", operation)],
+        &[],
+        None,
+    )
+    .await?;
+    if json {
+        return tools::json(&document);
+    }
+    let summary = document
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("Read-only federated cloud trust connection.");
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{} read-only installer ({operation})", provider.wire())?;
+    writeln!(out, "Summary: {}", one_line(summary))?;
+    match provider {
+        Provider::Aws => {
+            writeln!(
+                out,
+                "Trust mechanism: AWS IAM cross-account role assumption (CloudFormation / Terraform; no static access keys)."
+            )?;
+        }
+        Provider::Gcp => {
+            writeln!(
+                out,
+                "Trust mechanism: Google Cloud Workload Identity Federation / read-only service account (no static JSON private keys)."
+            )?;
+        }
+        Provider::Azure => {
+            writeln!(
+                out,
+                "Trust mechanism: Azure user-assigned managed identity federation (OIDC issuer https://accounts.google.com; no static client secrets)."
+            )?;
+        }
+    }
+    if let Some(props) = document
+        .pointer("/input_schema/properties")
+        .and_then(Value::as_object)
+        && !props.is_empty()
+    {
+        let required: Vec<&str> = document
+            .pointer("/input_schema/required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        writeln!(out, "Parameters:")?;
+        for (name, schema) in props {
+            let tag = if required.contains(&name.as_str()) {
+                "required"
+            } else {
+                "optional"
+            };
+            let desc = schema
+                .get("description")
+                .and_then(Value::as_str)
+                .map_or_else(String::new, |text| format!(" - {}", one_line(text)));
+            writeln!(out, "  {} ({tag}){desc}", one_line(name))?;
+        }
+    }
+    Ok(Verdict::Done)
+}
+
+#[derive(Debug, Deserialize)]
+struct ApprovalPollReceipt {
+    status: String,
+    #[serde(default)]
+    approval_url: Option<String>,
+}
+
+/// Submit a catalog configuration proposal (`POST /v2/orgs/{org_id}/config/proposals`),
+/// print the administrator browser approval link on exit 2 when approval is
+/// required, and optionally follow the decision with `--wait`.
+pub(crate) async fn submit_proposal(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    ca_cert: Option<&std::path::Path>,
+    command: &str,
+    action_label: &str,
+    target_label: &str,
+    body: Value,
+    key: Uuid,
+    wait: Option<u64>,
+    interval: u64,
+    json: bool,
+) -> anyhow::Result<Verdict> {
+    // Pinning a stored grant supplies a token too. Only an environment token
+    // needs to be unset before the user can sign in again.
+    let environment_token = token.is_some();
+    let (token, org) = if wait.is_some() && !environment_token {
+        let grant = crate::credentials::load_api(&origin, None, org)
+            .await
+            .map_err(|error| crate::sign_in_for(error, "the proposal", config::PLAN_LOGIN))?
+            .credential;
+        (Some(grant.token), Some(grant.organization_id))
+    } else {
+        (token, org)
+    };
+    let propose = async || {
+        config::organization_request(
+            origin.clone(),
+            token.clone(),
+            org,
+            "config propose",
+            "organization",
+            &[],
+            &[],
+            Some(body.clone()),
+            Some(key),
+        )
+        .await
+    };
+    let refused = |error| {
+        if ambiguous(&error) {
+            return unanswered(error, command, key);
+        }
+        config::organization_refusal(
+            error,
+            &format!("`{command}` on the organization"),
+            "organization",
+            "org:configure",
+            config::PLAN_LOGIN,
+        )
+    };
+    let (_, answer) = propose().await?;
+    let (document, categories) = match answer {
+        Ok(document) => {
+            let document = follow_change(document, &body, wait, interval, json, async || {
+                let (_, answer) = propose().await?;
+                answer.map_err(refused)
+            })
+            .await?;
+            (document, Vec::new())
+        }
+        Err(error) => {
+            let Some(ConfigurationProblem::ApprovalRequired {
+                approval_id,
+                approval_url,
+                approval_categories,
+            }) = error.configuration().cloned()
+            else {
+                return Err(refused(error));
+            };
+            // Only a Settings approval problem supplies an ID for `config approval`.
+            if let Some(seconds) = wait
+                && let Ok(id) = Uuid::parse_str(&approval_id)
+            {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "Approve in browser: {}",
+                    one_line(&approval_url)
+                );
+                return wait_for_proposal_approval(
+                    &origin,
+                    token,
+                    org,
+                    ca_cert,
+                    environment_token,
+                    id,
+                    seconds,
+                    interval,
+                    json,
+                )
+                .await;
+            }
+            let problem = json!({
+                "type": "urn:proofline:api:v2:approval_required",
+                "approval_id": approval_id,
+                "approval_url": approval_url,
+                "approval_categories": approval_categories,
+            });
+            (problem, approval_categories)
+        }
+    };
+
+    let applied = document["applied"] == true;
+    if json {
+        tools::json(&document)?;
+    } else {
+        let mut out = std::io::stdout().lock();
+        let target = one_line(target_label);
+        if applied {
+            writeln!(out, "{action_label} ({target}) applied.")?;
+            if wait.is_some() {
+                writeln!(
+                    out,
+                    "Verify cloud access with `proofline connect verify` and check Kian sync with `proofline env status`."
+                )?;
+            }
+        } else {
+            writeln!(
+                out,
+                "{action_label} ({target}) waits for an administrator's approval."
+            )?;
+            if let Some(url) = document["approval_url"].as_str() {
+                writeln!(out, "Approve: {}", one_line(url))?;
+            }
+            if !categories.is_empty() {
+                let cats: Vec<String> = categories.iter().map(|c| one_line(c)).collect();
+                writeln!(out, "Categories: {}", cats.join(", "))?;
+            }
+            writeln!(out, "Idempotency key: {key}")?;
+        }
+    }
+    Ok(if applied {
+        Verdict::Done
+    } else {
+        Verdict::NotComplete
+    })
+}
+
+/// A catalog proposal has no Settings approval receipt. Repeating the same
+/// proposal returns its stored decision without approving or applying it.
+async fn follow_change(
+    mut document: Value,
+    body: &Value,
+    wait: Option<u64>,
+    interval: u64,
+    json: bool,
+    retry: impl AsyncFn() -> anyhow::Result<Value>,
+) -> anyhow::Result<Value> {
+    use tokio::time::{Instant, sleep_until, timeout_at};
+
+    let deadline = wait.map(|seconds| Instant::now() + Duration::from_secs(seconds));
+    let step = Duration::from_secs(interval);
+    let mut expected = None;
+    loop {
+        let change = &document["change"];
+        let id: Uuid =
+            Uuid::deserialize(&change["id"]).context("the proposal has no valid change ID")?;
+        if expected.is_some_and(|previous| previous != id)
+            || change["request_id"] != body["request_id"]
+            || change["operation"] != body["operation"]
+        {
+            bail!("Proofline returned a different change for this proposal");
+        }
+        let url = match (change["state"].as_str(), document["applied"].as_bool()) {
+            (Some("APPLIED"), Some(true)) => return Ok(document),
+            (Some(state @ ("REJECTED" | "EXPIRED")), Some(false)) => {
+                if json {
+                    tools::json(&document)?;
+                }
+                bail!("change {id} was {}", state.to_ascii_lowercase());
+            }
+            (Some("PENDING"), Some(false)) => document["approval_url"]
+                .as_str()
+                .context("the pending proposal has no browser approval link")?,
+            _ => bail!("the proposal has an invalid change state or application result"),
+        };
+        let Some(deadline) = deadline else {
+            return Ok(document);
+        };
+        if expected.is_none() {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "Approve in browser: {}",
+                one_line(url)
+            );
+            expected = Some(id);
+        }
+        sleep_until(deadline.min(Instant::now() + step)).await;
+        if Instant::now() >= deadline {
+            return Ok(document);
+        }
+        let Ok(answer) = timeout_at(deadline, retry()).await else {
+            return Ok(document);
+        };
+        document = answer?;
+    }
+}
+
+async fn wait_for_proposal_approval(
+    origin: &Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    ca_cert: Option<&std::path::Path>,
+    environment_token: bool,
+    approval_id: Uuid,
+    wait_seconds: u64,
+    interval: u64,
+    json: bool,
+) -> anyhow::Result<Verdict> {
+    let id_str = approval_id.to_string();
+    let started = Instant::now();
+    let deadline = Duration::from_secs(wait_seconds);
+    let step = Duration::from_secs(interval);
+    let mut announced = false;
+    loop {
+        let (organization, answer) = config::organization_request(
+            origin.clone(),
+            token.clone(),
+            org,
+            "config approval",
+            "organization",
+            &[("approval_id", &id_str)],
+            &[],
+            None,
+            None,
+        )
+        .await?;
+        let document = answer.map_err(|error| {
+            let prefix = crate::setup::program_prefix(
+                &crate::init::current_program(),
+                Some(origin),
+                Some(organization),
+                ca_cert,
+            );
+            config::approval_refusal(error, &prefix, environment_token)
+        })?;
+        let receipt: ApprovalPollReceipt = serde_json::from_value(document.clone())
+            .context("the service's approval receipt is not the published document")?;
+        let status_lower = receipt.status.to_ascii_lowercase();
+        match status_lower.as_str() {
+            "applied" => {
+                if json {
+                    return tools::json(&document);
+                }
+                writeln!(std::io::stdout().lock(), "Approval {approval_id} applied.")?;
+                return Ok(Verdict::Done);
+            }
+            "rejected" | "expired" | "failed" | "cancelled" | "canceled" => {
+                if json {
+                    tools::json(&document)?;
+                } else {
+                    writeln!(
+                        std::io::stdout().lock(),
+                        "Approval {approval_id} ended with status: {}",
+                        one_line(&receipt.status)
+                    )?;
+                }
+                bail!("approval {approval_id} is {}", one_line(&receipt.status));
+            }
+            _ => {}
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= deadline {
+            if json {
+                tools::json(&document)?;
+            } else {
+                let mut out = std::io::stdout().lock();
+                writeln!(
+                    out,
+                    "Approval {approval_id} is still {} after {wait_seconds}s.",
+                    one_line(&receipt.status)
+                )?;
+                if let Some(url) = &receipt.approval_url {
+                    writeln!(out, "Approve: {}", one_line(url))?;
+                }
+            }
+            return Ok(Verdict::NotComplete);
+        }
+        if !announced {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "Waiting for approval {approval_id} ({}s, status: {})...",
+                elapsed.as_secs(),
+                one_line(&receipt.status)
+            );
+            announced = true;
+        }
+        let remaining = deadline.saturating_sub(elapsed);
+        tokio::time::sleep(step.min(remaining)).await;
+    }
+}
+
+/// Send one `connect verify` request with the caller's or a new
+/// `Idempotency-Key`, and print the approval link or the result the service
+/// returns.
+async fn verify_connection(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    connection_id: Uuid,
+    provider: Provider,
+    idempotency_key: Option<Uuid>,
+    json: bool,
+) -> anyhow::Result<Verdict> {
     let key = idempotency_key.unwrap_or_else(Uuid::now_v7);
     let (_, answer) = config::organization_request(
         origin,

@@ -127,17 +127,30 @@ impl AskArgs {
     }
 }
 
+/// The MCP credential for these commands. Its `login --mcp` recovery names
+/// the running executable, this deployment and the explicit `ca_cert`.
+async fn credential(
+    origin: &Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    ca_cert: Option<&std::path::Path>,
+) -> anyhow::Result<credentials::Credential> {
+    let program = crate::init::current_program();
+    credentials::deployment_mcp_credential(origin, token, org, &program, ca_cert).await
+}
+
 /// A personal grant can start an investigation without any MCP scopes.
 /// Proofline classifies the question and checks the grant on the server.
 pub(crate) async fn ask(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
+    ca_cert: Option<&std::path::Path>,
     args: AskArgs,
     style: Style,
 ) -> anyhow::Result<Verdict> {
     let view: Option<(View, bool, Style)> = Some((render::code_answer, args.json, style));
-    let credential = credentials::mcp_credential(&origin, token, org).await?;
+    let credential = credential(&origin, token, org, ca_cert).await?;
     let http = Http::new(origin)?;
     let (name, arguments) = args.request()?;
     if credential.token.expose_secret().starts_with("plp_") {
@@ -229,7 +242,7 @@ pub(crate) const FIX_LIST_SOURCE: &str = "proofline.sh/fix-list-source";
 
 /// Prints a tool result: at a terminal through `view` when the tool
 /// succeeded and `--json` was not given, and otherwise as JSON.
-fn print<F>(value: &Value, view: Option<(F, bool, Style)>) -> anyhow::Result<Verdict>
+pub(crate) fn print<F>(value: &Value, view: Option<(F, bool, Style)>) -> anyhow::Result<Verdict>
 where
     F: FnOnce(&Value, Style) -> anyhow::Result<Vec<String>>,
 {
@@ -293,9 +306,10 @@ pub(crate) async fn run(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
+    ca_cert: Option<&std::path::Path>,
     (name, arguments): Request,
 ) -> anyhow::Result<Verdict> {
-    let credential = credentials::mcp_credential(&origin, token, org).await?;
+    let credential = credential(&origin, token, org, ca_cert).await?;
     let value = mcp::call(&Http::new(origin)?, &credential, name, arguments).await?;
     print(&value, None::<(View, bool, Style)>)
 }
@@ -305,13 +319,14 @@ pub(crate) async fn read<F>(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
+    ca_cert: Option<&std::path::Path>,
     (name, arguments): Request,
     view: (F, bool, Style),
 ) -> anyhow::Result<Verdict>
 where
     F: FnOnce(&Value, Style) -> anyhow::Result<Vec<String>>,
 {
-    let credential = credentials::mcp_credential(&origin, token, org).await?;
+    let credential = credential(&origin, token, org, ca_cert).await?;
     let mut value = mcp::call(&Http::new(origin)?, &credential, name, arguments).await?;
     if name == "list_open_findings"
         && tools::prints_json(view.1, std::io::stdout().is_terminal())
@@ -323,6 +338,471 @@ where
         meta.shift_remove(FIX_LIST_SOURCE);
     }
     print(&value, Some(view))
+}
+
+/// `proofline walkthrough`: read a review's stored walkthrough.
+pub(crate) mod walkthrough {
+    use crate::{
+        Verdict,
+        api::Http,
+        mcp,
+        origin::Origin,
+        style::{Sgr, Style},
+        text::one_line,
+        tools,
+    };
+    use secrecy::SecretString;
+    use serde_json::{Value, json};
+    use std::io::IsTerminal as _;
+    use uuid::Uuid;
+
+    /// Reads the walkthrough of `review`. At a terminal a refusal exits
+    /// nonzero with the server's message; otherwise the tool document is
+    /// printed unchanged, refusal included.
+    pub(crate) async fn read(
+        origin: Origin,
+        token: Option<SecretString>,
+        org: Option<Uuid>,
+        ca_cert: Option<&std::path::Path>,
+        review: Uuid,
+        json: bool,
+        style: Style,
+    ) -> anyhow::Result<Verdict> {
+        let credential = super::credential(&origin, token, org, ca_cert).await?;
+        let value = mcp::call(
+            &Http::new(origin)?,
+            &credential,
+            "get_walkthrough",
+            json!({"review_id": review}),
+        )
+        .await?;
+        if value["isError"] == true && !tools::prints_json(json, std::io::stdout().is_terminal()) {
+            anyhow::bail!("{}", refusal(&value));
+        }
+        super::print(&value, Some((render, json, style)))
+    }
+
+    /// The server's message for a refused read.
+    fn refusal(value: &Value) -> String {
+        value
+            .pointer("/structuredContent/error/message")
+            .or_else(|| value.pointer("/content/0/text"))
+            .and_then(Value::as_str)
+            .map_or_else(
+                || "Proofline refused to read this walkthrough".to_owned(),
+                one_line,
+            )
+    }
+
+    fn untrusted(value: &Value) -> Option<String> {
+        value["untrusted_text"]
+            .as_str()
+            .map(one_line)
+            .filter(|text| !text.trim().is_empty())
+    }
+
+    /// Only typed destinations can enter the link list. Never interpret
+    /// Markdown, escapes or terminal hyperlinks in repository text.
+    fn destination(reference: &Value, sentence: &str) -> Option<String> {
+        let title = untrusted(reference)?;
+        let raw = reference["url"].as_str()?;
+        let url = url::Url::parse(raw).ok()?;
+        if !sentence.contains(&title)
+            || url.scheme() != "https"
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.as_str() != raw
+            || one_line(raw) != raw
+        {
+            return None;
+        }
+        let segments = url.path_segments()?.collect::<Vec<_>>();
+        match segments.as_slice() {
+            [owner, repo, "issues" | "pull", number]
+                if !owner.is_empty()
+                    && !repo.is_empty()
+                    && number.parse::<u64>().is_ok_and(|n| n > 0) =>
+            {
+                Some(format!("{title}  {url}"))
+            }
+            _ => None,
+        }
+    }
+
+    /// The terminal view: the pinned repository and head, the console link,
+    /// then each part in reading order with its sentences and their citations.
+    fn render(result: &Value, style: Style) -> anyhow::Result<Vec<String>> {
+        let data = match &result["structuredContent"] {
+            body if body["ok"] == true && body["data"].is_object() => &body["data"],
+            _ => anyhow::bail!("the service's walkthrough is not the published document"),
+        };
+        let review = data["review_id"]
+            .as_str()
+            .map_or_else(|| "-".to_owned(), one_line);
+        let link = data["walkthrough_url"].as_str().map(one_line);
+        let walkthrough = &data["walkthrough"];
+        if walkthrough.is_null() {
+            let mut out = vec![
+                format!("Review {review} has no stored walkthrough."),
+                "On GitHub, post `@prooflinedev walkthrough` as a pull request comment. It requests a walkthrough for the current head even if you selected an older review.".to_owned(),
+                "On GitHub Enterprise Server, use the installed App's configured @mention in place of `@prooflinedev`.".to_owned(),
+                "Your organization needs PR automation private beta access and you need write access to the repository.".to_owned(),
+                "The comment command does not apply to GitLab merge requests.".to_owned(),
+            ];
+            out.extend(link);
+            return Ok(out);
+        }
+        let parts = walkthrough["parts"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("the service's walkthrough has no parts"))?;
+        let mut out = vec![
+            style
+                .paint(Sgr::Bold, &format!("Walkthrough of review {review}"))
+                .to_string(),
+        ];
+        let repository = parts
+            .iter()
+            .flat_map(|part| part["explanation"].as_array().into_iter().flatten())
+            .find_map(|sentence| sentence["citation"]["repository_id"].as_str());
+        let head = data["head_commit_sha"].as_str().map(one_line);
+        match (repository, head) {
+            (Some(repository), Some(head)) => {
+                out.push(format!("Repository {} at {head}", one_line(repository)));
+            }
+            (None, Some(head)) => out.push(format!("Head {head}")),
+            (Some(repository), None) => out.push(format!("Repository {}", one_line(repository))),
+            (None, None) => {}
+        }
+        let header_end = out.len();
+        let truncated = walkthrough["truncated"] == true;
+        let mut unexplained = Vec::new();
+        let mut destinations = Vec::new();
+        let mut prose = |value: &Value| {
+            let text = untrusted(value)?;
+            for reference in value["references"].as_array().into_iter().flatten() {
+                if let Some(line) = destination(reference, &text)
+                    && !destinations.contains(&line)
+                {
+                    destinations.push(line);
+                }
+            }
+            Some(text)
+        };
+        if let Some(purpose) = prose(&walkthrough["purpose"]) {
+            out.push(String::new());
+            out.push(purpose);
+        }
+        for part in parts {
+            let sentences = part["explanation"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|sentence| {
+                    let citation = citation(&sentence["citation"])?;
+                    Some((prose(&sentence["text"])?, citation))
+                })
+                .collect::<Vec<_>>();
+            if sentences.is_empty() {
+                unexplained.push(prose(&part["description"]));
+                continue;
+            }
+
+            out.push(String::new());
+            let heading = match (part["number"].as_u64(), prose(&part["title"])) {
+                (Some(n), Some(title)) => format!("{n}. {title}"),
+                (Some(n), None) => format!("Part {n}"),
+                (None, Some(title)) => title,
+                (None, None) => String::new(),
+            };
+            if !heading.is_empty() {
+                out.push(style.paint(Sgr::Bold, &heading).to_string());
+            }
+            if let Some(description) = prose(&part["description"]) {
+                out.push(format!("  {description}"));
+            }
+            for (text, citation) in sentences {
+                out.push(format!("  {text}"));
+                out.push(
+                    style
+                        .paint(Sgr::Dim, &format!("    {citation}"))
+                        .to_string(),
+                );
+            }
+        }
+        let has_unexplained = !unexplained.is_empty();
+        if has_unexplained {
+            out.push(String::new());
+            out.push(
+                style
+                    .paint(Sgr::Bold, "Changes without explanations")
+                    .to_string(),
+            );
+            out.extend(
+                unexplained
+                    .into_iter()
+                    .flatten()
+                    .map(|text| format!("  {text}")),
+            );
+        }
+        if !destinations.is_empty() {
+            out.push(String::new());
+            out.extend(destinations);
+        }
+        let notice = match (has_unexplained, truncated) {
+            (true, true) => "View the files and remaining parts in the console",
+            (true, false) => "View the files in the console",
+            (false, true) => "The console shows the remaining parts",
+            (false, false) => {
+                if let Some(link) = link {
+                    out.insert(header_end, link);
+                }
+                return Ok(out);
+            }
+        };
+        out.push(String::new());
+        out.push(link.map_or_else(|| format!("{notice}."), |link| format!("{notice}: {link}")));
+        Ok(out)
+    }
+
+    /// The cited file may have moved or been deleted on the review head.
+    fn citation(citation: &Value) -> Option<String> {
+        let path = untrusted(&citation["path"])?;
+        let location = match (
+            citation["start_line"].as_u64(),
+            citation["end_line"].as_u64(),
+        ) {
+            (Some(start), Some(end)) if end > start => format!("{path}:{start}-{end}"),
+            (Some(start), _) => format!("{path}:{start}"),
+            (None, _) => path,
+        };
+        let side = match citation["side"].as_str() {
+            Some("HEAD") => "HEAD",
+            Some("BASE") => "BASE",
+            _ => "(side unavailable)",
+        };
+        let commit = citation["commit_sha"]
+            .as_str()
+            .filter(|sha| !sha.trim().is_empty())
+            .map_or_else(|| "(commit unavailable)".to_owned(), one_line);
+        Some(format!("{side} {commit}  {location}"))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const REVIEW: &str = "0199abcd-1000-7000-8000-000000000001";
+        const REPOSITORY: &str = "0199abcd-1000-7000-8000-000000000003";
+        const HEAD: &str = "cccccccccccccccccccccccccccccccccccccccc";
+        const LINK: &str = "https://proofline.example/orgs/by-id/o/reviews/r/walkthrough";
+
+        fn result(walkthrough: Value) -> Value {
+            json!({"structuredContent": {"ok": true, "data": {
+                "review_id": REVIEW, "head_commit_sha": HEAD, "walkthrough_url": LINK,
+                "walkthrough": walkthrough,
+            }}})
+        }
+
+        fn stored(truncated: bool) -> Value {
+            json!({
+                "purpose": {"untrusted_text": "Reduce database reads."},
+                "parts": [
+                    {"number": 1, "title": {"untrusted_text": "Cache lookup"}, "description": null,
+                     "explanation": [
+                        {"text": {"untrusted_text": "The handler checks the cache first."},
+                         "citation": {"repository_id": REPOSITORY, "commit_sha": HEAD, "side": "HEAD",
+                            "path": {"untrusted_text": "src/cache.rs"}, "start_line": 14, "end_line": 16}},
+                     ]},
+                    {"number": 2, "title": {"untrusted_text": "Old\nstore\x1b[2J"},
+                     "description": {"untrusted_text": "Removes the store."},
+                     "explanation": [
+                        {"text": {"untrusted_text": "The store is gone."},
+                         "citation": {"repository_id": REPOSITORY, "commit_sha": "b", "side": "BASE",
+                            "path": {"untrusted_text": "src/store.rs"}, "start_line": 3, "end_line": 3}},
+                     ]},
+                ],
+                "truncated": truncated,
+            })
+        }
+
+        #[test]
+        fn a_stored_walkthrough_lists_parts_in_reading_order_with_citations() {
+            let lines = render(&result(stored(false)), Style::default()).unwrap();
+            assert_eq!(
+                lines,
+                [
+                    format!("Walkthrough of review {REVIEW}"),
+                    format!("Repository {REPOSITORY} at {HEAD}"),
+                    LINK.to_owned(),
+                    String::new(),
+                    "Reduce database reads.".to_owned(),
+                    String::new(),
+                    "1. Cache lookup".to_owned(),
+                    "  The handler checks the cache first.".to_owned(),
+                    format!("    HEAD {HEAD}  src/cache.rs:14-16"),
+                    String::new(),
+                    "2. Old store\u{fffd}[2J".to_owned(),
+                    "  Removes the store.".to_owned(),
+                    "  The store is gone.".to_owned(),
+                    "    BASE b  src/store.rs:3".to_owned(),
+                ]
+            );
+            assert!(lines.iter().all(|line| !line.contains('\x1b')));
+        }
+
+        #[test]
+        fn a_rename_keeps_each_side_and_never_borrows_a_missing_pin() {
+            let mut record = stored(false);
+            let old = &mut record["parts"][1]["explanation"][0]["citation"];
+            old["path"] = json!({"untrusted_text": "old/cache.rs"});
+            old["start_line"] = json!(14);
+            old["end_line"] = json!(16);
+            old["commit_sha"] = Value::Null;
+            let lines = render(&result(record), Style::default()).unwrap();
+            assert!(lines.contains(&format!("    HEAD {HEAD}  src/cache.rs:14-16")));
+            assert_eq!(
+                lines.last().unwrap(),
+                "    BASE (commit unavailable)  old/cache.rs:14-16"
+            );
+        }
+
+        #[test]
+        fn citation_fields_stay_on_one_terminal_line() {
+            let mut record = stored(false);
+            let citation = &mut record["parts"][0]["explanation"][0]["citation"];
+            citation["commit_sha"] = json!("c\n\x1b[2J");
+            citation["path"] = json!({"untrusted_text": "src/\tcache.rs"});
+            let lines = render(&result(record), Style::default()).unwrap();
+            assert!(lines.contains(&"    HEAD c \u{fffd}[2J  src/ cache.rs:14-16".to_owned()));
+        }
+
+        #[test]
+        fn unexplained_changes_follow_the_numbered_parts_and_share_the_console_link() {
+            let mut record = stored(true);
+            record["parts"][1]["number"] = json!(4);
+            let parts = record["parts"].as_array_mut().unwrap();
+            parts.insert(
+                1,
+                json!({"number": 2, "explanation": [],
+                "description": {"untrusted_text": "Update\nthe docs."}}),
+            );
+            parts.insert(
+                2,
+                json!({"number": 3, "explanation": [],
+                "description": {"untrusted_text": "[withheld: environment value]"}}),
+            );
+            let lines = render(&result(record), Style::default()).unwrap();
+            assert!(lines.contains(&"1. Cache lookup".to_owned()));
+            assert!(lines.iter().any(|line| line.starts_with("4. Old store")));
+            assert!(
+                !lines
+                    .iter()
+                    .any(|s| s.starts_with("2.") || s.starts_with("3."))
+            );
+            assert_eq!(lines.join("\n").matches(LINK).count(), 1);
+            assert_eq!(
+                &lines[lines.len() - 6..],
+                [
+                    String::new(),
+                    "Changes without explanations".to_owned(),
+                    "  Update the docs.".to_owned(),
+                    "  [withheld: environment value]".to_owned(),
+                    String::new(),
+                    format!("View the files and remaining parts in the console: {LINK}"),
+                ]
+            );
+        }
+
+        #[test]
+        fn only_unexplained_changes_need_no_placeholder_part_or_file_count() {
+            let lines = render(&result(json!({"parts": [
+                {"number": 1, "explanation": [], "title": null, "description": null},
+                {"number": 2, "explanation": [], "description": {"untrusted_text": "Adjust defaults."}}
+            ]})), Style::default()).unwrap();
+            assert_eq!(
+                lines,
+                [
+                    format!("Walkthrough of review {REVIEW}"),
+                    format!("Head {HEAD}"),
+                    String::new(),
+                    "Changes without explanations".to_owned(),
+                    "  Adjust defaults.".to_owned(),
+                    String::new(),
+                    format!("View the files in the console: {LINK}"),
+                ]
+            );
+        }
+
+        #[test]
+        fn links_only_displayed_prose_and_never_interprets_terminal_controls() {
+            let mut record = stored(false);
+            let url = "https://ghe.example:8443/acme/api/pull/42";
+            let title = "Cache\x1b[2J\u{202e}\nreads";
+            let label = json!({"untrusted_text": title, "references": [
+                {"untrusted_text": title, "url": url},
+                {"untrusted_text": title, "url": "https://ghe.example/a/b/issues/5\x1b]8;;evil"},
+                {"untrusted_text": title, "url": "javascript:alert(1)"},
+                {"untrusted_text": title, "url": "https://ghe.example@evil.example/a/b/issues/6"},
+                {"untrusted_text": "Detached", "url": "https://ghe.example/a/b/issues/7"},
+            ]});
+            record["parts"][0]["title"] = label.clone();
+            record["parts"][0]["explanation"][0]["text"] = label;
+            let lines = render(&result(record), Style::default()).unwrap();
+            let shown = lines.join("\n");
+            assert_eq!(shown.matches(url).count(), 1);
+            assert!(shown.contains(&format!("Cache�[2J� reads  {url}")));
+            assert!(!shown.contains(['\x1b', '\u{202e}']));
+            assert!(
+                !shown.contains("evil")
+                    && !shown.contains("javascript")
+                    && !shown.contains("Detached")
+            );
+        }
+
+        #[test]
+        fn a_purpose_alone_is_still_a_stored_walkthrough() {
+            let mut record = stored(true);
+            record["parts"] = json!([]);
+            let lines = render(&result(record), Style::default()).unwrap();
+            assert_eq!(
+                lines,
+                [
+                    format!("Walkthrough of review {REVIEW}"),
+                    format!("Head {HEAD}"),
+                    String::new(),
+                    "Reduce database reads.".to_owned(),
+                    String::new(),
+                    format!("The console shows the remaining parts: {LINK}")
+                ]
+            );
+        }
+
+        #[test]
+        fn no_stored_walkthrough_explains_the_current_head_and_access_requirements() {
+            let mut empty = result(Value::Null);
+            empty["structuredContent"]["data"]["walkthrough_url"] = Value::Null;
+            assert_eq!(
+                render(&empty, Style::default()).unwrap(),
+                [
+                    format!("Review {REVIEW} has no stored walkthrough."),
+                    "On GitHub, post `@prooflinedev walkthrough` as a pull request comment. It requests a walkthrough for the current head even if you selected an older review.".to_owned(),
+                    "On GitHub Enterprise Server, use the installed App's configured @mention in place of `@prooflinedev`.".to_owned(),
+                    "Your organization needs PR automation private beta access and you need write access to the repository.".to_owned(),
+                    "The comment command does not apply to GitLab merge requests.".to_owned(),
+                ]
+            );
+        }
+
+        #[test]
+        fn a_refusal_carries_the_servers_message() {
+            let value = json!({"isError": true, "content": [{"type": "text", "text": "fallback"}],
+                "structuredContent": {"ok": false, "error": {"code": "NOT_FOUND", "message": "Review not found."}}});
+            assert_eq!(refusal(&value), "Review not found.");
+            assert!(render(&value, Style::default()).is_err());
+        }
+    }
 }
 
 #[cfg(test)]

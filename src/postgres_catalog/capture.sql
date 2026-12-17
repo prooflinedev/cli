@@ -208,6 +208,15 @@ SELECT jsonb_build_object(
             + coalesce(nullif(current_setting('rds.rds_superuser_reserved_connections', true), '')::integer, 0)
             + coalesce(nullif(current_setting('rds.rds_reserved_connections', true), '')::integer, 0)
     ),
+    'sequences', coalesce((
+        SELECT jsonb_agg(jsonb_build_object(
+            'schema_name', n.nspname, 'sequence_name', c.relname
+        ) ORDER BY n.nspname, c.relname)
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relkind = 'S' AND c.relpersistence <> 't'
+          AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+    ), '[]'::jsonb),
     'tables', coalesce(jsonb_agg(to_jsonb(t) ORDER BY t.schema_name, t.table_name), '[]'::jsonb)
 )
 FROM table_metadata t;
