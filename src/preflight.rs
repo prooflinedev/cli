@@ -9,20 +9,56 @@ pub(crate) enum PreflightError {
     )]
     InvalidAllowPath(String),
     #[error(
-        "local patch includes the sensitive .env path {0:?}; remove it before upload, or pass --allow-path for that exact path"
+        "local patch includes the sensitive .env path {path:?}; remove it before upload, or {by}"
     )]
-    EnvironmentPath(String),
+    EnvironmentPath { path: String, by: Allowance },
     #[error(
-        "local patch contains {kind} at {path:?}:{line} ({coordinate}); remove it before upload, or pass --allow-path for that exact path"
+        "local patch contains {kind} at {path:?}:{line} ({coordinate}); remove it before upload, or {by}"
     )]
     Secret {
         path: String,
         line: usize,
         coordinate: &'static str,
         kind: &'static str,
+        by: Allowance,
     },
     #[error("could not map the local patch to file paths and lines; no review was requested")]
     InvalidPatch,
+}
+
+/// Where a person lists the exact paths to upload despite a refusal, so the
+/// refusal names the remedy that caller can take.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Allowance {
+    /// `review --allow-path`.
+    Flag,
+    /// `proofline.hook.<hook>.allowPath`, which a Git hook reads.
+    Hook(&'static str),
+}
+
+impl std::fmt::Display for Allowance {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Flag => formatter.write_str("pass --allow-path for that exact path"),
+            Self::Hook(hook) => write!(
+                formatter,
+                "allow that exact path with git config --add proofline.hook.{hook}.allowPath"
+            ),
+        }
+    }
+}
+
+/// The exact paths allowed past a refusal, and where they were listed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Allowed<'a> {
+    pub(crate) paths: &'a [String],
+    pub(crate) by: Allowance,
+}
+
+/// Whether `path` can name one patch path exactly: repository-relative, with
+/// no empty, `.` or `..` segment.
+pub(crate) fn exact_path(path: &str) -> bool {
+    !path.starts_with('/') && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
 }
 
 #[derive(Debug)]
@@ -31,11 +67,9 @@ struct Lines {
     new: usize,
 }
 
-pub(crate) fn check(changes: &LocalChanges, allowed: &[String]) -> Result<(), PreflightError> {
-    for path in allowed {
-        if path.starts_with('/') || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
-            return Err(PreflightError::InvalidAllowPath(path.clone()));
-        }
+pub(crate) fn check(changes: &LocalChanges, allowed: Allowed<'_>) -> Result<(), PreflightError> {
+    if let Some(path) = allowed.paths.iter().find(|path| !exact_path(path)) {
+        return Err(PreflightError::InvalidAllowPath(path.clone()));
     }
     let mut paths = changes.paths.iter();
     let mut current = None;
@@ -70,7 +104,7 @@ pub(crate) fn check(changes: &LocalChanges, allowed: &[String]) -> Result<(), Pr
     Ok(())
 }
 
-fn environment_paths(file: &PatchPaths, allowed: &[String]) -> Result<(), PreflightError> {
+fn environment_paths(file: &PatchPaths, allowed: Allowed<'_>) -> Result<(), PreflightError> {
     for path in [&file.old, &file.new]
         .iter()
         .filter_map(|path| path.as_deref())
@@ -80,7 +114,10 @@ fn environment_paths(file: &PatchPaths, allowed: &[String]) -> Result<(), Prefli
                 .split('/')
                 .any(|part| part == ".env" || part.starts_with(".env."))
         {
-            return Err(PreflightError::EnvironmentPath(path.to_owned()));
+            return Err(PreflightError::EnvironmentPath {
+                path: path.to_owned(),
+                by: allowed.by,
+            });
         }
     }
     Ok(())
@@ -115,7 +152,7 @@ fn inspect_hunk(
     file: &PatchPaths,
     lines: &mut Lines,
     line: &str,
-    allowed: &[String],
+    allowed: Allowed<'_>,
 ) -> Result<(), PreflightError> {
     if let Some(text) = line.strip_prefix('+') {
         inspect(file.new.as_deref(), lines.new, "new line", text, allowed)?;
@@ -148,7 +185,7 @@ fn inspect(
     line: usize,
     coordinate: &'static str,
     text: &str,
-    allowed: &[String],
+    allowed: Allowed<'_>,
 ) -> Result<(), PreflightError> {
     let path = path.ok_or(PreflightError::InvalidPatch)?;
     if !is_allowed(path, allowed)
@@ -159,13 +196,14 @@ fn inspect(
             line,
             coordinate,
             kind,
+            by: allowed.by,
         });
     }
     Ok(())
 }
 
-fn is_allowed(path: &str, allowed: &[String]) -> bool {
-    allowed.iter().any(|candidate| candidate == path)
+fn is_allowed(path: &str, allowed: Allowed<'_>) -> bool {
+    allowed.paths.iter().any(|candidate| candidate == path)
 }
 
 fn token_byte(byte: u8) -> bool {
