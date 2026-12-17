@@ -934,10 +934,13 @@ async fn the_pre_commit_framework_preserves_selection_policy_and_existing_config
     assert!(String::from_utf8_lossy(&blocked.stdout).contains("a finding at or above SERIOUS"));
 }
 
-/// `PATH` with a stand-in for `ssh -G` first, and the file it logs each host
-/// to. `github-work` is an alias for github.com, `github-443` for GitHub's SSH
-/// over port 443, github.com itself uses that port, and other hosts stand
-/// for themselves; `gitlab-work` is an alias for gitlab.com.
+/// `PATH` with a stand-in for `ssh -G` first, and the file it logs each call's
+/// arguments to, next to `tokens`, the Proofline tokens it was given. As in
+/// SSH, aliases are case-sensitive. `github-work` and `Work-GitHub` stand for
+/// github.com, as `shared` does for the user `git` and `custom-port` on port
+/// 2222 unless the call names another; `github-443` stands for GitHub's SSH
+/// over port 443, which github.com itself uses, and `gitlab-work` for
+/// gitlab.com. Other hosts stand for themselves.
 #[cfg(unix)]
 async fn ssh_alias_path(checkout: &Checkout) -> (std::ffi::OsString, PathBuf) {
     use std::os::unix::fs::PermissionsExt as _;
@@ -946,14 +949,19 @@ async fn ssh_alias_path(checkout: &Checkout) -> (std::ffi::OsString, PathBuf) {
     let ssh = bin.join("ssh");
     tokio::fs::write(
         &ssh,
-        "#!/bin/sh\n[ \"$1\" = -G ] || exit 1\nfor host; do :; done\n\
-         echo \"$host\" >> \"$(dirname \"$0\")/calls\"\nname=$host port=22\n\
+        "#!/bin/sh\n[ \"$1\" = -G ] || exit 1\nbin=$(dirname \"$0\")\n\
+         echo \"$*\" >> \"$bin/calls\"\n\
+         echo \"${PROOFLINE_TOKEN-none} ${PROOFLINE_ID_TOKEN-none}\" >> \"$bin/tokens\"\n\
+         given=; [ \"$2\" = -p ] && given=$3\nfor to; do :; done\n\
+         host=${to#*@} user=${to%@*} port=22\nname=$host\n\
          case $host in\n\
-         github-work) name=github.com ;;\n\
+         github-work | Work-GitHub) name=github.com ;;\n\
+         shared) [ \"$user\" = git ] && name=github.com ;;\n\
+         custom-port) name=github.com port=2222 ;;\n\
          github-443 | github.com) name=ssh.github.com port=443 ;;\n\
          gitlab-work) name=gitlab.com ;;\n\
          esac\n\
-         printf 'user git\\nhostname %s\\nport %s\\n' \"$name\" \"$port\"\n",
+         printf 'user git\\nhostname %s\\nport %s\\n' \"$name\" \"${given:-$port}\"\n",
     )
     .await
     .unwrap();
@@ -1101,6 +1109,40 @@ async fn an_ssh_host_alias_is_looked_up_on_the_host_it_stands_for() {
     assert_eq!(uploads.lock().unwrap().len(), 4);
 }
 
+// SSH matches `Host` patterns by case, and its configuration can turn on the
+// user and the port, so `ssh -G` gets the remote's as Git hands them to SSH.
+#[cfg(unix)]
+#[tokio::test]
+async fn ssh_is_asked_about_the_remote_as_it_is_written() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "WARNING", true).await;
+    let (path, calls) = ssh_alias_path(&checkout).await;
+    stage_a_change(&checkout).await;
+    for remote in [
+        "git@Work-GitHub:acme/web.git",
+        "git@shared:acme/web.git",
+        "ssh://git@custom-port:22/acme/web.git",
+        // The password, which SSH takes no part of, stays out of its arguments.
+        "ssh://git:hunter2@Work-GitHub/acme/web.git",
+    ] {
+        checkout.git(&["remote", "set-url", "origin", remote]).await;
+        let output = proofline_on(&checkout, &path, &origin, &["hook", "run", "pre-commit"]).await;
+        let text = stderr(&output);
+        assert!(!text.contains("could not review"), "{remote}: {text}");
+    }
+    assert_eq!(uploads.lock().unwrap().len(), 4);
+    assert_eq!(
+        read(&calls).unwrap().lines().collect::<Vec<_>>(),
+        [
+            "-G -- git@Work-GitHub",
+            "-G -- git@shared",
+            "-G -p 22 -- git@custom-port",
+            "-G -- git@Work-GitHub",
+        ]
+    );
+}
+
 // When neither the alias nor the host SSH resolves it to holds the
 // repository, the message names both, for commands and hooks alike. The
 // second lookup guesses the provider from the resolved host, so an alias
@@ -1142,6 +1184,18 @@ async fn a_repository_missing_on_both_hosts_names_both() {
             );
         }
     }
+    // Port 22 spelled out names no other lookup, so the host is asked once.
+    checkout
+        .git(&[
+            "remote",
+            "set-url",
+            "origin",
+            "ssh://git@github.com:22/acme/web.git",
+        ])
+        .await;
+    hosts.lock().unwrap().clear();
+    proofline_on(&checkout, &path, &origin, &["findings", "--pr", "1"]).await;
+    assert_eq!(*hosts.lock().unwrap(), ["github.com github"]);
 }
 
 // A host no SSH config resolves is looked up only as written; when the

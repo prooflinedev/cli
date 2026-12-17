@@ -2720,10 +2720,9 @@ async fn repository_selector(args: &RepositoryArgs) -> anyhow::Result<Repository
     Ok(RepositorySelector::Remote(provider, remote))
 }
 
-/// Looks `remote` up on its own host first. Git reaches an SSH host through
-/// SSH, which may resolve it as an alias, so a host without the repository is
-/// tried again as SSH resolves it, under the `chosen` provider if there is
-/// one, and the error names both hosts.
+/// Looks `remote` up on its own host, then on the host SSH resolves it to, as
+/// Git connects there; the error names both. `chosen` is the provider named
+/// for every host, `settled` the one for the remote's own.
 async fn remote_source(
     api: &Api,
     chosen: Option<SourceProvider>,
@@ -2736,10 +2735,9 @@ async fn remote_source(
         Err(missing) => missing,
     };
     let looked_up = |hosts: &str| format!("looked up {} on host {hosts}", remote.full_name);
-    let ssh_host = if remote.ssh {
-        git::ssh_host(&remote.host).await
-    } else {
-        None
+    let ssh_host = match &remote.ssh {
+        Some(ssh) => git::ssh_host(ssh).await,
+        None => None,
     };
     let Some(host) = ssh_host else {
         // Without a settled provider, the error already names the host.
