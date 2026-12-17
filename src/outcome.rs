@@ -33,6 +33,37 @@ pub(crate) fn same_review(detail: &ReviewDetail, requested: Uuid) -> Result<(), 
     }
 }
 
+/// A review was asked for by head commit, or read with `--head`, but the
+/// server's own account of it names a different head or none. `returned` is
+/// already safe to print on one line.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "proofline asked for the review of {requested}, but the server returned head commit {returned}"
+)]
+pub(crate) struct WrongHead {
+    pub(crate) requested: String,
+    pub(crate) returned: String,
+}
+
+/// Confirms `detail` is of the `requested` head commit. A hexadecimal SHA
+/// names the same commit in either letter case, so case is not compared. A
+/// review that records no head is not of any requested head, and neither is a
+/// patch review: its head is a revision ID, not a commit, so it is returned
+/// with the `patch:` prefix the review list gives it.
+pub(crate) fn same_head(detail: &ReviewDetail, requested: &str) -> Result<(), WrongHead> {
+    let patch = detail.kind == "PATCH";
+    let returned = match detail.head_commit_sha.as_deref() {
+        Some(head) if !patch && head.eq_ignore_ascii_case(requested) => return Ok(()),
+        Some(head) if patch => format!("patch:{}", crate::text::one_line(head)),
+        Some(head) => crate::text::one_line(head),
+        None => "none".to_owned(),
+    };
+    Err(WrongHead {
+        requested: requested.to_owned(),
+        returned,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Completed,
@@ -395,6 +426,54 @@ mod tests {
             run_number: Some(1),
             local_reverifications: Vec::new(),
             environment_coverage: None,
+        }
+    }
+
+    #[test]
+    fn same_head_ignores_letter_case_and_refuses_another_or_no_head() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut detail = review("COMPLETED", Vec::new(), 0);
+        detail.head_commit_sha = Some(sha.to_ascii_uppercase());
+        assert!(same_head(&detail, sha).is_ok());
+        detail.head_commit_sha = Some(sha.to_owned());
+        assert!(same_head(&detail, &sha.to_ascii_uppercase()).is_ok());
+
+        let other = "89abcdef0123456789abcdef0123456789abcdef";
+        detail.head_commit_sha = Some(format!("{other}\u{1b}[2J"));
+        let refused = same_head(&detail, sha).unwrap_err();
+        assert_eq!(refused.requested, sha);
+        assert_eq!(refused.returned, format!("{other}\u{FFFD}[2J"));
+
+        detail.head_commit_sha = None;
+        let refused = same_head(&detail, sha).unwrap_err();
+        assert_eq!(refused.returned, "none");
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "proofline asked for the review of {sha}, but the server returned head commit none"
+            )
+        );
+    }
+
+    #[test]
+    fn same_head_refuses_a_patch_reviews_revision_id() {
+        let revision = "0123456789abcdef0123456789abcdef01234567";
+        let mut detail = review("COMPLETED", Vec::new(), 0);
+        detail.kind = "PATCH".to_owned();
+        detail.head_commit_sha = Some(revision.to_owned());
+        let refused = same_head(&detail, revision).unwrap_err();
+        assert_eq!(refused.requested, revision);
+        assert_eq!(refused.returned, format!("patch:{revision}"));
+
+        detail.head_commit_sha = None;
+        let refused = same_head(&detail, revision).unwrap_err();
+        assert_eq!(refused.returned, "none");
+
+        // Every other kind is pinned to a commit.
+        detail.head_commit_sha = Some(revision.to_owned());
+        for kind in ["PULL_REQUEST", "COMMIT", "FILES", "REVISION_SCAN"] {
+            detail.kind = kind.to_owned();
+            assert!(same_head(&detail, revision).is_ok(), "{kind}");
         }
     }
 
