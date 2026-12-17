@@ -441,3 +441,30 @@ async fn a_malformed_request_is_refused_before_any_http() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_gitlab_resolution_failure_and_its_replay_name_gitlab() {
+    for outcome in ["REPOSITORY_UNAVAILABLE", "EXISTING"] {
+        let (origin, _) = serve(Arc::new(move || {
+            Json(json!({"resolution_id": RESOLUTION, "outcome": outcome, "provider": "gitlab", "review_id": null}))
+                .into_response()
+        })).await;
+        let output = cli(&origin, &["--ref", "other", "--budget", "5"]).await;
+        assert_eq!(output.status.code(), Some(1));
+        let message = stderr(&output);
+        assert!(message.contains("GitLab could not resolve"), "{message}");
+        assert!(!message.contains("GitHub"), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn a_gitlab_owner_refusal_does_not_suggest_more_scope() {
+    let detail =
+        "A whole-repository review of a GitLab project requires the connected root group's Owner.";
+    let (origin, _) = serve(refused(StatusCode::FORBIDDEN, detail)).await;
+    let output = cli(&origin, &["--ref", "main", "--budget", "5"]).await;
+    assert_eq!(output.status.code(), Some(1));
+    let message = stderr(&output);
+    assert!(message.contains(detail), "{message}");
+    assert!(!message.contains("--add-scope"), "{message}");
+}

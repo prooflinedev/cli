@@ -13254,8 +13254,15 @@
         "description": "What a whole-repository review request resolved to.",
         "properties": {
           "outcome": {
-            "description": "`CREATED`, `EXISTING` when this request id was already resolved, or\n `REPOSITORY_UNAVAILABLE` when GitHub could not resolve it.",
+            "description": "`CREATED`, `EXISTING` when this request id was already resolved, or\n `REPOSITORY_UNAVAILABLE` when the source provider could not resolve it.",
             "type": "string"
+          },
+          "provider": {
+            "description": "The recorded source provider for GitLab projects. Omitted on GitHub.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "resolution_id": {
             "description": "The request's one resolution receipt.",
@@ -13263,7 +13270,7 @@
             "type": "string"
           },
           "review_id": {
-            "description": "The whole-repository review, readable through the review routes.\n Absent when GitHub could not resolve the request.",
+            "description": "The whole-repository review, readable through the review routes.\n Absent when the source provider could not resolve the request.",
             "format": "uuid",
             "type": [
               "string",
@@ -15743,7 +15750,7 @@
     },
     "/api/v1/organizations/{org_id}/repositories/{repo_id}/scans": {
       "post": {
-        "description": "Reviews the whole repository at one commit, resolved once from `ref` or named by `commit_sha`, and records that resolution. Whole-repository reviews are in private beta: an organization that is not admitted gets 403 with the problem code `private_beta_required`. Requires live GitHub write access, and `budget_credits` at most the organization's whole-repository review credit limit; a limit of 0 turns whole-repository reviews off. Sending the same `request_id` again returns the first resolution. Results remain in Proofline and are never posted to GitHub.",
+        "description": "Reviews the whole repository at one commit, resolved once from `ref` or named by `commit_sha`, and records that resolution. Whole-repository reviews are in private beta: an organization that is not admitted gets 403 with the problem code `private_beta_required`. GitHub requires current repository write access. On GitLab, the connected root group's Owner must have project read access and name the default branch as `ref`. The organization's on-demand limit caps `budget_credits`. A limit of 0 turns on-demand reviews off. Sending the same `request_id` again returns the first resolution. Results remain in Proofline and are never posted to the source host.",
         "operationId": "request_scan",
         "parameters": [
           {

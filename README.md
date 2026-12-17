@@ -234,11 +234,15 @@ Read a stored walkthrough with the selected organization and `reviews:read`. Lik
 proofline walkthrough --review REVIEW_ID
 ```
 
-At a terminal, the command shows the available repository ID, head commit, purpose and console link. When the service supplies links to a referenced issue or the reviewed change, the command shows its title in the text and lists the destination once below the parts.
+At a terminal, the command shows the reviewed repository ID and head commit even when no citations remain. For older servers that omit the repository ID, it uses the first available citation or shows the head alone. When the service supplies links to a referenced issue or the reviewed change, the command shows its title in the text and lists the destination once below the parts.
 
 Each explained part keeps its original number. Read the revision under each sentence to find the cited lines. For example, after a rename the old path belongs to the base commit and the new path belongs to the head.
 
 ```text
+Walkthrough of review 0199abcd-1000-7000-8000-000000000001
+Repository 0199abcd-1000-7000-8000-000000000003 at 4b825dc642cb6eb9a060e54bf8d69288fbee4904
+https://proofline.sh/orgs/by-id/0199abcd-1000-7000-8000-000000000002/reviews/0199abcd-1000-7000-8000-000000000001/walkthrough
+
 Address Slow cache lookups.
 
 2. Move the cache
@@ -260,9 +264,13 @@ When the service returns a complete walkthrough with a scorecard explanation, th
 
 If the review has no stored walkthrough, the command says so, prints the console link when available and exits 0.
 
-On GitHub, post the installed App’s command as a pull request comment, for example `@prooflinedev walkthrough`. On GitHub Enterprise Server, replace `@prooflinedev` with the configured App mention. The request uses the pull request’s current head even if you selected an older review. Your organization needs PR automation private beta access and you need write access to the repository.
+To request a walkthrough, follow the console link. On the latest review’s **Walkthrough** tab, choose **Write a walkthrough** to ask Proofline to write one for the reviewed commit.
 
-This comment command does not apply to GitLab merge requests.
+Your organization must be in the **PR automation** private beta. You need write access to the repository or, on GitLab, the Developer role or higher in the project.
+
+On GitHub, you can also post `@prooflinedev walkthrough` as a pull request comment. On GitHub Enterprise Server, replace `@prooflinedev` with the configured App mention. The comment requests a walkthrough for the pull request’s current head even if you selected an older review.
+
+On GitLab, you can also post `@proofline walkthrough` as a merge request note. The note requests a walkthrough of the latest review of the merge request’s current head.
 
 A refused read or unknown review exits nonzero with the server's message. With `--json` or output redirected to a pipe or file, the command prints the tool's JSON document, including a refusal.
 

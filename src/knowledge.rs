@@ -447,14 +447,25 @@ pub(crate) mod walkthrough {
         let link = data["walkthrough_url"].as_str().map(one_line);
         let walkthrough = &data["walkthrough"];
         if walkthrough.is_null() {
+            let console = if link.is_some() {
+                "Open the console link below."
+            } else {
+                "Open the review in the console."
+            };
             let mut out = vec![
                 format!("Review {review} has no stored walkthrough."),
-                "On GitHub, post `@prooflinedev walkthrough` as a pull request comment. It requests a walkthrough for the current head even if you selected an older review.".to_owned(),
-                "On GitHub Enterprise Server, use the installed App's configured @mention in place of `@prooflinedev`.".to_owned(),
-                "Your organization needs PR automation private beta access and you need write access to the repository.".to_owned(),
-                "The comment command does not apply to GitLab merge requests.".to_owned(),
+                format!(
+                    "{console} On the latest review's Walkthrough tab, choose `Write a walkthrough` to request one for the reviewed commit."
+                ),
             ];
             out.extend(link);
+            out.extend([
+                "Your organization needs access to the PR automation private beta.".to_owned(),
+                "You need write access to the repository or, on GitLab, the Developer role or higher in the project.".to_owned(),
+                "On GitHub, you can also comment `@prooflinedev walkthrough` on the pull request. This requests a walkthrough for the current head even if you selected an older review.".to_owned(),
+                "On GitHub Enterprise Server, use the installed App's configured @mention in place of `@prooflinedev`.".to_owned(),
+                "On GitLab, you can also post `@proofline walkthrough` as a merge request note. This requests a walkthrough of the latest review of the current head.".to_owned(),
+            ]);
             return Ok(out);
         }
         let parts = walkthrough["parts"]
@@ -465,10 +476,13 @@ pub(crate) mod walkthrough {
                 .paint(Sgr::Bold, &format!("Walkthrough of review {review}"))
                 .to_string(),
         ];
-        let repository = parts
-            .iter()
-            .flat_map(|part| part["explanation"].as_array().into_iter().flatten())
-            .find_map(|sentence| sentence["citation"]["repository_id"].as_str());
+        // Older servers only identify the repository in a citation.
+        let repository = data["repository_id"].as_str().or_else(|| {
+            parts
+                .iter()
+                .flat_map(|part| part["explanation"].as_array().into_iter().flatten())
+                .find_map(|sentence| sentence["citation"]["repository_id"].as_str())
+        });
         let head = data["head_commit_sha"].as_str().map(one_line);
         match (repository, head) {
             (Some(repository), Some(head)) => {
@@ -796,6 +810,22 @@ pub(crate) mod walkthrough {
         }
 
         #[test]
+        fn the_review_identifies_the_repository_even_without_a_matching_citation() {
+            let other = "0199abcd-1000-7000-8000-000000000004";
+            for summary in [
+                stored(false),
+                json!({"purpose": {"untrusted_text": "Reduce reads."}, "parts": [], "truncated": false}),
+                json!({"purpose": null, "parts": [], "truncated": true}),
+            ] {
+                let mut response = result(summary);
+                response["structuredContent"]["data"]["repository_id"] = json!(other);
+                let lines = render(&response, Style::default()).unwrap();
+                assert_eq!(lines[1], format!("Repository {other} at {HEAD}"));
+                assert!(lines.iter().any(|line| line.contains(LINK)));
+            }
+        }
+
+        #[test]
         fn a_purpose_alone_is_still_a_stored_walkthrough() {
             let mut record = stored(true);
             record["parts"] = json!([]);
@@ -821,10 +851,12 @@ pub(crate) mod walkthrough {
                 render(&empty, Style::default()).unwrap(),
                 [
                     format!("Review {REVIEW} has no stored walkthrough."),
-                    "On GitHub, post `@prooflinedev walkthrough` as a pull request comment. It requests a walkthrough for the current head even if you selected an older review.".to_owned(),
+                    "Open the review in the console. On the latest review's Walkthrough tab, choose `Write a walkthrough` to request one for the reviewed commit.".to_owned(),
+                    "Your organization needs access to the PR automation private beta.".to_owned(),
+                    "You need write access to the repository or, on GitLab, the Developer role or higher in the project.".to_owned(),
+                    "On GitHub, you can also comment `@prooflinedev walkthrough` on the pull request. This requests a walkthrough for the current head even if you selected an older review.".to_owned(),
                     "On GitHub Enterprise Server, use the installed App's configured @mention in place of `@prooflinedev`.".to_owned(),
-                    "Your organization needs PR automation private beta access and you need write access to the repository.".to_owned(),
-                    "The comment command does not apply to GitLab merge requests.".to_owned(),
+                    "On GitLab, you can also post `@proofline walkthrough` as a merge request note. This requests a walkthrough of the latest review of the current head.".to_owned(),
                 ]
             );
         }

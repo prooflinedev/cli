@@ -507,8 +507,10 @@ enum Command {
     /// Whole-repository reviews are part of the Scheduled scans private beta.
     ///
     /// GitHub resolves a ref once and the review records the exact commit.
-    /// You can also give the full commit SHA. Proofline reads the repository's
-    /// files at that commit. File analysis is currently unavailable.
+    /// On GitHub you can also give the full commit SHA. On GitLab the connected
+    /// root group's Owner can request the project's default branch with --ref.
+    /// Proofline reads the repository's files at the recorded commit.
+    /// File analysis is currently unavailable.
     #[command(after_long_help = api::PRIVATE_BETA_GUIDANCE)]
     Scan(scan::ScanArgs),
     /// List the recorded runs of a pull request.
