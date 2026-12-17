@@ -369,8 +369,14 @@ struct Subject {
 enum Report {
     /// The selection matches its base.
     Nothing,
-    /// No review result, and why.
+    /// No review was accepted, and why.
     Unreviewed(String),
+    /// The server accepted the review, but reading it failed or timed out.
+    AcceptedUnread {
+        review_id: Uuid,
+        url: Box<Url>,
+        reason: String,
+    },
     /// The review as last read; `state` is `None` while it runs.
     Read {
         review_id: Uuid,
@@ -497,7 +503,7 @@ async fn request(
     changes: LocalChanges,
     deadline: tokio::time::Instant,
 ) -> Report {
-    let requested = async {
+    let accepted = async {
         let (_, repository_id) = connected_repository(api, repository).await?;
         let request = PatchReviewRequest {
             base_commit_sha: changes.base_commit_sha,
@@ -505,20 +511,31 @@ async fn request(
             trigger_source: Some(hook.trigger_source()),
             verify_finding_ids: Vec::new(),
         };
-        let requested = api.request_patch_review(repository_id, &request).await?;
-        let (_, detail, state) = read_review(api, requested.review_id, Some(deadline), false)
-            .await?
-            .context("Proofline did not answer a read of the review before the deadline")?;
-        anyhow::Ok((requested.review_id, detail, state))
+        anyhow::Ok(api.request_patch_review(repository_id, &request).await?)
     };
-    match requested.await {
-        Ok((review_id, detail, state)) => Report::Read {
+    let requested = match accepted.await {
+        Ok(requested) => requested,
+        Err(error) => return Report::Unreviewed(format!("{error:#}")),
+    };
+    let review_id = requested.review_id;
+    let url = api.review_url(review_id);
+    match read_review(api, review_id, Some(deadline), false).await {
+        Ok(Some((_, detail, state))) => Report::Read {
             review_id,
-            url: api.review_url(review_id),
+            url,
             detail: Box::new(detail),
             state,
         },
-        Err(error) => Report::Unreviewed(format!("{error:#}")),
+        Ok(None) => Report::AcceptedUnread {
+            review_id,
+            url: Box::new(url),
+            reason: "Proofline did not answer a read of the review before the deadline".to_owned(),
+        },
+        Err(error) => Report::AcceptedUnread {
+            review_id,
+            url: Box::new(url),
+            reason: format!("{error:#}"),
+        },
     }
 }
 
@@ -646,6 +663,17 @@ fn conclude(
                 gap = true;
                 say(&format!(
                     "Proofline could not review {label}: {}",
+                    one_line(reason)
+                ));
+            }
+            Report::AcceptedUnread {
+                review_id,
+                url,
+                reason,
+            } => {
+                gap = true;
+                say(&format!(
+                    "Proofline accepted a review of {label}, but could not read it ({}): {url}. Read it later with `proofline findings --review {review_id}`.",
                     one_line(reason)
                 ));
             }
@@ -873,6 +901,28 @@ mod tests {
         assert_eq!(conclude(Hook::PrePush, &block, &[], 1), Verdict::Blocked);
         let warn = settings(Mode::Warn, Severity::Serious, Mode::Warn);
         assert_eq!(conclude(Hook::PrePush, &warn, &[], 1), Verdict::Done);
+    }
+
+    #[test]
+    fn accepted_unread_respects_on_incomplete_and_does_not_trigger_mode_block() {
+        let report = [(
+            "the staged changes".to_owned(),
+            Report::AcceptedUnread {
+                review_id: Uuid::nil(),
+                url: Box::new(
+                    Url::parse("https://proofline.sh/reviews/00000000-0000-0000-0000-000000000000")
+                        .unwrap(),
+                ),
+                reason: "Proofline returned HTTP 500".to_owned(),
+            },
+        )];
+        let warn = settings(Mode::Block, Severity::Serious, Mode::Warn);
+        assert_eq!(conclude(Hook::PreCommit, &warn, &report, 0), Verdict::Done);
+        let block = settings(Mode::Warn, Severity::Serious, Mode::Block);
+        assert_eq!(
+            conclude(Hook::PreCommit, &block, &report, 0),
+            Verdict::Blocked
+        );
     }
 
     #[test]
