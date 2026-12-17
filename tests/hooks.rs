@@ -371,6 +371,60 @@ async fn install_writes_only_its_own_scripts_and_uninstall_removes_only_them() {
 }
 
 #[tokio::test]
+async fn uninstall_removes_the_scripts_install_wrote_and_leaves_a_hooks_path_alone() {
+    let checkout = Checkout::new().await;
+    let unused = "http://127.0.0.1:9";
+    let install = checkout.proofline(unused, &["hooks", "install"], "").await;
+    assert!(install.status.success(), "{}", stderr(&install));
+    let pre_commit = read(&checkout.hook("pre-commit")).unwrap();
+    let pre_push = read(&checkout.hook("pre-push")).unwrap();
+
+    // A hooks path that other checkouts share holds exact copies of both scripts.
+    let shared = checkout.temporary.path().join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("pre-commit"), &pre_commit).unwrap();
+    std::fs::write(shared.join("pre-push"), &pre_push).unwrap();
+    checkout
+        .git(&["config", "core.hooksPath", shared.to_str().unwrap()])
+        .await;
+
+    let one = checkout
+        .proofline(unused, &["hooks", "uninstall", "--pre-push"], "")
+        .await;
+    assert!(one.status.success(), "{}", stderr(&one));
+    assert_eq!(read(&checkout.hook("pre-push")), None);
+    assert_eq!(read(&checkout.hook("pre-commit")), Some(pre_commit.clone()));
+    assert!(
+        stderr(&one).contains("core.hooksPath is"),
+        "{}",
+        stderr(&one)
+    );
+    assert!(stderr(&one).contains("its pre-push hook was left unchanged"));
+    assert!(!stderr(&one).contains("pre-commit hook"));
+
+    let all = checkout
+        .proofline(unused, &["hooks", "uninstall"], "")
+        .await;
+    assert!(all.status.success(), "{}", stderr(&all));
+    assert_eq!(read(&checkout.hook("pre-commit")), None);
+    assert!(stderr(&all).contains("its pre-commit hook was left unchanged"));
+    assert_eq!(read(&shared.join("pre-commit")), Some(pre_commit.clone()));
+    assert_eq!(read(&shared.join("pre-push")), Some(pre_push));
+
+    // A hooks path naming the repository's own folder is that folder.
+    std::fs::write(checkout.hook("pre-commit"), &pre_commit).unwrap();
+    checkout
+        .git(&["config", "core.hooksPath", ".git/hooks"])
+        .await;
+    let own = checkout
+        .proofline(unused, &["hooks", "uninstall", "--pre-commit"], "")
+        .await;
+    assert!(own.status.success(), "{}", stderr(&own));
+    assert_eq!(read(&checkout.hook("pre-commit")), None);
+    assert!(!stderr(&own).contains("left unchanged"), "{}", stderr(&own));
+}
+
+#[tokio::test]
 async fn the_exit_policy_blocks_only_on_request_and_never_reads_a_gap_as_clean() {
     let checkout = Checkout::new().await;
     let uploads = Uploads::default();
