@@ -7,9 +7,13 @@ use uuid::Uuid;
 
 use crate::{
     OutputArgs, OutputFormat, RepositoryArgs, Verdict,
-    api::{Api, ApiError},
+    api::{Api, ApiError, Reply},
     say, show,
 };
+
+mod pages;
+
+use pages::Joiner;
 
 #[derive(Debug, Args)]
 pub(crate) struct RerunArgs {
@@ -126,11 +130,14 @@ pub(crate) struct ExportArgs {
     #[arg(long, value_enum, default_value = "ndjson")]
     format: Format,
     /// Opaque continuation from the preceding page; keep the same filters.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "all")]
     cursor: Option<String>,
     /// Grouping for `finding_outcomes` only.
     #[arg(long)]
     group_by: Option<String>,
+    /// Export every page of the window instead of one.
+    #[arg(long)]
+    all: bool,
 }
 
 pub(crate) fn json(value: &serde_json::Value) -> anyhow::Result<Verdict> {
@@ -269,6 +276,44 @@ fn recheck_error(error: ApiError, subject: &str, id: Uuid) -> anyhow::Error {
     }
 }
 
+/// An export page whose row version this CLI reads.
+struct ExportPage<'a> {
+    version: &'a str,
+    horizon: &'a str,
+    body: &'a str,
+}
+
+impl<'a> ExportPage<'a> {
+    fn checked(reply: &'a Reply, dataset: Dataset, accept: &str) -> anyhow::Result<Self> {
+        let content_type = reply
+            .headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        let version = reply
+            .headers
+            .get("x-proofline-export-version")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if content_type.split(';').next().map(str::trim) != Some(accept)
+            || !versions(dataset).contains(&version)
+        {
+            bail!("the server returned an unsupported export format or version");
+        }
+        let horizon = reply
+            .headers
+            .get("x-proofline-export-settled-until")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        let body = std::str::from_utf8(&reply.body).context("the export is not UTF-8")?;
+        Ok(Self {
+            version,
+            horizon,
+            body,
+        })
+    }
+}
+
 pub(crate) async fn export(api: &Api, args: &ExportArgs) -> anyhow::Result<Verdict> {
     if args.group_by.is_some() && !matches!(args.dataset, Dataset::FindingOutcomes) {
         bail!("--group-by is available only for finding_outcomes");
@@ -288,27 +333,11 @@ pub(crate) async fn export(api: &Api, args: &ExportArgs) -> anyhow::Result<Verdi
     if let Some(group) = &args.group_by {
         query.push(("group_by", group.clone()));
     }
-    let reply = api.export(args.dataset.name(), &query, accept).await?;
-    let content_type = reply
-        .headers
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    if content_type.split(';').next().map(str::trim) != Some(accept)
-        || !reply
-            .headers
-            .get("x-proofline-export-version")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|version| versions(args.dataset).contains(&version))
-    {
-        bail!("the server returned an unsupported export format or version");
+    if args.all {
+        return export_all(api, args, query, accept).await;
     }
-    let horizon = reply
-        .headers
-        .get("x-proofline-export-settled-until")
-        .context("the export has no settled horizon")?
-        .to_str()?;
-    let body = std::str::from_utf8(&reply.body).context("the export is not UTF-8")?;
+    let reply = api.export(args.dataset.name(), &query, accept).await?;
+    let ExportPage { horizon, body, .. } = ExportPage::checked(&reply, args.dataset, accept)?;
     let stdout = std::io::stdout();
     if stdout.is_terminal() {
         write!(stdout.lock(), "{}", crate::text::terminal_safe(body))?;
@@ -326,6 +355,131 @@ pub(crate) async fn export(api: &Api, args: &ExportArgs) -> anyhow::Result<Verdi
         ));
     }
     Ok(Verdict::Done)
+}
+
+/// `export --all`: every page of the window, each printed as it arrives. A
+/// page is printed only after it has passed its checks, so a failure stops
+/// the output at the end of the page before it, and the exit status is what
+/// says whether the export is whole.
+async fn export_all(
+    api: &Api,
+    args: &ExportArgs,
+    query: Vec<(&'static str, String)>,
+    accept: &'static str,
+) -> anyhow::Result<Verdict> {
+    let mut pages = Pages {
+        api,
+        dataset: args.dataset,
+        query,
+        accept,
+        joiner: Joiner::new(matches!(args.format, Format::Csv)),
+        to_terminal: std::io::stdout().is_terminal(),
+        snapshot: None,
+        wrote: false,
+    };
+    let mut cursor = None;
+    let mut number: u64 = 0;
+    loop {
+        number += 1;
+        cursor = pages.next(cursor.as_deref()).await.with_context(|| {
+            if pages.wrote {
+                format!("page {number} of the export failed, so the output is incomplete")
+            } else {
+                format!("page {number} of the export failed before any output was written")
+            }
+        })?;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    if let Some(snapshot) = &pages.snapshot {
+        say(&format!(
+            "settled-until: {}",
+            crate::text::terminal_safe(&snapshot.horizon)
+        ));
+    }
+    Ok(Verdict::Done)
+}
+
+/// The row version and settled horizon that make the pages of one export one
+/// snapshot of the data.
+struct Snapshot {
+    version: String,
+    horizon: String,
+}
+
+/// An `export --all` under way.
+struct Pages<'a> {
+    api: &'a Api,
+    dataset: Dataset,
+    /// The query of the first page. Every later page adds its cursor.
+    query: Vec<(&'static str, String)>,
+    accept: &'static str,
+    joiner: Joiner,
+    to_terminal: bool,
+    /// What the first page reported. Every later page must report the same.
+    snapshot: Option<Snapshot>,
+    /// Whether any rows have gone to standard output, or may have.
+    wrote: bool,
+}
+
+impl Pages<'_> {
+    /// Fetches the page that `cursor` names, or the first page, checks it
+    /// and prints its rows. Returns the cursor of the page after it, or
+    /// `None` after the last page.
+    async fn next(&mut self, cursor: Option<&str>) -> anyhow::Result<Option<String>> {
+        let mut query = self.query.clone();
+        if let Some(cursor) = cursor {
+            query.push(("cursor", cursor.to_owned()));
+        }
+        let reply = self
+            .api
+            .export(self.dataset.name(), &query, self.accept)
+            .await?;
+        let page = ExportPage::checked(&reply, self.dataset, self.accept)?;
+        if let Some(first) = &self.snapshot {
+            if first.version != page.version {
+                bail!(
+                    "the export version changed from {} to {}, so the pages are not one snapshot",
+                    first.version,
+                    page.version
+                );
+            }
+            if first.horizon != page.horizon {
+                bail!(
+                    "the settled horizon changed from {} to {}, so the pages are not one snapshot",
+                    first.horizon,
+                    page.horizon
+                );
+            }
+        } else {
+            self.snapshot = Some(Snapshot {
+                version: page.version.to_owned(),
+                horizon: page.horizon.to_owned(),
+            });
+        }
+        let next = reply
+            .headers
+            .get("x-proofline-export-next-cursor")
+            .map(|next| String::from_utf8_lossy(next.as_bytes()).into_owned());
+        let rows = self.joiner.rows(page.body);
+        if !rows.is_empty() {
+            // Set first: a write that fails may have put part of the page out.
+            self.wrote = true;
+            let mut stdout = std::io::stdout().lock();
+            // Text bound for a terminal is made safe. A pipe gets the bytes
+            // the server sent. Either way the page goes out now, not when
+            // the buffer next fills.
+            if self.to_terminal {
+                write!(stdout, "{}", crate::text::terminal_safe(rows))
+            } else {
+                stdout.write_all(rows.as_bytes())
+            }
+            .and_then(|()| stdout.flush())
+            .context("could not write the page to standard output")?;
+        }
+        Ok(next)
+    }
 }
 
 #[derive(Debug, Args)]

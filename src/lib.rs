@@ -497,7 +497,7 @@ enum Command {
     /// administrator can request access in Settings → Organization → Private
     /// beta in the Proofline console.
     FixPrompt { finding_id: Uuid },
-    /// Export one page of analytics as CSV or NDJSON.
+    /// Export one page of analytics as CSV or NDJSON, or every page with `--all`.
     ///
     /// Analytics exports are in private beta (`beta-pr-automation`). An
     /// organization administrator can request access in Settings →
