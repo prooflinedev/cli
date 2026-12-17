@@ -20,9 +20,20 @@ pub(crate) enum PreflightError {
         line: usize,
         coordinate: &'static str,
         kind: &'static str,
+        /// On a line the patch adds, not on a deleted or unchanged one.
+        added: bool,
     },
     #[error("could not map the local patch to file paths and lines; no review was requested")]
     InvalidPatch,
+}
+
+impl PreflightError {
+    fn on_added_line(mut self) -> Self {
+        if let Self::Secret { added, .. } = &mut self {
+            *added = true;
+        }
+        self
+    }
 }
 
 #[derive(Debug)]
@@ -118,7 +129,8 @@ fn inspect_hunk(
     allowed: &[String],
 ) -> Result<(), PreflightError> {
     if let Some(text) = line.strip_prefix('+') {
-        inspect(file.new.as_deref(), lines.new, "new line", text, allowed)?;
+        inspect(file.new.as_deref(), lines.new, "new line", text, allowed)
+            .map_err(PreflightError::on_added_line)?;
         lines.new = next_line(lines.new)?;
     } else if let Some(text) = line.strip_prefix('-') {
         inspect(file.old.as_deref(), lines.old, "base line", text, allowed)?;
@@ -159,6 +171,7 @@ fn inspect(
             line,
             coordinate,
             kind,
+            added: false,
         });
     }
     Ok(())

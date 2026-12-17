@@ -700,6 +700,114 @@ async fn only_a_complete_review_prints_no_findings() {
     }
 }
 
+/// A credential a hook names on an added line is removed by rewriting, not by a
+/// later commit: Git pushes every commit, so the one that added it carries it.
+#[tokio::test]
+async fn a_credential_a_hook_names_says_a_later_deletion_still_pushes_it() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "SERIOUS", false).await;
+    let token = format!("ghp_{}", "A".repeat(36));
+    let settings = format!("TOKEN = \"{token}\"\n");
+    let found = "local patch contains a GitHub token at \"settings.py\":1 (new line); \
+                 remove it before upload, or pass --allow-path for that exact path";
+
+    tokio::fs::write(checkout.root().join("settings.py"), &settings)
+        .await
+        .unwrap();
+    checkout.git(&["add", "settings.py"]).await;
+    let staged = checkout
+        .proofline(&origin, &["hook", "run", "pre-commit"], "")
+        .await;
+    // Pre-commit reads from the upstream merge base, so a token an earlier
+    // local commit added is still an added line at the next commit.
+    let head = checkout.commit("settings.py", &settings).await;
+    tokio::fs::write(checkout.root().join("notes.txt"), "later\n")
+        .await
+        .unwrap();
+    checkout.git(&["add", "notes.txt"]).await;
+    let earlier = checkout
+        .proofline(&origin, &["hook", "run", "pre-commit"], "")
+        .await;
+    checkout.git(&["reset", "-q", "notes.txt"]).await;
+    for commit in [&staged, &earlier] {
+        assert_eq!(commit.status.code(), Some(0), "{}", stderr(commit));
+        assert!(
+            stderr(commit).contains(&format!(
+                "Proofline could not review the staged changes: {found}; a later commit that \
+                 deletes it still pushes it, so remove it from the commit that adds it: this \
+                 one (amend it) or an earlier one (rebase)\n"
+            )),
+            "{}",
+            stderr(commit)
+        );
+    }
+
+    let input = format!("refs/heads/main {head} refs/heads/main {}\n", checkout.base);
+    let push = checkout
+        .proofline(
+            &origin,
+            &[
+                "hook",
+                "run",
+                "pre-push",
+                "origin",
+                "https://github.com/acme/web.git",
+            ],
+            &input,
+        )
+        .await;
+    assert_eq!(push.status.code(), Some(0), "{}", stderr(&push));
+    assert!(
+        stderr(&push).contains(&format!(
+            "Proofline could not review main: {found}; it is already committed, and a later \
+             commit that deletes it still pushes it, so amend or rebase the commit that added it\n"
+        )),
+        "{}",
+        stderr(&push)
+    );
+
+    // Once the remote has it, only an added line gets the advice: a push that
+    // keeps it beside a change, or deletes it, has nothing to rewrite.
+    let beside = checkout
+        .commit("settings.py", &format!("{settings}DEBUG = 1\n"))
+        .await;
+    let deleted = checkout.commit("settings.py", "DEBUG = 1\n").await;
+    let mut outputs = vec![staged, earlier, push];
+    for (old, new, coordinate) in [
+        (&head, &beside, "new line"),
+        (&beside, &deleted, "base line"),
+    ] {
+        let output = checkout
+            .proofline(
+                &origin,
+                &[
+                    "hook",
+                    "run",
+                    "pre-push",
+                    "origin",
+                    "https://github.com/acme/web.git",
+                ],
+                &format!("refs/heads/main {new} refs/heads/main {old}\n"),
+            )
+            .await;
+        assert!(
+            stderr(&output).contains(&format!(
+                "Proofline could not review main: local patch contains a GitHub token at \
+                 \"settings.py\":1 ({coordinate}); remove it before upload, or pass \
+                 --allow-path for that exact path\n"
+            )),
+            "{}",
+            stderr(&output)
+        );
+        outputs.push(output);
+    }
+    for output in &outputs {
+        assert!(!stderr(output).contains(&token));
+    }
+    assert!(uploads.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn each_pushed_branch_is_reviewed_against_the_commit_the_remote_has() {
     let checkout = Checkout::new().await;

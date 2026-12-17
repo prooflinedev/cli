@@ -557,6 +557,17 @@ async fn local_selection_uploads_only_selected_bytes_and_refuses_before_http() {
 
     let output = checkout.review(&server, &[], &[]).await;
     assert_refusal(&output, "\"kept.txt\":1 (new line)", &github);
+    // Only the Git hooks add the history clause; review's refusal ends here.
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .any(|line| line.ends_with(
+                "local patch contains a GitHub token at \"kept.txt\":1 (new line); \
+             remove it before upload, or pass --allow-path for that exact path"
+            )),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     server.assert_no_requests();
     let output = checkout.review(&server, &[], &["--staged"]).await;
     assert!(output.status.success(), "{output:?}");
