@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
@@ -77,8 +79,9 @@ async fn serve_review(
 }
 
 /// As [`serve_review`], but with `script` read `n` returns the findings at
-/// `script.1[n]` in place of `findings`, every read past that list waits past
-/// any hook timeout, and `script.0` counts the reads that started.
+/// `script.1[n]` in place of `findings` (a `null` step answers 502), every
+/// read past that list waits past any hook timeout, and `script.0` counts the
+/// reads that started.
 async fn serve_reads(
     uploads: Uploads,
     status: &'static str,
@@ -123,6 +126,9 @@ async fn serve_reads(
                     if stall {
                         tokio::time::sleep(std::time::Duration::from_secs(600)).await;
                     }
+                    if findings.is_null() {
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
                     let mut document = json!({
                         "id": REVIEW,
                         "kind": "PATCH",
@@ -150,7 +156,7 @@ async fn serve_reads(
                             document["assessments"][0]["findings"] = json!([]);
                         }
                     }
-                    Json(document)
+                    Json(document).into_response()
                 }
             }),
         )
@@ -633,6 +639,71 @@ async fn a_finding_read_before_the_timeout_still_blocks() {
         "{text}"
     );
     assert!(text.contains("was still running when last read"), "{text}");
+}
+
+/// Runs the pre-commit hook against a running review whose reads return
+/// `script` in turn, with `mode=block`, `onIncomplete=warn` and a one-second
+/// timeout. Returns the reads that started and the output.
+async fn time_out(script: Vec<Value>) -> (usize, Output) {
+    let checkout = Checkout::new().await;
+    tokio::fs::write(checkout.root().join("orders.rs"), "fn main() { retry() }\n")
+        .await
+        .unwrap();
+    checkout.git(&["add", "orders.rs"]).await;
+    // The first read starts at once; the next would start at 5 seconds.
+    for (key, value) in [
+        ("timeout", "1"),
+        ("mode", "block"),
+        ("onIncomplete", "warn"),
+    ] {
+        let key = format!("proofline.hook.pre-commit.{key}");
+        checkout.git(&["config", &key, value]).await;
+    }
+    let reads = Arc::new(AtomicUsize::new(0));
+    let origin = serve_reads(
+        Uploads::default(),
+        "RUNNING",
+        0,
+        json!([]),
+        Some("RUNNING"),
+        Some((reads.clone(), script)),
+    )
+    .await;
+    let output = checkout
+        .proofline(&origin, &["hook", "run", "pre-commit"], "")
+        .await;
+    (reads.load(Ordering::SeqCst), output)
+}
+
+// Once the server accepted the patch, a failed first read (a 502) or one the
+// timeout cuts off still names the review that runs.
+#[tokio::test]
+async fn a_review_the_hook_could_not_read_is_still_named() {
+    for (script, reason) in [
+        (vec![Value::Null], "502"),
+        (
+            vec![],
+            "did not answer a read of the review before the deadline",
+        ),
+    ] {
+        let (reads, output) = time_out(script).await;
+        let text = stderr(&output);
+        assert_eq!(reads, 1, "{text}");
+        assert_eq!(output.status.code(), Some(0), "{text}");
+        assert!(!text.contains("could not review"), "{text}");
+        assert!(text.contains(reason), "{text}");
+        // Still a gap, which `onIncomplete` decides.
+        assert!(
+            text.contains("The commit proceeds without a complete review."),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "/reviews/{REVIEW}; read it later with `proofline findings --review {REVIEW}`."
+            )),
+            "{text}"
+        );
+    }
 }
 
 #[tokio::test]
