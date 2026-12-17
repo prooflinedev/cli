@@ -880,7 +880,7 @@ async fn doctor_status_prints_the_v2_setup_gaps_without_a_checkout() {
     let mut closed = owner_gaps.clone();
     closed["github_app_install_url"] = json!(install_url);
     let no_gaps = format!(
-        "No setup gaps were reported. This view does not show waits such as the GitHub repository import. Run `proofline setup status --org {ORG}` for details.\n"
+        "No setup gaps were reported. This view does not show waits such as an import still running. Run `proofline setup status --org {ORG}` for details.\n"
     );
     // The model and cloud gap sentences point to the setup blockers, so the
     // text names the setup read that carries them, once for any number.
@@ -915,8 +915,18 @@ async fn doctor_status_prints_the_v2_setup_gaps_without_a_checkout() {
         (closed, owner_lines.as_str()),
         (owner_gaps, owner_lines.as_str()),
         (linked, linked_lines.as_str()),
-        // The v2 gap list is empty while the repository import runs.
+        // The v2 gap list is empty while an import runs, and the read names
+        // no provider, so a GitHub, GitLab.com or self-managed GitLab
+        // organization reads the same provider-neutral sentence.
         (json!({"gaps": []}), no_gaps.as_str()),
+        (
+            json!({"gaps": [], "github_repository_access_url": "https://gitlab.com/acme"}),
+            no_gaps.as_str(),
+        ),
+        (
+            json!({"gaps": [], "github_repository_access_url": "https://gitlab.example.com/acme"}),
+            no_gaps.as_str(),
+        ),
     ] {
         let (origin, reads) = serve_status(answer(body.clone())).await;
         let output = doctor_status(&origin, &[]).await;

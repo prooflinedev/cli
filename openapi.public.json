@@ -2016,7 +2016,7 @@
           },
           {
             "const": "EXCLUDED",
-            "description": "The repository's review configuration excluded the change, so the\n code assessment read nothing.",
+            "description": "The code assessment read nothing of the change; `reason_codes` names\n why.",
             "type": "string"
           }
         ]
@@ -3602,7 +3602,7 @@
             ]
           },
           "reason_codes": {
-            "description": "Public causes of an `INCOMPLETE` code assessment: `OUT_OF_CREDITS`\n when credits refused its model, `MODEL_ANSWER_WITHHELD` when the\n credential mask withheld its model's answer after the source was read,\n `SPEND_LIMIT_REACHED` when a monthly spend limit refused it,\n `GITHUB_REFUSED` when GitHub refused its read of the repository,\n `PROVIDER_UNUSABLE` when the model provider rejected the organization's\n configured API key, and `MODEL_<cause>` when its model binding did not\n resolve. Absent otherwise; other recorded details stay private.",
+            "description": "Public causes of an `INCOMPLETE` code assessment: `OUT_OF_CREDITS`\n when credits refused its model, `MODEL_ANSWER_WITHHELD` when the\n credential mask withheld its model's answer after the source was read,\n `SPEND_LIMIT_REACHED` when a monthly spend limit refused it,\n `GITHUB_REFUSED` when GitHub refused its read of the repository,\n `PROVIDER_UNUSABLE` when the model provider rejected the organization's\n configured API key, and `MODEL_<cause>` when its model binding did not\n resolve. An `EXCLUDED` code assessment names why it read nothing:\n `NOT_SAMPLED` when the pull request is outside the share that gets an\n automatic review, `CONFIGURATION_EXCLUDED` when the repository's review\n configuration excluded the change, `PROTECTED_MERGE` when the head adds\n no changes of its own, and `FORK_PULL_REQUEST` when a fork's pull\n request waits for a seated user's request. Absent otherwise; other\n recorded details stay private.",
             "items": {
               "type": "string"
             },
@@ -12818,7 +12818,7 @@
             "type": "object"
           },
           {
-            "description": "The pull request's author holds no seat: seat settings.",
+            "description": "The pull request's author holds no seat: seat settings, or a review\n model on the organization's active provider key for a human author\n (the Free tier), unless zero retention is required or an administrator\n removed the author's seat.",
             "properties": {
               "reason": {
                 "const": "AUTHOR_HAS_NO_SEAT",

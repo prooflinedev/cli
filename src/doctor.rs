@@ -529,9 +529,12 @@ async fn status(
     let service = crate::setup::program_prefix(&program, Some(&origin), None, ca_cert);
     let mut stdout = std::io::stdout().lock();
     if gaps.as_array().is_some_and(Vec::is_empty) {
+        // The v2 status records no provider, so the sentence names an import
+        // in words that fit a GitHub repository import and a GitLab project
+        // import alike.
         writeln!(
             stdout,
-            "No setup gaps were reported. This view does not show waits such as the GitHub repository import. Run `{service}setup status --org {org}` for details."
+            "No setup gaps were reported. This view does not show waits such as an import still running. Run `{service}setup status --org {org}` for details."
         )?;
     } else {
         let layout = crate::setup::Layout::for_stdout();
