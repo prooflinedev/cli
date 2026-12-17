@@ -93,10 +93,20 @@ async fn serve_reads(
         .route(
             &format!("/api/v1/organizations/{ORG}/review-repository-source"),
             get(|Query(query): Query<HashMap<String, String>>| async move {
-                assert_eq!(query["host"], "github.com");
-                assert_eq!(query["provider"], "github");
                 assert_eq!(query["full_name"], "acme/web");
-                Json(json!({ "repository_id": REPOSITORY }))
+                // Only github.com holds acme/web, as on the real console.
+                if query["host"] == "github.com" {
+                    assert_eq!(query["provider"], "github");
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({ "repository_id": REPOSITORY })),
+                    )
+                } else {
+                    (
+                        axum::http::StatusCode::NOT_FOUND,
+                        Json(json!({ "detail": "repository not found" })),
+                    )
+                }
             }),
         )
         .route(
@@ -922,4 +932,341 @@ async fn the_pre_commit_framework_preserves_selection_policy_and_existing_config
     let blocked = checkout.pre_commit(&complete).await;
     assert_eq!(blocked.status.code(), Some(1), "{blocked:?}");
     assert!(String::from_utf8_lossy(&blocked.stdout).contains("a finding at or above SERIOUS"));
+}
+
+/// `PATH` with a stand-in for `ssh -G` first, and the file it logs each call's
+/// arguments to, next to `tokens`, the Proofline tokens it was given. As in
+/// SSH, aliases are case-sensitive. `github-work` and `Work-GitHub` stand for
+/// github.com, as `shared` does for the user `git` and `custom-port` on port
+/// 2222 unless the call names another; `github-443` stands for GitHub's SSH
+/// over port 443, which github.com itself uses, and `gitlab-work` for
+/// gitlab.com. Other hosts stand for themselves.
+#[cfg(unix)]
+async fn ssh_alias_path(checkout: &Checkout) -> (std::ffi::OsString, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bin = checkout.temporary.path().join("ssh-bin");
+    tokio::fs::create_dir_all(&bin).await.unwrap();
+    let ssh = bin.join("ssh");
+    tokio::fs::write(
+        &ssh,
+        "#!/bin/sh\n[ \"$1\" = -G ] || exit 1\nbin=$(dirname \"$0\")\n\
+         echo \"$*\" >> \"$bin/calls\"\n\
+         echo \"${PROOFLINE_TOKEN-none} ${PROOFLINE_ID_TOKEN-none}\" >> \"$bin/tokens\"\n\
+         given=; [ \"$2\" = -p ] && given=$3\nfor to; do :; done\n\
+         host=${to#*@} user=${to%@*} port=22\nname=$host\n\
+         case $host in\n\
+         github-work | Work-GitHub) name=github.com ;;\n\
+         shared) [ \"$user\" = git ] && name=github.com ;;\n\
+         custom-port) name=github.com port=2222 ;;\n\
+         github-443 | github.com) name=ssh.github.com port=443 ;;\n\
+         gitlab-work) name=gitlab.com ;;\n\
+         esac\n\
+         printf 'user git\\nhostname %s\\nport %s\\n' \"$name\" \"${given:-$port}\"\n",
+    )
+    .await
+    .unwrap();
+    tokio::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755))
+        .await
+        .unwrap();
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    (path, bin.join("calls"))
+}
+
+/// The CLI with `path` as its `PATH`.
+#[cfg(unix)]
+async fn proofline_on(
+    checkout: &Checkout,
+    path: &std::ffi::OsStr,
+    origin: &str,
+    args: &[&str],
+) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env("PATH", path)
+        .args(["--base-url", origin, "--org", ORG])
+        .args(args)
+        .stdin(std::process::Stdio::null());
+    checkout.environment(&mut command);
+    command.output().await.unwrap()
+}
+
+/// A console that finds no repository on any host, and each lookup it was
+/// asked for, in order, as `<host> <provider>`.
+async fn serve_missing() -> (String, Arc<Mutex<Vec<String>>>) {
+    let hosts = Arc::new(Mutex::new(Vec::new()));
+    let asked = hosts.clone();
+    let app = Router::new().route(
+        &format!("/api/v1/organizations/{ORG}/review-repository-source"),
+        get(move |Query(query): Query<HashMap<String, String>>| {
+            asked
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", query["host"], query["provider"]));
+            async {
+                (
+                    axum::http::StatusCode::NOT_FOUND,
+                    Json(json!({ "detail": "repository not found" })),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (origin, hosts)
+}
+
+async fn stage_a_change(checkout: &Checkout) {
+    tokio::fs::write(checkout.root().join("orders.rs"), "fn main() { retry() }\n")
+        .await
+        .unwrap();
+    checkout.git(&["add", "orders.rs"]).await;
+}
+
+// GitHub's SSH over port 443 (`Host github.com`, `HostName ssh.github.com`)
+// keeps a github.com remote's lookup: the remote's own host comes first, and
+// SSH is not asked about a host the console knows.
+#[cfg(unix)]
+#[tokio::test]
+async fn ssh_over_port_443_keeps_the_github_com_lookup() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "WARNING", true).await;
+    let (path, calls) = ssh_alias_path(&checkout).await;
+    stage_a_change(&checkout).await;
+    checkout
+        .git(&["remote", "set-url", "origin", "git@github.com:acme/web.git"])
+        .await;
+    let output = proofline_on(&checkout, &path, &origin, &["hook", "run", "pre-commit"]).await;
+    let text = stderr(&output);
+    assert!(!text.contains("could not review"), "{text}");
+    assert_eq!(uploads.lock().unwrap().len(), 1);
+    assert_eq!(
+        read(&calls),
+        None,
+        "ssh was asked about a host the console knows"
+    );
+}
+
+// Git connects through SSH, which resolves an alias in the SSH config, so a
+// remote the console doesn't know is looked up again on the host the alias
+// stands for: whether the remote names the alias, the alias stands for
+// GitHub's SSH over port 443, Git rewrites a github.com remote to it, or
+// --repo names it.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_ssh_host_alias_is_looked_up_on_the_host_it_stands_for() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "WARNING", true).await;
+    let (path, _) = ssh_alias_path(&checkout).await;
+    stage_a_change(&checkout).await;
+    let hook =
+        async || proofline_on(&checkout, &path, &origin, &["hook", "run", "pre-commit"]).await;
+    let mut outputs = Vec::new();
+    for remote in [
+        "git@github-work:acme/web.git",
+        "git@github-443:acme/web.git",
+    ] {
+        checkout.git(&["remote", "set-url", "origin", remote]).await;
+        outputs.push(hook().await);
+    }
+    checkout
+        .git(&["remote", "set-url", "origin", "git@github.com:acme/web.git"])
+        .await;
+    checkout
+        .git(&[
+            "config",
+            "url.git@github-work:.insteadOf",
+            "git@github.com:",
+        ])
+        .await;
+    outputs.push(hook().await);
+    outputs.push(
+        proofline_on(
+            &checkout,
+            &path,
+            &origin,
+            &[
+                "review",
+                "--staged",
+                "--no-wait",
+                "--repo",
+                "git@github-work:acme/web.git",
+            ],
+        )
+        .await,
+    );
+    for output in &outputs {
+        let text = stderr(output);
+        assert!(!text.contains("404"), "{text}");
+        assert!(!text.contains("could not review"), "{text}");
+    }
+    assert_eq!(uploads.lock().unwrap().len(), 4);
+}
+
+// SSH matches `Host` patterns by case, and its configuration can turn on the
+// user and the port, so `ssh -G` gets the remote's as Git hands them to SSH.
+#[cfg(unix)]
+#[tokio::test]
+async fn ssh_is_asked_about_the_remote_as_it_is_written() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "WARNING", true).await;
+    let (path, calls) = ssh_alias_path(&checkout).await;
+    stage_a_change(&checkout).await;
+    for remote in [
+        "git@Work-GitHub:acme/web.git",
+        "git@shared:acme/web.git",
+        "ssh://git@custom-port:22/acme/web.git",
+        // The password, which SSH takes no part of, stays out of its arguments.
+        "ssh://git:hunter2@Work-GitHub/acme/web.git",
+    ] {
+        checkout.git(&["remote", "set-url", "origin", remote]).await;
+        let output = proofline_on(&checkout, &path, &origin, &["hook", "run", "pre-commit"]).await;
+        let text = stderr(&output);
+        assert!(!text.contains("could not review"), "{remote}: {text}");
+    }
+    assert_eq!(uploads.lock().unwrap().len(), 4);
+    assert_eq!(
+        read(&calls).unwrap().lines().collect::<Vec<_>>(),
+        [
+            "-G -- git@Work-GitHub",
+            "-G -- git@shared",
+            "-G -p 22 -- git@custom-port",
+            "-G -- git@Work-GitHub",
+        ]
+    );
+}
+
+// `ssh -G` runs the configuration's `Match exec` commands, which have no use
+// for the credentials the CLI reads from its environment.
+#[cfg(unix)]
+#[tokio::test]
+async fn ssh_is_not_given_proofline_tokens() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "WARNING", true).await;
+    let (path, calls) = ssh_alias_path(&checkout).await;
+    stage_a_change(&checkout).await;
+    checkout
+        .git(&[
+            "remote",
+            "set-url",
+            "origin",
+            "git@github-work:acme/web.git",
+        ])
+        .await;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env("PROOFLINE_ID_TOKEN", "id-token")
+        .env("PATH", &path)
+        .args(["--base-url", &origin, "--org", ORG])
+        .args(["hook", "run", "pre-commit"])
+        .stdin(std::process::Stdio::null());
+    checkout.environment(&mut command);
+    let output = command.output().await.unwrap();
+    assert_eq!(uploads.lock().unwrap().len(), 1, "{}", stderr(&output));
+    assert_eq!(
+        read(&calls.with_file_name("tokens")).as_deref(),
+        Some("none none\n")
+    );
+}
+
+// When neither the alias nor the host SSH resolves it to holds the
+// repository, the message names both, for commands and hooks alike. The
+// second lookup guesses the provider from the resolved host, so an alias
+// for gitlab.com is looked up as GitLab there.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_repository_missing_on_both_hosts_names_both() {
+    let checkout = Checkout::new().await;
+    let (origin, hosts) = serve_missing().await;
+    let (path, _) = ssh_alias_path(&checkout).await;
+    stage_a_change(&checkout).await;
+    for (alias, resolved, provider) in [
+        ("github-work", "github.com", "github"),
+        ("gitlab-work", "gitlab.com", "gitlab"),
+    ] {
+        let remote = format!("git@{alias}:acme/web.git");
+        checkout
+            .git(&["remote", "set-url", "origin", &remote])
+            .await;
+        for args in [
+            &["hook", "run", "pre-commit"][..],
+            &["findings", "--pr", "1"],
+        ] {
+            hosts.lock().unwrap().clear();
+            let text = stderr(&proofline_on(&checkout, &path, &origin, args).await);
+            let named = format!(
+                "looked up acme/web on host {alias} and on host {resolved}, its SSH host: "
+            );
+            assert!(text.contains(&named), "{text}");
+            assert!(text.contains("HTTP 404: repository not found"), "{text}");
+            assert_eq!(
+                *hosts.lock().unwrap(),
+                [
+                    format!("{alias} github"),
+                    format!("{alias} gitlab"),
+                    format!("{alias} git"),
+                    format!("{resolved} {provider}")
+                ]
+            );
+        }
+    }
+    // Port 22 spelled out names no other lookup, so the host is asked once.
+    checkout
+        .git(&[
+            "remote",
+            "set-url",
+            "origin",
+            "ssh://git@github.com:22/acme/web.git",
+        ])
+        .await;
+    hosts.lock().unwrap().clear();
+    proofline_on(&checkout, &path, &origin, &["findings", "--pr", "1"]).await;
+    assert_eq!(*hosts.lock().unwrap(), ["github.com github"]);
+}
+
+// A host no SSH config resolves is looked up only as written; when the
+// console finds no repository there, the message names the repository and
+// host, for commands and hooks alike, whether or not the host settles the
+// provider.
+#[tokio::test]
+async fn a_repository_the_console_cannot_find_is_named_with_its_host() {
+    let checkout = Checkout::new().await;
+    let (origin, hosts) = serve_missing().await;
+    stage_a_change(&checkout).await;
+    for (remote, named, asked) in [
+        (
+            "git@unknown-alias.invalid:acme/web.git",
+            "registers no repository acme/web on unknown-alias.invalid ",
+            &[
+                "unknown-alias.invalid github",
+                "unknown-alias.invalid gitlab",
+                "unknown-alias.invalid git",
+            ][..],
+        ),
+        (
+            "https://github.com/acme/web.git",
+            "looked up acme/web on host github.com: ",
+            &["github.com github"],
+        ),
+    ] {
+        checkout.git(&["remote", "set-url", "origin", remote]).await;
+        for args in [
+            &["hook", "run", "pre-commit"][..],
+            &["findings", "--pr", "1"],
+        ] {
+            hosts.lock().unwrap().clear();
+            let text = stderr(&checkout.proofline(&origin, args, "").await);
+            assert!(text.contains(named), "{text}");
+            assert_eq!(*hosts.lock().unwrap(), asked);
+        }
+    }
 }
