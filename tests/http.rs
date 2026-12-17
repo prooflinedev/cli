@@ -2267,6 +2267,59 @@ async fn ci_review_fail_on_exits_three_for_an_open_finding_of_a_complete_review(
     assert!(requests.lock().unwrap().is_empty());
 }
 
+/// A review whose findings cannot be printed because the reader closed its
+/// pipe still fails: only listings treat a closed stdout as success, so a
+/// failing CI gate never turns into a pass.
+#[tokio::test]
+async fn review_fail_on_with_closed_stdout_is_not_a_pass() {
+    let (origin, _) = ci_console(
+        "PULL_REQUEST",
+        StatusCode::OK,
+        "COMPLETED",
+        Some([1, 1]),
+        None,
+    )
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
+    command
+        .args([
+            "--base-url",
+            &origin,
+            "--org",
+            ORG,
+            "review",
+            "--repo",
+            "acme/app",
+            "--pr",
+            "12",
+            "--timeout",
+            "0",
+            "--fail-on",
+            "serious",
+            "--json",
+        ])
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/proofline-test-unavailable-bus",
+        )
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .env("PATH", "")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .current_dir(directory.path());
+    let mut child = command.spawn().unwrap();
+    // Closing the read end makes the child's stdout write a broken pipe.
+    drop(child.stdout.take());
+    let status = tokio::time::timeout(std::time::Duration::from_secs(15), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+}
+
 /// A console whose search page names `CI_REVIEW` as the pull-request review of
 /// `CI_HEAD`, but whose `/reviews/{CI_REVIEW}` detail disagrees with that: the
 /// body it serves names a different review id and a different head commit, as

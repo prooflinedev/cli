@@ -1486,6 +1486,19 @@ pub(crate) enum RulesCommand {
         /// The preceding page's `next_cursor`.
         #[arg(long)]
         cursor: Option<String>,
+        /// Follow `next_cursor` until the listing ends; `--limit` caps the total,
+        /// not one page; a page trimmed to that cap cannot be resumed, so
+        /// narrow the filters instead.
+        #[arg(long, conflicts_with = "cursor")]
+        all: bool,
+        /// Maximum pages `--all` reads; keeps `next_cursor` and sets `truncated` when more remain.
+        #[arg(
+            long,
+            requires = "all",
+            value_name = "PAGES",
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        max_pages: Option<u32>,
         /// Print the JSON page instead of the table. Output that is not a
         /// terminal is always JSON.
         #[arg(long)]
@@ -1524,6 +1537,69 @@ fn readable(
     Ok(Verdict::Done)
 }
 
+/// One page of a `rules list` read: the owner whose rules answered, the
+/// organization ID an organization-scoped read resolved to (pinned for later
+/// pages), and the document.
+async fn rules_page(
+    origin: &Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    enterprise: Option<Uuid>,
+    inherited: bool,
+    parameters: &[(&str, &str)],
+    base_query: &[(&str, &str)],
+    cursor: Option<&str>,
+) -> anyhow::Result<(RuleOwner, Option<Uuid>, Value)> {
+    let mut query = base_query.to_vec();
+    if let Some(cursor) = cursor {
+        query.push(("cursor", cursor));
+    }
+    let (owner, pinned, document) = if let Some(enterprise) = enterprise {
+        let enterprise = enterprise.to_string();
+        let mut parameters = parameters.to_vec();
+        parameters.push(("enterprise", &enterprise));
+        let document = enterprise_document(
+            origin.clone(),
+            token,
+            org,
+            command,
+            &parameters,
+            &query,
+            None,
+        )
+        .await?;
+        (RuleOwner::Enterprise, None, document)
+    } else if inherited {
+        let (resolved, document) = organization_id_document(
+            origin.clone(),
+            token,
+            org,
+            command,
+            "inherited_enterprise",
+            parameters,
+            &query,
+            None,
+        )
+        .await?;
+        (RuleOwner::Inherited, Some(resolved), document)
+    } else {
+        let (resolved, document) = organization_id_document(
+            origin.clone(),
+            token,
+            org,
+            command,
+            "organization",
+            parameters,
+            &query,
+            None,
+        )
+        .await?;
+        (RuleOwner::Organization, Some(resolved), document)
+    };
+    Ok((owner, pinned, document))
+}
+
 pub(crate) async fn read_rules(
     origin: Origin,
     token: Option<SecretString>,
@@ -1532,24 +1608,32 @@ pub(crate) async fn read_rules(
     style: Style,
 ) -> anyhow::Result<Verdict> {
     let mut parameters = Vec::new();
-    let mut query = Vec::new();
+    let mut base_query = Vec::new();
     let limit_value;
-    let (command, enterprise, inherited, json) = match &command {
+    let (command, enterprise, inherited, json, all, max_pages, limit, cursor) = match &command {
         RulesCommand::List {
             enterprise,
             inherited,
             limit,
             cursor,
             json,
+            all,
+            max_pages,
         } => {
             if let Some(limit) = limit {
                 limit_value = limit.to_string();
-                query.push(("limit", limit_value.as_str()));
+                base_query.push(("limit", limit_value.as_str()));
             }
-            if let Some(cursor) = cursor {
-                query.push(("cursor", cursor.as_str()));
-            }
-            ("rules list", enterprise, *inherited, *json)
+            (
+                "rules list",
+                *enterprise,
+                *inherited,
+                *json,
+                *all,
+                *max_pages,
+                limit.map(usize::from),
+                cursor.clone(),
+            )
         }
         RulesCommand::Get {
             enterprise,
@@ -1561,58 +1645,82 @@ pub(crate) async fn read_rules(
                 "supply a rule name"
             );
             parameters.push(("name", name.as_str()));
-            ("rules get", enterprise, false, *json)
+            (
+                "rules get",
+                *enterprise,
+                false,
+                *json,
+                false,
+                None,
+                None,
+                None,
+            )
         }
     };
-    let (owner, document) = if let Some(enterprise) = enterprise {
-        let enterprise = enterprise.to_string();
-        parameters.push(("enterprise", &enterprise));
-        let document =
-            enterprise_document(origin, token, org, command, &parameters, &query, None).await?;
-        (RuleOwner::Enterprise, document)
-    } else if inherited {
-        let document = organization_document(
-            origin,
-            token,
+    let (owner, document) = if all {
+        let (owner, pinned, first) = rules_page(
+            &origin,
+            token.clone(),
             org,
             command,
-            "inherited_enterprise",
+            enterprise,
+            inherited,
             &parameters,
-            &query,
+            &base_query,
             None,
         )
         .await?;
-        if document.get("enterprise_name").is_some_and(Value::is_null) {
-            eprintln!("This organization has no accepted enterprise link.");
-        }
-        (RuleOwner::Inherited, document)
+        let document = tools::follow(first, "rule list", max_pages, limit, |cursor| {
+            let origin = origin.clone();
+            let token = token.clone();
+            let parameters = parameters.as_slice();
+            let base_query = base_query.as_slice();
+            async move {
+                let (_, _, document) = rules_page(
+                    &origin,
+                    token,
+                    pinned,
+                    command,
+                    enterprise,
+                    inherited,
+                    parameters,
+                    base_query,
+                    cursor.as_deref(),
+                )
+                .await?;
+                Ok(document)
+            }
+        })
+        .await?;
+        (owner, document)
     } else {
-        let document = organization_document(
-            origin,
-            token,
+        let (owner, _, document) = rules_page(
+            &origin,
+            token.clone(),
             org,
             command,
-            "organization",
+            enterprise,
+            inherited,
             &parameters,
-            &query,
-            None,
+            &base_query,
+            cursor.as_deref(),
         )
         .await?;
-        (RuleOwner::Organization, document)
+        (owner, document)
     };
-    if tools::prints_json(json, std::io::stdout().is_terminal()) {
-        return tools::json(&document);
+    if inherited
+        && enterprise.is_none()
+        && document.get("enterprise_name").is_some_and(Value::is_null)
+    {
+        eprintln!("This organization has no accepted enterprise link.");
     }
-    let lines = if command == "rules list" {
-        render::rules(&document, owner, style)?
-    } else {
-        render::rule(&document, owner, style)?
-    };
-    let mut out = std::io::stdout().lock();
-    for line in lines {
-        writeln!(out, "{line}")?;
-    }
-    Ok(Verdict::Done)
+    tools::read_listing(&document, json, |document| {
+        if command == "rules list" {
+            render::rules(document, owner, style)
+        } else {
+            render::rule(document, owner, style)
+        }
+    })
 }
 
 #[derive(Debug, Subcommand)]
@@ -1657,6 +1765,21 @@ pub(crate) enum LearningsCommand {
         /// The preceding page's `next_cursor`.
         #[arg(long)]
         cursor: Option<String>,
+        /// Follow `next_cursor` until the listing ends and print every page
+        /// together. `--limit` then caps the total learnings in the result,
+        /// not one page; a page trimmed to that cap cannot be resumed, so
+        /// narrow the filters instead. Cannot be combined with `--cursor`.
+        #[arg(long, conflicts_with = "cursor")]
+        all: bool,
+        /// Most pages `--all` reads before it stops. The last document keeps
+        /// `next_cursor` and sets `truncated` when more remain. Defaults to 50.
+        #[arg(
+            long,
+            requires = "all",
+            value_name = "PAGES",
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        max_pages: Option<u32>,
         /// Print the JSON page instead of the table. Output that is not a
         /// terminal is always JSON.
         #[arg(long)]
@@ -1694,30 +1817,56 @@ pub(crate) async fn learnings(
             status,
             cursor,
             json,
+            all,
+            max_pages,
         } => {
             let repository = repository.map(|id| id.to_string());
-            let limit = limit.map(|limit| limit.to_string());
-            let query: Vec<(&str, &str)> = [
+            let limit_value = limit.map(|limit| limit.to_string());
+            let base_query: Vec<(&str, &str)> = [
                 ("repository_id", repository.as_deref()),
-                ("limit", limit.as_deref()),
+                ("limit", limit_value.as_deref()),
                 ("status", status.map(LearningStatus::wire)),
-                ("cursor", cursor.as_deref()),
             ]
             .into_iter()
             .filter_map(|(name, value)| Some((name, value?)))
             .collect();
-            let document = organization_document(
-                origin,
-                token,
-                org,
-                "learnings list",
-                "organization",
-                &[],
-                &query,
-                None,
-            )
-            .await?;
-            return tools::read(&document, json, render::learnings);
+            let fetch = |cursor: Option<String>, org: Option<Uuid>| {
+                let origin = origin.clone();
+                let token = token.clone();
+                let base_query = base_query.clone();
+                async move {
+                    let mut query = base_query;
+                    if let Some(cursor) = cursor.as_deref() {
+                        query.push(("cursor", cursor));
+                    }
+                    organization_id_document(
+                        origin,
+                        token,
+                        org,
+                        "learnings list",
+                        "organization",
+                        &[],
+                        &query,
+                        None,
+                    )
+                    .await
+                }
+            };
+            let document = if all {
+                let (resolved, first) = fetch(cursor.clone(), org).await?;
+                let fetch = &fetch;
+                tools::follow(
+                    first,
+                    "learning list",
+                    max_pages,
+                    limit.map(usize::from),
+                    |cursor| async move { Ok(fetch(cursor, Some(resolved)).await?.1) },
+                )
+                .await?
+            } else {
+                fetch(cursor.clone(), org).await?.1
+            };
+            return tools::read_listing(&document, json, render::learnings);
         }
     };
     let (_, answer) = organization_request(
@@ -1905,6 +2054,7 @@ async fn organization_config(
         named_repository,
     )
     .await
+    .map(|(_, answer)| answer)
 }
 
 /// Send one configuration discovery read (schema, operations or describe) for
@@ -1918,7 +2068,7 @@ async fn discovery_document(
     parameters: &[(&str, &str)],
     query: &[(&str, &str)],
 ) -> anyhow::Result<Value> {
-    Ok(organization_answer(
+    let (_, answer) = organization_answer(
         origin,
         token,
         org,
@@ -1930,7 +2080,8 @@ async fn discovery_document(
         None,
         None,
     )
-    .await??)
+    .await?;
+    Ok(answer?)
 }
 
 /// Send one generated organization binding using the selected organization's
@@ -1946,10 +2097,31 @@ pub(crate) async fn organization_document(
     query: &[(&str, &str)],
     body: Option<Value>,
 ) -> anyhow::Result<Value> {
-    Ok(organization_answer(
+    let (_, answer) = organization_answer(
         origin, token, org, None, command, target, parameters, query, body, None,
     )
-    .await??)
+    .await?;
+    Ok(answer?)
+}
+
+/// Like [`organization_document`], and also returns the organization ID the
+/// credential resolved to, so a paged read can keep later pages on that
+/// organization instead of loading the stored sign-in again.
+async fn organization_id_document(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    target: &str,
+    parameters: &[(&str, &str)],
+    query: &[(&str, &str)],
+    body: Option<Value>,
+) -> anyhow::Result<(Uuid, Value)> {
+    let (organization, answer) = organization_answer(
+        origin, token, org, None, command, target, parameters, query, body, None,
+    )
+    .await?;
+    Ok((organization, answer?))
 }
 
 /// Read one generated organization binding with a credential the caller
@@ -1981,7 +2153,7 @@ async fn organization_answer(
     query: &[(&str, &str)],
     body: Option<Value>,
     named_repository: Option<&str>,
-) -> anyhow::Result<Result<Value, Refusal>> {
+) -> anyhow::Result<(Uuid, Result<Value, Refusal>)> {
     let config_scopes: &[&str] = match command {
         "config describe" => &["org:read", "org:configure"],
         "config plan" => &["org:configure"],
@@ -2004,7 +2176,7 @@ async fn organization_answer(
         },
     );
     let recovery = (!config_scopes.is_empty()).then(|| (origin.clone(), token.is_some()));
-    let (_, answer) = organization_operation(
+    let (organization, answer) = organization_operation(
         origin,
         token,
         org,
@@ -2015,32 +2187,36 @@ async fn organization_answer(
         JsonRequest::read_or_post(body, None),
     )
     .await?;
-    Ok(answer.map_err(|problem| {
-        let error = match recovery {
-            Some((origin, environment_token)) => {
-                let program = crate::init::current_program();
-                let prefix = crate::setup::program_prefix(&program, Some(&origin), org, ca_cert);
-                configuration_refusal(
-                    *problem.error,
-                    &what,
-                    config_scopes,
-                    &prefix,
-                    environment_token,
-                    |error| {
-                        if command != "config get" {
-                            return organization_refusal(error, &what, target, scope, login);
-                        }
-                        explain_refusal(error, &what, target, &prefix, environment_token, scope)
-                    },
-                )
+    Ok((
+        organization,
+        answer.map_err(|problem| {
+            let error = match recovery {
+                Some((origin, environment_token)) => {
+                    let program = crate::init::current_program();
+                    let prefix =
+                        crate::setup::program_prefix(&program, Some(&origin), org, ca_cert);
+                    configuration_refusal(
+                        *problem.error,
+                        &what,
+                        config_scopes,
+                        &prefix,
+                        environment_token,
+                        |error| {
+                            if command != "config get" {
+                                return organization_refusal(error, &what, target, scope, login);
+                            }
+                            explain_refusal(error, &what, target, &prefix, environment_token, scope)
+                        },
+                    )
+                }
+                None => organization_refusal(*problem.error, &what, target, scope, login),
+            };
+            Refusal {
+                error,
+                document: problem.document,
             }
-            None => organization_refusal(*problem.error, &what, target, scope, login),
-        };
-        Refusal {
-            error,
-            document: problem.document,
-        }
-    }))
+        }),
+    ))
 }
 
 /// The recovery for a read refused for a confirmed missing `scope`, whose
