@@ -17,9 +17,10 @@ use std::time::Duration;
 use clap::Args;
 use secrecy::SecretString;
 use serde_json::{Value, json};
+use tokio::time::{Instant, sleep_until, timeout_at};
 use uuid::Uuid;
 
-use crate::api::{ApiError, Http, McpHttpError};
+use crate::api::{Api, ApiError, Http, McpHttpError};
 use crate::clerk_pkce::{AuthorizationRefused, try_open_browser};
 use crate::connections::{self, Slack};
 use crate::credentials::{self, Credential, CredentialError};
@@ -61,6 +62,9 @@ pub(crate) struct InitArgs {
     /// Print the setup ladder and the coding-agent pointer, even in a terminal.
     #[arg(long)]
     brief: bool,
+    /// Print the organization, linked checkout repository and setup ladder as JSON.
+    #[arg(long, conflicts_with = "brief")]
+    json: bool,
 }
 
 /// Why `init` stopped short. Each maps to its own exit code.
@@ -103,7 +107,7 @@ pub(crate) async fn run(
     args: &InitArgs,
 ) -> anyhow::Result<Verdict> {
     let wait = Duration::from_secs(args.timeout.saturating_mul(60));
-    if tokio::time::Instant::now().checked_add(wait).is_none() {
+    if Instant::now().checked_add(wait).is_none() {
         anyhow::bail!("--timeout is too large");
     }
     // Every command init prints runs this CLI against the signed-in
@@ -152,17 +156,33 @@ pub(crate) async fn run(
     Ok(match outcome {
         Ok((state @ (Installation::Recorded | Installation::Unconfirmed), status, credential)) => {
             let installed = state == Installation::Recorded;
-            let slack = slack_state(&http, &credential).await;
-            let mut stdout = std::io::stdout().lock();
+            let (slack, checkout) = tokio::join!(
+                slack_state(&http, &credential, &status),
+                linked_checkout(&http, &credential, &status),
+            );
+            let prefix = prefix(credential.organization_id);
             let lines = ladder(
                 &status,
                 installed,
-                &program,
-                http.origin(),
-                ca_cert.as_deref(),
+                LadderCommands {
+                    program: &program,
+                    prefix: &prefix,
+                    no_browser: args.no_browser,
+                },
                 &credential,
                 slack,
+                checkout.as_deref(),
             );
+            let mut stdout = std::io::stdout().lock();
+            if args.json {
+                let report = json!({
+                    "organization_id": credential.organization_id,
+                    "repository": checkout,
+                    "ladder": lines,
+                });
+                writeln!(stdout, "{report}")?;
+                return Ok(Verdict::Done);
+            }
             for line in lines {
                 writeln!(stdout, "{line}")?;
             }
@@ -172,12 +192,10 @@ pub(crate) async fn run(
                 say(&organization_receipt(credential.organization_id));
                 say(&format!(
                     "{} The setup brief follows.",
-                    setup::gitlab_connection(&status).map_or_else(
-                        || app_line(installed, &prefix(credential.organization_id)),
-                        ToOwned::to_owned
-                    )
+                    setup::gitlab_connection(&status)
+                        .map_or_else(|| app_line(installed, &prefix), ToOwned::to_owned)
                 ));
-                write!(stdout, "\n{}", setup::GUIDE)?;
+                write!(stdout, "\n{}", brief(&status, checkout.as_deref()))?;
             }
             Verdict::Done
         }
@@ -202,7 +220,7 @@ pub(crate) async fn run(
             Verdict::NotComplete
         }
         Err(Stop::Preflight) => {
-            preflight_hint()?;
+            preflight_hint(&program, Some(http.origin()), ca_cert.as_deref());
             Verdict::Blocked
         }
         Err(Stop::Refused(reason)) => {
@@ -217,12 +235,18 @@ pub(crate) async fn run(
     })
 }
 
-pub(crate) fn preflight_hint() -> anyhow::Result<()> {
-    let binary = program(Some(&std::env::current_exe()?), None);
-    say(&format!(
-        "Run `{binary} doctor --env` with the same global options, apply the reported fixes, then rerun the original init command."
-    ));
-    Ok(())
+pub(crate) fn preflight_hint(program: &str, origin: Option<&Origin>, ca_cert: Option<&Path>) {
+    let prefix = setup::program_prefix(program, origin, None, ca_cert);
+    if origin.is_some() {
+        say(&format!(
+            "Run `{prefix}doctor --env` in the same shell, apply the reported fixes, then rerun the original init command."
+        ));
+    } else {
+        // Omitting a rejected service address would probe the default service.
+        say(&format!(
+            "Run `{prefix}doctor --env --offline` in the same shell. Fix the CA settings and --base-url, then rerun init."
+        ));
+    }
 }
 
 /// The credential to set up with, and whether it is a reused stored sign-in.
@@ -380,8 +404,8 @@ fn unavailable(error: &ApiError) -> bool {
 /// Reads setup status until it records an installation or `wait` passes.
 /// The wait starts after sign-in, so a slow approval does not shorten it.
 /// Returns `Installation::Recorded` or `Installation::Unconfirmed` at once,
-/// or the state the last read saw when the
-/// wait passed first, with that read's status.
+/// or the last status received before the deadline. Without an answer,
+/// the installation state is unknown.
 async fn wait_for_installation(
     http: &Http,
     credential: &Credential,
@@ -389,14 +413,41 @@ async fn wait_for_installation(
     prefix: &str,
     wait: Duration,
 ) -> Result<(Installation, Value), Stop> {
-    let deadline = tokio::time::Instant::now() + wait;
-    let mut announced = None;
+    poll_installation(
+        wait,
+        prefix,
+        || setup_status(http, credential),
+        |url| try_open_browser(url, args.no_browser),
+    )
+    .await
+}
+
+async fn poll_installation<F: Future<Output = Result<Value, Stop>>>(
+    wait: Duration,
+    prefix: &str,
+    mut read: impl FnMut() -> F,
+    mut open: impl FnMut(&str) -> bool,
+) -> Result<(Installation, Value), Stop> {
+    let deadline = Instant::now() + wait;
+    let mut last = None;
+    let mut attempted = std::collections::HashSet::new();
     let mut progress: Option<progress::Wait> = None;
-    loop {
-        let status = match &progress {
-            Some(progress) => progress.during(setup_status(http, credential)).await,
-            None => setup_status(http, credential).await,
-        }?;
+    while wait.is_zero() || Instant::now() < deadline {
+        let status = if wait.is_zero() {
+            // Zero requests one check with the normal HTTP timeout.
+            read().await?
+        } else {
+            let reading = timeout_at(deadline, read());
+            let response = match &progress {
+                Some(progress) => progress.during(reading).await,
+                None => reading.await,
+            };
+            // A ready response can win the race with an expired timer.
+            match response {
+                Ok(result) if Instant::now() < deadline => result?,
+                _ => break,
+            }
+        };
         let current = installation(&status);
         if matches!(current, Installation::Recorded | Installation::Unconfirmed) {
             return Ok((current, status));
@@ -404,10 +455,13 @@ async fn wait_for_installation(
         // A changed state is announced again even when its address is the
         // same, as when a member's request turns a missing App into a wait
         // for an owner.
-        if announced.as_ref() != Some(&current) {
+        if last.as_ref().map(|(state, _)| state) != Some(&current) {
             match &current {
                 Installation::Missing { install_url } => {
-                    announce_install(install_url.as_deref(), args.no_browser, prefix);
+                    let address = install_url.as_deref();
+                    let opened =
+                        address.is_some_and(|url| attempted.insert(url.to_owned()) && open(url));
+                    announce_install(address, opened, prefix);
                 }
                 Installation::Pending {
                     detail,
@@ -415,7 +469,9 @@ async fn wait_for_installation(
                 } => announce_pending(detail.as_deref(), request_url.as_deref()),
                 Installation::Recorded | Installation::Unconfirmed => {}
             }
-            announced = Some(current.clone());
+        }
+        if wait.is_zero() {
+            return Ok((current, status));
         }
         let progress = progress::show(
             &mut progress,
@@ -427,12 +483,15 @@ async fn wait_for_installation(
             }
             .to_owned(),
         );
-        let pause = poll_interval(&status);
-        if tokio::time::Instant::now() + pause > deadline {
-            return Ok((current, status));
-        }
-        progress.during(tokio::time::sleep(pause)).await;
+        let next = Instant::now() + poll_interval(&status);
+        last = Some((current, status));
+        progress.during(sleep_until(next.min(deadline))).await;
     }
+    last.ok_or_else(|| {
+        Stop::Unavailable(
+            "Timed out waiting for setup status. Rerun the same init command.".to_owned(),
+        )
+    })
 }
 
 pub(crate) fn current_program() -> String {
@@ -484,6 +543,87 @@ pub(crate) fn resolve(path: Option<&OsStr>) -> Option<PathBuf> {
         })
 }
 
+/// Use the checkout only when this sign-in can resolve its full source
+/// address in the selected organization.
+async fn linked_checkout(http: &Http, credential: &Credential, status: &Value) -> Option<String> {
+    let remote = crate::git::remote_repository("origin").await.ok()?;
+    // The path goes into copyable commands and Markdown as one literal word.
+    if !remote.full_name.contains('/')
+        || remote.full_name.starts_with('-')
+        || !remote
+            .full_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    let provider = crate::SourceProvider::for_host(
+        setup::gitlab_connection(status).map(|_| crate::SourceProvider::Gitlab),
+        &remote.host,
+    );
+    let api = Api::new(
+        http.clone(),
+        credential.token.clone(),
+        credential.organization_id,
+    );
+    let (name, _, _) =
+        crate::remote_source(&api, provider, &remote, crate::RepositoryRead::Connected)
+            .await
+            .ok()?;
+    Some(name)
+}
+
+struct LadderCommands<'a> {
+    program: &'a str,
+    prefix: &'a str,
+    no_browser: bool,
+}
+
+/// The paragraph of the setup brief that owns Rung 2.
+const RUNG_TWO: &str = "- **Rung 2,";
+
+/// The setup brief with its repository examples filled in. Rung 2 names the
+/// repository whose file needs attention, and every other step the linked
+/// checkout.
+fn brief(status: &Value, checkout: Option<&str>) -> String {
+    let rungs = setup::OptionalRungs::read(status);
+    let attention = rungs
+        .as_ref()
+        .and_then(setup::OptionalRungs::settings_attention);
+    let mut text = String::with_capacity(setup::GUIDE.len());
+    for line in setup::GUIDE.split_inclusive('\n') {
+        let rung_two = line.starts_with(RUNG_TWO);
+        let repository = attention.filter(|_| rung_two).or(checkout);
+        let filled = repository.map_or_else(
+            || line.to_owned(),
+            |repository| line.replace("OWNER/REPO", repository),
+        );
+        match (attention, checkout) {
+            (Some(affected), Some(checkout))
+                if rung_two && !same_repository(affected, checkout) =>
+            {
+                text.push_str(filled.trim_end_matches('\n'));
+                text.push_str(&other_checkout(affected, checkout));
+                text.push('\n');
+            }
+            _ => text.push_str(&filled),
+        }
+    }
+    text
+}
+
+fn same_repository(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+}
+
+/// Says where `doctor --repo` runs when the affected repository is not the
+/// linked checkout. Init neither changes directory nor starts the validation.
+fn other_checkout(affected: &str, checkout: &str) -> String {
+    format!(
+        " This checkout is {checkout}: run `doctor --repo {affected}` in a checkout of {affected}, not here."
+    )
+}
+
 /// The setup ladder of an organization init stopped waiting for. Rung 0 is
 /// the sign-in, with the binary later commands must run. Rung 1 is the first
 /// pull request review: done when setup status records one, and otherwise
@@ -500,18 +640,22 @@ pub(crate) fn resolve(path: Option<&OsStr>) -> Option<PathBuf> {
 fn ladder(
     status: &Value,
     installed: bool,
-    program: &str,
-    origin: &Origin,
-    ca_cert: Option<&Path>,
+    cli: LadderCommands<'_>,
     credential: &Credential,
     slack: Option<Slack>,
+    checkout: Option<&str>,
 ) -> Vec<String> {
+    let LadderCommands {
+        program,
+        prefix,
+        no_browser,
+    } = cli;
     let organization = credential.organization_id;
-    let prefix = setup::program_prefix(program, Some(origin), Some(organization), ca_cert);
+    let repository = checkout.unwrap_or("OWNER/REPO");
     let mut lines = vec![
         organization_receipt(organization),
         setup::gitlab_connection(status)
-            .map_or_else(|| app_line(installed, &prefix), ToOwned::to_owned),
+            .map_or_else(|| app_line(installed, prefix), ToOwned::to_owned),
         String::new(),
     ];
     lines.push(if program == "proofline" {
@@ -524,58 +668,38 @@ fn ladder(
     if status["first_pull_request_review_complete"] == true {
         lines.push("Rung 1  First review: done. Setup can stop here.".to_owned());
     } else {
-        let recorded = setup::first_review_lines(status, &prefix, setup::Layout::Lines);
+        let recorded = setup::first_review_lines(status, prefix, setup::Layout::Lines);
         lines.push("Rung 1  First review: not done.".to_owned());
         if recorded.is_empty() {
-            lines.extend(gap_summary(status, &prefix));
-            let browser_page = (status["first_review_closed_only"] == true)
-                .then(|| first_review_page(status, organization))
-                .flatten();
-            let needs_repository_access = status["gaps"].as_array().is_some_and(|gaps| {
-                gaps.iter().any(|gap| match gap["code"].as_str() {
-                    Some(
-                        "GITHUB_APP_NOT_INSTALLED"
-                        | "GITHUB_APP_SUSPENDED"
-                        | "NO_REPOSITORY_ACCESS",
-                    ) => true,
-                    // These gaps also have GitHub actions, but can coexist with
-                    // an open candidate in a repository the App still reaches.
-                    Some("GITHUB_PERMISSIONS_PENDING" | "REPOSITORY_ACCESS_LOST") => {
-                        browser_page.is_some()
-                    }
-                    _ => false,
-                })
-            });
-            let import_unfinished = status["blockers"].as_array().is_some_and(|blockers| {
-                blockers.iter().any(|blocker| {
-                    matches!(
-                        blocker["code"].as_str(),
-                        Some("GITHUB_IMPORT_RUNNING" | "GITHUB_IMPORT_FAILED")
-                    )
-                })
-            });
+            lines.extend(gap_summary(status, prefix));
+            let step = setup::first_review_step(status, organization);
             let mut steps = Vec::new();
-            let ready = setup::gitlab_connection(status).is_none()
-                && !needs_repository_access
-                && !import_unfinished;
-            if let (true, Some(page)) = (ready, browser_page) {
-                // The browser previews the closed pull request and confirms
-                // the review with the person's session; the terminal never
-                // reads closed pull requests.
-                lines.push(
-                    "  No open pull request can take the first review. The First review step in the browser shows a recently closed one and asks you to confirm its review:"
-                        .to_owned(),
-                );
+            if let setup::FirstReviewStep::Browser(page) = &step {
+                lines.push(format!("  {}:", setup::CLOSED_FIRST_REVIEW));
                 lines.push(format!("    {page}"));
-            } else if ready {
+            } else if step == setup::FirstReviewStep::Candidates {
+                if let Some(name) = checkout {
+                    steps.push((
+                        format!("{prefix}reviews candidates --search {name}"),
+                        "search open pull requests by repository name",
+                    ));
+                }
                 steps.extend([
                     (
                         format!("{prefix}reviews candidates"),
-                        "list open pull requests eligible for a first review",
+                        if checkout.is_some() {
+                            "list eligible open pull requests across the organization"
+                        } else {
+                            "list open pull requests eligible for a first review"
+                        },
                     ),
                     (
-                        format!("{prefix}review --repo OWNER/REPO --pr N"),
-                        "use the repository and pull request number from the list to request a review",
+                        format!("{prefix}review --repo {repository} --pr N"),
+                        if checkout.is_some() {
+                            "request a review using a pull request number from this repository"
+                        } else {
+                            "use the repository and pull request number from the list to request a review"
+                        },
                     ),
                 ]);
             }
@@ -605,15 +729,29 @@ fn ladder(
             ));
         }
         approval = format!("approve {names} in the browser");
+        let browser_flag = if no_browser { " --no-browser" } else { "" };
         optional_steps.push((
             format!(
-                "{indented}login --add-scope {}",
+                "{indented}login --add-scope {}{browser_flag}",
                 missing.join(" --add-scope ")
             ),
             approval.as_str(),
         ));
     }
-    let repository = "OWNER/REPO";
+    let rungs = setup::OptionalRungs::read(status);
+    let slack_purpose = slack_purpose(rungs.as_ref().and_then(|rungs| rungs.slack), slack);
+    // Rung 2's commands name the repository whose file needs attention, even
+    // when the linked checkout is another one.
+    let attention = rungs
+        .as_ref()
+        .and_then(setup::OptionalRungs::settings_attention);
+    let settings_repository = attention.unwrap_or(repository);
+    let doctor_purpose = match (attention, checkout) {
+        (Some(affected), Some(checkout)) if !same_repository(affected, checkout) => format!(
+            "run in a checkout of {affected}, not this checkout of {checkout}, to validate the local draft (requires current write access)"
+        ),
+        _ => "run in that repository's checkout to validate the local draft (requires current write access)".to_owned(),
+    };
     let cloud_evidence = CloudEvidence::read(status);
     let cloud_evidence_purpose = cloud_evidence.purpose();
     let cloud_evidence_step = (
@@ -622,21 +760,16 @@ fn ladder(
     );
     optional_steps.extend([
         (
-            format!("{indented}config get --explain --repo {repository}"),
+            format!("{indented}config get --explain --repo {settings_repository}"),
             "read the effective settings and their sources",
         ),
         (
-            format!("{indented}doctor --repo {repository}"),
-            "run in that repository's checkout to validate the local draft (requires current write access)",
+            format!("{indented}doctor --repo {settings_repository}"),
+            doctor_purpose.as_str(),
         ),
         (
             format!("Rung 3  {prefix}connections list --kind messages"),
-            match slack {
-                None => "see whether Slack is connected. Connecting requires admission to the Slack private beta. https://proofline.sh/help/connect-slack/",
-                Some(Slack::Connected) => "Slack: connected. See the workspace",
-                Some(Slack::NeedsAttention) => "Slack: needs attention. See the reason",
-                Some(Slack::NotConnected) => "Slack: not connected. Connecting requires admission to the Slack private beta. https://proofline.sh/help/connect-slack/",
-            },
+            slack_purpose,
         ),
         cloud_evidence_step,
     ]);
@@ -644,7 +777,13 @@ fn ladder(
     if !missing.is_empty() {
         lines.extend(optional.next());
     }
-    lines.push("  Rung 2  Repository YAML".to_owned());
+    let settings_file = rungs
+        .as_ref()
+        .and_then(setup::OptionalRungs::settings_file_state);
+    lines.push(settings_file.map_or_else(
+        || "  Rung 2  Repository YAML".to_owned(),
+        |state| format!("  Rung 2  Repository YAML: {state}"),
+    ));
     lines.extend(optional);
     lines.push(
         "`proofline setup guide` prints the pointer a coding agent follows from here.".to_owned(),
@@ -671,61 +810,89 @@ fn has_scope(credential: &Credential, required: &str) -> bool {
         .is_some_and(|scope| scope.split_whitespace().any(|scope| scope == required))
 }
 
-/// Whether Slack is connected, from the read `connections list` makes. None
-/// when the sign-in lacks org:read or the read fails: Rung 3 then names the
-/// command without a state.
-async fn slack_state(http: &Http, credential: &Credential) -> Option<Slack> {
-    if !has_scope(credential, "org:read") {
-        return None;
+/// What Rung 3 says beside `connections list --kind messages`. A server that
+/// reports Rung 3 decides its state, as `setup status` prints it, whatever the
+/// connection list read says. An older server leaves the state to that read,
+/// and with neither the rung only names the command.
+const fn slack_purpose(rung: Option<setup::RungState>, read: Option<Slack>) -> &'static str {
+    const NOT_CONNECTED: &str = "Slack: not connected. Connecting requires admission to the Slack private beta. https://proofline.sh/help/connect-slack/";
+    const IN_PROGRESS: &str = "Slack: in progress. See where the connection stands";
+    const ATTENTION: &str = "Slack: needs attention. See the reason";
+    const CONNECTED: &str = "Slack: connected. See the workspace";
+    match (rung, read) {
+        (Some(setup::RungState::Complete), _) | (None, Some(Slack::Connected)) => CONNECTED,
+        (Some(setup::RungState::InProgress), _) => IN_PROGRESS,
+        (Some(setup::RungState::AttentionRequired), _) | (None, Some(Slack::NeedsAttention)) => {
+            ATTENTION
+        }
+        (Some(setup::RungState::NotStarted), _) | (None, Some(Slack::NotConnected)) => {
+            NOT_CONNECTED
+        }
+        (None, None) => {
+            "see whether Slack is connected. Connecting requires admission to the Slack private beta. https://proofline.sh/help/connect-slack/"
+        }
     }
-    let token =
-        (credential.source == credentials::Source::Environment).then(|| credential.token.clone());
-    connections::list_document(
-        http.origin().clone(),
-        token,
-        Some(credential.organization_id),
-    )
-    .await
-    .ok()
-    .map(|document| Slack::read(&document))
 }
 
-/// Where Rung 4, cloud evidence, stands, from the setup status's
+/// Read the connection list with the setup sign-in only when setup status
+/// lacks a recognized Slack state. Without org:read or on failure, the
+/// ladder still shows the command.
+async fn slack_state(http: &Http, credential: &Credential, status: &Value) -> Option<Slack> {
+    let reported = setup::OptionalRungs::read(status).and_then(|rungs| rungs.slack);
+    if reported.is_some() || !has_scope(credential, "org:read") {
+        return None;
+    }
+    connections::list_document_with(http, credential)
+        .await
+        .ok()
+        .map(|document| Slack::read(&document))
+}
+
+/// Where Rung 4, cloud evidence, stands. The state comes from the setup
+/// status's `rungs` when the server reports it, and otherwise from
 /// `environment_evidence`: one entry per environment with its display name,
 /// whether it declares a cloud connection and whether Kian holds ready
-/// inventory for it. The rung reports evidence readiness only; it never says
-/// an environment was checked (invariant 8).
+/// inventory for it. That list also names the environment. The rung reports
+/// evidence readiness only; it never says an environment was checked
+/// (invariant 8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CloudEvidence {
-    /// An older server sent no `environment_evidence`.
+    /// An older server sent neither `rungs` nor `environment_evidence`.
     Unreported,
     /// No environment declares a cloud connection.
     NotStarted,
-    /// The named environment declares a connection, and no environment has
-    /// ready Kian evidence yet.
-    Pending(String),
-    /// Kian holds ready inventory for the named environment.
-    Done(String),
+    /// A connection is in progress, for the named environment when one
+    /// declares it, and no environment has ready Kian evidence yet.
+    Pending(Option<String>),
+    /// Kian holds ready inventory, for the named environment when the
+    /// status names it.
+    Done(Option<String>),
 }
 
 impl CloudEvidence {
     fn read(status: &Value) -> Self {
-        let Some(environments) = status["environment_evidence"].as_array() else {
-            return Self::Unreported;
+        let environments = status["environment_evidence"].as_array();
+        let named = |field: &str| {
+            environments?
+                .iter()
+                .find(|environment| environment[field] == true)
+                .map(|environment| {
+                    one_line(environment["display_name"].as_str().unwrap_or_default())
+                })
         };
-        let name = |environment: &Value| {
-            one_line(environment["display_name"].as_str().unwrap_or_default())
-        };
-        if let Some(ready) = environments
-            .iter()
-            .find(|environment| environment["kian_evidence_ready"] == true)
-        {
-            return Self::Done(name(ready));
+        let rung = setup::OptionalRungs::read(status).and_then(|rungs| rungs.cloud_evidence);
+        match rung {
+            Some(setup::RungState::Complete) => Self::Done(named("kian_evidence_ready")),
+            Some(setup::RungState::InProgress | setup::RungState::AttentionRequired) => {
+                Self::Pending(named("connected"))
+            }
+            Some(setup::RungState::NotStarted) => Self::NotStarted,
+            None if environments.is_none() => Self::Unreported,
+            None => named("kian_evidence_ready").map_or_else(
+                || named("connected").map_or(Self::NotStarted, |name| Self::Pending(Some(name))),
+                |name| Self::Done(Some(name)),
+            ),
         }
-        environments
-            .iter()
-            .find(|environment| environment["connected"] == true)
-            .map_or(Self::NotStarted, |connected| Self::Pending(name(connected)))
     }
 
     /// The command after `proofline` that takes the rung's next step.
@@ -740,25 +907,16 @@ impl CloudEvidence {
         match self {
             Self::Unreported => "see the cloud connections behind environment checks: https://proofline.sh/help/create-environment/".to_owned(),
             Self::NotStarted => "not started: no environment has a cloud connection. Connect one: https://proofline.sh/help/create-environment/".to_owned(),
-            Self::Pending(name) => format!(
+            Self::Pending(Some(name)) => format!(
                 "pending: {name} has a cloud connection and Kian's inventory of it is not ready yet. Read readiness again later"
             ),
-            Self::Done(name) => format!(
+            Self::Pending(None) => "pending: a cloud connection is in progress and Kian's inventory is not ready yet. Read readiness again later".to_owned(),
+            Self::Done(Some(name)) => format!(
                 "done: Kian holds ready inventory for {name}. See the cloud connections behind environment checks"
             ),
+            Self::Done(None) => "done: Kian holds ready inventory for an environment. See the cloud connections behind environment checks".to_owned(),
         }
     }
-}
-
-/// The console's First review step for the organization, on the origin of
-/// the status read's console address. None when that address is missing, not
-/// HTTPS or not a URL.
-fn first_review_page(status: &Value, organization: Uuid) -> Option<String> {
-    let console = url::Url::parse(&https(status.get("console_url"))?).ok()?;
-    Some(format!(
-        "{}/orgs/by-id/{organization}/setup?step=review",
-        console.origin().ascii_serialization()
-    ))
 }
 
 /// Up to [`SUMMARY_GAPS`] setup gaps from the status read, indented under
@@ -850,12 +1008,11 @@ fn announce_pending(detail: Option<&str>, request_url: Option<&str>) {
     say("Waiting for the approval...");
 }
 
-fn announce_install(install_url: Option<&str>, no_browser: bool, prefix: &str) {
+fn announce_install(install_url: Option<&str>, opened: bool, prefix: &str) {
     let Some(address) = install_url else {
         say(&install_without_address(prefix));
         return;
     };
-    let opened = try_open_browser(address, no_browser);
     say(if opened {
         "The organization has no GitHub App installation. Install it in the browser window that opened. If none did, open this address:"
     } else {
@@ -969,7 +1126,7 @@ mod tests {
 
     use super::{
         DEFAULT_POLL, Installation, MAX_POLL, Slack, Stop, app_line, install_without_address,
-        installation, ladder, missing_after_wait, poll_interval, program, reusable, setup_scopes,
+        installation, missing_after_wait, poll_interval, program, reusable, setup_scopes,
         sign_in_stop,
     };
     use crate::StorageRefused;
@@ -1087,6 +1244,127 @@ mod tests {
         }
     }
 
+    /// Each scripted response gives the time the read takes, in seconds.
+    async fn poll(
+        wait: u64,
+        responses: Vec<(u64, serde_json::Value)>,
+    ) -> Result<Installation, Stop> {
+        use tokio::time::{Duration, Instant, sleep};
+
+        let mut responses = responses.into_iter();
+        let start = Instant::now();
+        let result = super::poll_installation(
+            Duration::from_secs(wait),
+            "proofline ",
+            || {
+                let (delay, status) = responses.next().expect("unexpected status request");
+                async move {
+                    if delay > 0 {
+                        sleep(Duration::from_secs(delay)).await;
+                    }
+                    Ok(status)
+                }
+            },
+            |_| false,
+        )
+        .await;
+        assert_eq!(responses.len(), 0, "expected another status request");
+        assert!(
+            start.elapsed() <= Duration::from_secs(wait),
+            "waited {:?}",
+            start.elapsed()
+        );
+        result.map(|(state, _)| state)
+    }
+
+    fn missing() -> serde_json::Value {
+        json!({"blockers": [{"code": "GITHUB_NOT_INSTALLED", "action": {"external_url": INSTALL}}]})
+    }
+
+    fn recorded() -> serde_json::Value {
+        json!({"github_installation_settings_url": SETTINGS})
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn installation_before_the_deadline_finishes_the_wait() {
+        assert_eq!(
+            poll(10, vec![(0, missing()), (4, recorded())])
+                .await
+                .unwrap(),
+            Installation::Recorded
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn installation_after_the_deadline_leaves_the_install_address() {
+        assert_eq!(
+            poll(10, vec![(0, missing()), (8, recorded())])
+                .await
+                .unwrap(),
+            installation(&missing())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn installation_answer_at_the_deadline_cannot_finish_setup() {
+        assert_eq!(
+            poll(10, vec![(0, missing()), (5, recorded())])
+                .await
+                .unwrap(),
+            installation(&missing())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn installation_pause_reaching_the_deadline_starts_no_read() {
+        assert_eq!(
+            poll(5, vec![(0, missing())]).await.unwrap(),
+            installation(&missing())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn installation_timeout_keeps_the_latest_owner_request() {
+        let pending = json!({"blockers": [{"code": "GITHUB_APPROVAL_PENDING", "action": {"external_url": INSTALL}}]});
+        assert_eq!(
+            poll(
+                12,
+                vec![(0, missing()), (0, pending.clone()), (5, recorded())]
+            )
+            .await
+            .unwrap(),
+            installation(&pending)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn installation_address_opens_once_across_changes_of_state() {
+        let pending = json!({"blockers": [{"code": "GITHUB_APPROVAL_PENDING"}]});
+        let mut responses = [missing(), pending, missing(), recorded()].into_iter();
+        let mut opened = Vec::new();
+        let (state, _) = super::poll_installation(
+            std::time::Duration::from_secs(20),
+            "proofline ",
+            || std::future::ready(Ok(responses.next().unwrap())),
+            |url| {
+                opened.push(url.to_owned());
+                true
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(state, Installation::Recorded);
+        assert_eq!(opened, [INSTALL]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn installation_timeout_before_any_answer_is_unavailable() {
+        assert!(matches!(
+            poll(5, vec![(8, recorded())]).await,
+            Err(Stop::Unavailable(_))
+        ));
+    }
+
     #[test]
     fn polling_follows_the_server_within_bounds() {
         assert_eq!(poll_interval(&json!({})), DEFAULT_POLL);
@@ -1109,6 +1387,35 @@ mod tests {
 
     fn default() -> Origin {
         Origin::parse(DEFAULT_ORIGIN).unwrap()
+    }
+
+    fn ladder(
+        status: &serde_json::Value,
+        installed: bool,
+        program: &str,
+        origin: &Origin,
+        ca_cert: Option<&Path>,
+        credential: &Credential,
+        slack: Option<Slack>,
+    ) -> Vec<String> {
+        let prefix = setup::program_prefix(
+            program,
+            Some(origin),
+            Some(credential.organization_id),
+            ca_cert,
+        );
+        super::ladder(
+            status,
+            installed,
+            super::LadderCommands {
+                program,
+                prefix: &prefix,
+                no_browser: false,
+            },
+            credential,
+            slack,
+            None,
+        )
     }
 
     fn ladder_of(status: &serde_json::Value, organization: Uuid) -> Vec<String> {
@@ -1377,18 +1684,26 @@ mod tests {
 
     #[test]
     fn one_upgrade_before_rung_two_names_only_missing_organization_scopes() {
+        check_optional_scopes(false, "");
+        check_optional_scopes(true, " --no-browser");
+    }
+
+    fn check_optional_scopes(no_browser: bool, suffix: &str) {
         let organization = Uuid::from_u128(42);
         let prefix = format!("proofline --org {organization} ");
         let status = json!({"first_pull_request_review_complete": true, "blockers": []});
         let setup = crate::config::SETUP_SCOPES.join(" ");
         let optional = |credential: &Credential| {
-            let lines = ladder(
+            let lines = super::ladder(
                 &status,
                 true,
-                "proofline",
-                &default(),
-                None,
+                super::LadderCommands {
+                    program: "proofline",
+                    prefix: &prefix,
+                    no_browser,
+                },
                 credential,
+                None,
                 None,
             );
             let start = lines
@@ -1420,13 +1735,13 @@ mod tests {
                 lines[0],
                 format!("  This sign-in lacks {missing}. Run this command to upgrade it.")
             );
-            assert!(
+            assert_eq!(
                 lines[1]
-                    .trim_start()
-                    .starts_with(&format!("{prefix}login {flags} ")),
-                "{lines:#?}"
+                    .strip_suffix(&format!("approve {missing} in the browser"))
+                    .unwrap()
+                    .trim(),
+                format!("{prefix}login {flags}{suffix}")
             );
-            assert!(lines[1].ends_with(&format!("approve {missing} in the browser")));
             assert_eq!(lines[2], "  Rung 2  Repository YAML");
             assert_eq!(
                 lines.iter().filter(|line| line.contains("login ")).count(),
@@ -1456,7 +1771,13 @@ mod tests {
             lines[0],
             "  Rungs 2 to 4 need org:read. PROOFLINE_TOKEN takes precedence over a stored sign-in. If it lacks org:read, replace it or unset it before signing in."
         );
-        assert!(lines[1].contains(&format!("{prefix}login --add-scope org:read ")));
+        assert_eq!(
+            lines[1]
+                .strip_suffix("approve org:read in the browser")
+                .unwrap()
+                .trim(),
+            format!("{prefix}login --add-scope org:read{suffix}")
+        );
         assert_eq!(lines[2], "  Rung 2  Repository YAML");
     }
 
@@ -1939,5 +2260,156 @@ mod tests {
             ));
         }
         assert!(sign_in_stop(anyhow::anyhow!("keychain write failed")).is_err());
+    }
+
+    /// The optional rungs as init prints them, from `rungs` when the server
+    /// reports it.
+    fn optional_rungs(rungs: Option<serde_json::Value>) -> Vec<String> {
+        let mut status = json!({"first_pull_request_review_complete": true,
+            "gaps": [], "blockers": [],
+            "environment_evidence": [{"display_name": "Staging",
+                "connected": true, "kian_evidence_ready": false}]});
+        if let Some(rungs) = rungs {
+            status["rungs"] = rungs;
+        }
+        let lines = ladder_of(&status, Uuid::from_u128(42));
+        let start = lines
+            .iter()
+            .position(|line| {
+                line == "  Rung 2  Repository YAML"
+                    || line.starts_with("  Rung 2  Repository YAML:")
+            })
+            .unwrap();
+        let prefix = format!("--org {} ", Uuid::from_u128(42));
+        lines[start..lines.len() - 1]
+            .iter()
+            .map(|line| {
+                line.replace(&prefix, "")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    }
+
+    /// A reported Rung 3 decides the Slack state over any connection list
+    /// read: missing, agreeing or contradicting it.
+    #[test]
+    fn rung_three_follows_the_reported_slack_state_over_the_connection_list_read() {
+        let organization = Uuid::from_u128(42);
+        let credential = Credential {
+            organization_id: organization,
+            ..stored(&crate::config::SETUP_SCOPES.join(" "), None)
+        };
+        let prefix = format!("proofline --org {organization} ");
+        let beta = "Connecting requires admission to the Slack private beta. https://proofline.sh/help/connect-slack/";
+        for (state, purpose) in [
+            ("not_started", format!("Slack: not connected. {beta}")),
+            (
+                "in_progress",
+                "Slack: in progress. See where the connection stands".to_owned(),
+            ),
+            (
+                "attention_required",
+                "Slack: needs attention. See the reason".to_owned(),
+            ),
+            ("complete", "Slack: connected. See the workspace".to_owned()),
+        ] {
+            let status = json!({"first_pull_request_review_complete": true,
+                "gaps": [], "blockers": [],
+                "rungs": rungs("not_started", state, "not_started")});
+            for read in [
+                None,
+                Some(Slack::Connected),
+                Some(Slack::NeedsAttention),
+                Some(Slack::NotConnected),
+            ] {
+                let lines = ladder(
+                    &status,
+                    true,
+                    "proofline",
+                    &default(),
+                    None,
+                    &credential,
+                    read,
+                );
+                let rung = line(&lines, "Rung 3");
+                assert_eq!(
+                    rung.split_whitespace().collect::<Vec<_>>().join(" "),
+                    format!("Rung 3 {prefix}connections list --kind messages {purpose}"),
+                    "{state} with {read:?}"
+                );
+            }
+        }
+    }
+
+    fn rungs(settings: &str, slack: &str, cloud: &str) -> serde_json::Value {
+        let mut settings_file = json!({"rung": 2, "step": "settings_file", "state": settings});
+        if settings == "attention_required" {
+            settings_file["attention_repository"] = json!({"id": Uuid::from_u128(9),
+                "name": "api", "full_name": "acme/api", "source_provider": "github"});
+        }
+        json!([
+            {"rung": 0, "step": "sign_in", "state": "complete"},
+            {"rung": 1, "step": "first_review", "state": "complete"},
+            settings_file,
+            {"rung": 3, "step": "slack", "state": slack},
+            {"rung": 4, "step": "cloud_evidence", "state": cloud},
+        ])
+    }
+
+    /// Snapshots of Rungs 2 to 4 for each reported state and for a server
+    /// that omits `rungs`, with the organization option removed and spaces
+    /// collapsed.
+    #[test]
+    fn optional_rungs_print_their_reported_states() {
+        let config = "proofline config get --explain --repo OWNER/REPO read the effective settings and their sources";
+        let doctor = "proofline doctor --repo OWNER/REPO run in that repository's checkout to validate the local draft (requires current write access)";
+        let slack_off = "Rung 3 proofline connections list --kind messages Slack: not connected. Connecting requires admission to the Slack private beta. https://proofline.sh/help/connect-slack/";
+        let pending = "Rung 4 proofline setup status pending: Staging has a cloud connection and Kian's inventory of it is not ready yet. Read readiness again later";
+        assert_eq!(
+            optional_rungs(None),
+            [
+                "Rung 2 Repository YAML",
+                config,
+                doctor,
+                "Rung 3 proofline connections list --kind messages see whether Slack is connected. Connecting requires admission to the Slack private beta. https://proofline.sh/help/connect-slack/",
+                pending,
+            ]
+        );
+        assert_eq!(
+            optional_rungs(Some(rungs("not_started", "not_started", "not_started"))),
+            [
+                "Rung 2 Repository YAML: not started.",
+                config,
+                doctor,
+                slack_off,
+                "Rung 4 proofline connections list --kind clouds not started: no environment has a cloud connection. Connect one: https://proofline.sh/help/create-environment/",
+            ]
+        );
+        assert_eq!(
+            optional_rungs(Some(rungs(
+                "attention_required",
+                "not_started",
+                "in_progress"
+            ))),
+            [
+                "Rung 2 Repository YAML: needs attention in acme/api.",
+                "proofline config get --explain --repo acme/api read the effective settings and their sources",
+                "proofline doctor --repo acme/api run in that repository's checkout to validate the local draft (requires current write access)",
+                slack_off,
+                pending,
+            ]
+        );
+        assert_eq!(
+            optional_rungs(Some(rungs("complete", "complete", "complete"))),
+            [
+                "Rung 2 Repository YAML: done.",
+                config,
+                doctor,
+                "Rung 3 proofline connections list --kind messages Slack: connected. See the workspace",
+                "Rung 4 proofline connections list --kind clouds done: Kian holds ready inventory for an environment. See the cloud connections behind environment checks",
+            ]
+        );
     }
 }

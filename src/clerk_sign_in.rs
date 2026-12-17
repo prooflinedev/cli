@@ -112,21 +112,19 @@ impl Config {
     /// no Clerk settings or does not make Clerk its default. An opted-in run
     /// never falls back; a deployment without settings refuses it.
     pub async fn for_sign_in(self, http: &Http) -> anyhow::Result<Option<Settings>> {
-        let default = matches!(self, Self::Default);
-        self.settings(http, |published| !default || published.default)
-            .await
+        self.settings(http, Published::selected_for_sign_in).await
     }
 
     /// The settings that renew a kept sign-in, whichever sign-in is the
     /// deployment's default now.
     async fn for_renewal(self, http: &Http) -> anyhow::Result<Option<Settings>> {
-        self.settings(http, |_| true).await
+        self.settings(http, |_, _| true).await
     }
 
     async fn settings(
         self,
         http: &Http,
-        usable: impl FnOnce(&Published) -> bool,
+        usable: impl FnOnce(&Published, bool) -> bool,
     ) -> anyhow::Result<Option<Settings>> {
         let required = match self {
             Self::Explicit(settings) => return Ok(Some(settings)),
@@ -140,7 +138,7 @@ impl Config {
             )
         })?;
         match published {
-            Some(published) => Ok(usable(&published).then_some(published.settings)),
+            Some(published) => Ok(usable(&published, required).then_some(published.settings)),
             None if required => anyhow::bail!(
                 "{} publishes no Clerk sign-in settings at /auth/clerk/cli-config (HTTP 404); unset {DISCOVERY_VARIABLE} to use its own sign-in",
                 http.origin()
@@ -151,6 +149,10 @@ impl Config {
 }
 
 impl Published {
+    fn selected_for_sign_in(&self, required: bool) -> bool {
+        required || self.default
+    }
+
     /// `None` when the deployment answers HTTP 404: it has no Clerk sign-in.
     async fn read(http: &Http) -> anyhow::Result<Option<Self>> {
         let url = http.origin().join(["auth", "clerk", "cli-config"]);
@@ -189,10 +191,12 @@ impl Published {
     }
 }
 
-/// The issuer a `/auth/clerk/cli-config` answer names, when sign-in would
-/// accept the answer.
-pub(crate) fn published_issuer(body: &[u8]) -> anyhow::Result<Origin> {
-    Published::parse(body).map(|published| published.settings.issuer)
+/// The published issuer a new sign-in would use, or `None` for device sign-in.
+pub(crate) fn published_issuer(body: &[u8], required: bool) -> anyhow::Result<Option<Origin>> {
+    let published = Published::parse(body)?;
+    Ok(published
+        .selected_for_sign_in(required)
+        .then_some(published.settings.issuer))
 }
 
 impl Settings {

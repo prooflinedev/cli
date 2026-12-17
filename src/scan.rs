@@ -9,7 +9,7 @@ use anyhow::bail;
 use clap::Args;
 use uuid::Uuid;
 
-use crate::api::{Api, ApiError};
+use crate::api::{Api, ApiError, PRIVATE_BETA_GUIDANCE};
 use crate::model::{ScanRequest, ScanResponse};
 use crate::{OutputArgs, OutputFormat, RepositoryArgs, Verdict, git, say, show, text, tools};
 
@@ -83,7 +83,7 @@ fn scan_refused(error: ApiError) -> anyhow::Error {
         || matches!(&error, ApiError::Problem { detail, .. } if detail == LEGACY_PRIVATE_BETA_REASON)
     {
         return anyhow::anyhow!(
-            "Whole-repository reviews are part of the Scheduled scans private beta. An organization administrator can request access in Settings → Organization → Private beta."
+            "Whole-repository reviews are part of the Scheduled scans private beta. {PRIVATE_BETA_GUIDANCE}"
         );
     }
     match error.code() {

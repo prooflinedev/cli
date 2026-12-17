@@ -24,11 +24,6 @@ use crate::{
     unique_json::UniqueJson,
 };
 
-/// The command that signs in for setup and configuration with
-/// [`SETUP_SCOPES`]. `/mcp` admits only a token holding `reviews:read`, so the
-/// configuration scopes alone are refused before any tool runs.
-pub(crate) const LOGIN: &str = "proofline init";
-
 /// The sign-in the API v2 reads need: the approval status read and the
 /// organization and repository configuration reads take `org:read`.
 /// Each adds its scope to the stored sign-in's, which `--scope` would replace.
@@ -428,9 +423,7 @@ pub(crate) struct OverrideFile {
 }
 
 async fn override_pages<T: serde::de::DeserializeOwned>(
-    origin: &Origin,
-    token: Option<&SecretString>,
-    org: Option<Uuid>,
+    read: &impl AsyncFn(&[(&str, &str)]) -> anyhow::Result<Value>,
     key: Option<&str>,
 ) -> anyhow::Result<Vec<T>> {
     #[derive(Deserialize)]
@@ -448,17 +441,7 @@ async fn override_pages<T: serde::de::DeserializeOwned>(
             .into_iter()
             .filter_map(|(name, value)| Some((name, value?)))
             .collect();
-        let document = organization_document(
-            origin.clone(),
-            token.cloned(),
-            org,
-            "config overrides",
-            "organization",
-            &[],
-            &query,
-            None,
-        )
-        .await?;
+        let document = read(&query).await?;
         let page: Page<T> =
             serde_json::from_value(document).context("invalid repository override page")?;
         items.extend(page.items);
@@ -470,15 +453,59 @@ async fn override_pages<T: serde::de::DeserializeOwned>(
 }
 
 async fn overrides(
-    origin: &Origin,
-    token: Option<&SecretString>,
+    origin: Origin,
+    token: Option<SecretString>,
     org: Option<Uuid>,
+    ca_cert: Option<&std::path::Path>,
     key: Option<String>,
     json: bool,
 ) -> anyhow::Result<Verdict> {
+    // A cursor and every sample expansion belong to the same sign-in, even
+    // if another shell replaces the stored credential during the traversal.
+    let binding = binding("config overrides", "organization")?;
+    if binding.method != "GET" {
+        bail!("`config overrides` must be a GET, not {}", binding.method);
+    }
+    let environment_token = token.is_some();
+    let (http, credential, segments) = prepare_organization_operation(
+        origin,
+        token,
+        org,
+        "config overrides",
+        "organization",
+        &binding,
+        &[],
+    )
+    .await?;
+    let read = async |query: &[(&str, &str)]| {
+        send(&http, &credential.token, &segments, query, JsonRequest::Get)
+            .await
+            .map_err(|error| {
+                let what = "`config overrides` on the organization";
+                let program = crate::init::current_program();
+                let prefix =
+                    crate::setup::program_prefix(&program, Some(http.origin()), org, ca_cert);
+                configuration_refusal(
+                    error,
+                    what,
+                    &["org:read"],
+                    &prefix,
+                    environment_token,
+                    |error| {
+                        organization_refusal(
+                            error,
+                            what,
+                            "organization",
+                            "org:read",
+                            APPROVAL_LOGIN,
+                        )
+                    },
+                )
+            })
+    };
     let as_json = tools::prints_json(json, std::io::stdout().is_terminal());
     let groups = if let Some(key) = key {
-        let repositories = override_pages(origin, token, org, Some(&key)).await?;
+        let repositories = override_pages(&read, Some(&key)).await?;
         if as_json {
             return tools::json(&json!({"items": repositories, "next_cursor": null}));
         }
@@ -489,7 +516,7 @@ async fn overrides(
         }]
     } else {
         let mut groups = std::collections::BTreeMap::new();
-        for page in override_pages::<OverrideGroup>(origin, token, org, None).await? {
+        for page in override_pages::<OverrideGroup>(&read, None).await? {
             let group = groups
                 .entry(page.key.clone())
                 .or_insert_with(|| OverrideGroup {
@@ -504,7 +531,7 @@ async fn overrides(
         // traversal has its own cursor and replaces the samples entirely.
         for group in groups.values_mut() {
             if group.count > group.repositories.len() {
-                group.repositories = override_pages(origin, token, org, Some(&group.key)).await?;
+                group.repositories = override_pages(&read, Some(&group.key)).await?;
                 group.count = group.repositories.len();
             }
         }
@@ -572,7 +599,7 @@ pub(crate) async fn run(
 ) -> anyhow::Result<Verdict> {
     let (command, summarize) = match command {
         Command::Overrides { key, json } => {
-            return overrides(&origin, token.as_ref(), org, key, json).await;
+            return overrides(origin, token, org, ca_cert, key, json).await;
         }
         Command::Tool(Tool::Get {
             enterprise: Some(enterprise),
@@ -623,17 +650,8 @@ pub(crate) async fn run(
             return read_explained(document, &keys, json);
         }
         Command::Tool(Tool::Schema { keys, json }) => {
-            let mut document = organization_document(
-                origin,
-                token,
-                org,
-                "config schema",
-                "organization",
-                &[],
-                &[],
-                None,
-            )
-            .await?;
+            let mut document =
+                discovery_document(origin, token, org, ca_cert, "config schema", &[], &[]).await?;
             if !keys.is_empty() {
                 let settings = document
                     .get_mut("settings")
@@ -667,15 +685,14 @@ pub(crate) async fn run(
             .into_iter()
             .filter_map(|(name, value)| Some((name, value?)))
             .collect();
-            let document = organization_document(
+            let document = discovery_document(
                 origin,
                 token,
                 org,
+                ca_cert,
                 "config operations",
-                "organization",
                 &[],
                 &query,
-                None,
             )
             .await?;
             return readable(&document, json, || {
@@ -691,15 +708,14 @@ pub(crate) async fn run(
                 .iter()
                 .map(|(name, value)| (name.as_str(), value.as_str()))
                 .collect();
-            let document = organization_document(
+            let document = discovery_document(
                 origin,
                 token,
                 org,
+                ca_cert,
                 "config describe",
-                "organization",
                 &[("operation", &operation)],
                 &query,
-                None,
             )
             .await?;
             return readable(&document, json, || {
@@ -707,6 +723,7 @@ pub(crate) async fn run(
             });
         }
         Command::Tool(Tool::Propose { file, json }) => {
+            const MISMATCH: &str = "the change file's organization_id must match the selected organization (--org or stored sign-in)";
             let bytes = tokio::fs::read(&file)
                 .await
                 .with_context(|| format!("could not read {}", file.display()))?;
@@ -720,43 +737,70 @@ pub(crate) async fn run(
                     file.display()
                 );
             }
-            // The path names the organization. A file that names one must
-            // name the selected one, checked before anything is sent.
-            if let Some(target) = change.remove("organization_id") {
-                const MISMATCH: &str = "the change file's organization_id must match the selected organization (--org or stored sign-in)";
-                let target: Uuid =
-                    serde_json::from_value(target).map_err(|_| anyhow::anyhow!(MISMATCH))?;
-                let selected = credentials::load_api(&origin, token.clone(), org)
-                    .await
-                    .map_err(|error| crate::sign_in_for(error, "the proposal", PLAN_LOGIN))?
-                    .credential
-                    .organization_id;
-                if target != selected {
-                    bail!(MISMATCH);
-                }
+            let target = change
+                .remove("organization_id")
+                .map(serde_json::from_value::<Uuid>)
+                .transpose()
+                .map_err(|_| anyhow::anyhow!(MISMATCH))?;
+
+            // The path and bearer must come from the same sign-in we check,
+            // even if another shell replaces it before the POST.
+            let binding = binding("config propose", "organization")?;
+            if binding.method != "POST" {
+                bail!("`config propose` must be a POST, not {}", binding.method);
+            }
+            let environment_token = token.is_some();
+            let (http, credential, segments) = prepare_organization_operation(
+                origin,
+                token,
+                org,
+                "config propose",
+                "organization",
+                &binding,
+                &[],
+            )
+            .await?;
+            let selected = credential.organization_id;
+            if target.is_some_and(|id| id != selected) {
+                bail!(MISMATCH);
             }
             // Every invocation is a new proposal.
             change.insert("request_id".to_owned(), json!(Uuid::now_v7()));
-            let answer = organization_answer(
-                origin.clone(),
-                token,
-                org,
+            let request = JsonRequest::Post {
+                body: Value::Object(change),
+                idempotency_key: None,
+            };
+            let result = answer(&http, &credential.token, &segments, &[], request).await;
+            let program = crate::init::current_program();
+            let prefix = crate::setup::program_prefix(
+                &program,
+                Some(http.origin()),
+                Some(selected),
                 ca_cert,
-                "config propose",
-                "organization",
-                &[],
-                &[],
-                Some(Value::Object(change)),
-                None,
-            )
-            .await?;
-            let document = match answer {
+            );
+            let document = match result {
                 Ok(document) => document,
-                Err(refusal) => return refusal.print(json),
+                Err(problem) => {
+                    let what = "`config propose` on the organization";
+                    let scope = binding.token_scope.as_str();
+                    let error = configuration_refusal(
+                        *problem.error,
+                        what,
+                        &[scope],
+                        &prefix,
+                        environment_token,
+                        |error| {
+                            organization_refusal(error, what, "organization", scope, PLAN_LOGIN)
+                        },
+                    );
+                    return Refusal {
+                        error,
+                        document: problem.document,
+                    }
+                    .print(json);
+                }
             };
             return tools::read(&document, json, |document| {
-                let program = crate::init::current_program();
-                let prefix = crate::setup::program_prefix(&program, Some(&origin), org, ca_cert);
                 render::config_proposal(document, &prefix)
             });
         }
@@ -773,6 +817,7 @@ pub(crate) async fn run(
                 origin,
                 token,
                 org,
+                ca_cert,
                 "apply_change",
                 json!({"change_id": change_id}),
             )
@@ -882,7 +927,7 @@ pub(crate) async fn run(
                     enterprise_approval(origin, token, org, enterprise, approval_id, wait, view)
                         .await
                 }
-                None => approval(origin, token, org, approval_id, wait, view).await,
+                None => approval(origin, token, org, ca_cert, approval_id, wait, view).await,
             };
         }
         Command::Plan {
@@ -936,7 +981,7 @@ pub(crate) async fn run(
         }
     };
     let (name, arguments) = command.request().await?;
-    let (result, verdict, _) = call(origin.clone(), token, org, name, arguments).await?;
+    let (result, verdict, _) = call(origin.clone(), token, org, ca_cert, name, arguments).await?;
     // A refusal keeps its JSON document on stdout.
     if summarize && result.get("isError").and_then(Value::as_bool) != Some(true) {
         print_view(&result, false, || {
@@ -1159,6 +1204,7 @@ async fn approval(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
+    ca_cert: Option<&std::path::Path>,
     approval_id: Uuid,
     wait: Option<ApprovalWait>,
     mut view: ApprovalView,
@@ -1175,9 +1221,20 @@ async fn approval(
         bail!("`config approval` must be a GET, not {}", binding.method);
     }
     let environment_token = token.is_some();
+    let prefix = |origin: &Origin, organization| {
+        crate::setup::program_prefix(
+            &crate::init::current_program(),
+            Some(origin),
+            organization,
+            ca_cert,
+        )
+    };
     let credential = credentials::load_api(&origin, token, org)
         .await
-        .map_err(|error| crate::sign_in_for(error, "the approval read", APPROVAL_LOGIN))?
+        .map_err(|error| {
+            let login = scope_login(&prefix(&origin, org), &["org:read"]);
+            crate::sign_in_for(error, "the approval read", &login)
+        })?
         .credential;
     let segments = route(
         &binding.path,
@@ -1201,7 +1258,10 @@ async fn approval(
     read_approval(wait, view, async || {
         send(&http, &credential.token, &segments, &[], JsonRequest::Get)
             .await
-            .map_err(|error| approval_refusal(error, http.origin(), environment_token))
+            .map_err(|error| {
+                let prefix = prefix(http.origin(), Some(credential.organization_id));
+                approval_refusal(error, &prefix, environment_token)
+            })
     })
     .await
 }
@@ -1303,34 +1363,35 @@ async fn read_approval(
     })
 }
 
-fn approval_refusal(error: ApiError, origin: &Origin, environment_token: bool) -> anyhow::Error {
+pub(crate) fn approval_refusal(
+    error: ApiError,
+    prefix: &str,
+    environment_token: bool,
+) -> anyhow::Error {
     const WHAT: &str = "the approval read";
-    configuration_refusal(
-        error,
-        WHAT,
-        &["org:read"],
-        &crate::setup::command_prefix(Some(origin), None),
-        environment_token,
-        |error| {
-            if !error.is_private_beta_required()
-                && matches!(
-                    error,
-                    ApiError::Problem {
-                        status: 401 | 403,
-                        ..
-                    }
-                )
-            {
-                crate::hinted(
-                    error,
-                    "the approval read needs the org:read scope",
-                    format!("run `{APPROVAL_LOGIN}`"),
-                )
-            } else {
+    const SCOPE: &str = "org:read";
+    match (error.status(), error.code()) {
+        (Some(401), _) | (Some(403), Some("sso_required")) => explain_refusal(
+            error,
+            WHAT,
+            "organization",
+            prefix,
+            environment_token,
+            SCOPE,
+        ),
+        (Some(403), Some("scope_required")) => crate::hinted(
+            refused(error, WHAT),
+            format!("{WHAT} needs the {SCOPE} scope"),
+            scope_recovery(prefix, environment_token, SCOPE),
+        ),
+        // Older services identify a missing scope in the problem detail alone.
+        (Some(403), None) => {
+            configuration_refusal(error, WHAT, &[SCOPE], prefix, environment_token, |error| {
                 refused(error, WHAT)
-            }
-        },
-    )
+            })
+        }
+        _ => refused(error, WHAT),
+    }
 }
 
 /// One variant of a generated binding: the public operation a command calls.
@@ -1846,6 +1907,32 @@ async fn organization_config(
     .await
 }
 
+/// Send one configuration discovery read (schema, operations or describe) for
+/// the selected organization. Scope recovery keeps the caller's `ca_cert`.
+async fn discovery_document(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    ca_cert: Option<&std::path::Path>,
+    command: &str,
+    parameters: &[(&str, &str)],
+    query: &[(&str, &str)],
+) -> anyhow::Result<Value> {
+    Ok(organization_answer(
+        origin,
+        token,
+        org,
+        ca_cert,
+        command,
+        "organization",
+        parameters,
+        query,
+        None,
+        None,
+    )
+    .await??)
+}
+
 /// Send one generated organization binding using the selected organization's
 /// credential, a GET read or a POST plan when it has a body, and return the
 /// JSON document of its answer.
@@ -1863,6 +1950,20 @@ pub(crate) async fn organization_document(
         origin, token, org, None, command, target, parameters, query, body, None,
     )
     .await??)
+}
+
+/// Read one generated organization binding with a credential the caller
+/// already holds, on the caller's service and trust settings. Unlike
+/// [`organization_document`], it never loads or selects a stored sign-in.
+pub(crate) async fn organization_read_with(
+    http: &Http,
+    credential: &credentials::Credential,
+    command: &str,
+    target: &str,
+) -> anyhow::Result<Value> {
+    let organization = credential.organization_id.to_string();
+    let segments = bound_route(command, target, "GET", &[("org_id", &organization)])?;
+    Ok(send(http, &credential.token, &segments, &[], JsonRequest::Get).await?)
 }
 
 /// Send one generated organization binding as [`organization_document`]
@@ -1883,8 +1984,8 @@ async fn organization_answer(
 ) -> anyhow::Result<Result<Value, Refusal>> {
     let config_scopes: &[&str] = match command {
         "config describe" => &["org:read", "org:configure"],
-        "config plan" | "config propose" => &["org:configure"],
-        "config get" | "config operations" | "config schema" | "config overrides" => &["org:read"],
+        "config plan" => &["org:configure"],
+        "config get" | "config operations" | "config schema" => &["org:read"],
         _ => &[],
     };
     let (scope, login) = match (command, &body) {
@@ -2329,6 +2430,22 @@ async fn send_organization_operation(
     query: &[(&str, &str)],
     request: JsonRequest<'_>,
 ) -> anyhow::Result<(Uuid, Result<Value, Problem>)> {
+    let (http, credential, segments) =
+        prepare_organization_operation(origin, token, org, command, target, binding, parameters)
+            .await?;
+    let answer = answer(&http, &credential.token, &segments, query, request).await;
+    Ok((credential.organization_id, answer))
+}
+
+async fn prepare_organization_operation(
+    origin: Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    command: &str,
+    target: &str,
+    binding: &Binding,
+    parameters: &[(&str, &str)],
+) -> anyhow::Result<(Http, credentials::Credential, Vec<String>)> {
     // An environment token without an organization would require a discovery request.
     if token.is_some() && org.is_none() {
         bail!(
@@ -2351,8 +2468,7 @@ async fn send_organization_operation(
     parameters.push(("org_id", &organization));
     let segments = route(&binding.path, &parameters)?;
     let http = Http::new(origin)?;
-    let answer = answer(&http, &credential.token, &segments, query, request).await;
-    Ok((credential.organization_id, answer))
+    Ok((http, credential, segments))
 }
 
 /// Send one request and return the JSON document of its answer.
@@ -2567,24 +2683,35 @@ fn yaml_input(text: &str) -> anyhow::Result<Value> {
     convert(documents.remove(0))
 }
 
-/// Call a hosted configuration or setup tool and keep its MCP result and target.
+/// Call a hosted configuration tool and keep its MCP result and target.
+/// Recovery hints keep the running executable, selected deployment, requested
+/// organization and explicit CA bundle, as [`setup_read`]'s do.
 pub(crate) async fn call(
     origin: Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
+    ca_cert: Option<&std::path::Path>,
     name: &'static str,
     arguments: Value,
 ) -> anyhow::Result<(Value, Verdict, Uuid)> {
-    let credential = credentials::mcp_credential(&origin, token, org)
+    let program = crate::init::current_program();
+    let login = setup_login(&program, &origin, org, ca_cert);
+    let credential = credentials::deployment_mcp_credential(&origin, token, org, &program, ca_cert)
         .await
-        .map_err(|error| crate::sign_in_for(error, "configuration", LOGIN))?;
-    call_as(origin, &credential, name, arguments, "configuration", LOGIN).await
+        .map_err(|error| crate::sign_in_for(error, "configuration", &login))?;
+    call_as(
+        origin,
+        &credential,
+        name,
+        arguments,
+        "configuration",
+        &login,
+    )
+    .await
 }
 
 /// [`call`] for `setup status` and `setup candidates`, which read with the
-/// stored setup grant `init` used when it is current for `org`. Recovery hints
-/// keep the running executable, selected deployment, requested organization
-/// and explicit CA bundle.
+/// stored setup grant `init` used when it is current for `org`.
 pub(crate) async fn setup_read(
     origin: Origin,
     token: Option<SecretString>,
@@ -2594,14 +2721,27 @@ pub(crate) async fn setup_read(
     name: &'static str,
     arguments: Value,
 ) -> anyhow::Result<(Value, Verdict, Uuid)> {
-    let login = format!(
-        "{}init",
-        crate::setup::program_prefix(program, Some(&origin), org, ca_cert)
-    );
+    let login = setup_login(program, &origin, org, ca_cert);
     let credential = credentials::setup_read_credential(&origin, token, org, program, ca_cert)
         .await
         .map_err(|error| crate::sign_in_for(error, "setup", &login))?;
     call_as(origin, &credential, name, arguments, "setup", &login).await
+}
+
+/// `init`, the command that signs in for setup and configuration with
+/// [`SETUP_SCOPES`], as the words that reach this deployment for `org`.
+/// `/mcp` admits only a token holding `reviews:read`, so the configuration
+/// scopes alone are refused before any tool runs.
+fn setup_login(
+    program: &str,
+    origin: &Origin,
+    org: Option<Uuid>,
+    ca_cert: Option<&std::path::Path>,
+) -> String {
+    format!(
+        "{}init",
+        crate::setup::program_prefix(program, Some(origin), org, ca_cert)
+    )
 }
 
 async fn call_as(
@@ -3172,10 +3312,13 @@ mod tests {
             "Enterprise configuration is in private beta.",
             Some("urn:proofline:api:v2:forbidden"),
         );
-        let origin = super::Origin::parse("https://api.example").unwrap();
         let approval_rendered = format!(
             "{:#}",
-            super::approval_refusal(approval_beta, &origin, true)
+            super::approval_refusal(
+                approval_beta,
+                "proofline --base-url https://api.example ",
+                true
+            )
         );
         assert_eq!(
             approval_rendered,

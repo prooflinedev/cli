@@ -650,13 +650,14 @@ mod tests {
 
     #[test]
     fn an_out_of_credits_review_names_its_repair_after_the_gaps() {
-        const OWN_KEY: &str = "Connect your own model provider API key for the repository in Settings to use the Free tier, or add credits in Billing, then run the review again.";
-        const CREDITS: &str = "Add credits in Billing, then run the review again.";
+        const CODE: &str = "The code review ran out of credits. A model manager can use the Free tier when the repository's model uses the organization's active API key, unless the organization requires zero retention. Otherwise, fund hosted credits through Billing or sales. Then run the review again.";
+        const ENVIRONMENT: &str = "Environment checks ran out of credits. They need hosted credits, which an organization API key does not provide. Fund them through Billing or sales, then run the review again.";
+        const BOTH: &str = "The code review and environment checks ran out of credits. The organization's active API key on the repository's model can cover the code review under the Free tier, unless the organization requires zero retention. Environment checks still need hosted credits through Billing or sales before you run the review again.";
         let url = |_| Url::parse("https://proofline.sh/r").unwrap();
         for (code, environment, repair) in [
-            (true, false, Some(OWN_KEY)),
-            (false, true, Some(CREDITS)),
-            (true, true, Some(OWN_KEY)),
+            (true, false, Some(CODE)),
+            (false, true, Some(ENVIRONMENT)),
+            (true, true, Some(BOTH)),
             (false, false, None),
         ] {
             let detail = out_of_credits(code, environment);
@@ -669,7 +670,7 @@ mod tests {
             assert!(lines[1].starts_with("Gaps      "), "{lines:?}");
             let shown = lines
                 .iter()
-                .position(|line| [OWN_KEY, CREDITS].contains(&line.as_str()));
+                .position(|line| [CODE, ENVIRONMENT, BOTH].contains(&line.as_str()));
             assert_eq!(
                 shown.map(|at| (at, lines[at].as_str())),
                 repair.map(|repair| (2, repair)),
@@ -677,10 +678,10 @@ mod tests {
             );
 
             let text = review(&detail, None, &url(detail.id));
-            let shown = [OWN_KEY, CREDITS].map(|line| text.lines().any(|item| item == line));
+            let shown = [CODE, ENVIRONMENT, BOTH].map(|line| text.lines().any(|item| item == line));
             assert_eq!(
                 shown,
-                [repair == Some(OWN_KEY), repair == Some(CREDITS)],
+                [CODE, ENVIRONMENT, BOTH].map(|line| repair == Some(line)),
                 "{text}"
             );
         }
@@ -1066,10 +1067,10 @@ pub(crate) fn candidates(
     let search = search.map(str::trim).filter(|search| !search.is_empty());
     let mut out = if list.items.is_empty() {
         vec![search.map_or_else(
-            || "No open pull requests to review.".to_owned(),
+            || "No open changes eligible for review.".to_owned(),
             |search| {
                 format!(
-                    "No open pull request matches \"{}\". Change the search, or leave out --search to list them all.",
+                    "No review candidates match \"{}\". Try another search or omit --search.",
                     one_line(search)
                 )
             },
@@ -1087,7 +1088,7 @@ pub(crate) fn candidates(
                 ]
             })
             .collect();
-        columns(&["REPOSITORY", "PR", "HEAD", "TITLE"], &rows)
+        columns(&["REPOSITORY", "NUMBER", "HEAD", "TITLE"], &rows)
     };
     more(&mut out, None, list.truncated);
     Ok(out)
@@ -1249,10 +1250,14 @@ fn default_provenance(source: &serde_json::Value) -> Option<String> {
 /// layer and its revision with who saved it and when, or a file, line and the
 /// commit it was read at. A document source names its author's recorded
 /// display name, else the author, and its save time when the read returns
-/// them; an older entry without them shows the layer and revision alone. A
+/// them. Cluster member rows name the cluster whose revision they show. A
 /// defaults source reads `default`, numbered `default [N]` after its place in
 /// DEFAULTS when the read cites more than one defaults provenance.
-fn setting_source(source: &serde_json::Value, defaults: &[String]) -> String {
+fn format_setting_source(
+    source: &serde_json::Value,
+    defaults: &[String],
+    member_of: Option<&str>,
+) -> String {
     let text = |key: &str| match &source[key] {
         serde_json::Value::String(text) => Some(one_line(text)),
         serde_json::Value::Null => None,
@@ -1266,7 +1271,13 @@ fn setting_source(source: &serde_json::Value, defaults: &[String]) -> String {
             _ => "default".to_owned(),
         },
         Some("document") => {
-            let mut out = match (text("layer"), text("revision")) {
+            let mut layer = text("layer");
+            if member_of == Some("repository_clusters")
+                && let Some(id) = text("resource_id").filter(|id| !id.is_empty())
+            {
+                layer = Some(format!("cluster {id}"));
+            }
+            let mut out = match (layer, text("revision")) {
                 (Some(layer), Some(revision)) => format!("{layer} revision {revision}"),
                 (Some(layer), None) => layer,
                 (None, _) => "document".to_owned(),
@@ -1391,7 +1402,8 @@ pub(crate) fn config_explain(document: &serde_json::Value) -> anyhow::Result<Vec
             }
         }
     }
-    let setting_source = |source: &serde_json::Value| setting_source(source, &defaults);
+    let setting_source =
+        |source: &serde_json::Value| format_setting_source(source, &defaults, None);
     let ignored = document["ignored"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
@@ -1426,7 +1438,7 @@ pub(crate) fn config_explain(document: &serde_json::Value) -> anyhow::Result<Vec
                     vec![
                         format!("  {}", one_line(pointer)),
                         String::new(),
-                        setting_source(member),
+                        format_setting_source(member, &defaults, Some(key)),
                     ]
                 }))
                 .chain(ignored_here.map(|entry| {
@@ -1549,7 +1561,7 @@ struct OperationSummary {
     agent_access: String,
 }
 
-/// Show the stored scopes and value schema for each setting in registry order.
+/// Show the registry's declarations, independent of repository state and caller permissions.
 pub(crate) fn config_schema(
     document: &serde_json::Value,
     style: Style,
@@ -1558,6 +1570,8 @@ pub(crate) fn config_schema(
     struct Setting {
         key: String,
         scopes: Vec<String>,
+        writable_scopes: Option<Vec<String>>,
+        file_ownable: Option<bool>,
         schema: serde_json::Value,
     }
 
@@ -1576,6 +1590,17 @@ pub(crate) fn config_schema(
             vec![
                 one_line(&setting.key),
                 one_line(&setting.scopes.join(", ")),
+                match setting.writable_scopes.as_deref() {
+                    Some([]) => "none".to_owned(),
+                    Some(scopes) => one_line(&scopes.join(", ")),
+                    None => "unknown".to_owned(),
+                },
+                match setting.file_ownable {
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                    None => "unknown",
+                }
+                .to_owned(),
                 schema_type(&setting.schema),
                 if bounds.is_empty() {
                     "-".to_owned()
@@ -1585,9 +1610,39 @@ pub(crate) fn config_schema(
             ]
         })
         .collect();
-    let mut lines = columns(&["KEY", "SCOPE", "TYPE", "BOUNDS"], &rows);
+    let mut lines = columns(
+        &[
+            "KEY",
+            "STORED IN",
+            "API WRITES",
+            "FILE ELIGIBLE",
+            "TYPE",
+            "BOUNDS",
+        ],
+        &rows,
+    );
     let header = style.paint(Sgr::Bold, &lines[0]).to_string();
     lines[0] = header;
+    if settings
+        .iter()
+        .any(|setting| setting.key == "scheduled_reviews")
+    {
+        lines.push(String::new());
+        lines.push(
+            "For scheduled_reviews, repository under API WRITES means the API supports repository-level changes. \
+             The registry doesn’t show your access."
+                .to_owned(),
+        );
+        lines.push(
+            "Planning a change or saving the list requires admission to the Scheduled scans private beta \
+             and one of the organization’s own administrators working in a browser."
+                .to_owned(),
+        );
+        lines.push(format!(
+            "If your organization needs access, {}",
+            crate::api::private_beta_request_for("Scheduled scans")
+        ));
+    }
     Ok(lines)
 }
 
@@ -1599,11 +1654,34 @@ fn schema_bounds(schema: &serde_json::Value) -> Vec<String> {
         ("minItems", "maxItems", " items"),
     ] {
         let number = |name: &str| schema[name].as_number();
+        let unit_for = |n: &serde_json::Number| {
+            if n.as_u64() == Some(1) {
+                unit.trim_end_matches('s')
+            } else {
+                unit
+            }
+        };
         match (number(low), number(high)) {
             (Some(min), Some(max)) => bounds.push(format!("{min}–{max}{unit}")),
-            (Some(min), None) => bounds.push(format!("≥{min}{unit}")),
-            (None, Some(max)) => bounds.push(format!("≤{max}{unit}")),
+            (Some(min), None) => bounds.push(format!("≥{min}{}", unit_for(min))),
+            (None, Some(max)) => bounds.push(format!("≤{max}{}", unit_for(max))),
             (None, None) => {}
+        }
+    }
+    for (name, unit) in [
+        ("x-proofline-max-bytes", "UTF-8 bytes"),
+        (
+            "x-proofline-max-trimmed-bytes",
+            "UTF-8 bytes after trimming",
+        ),
+        ("x-proofline-max-trimmed-chars", "characters after trimming"),
+        (
+            "x-proofline-max-trimmed-utf16",
+            "UTF-16 code units after trimming",
+        ),
+    ] {
+        if let Some(max) = schema[name].as_number() {
+            bounds.push(format!("≤{max} {unit}"));
         }
     }
     if let Some(choices) = schema["enum"].as_array() {
@@ -2718,19 +2796,20 @@ mod fix_list_tests {
             }}});
             open_fixable_findings(&response, 7, Style::default()).unwrap()
         };
-        let own_key = "Connect your own model provider API key for the repository in Settings to use the Free tier, or add credits in Billing, then run the review again.";
-        let credits = "Add credits in Billing, then run the review again.";
+        let code = "The code review ran out of credits. A model manager can use the Free tier when the repository's model uses the organization's active API key, unless the organization requires zero retention. Otherwise, fund hosted credits through Billing or sales. Then run the review again.";
+        let environment = "Environment checks ran out of credits. They need hosted credits, which an organization API key does not provide. Fund them through Billing or sales, then run the review again.";
+        let both = "The code review and environment checks ran out of credits. The organization's active API key on the repository's model can cover the code review under the Free tier, unless the organization requires zero retention. Environment checks still need hosted credits through Billing or sales before you run the review again.";
         let lines = list("OUT_OF_CREDITS", "WORLD_UNAVAILABLE");
         assert_eq!(
             lines[lines.len() - 2..],
-            ["Code assessment · out of credits", own_key]
+            ["Code assessment · out of credits", code]
         );
         let lines = list("OUT_OF_CREDITS", "OUT_OF_CREDITS");
-        assert_eq!(lines.last().unwrap(), own_key);
+        assert_eq!(lines.last().unwrap(), both);
         let lines = list("MODEL_BUDGET_EXHAUSTED", "OUT_OF_CREDITS");
         assert_eq!(
             lines[lines.len() - 2..],
-            ["Code assessment · model budget exhausted", credits]
+            ["Code assessment · model budget exhausted", environment]
         );
         let lines = list("MODEL_BUDGET_EXHAUSTED", "WORLD_UNAVAILABLE");
         assert_eq!(
@@ -4382,20 +4461,6 @@ mod table_tests {
             ["No runs recorded for this pull request."]
         );
         assert_eq!(
-            candidates(&json!({"items": [], "truncated": false}), None).unwrap(),
-            ["No open pull requests to review."]
-        );
-        assert_eq!(
-            candidates(&json!({"items": [], "truncated": false}), Some("  ")).unwrap(),
-            ["No open pull requests to review."]
-        );
-        assert_eq!(
-            candidates(&json!({"items": [], "truncated": false}), Some("retries")).unwrap(),
-            [
-                "No open pull request matches \"retries\". Change the search, or leave out --search to list them all."
-            ]
-        );
-        assert_eq!(
             learnings(&json!({"items": []})).unwrap(),
             ["No learnings on this page."]
         );
@@ -4482,17 +4547,44 @@ mod table_tests {
     }
 
     #[test]
-    fn candidates_put_the_title_last() {
+    fn empty_candidates_distinguish_a_search_from_an_unfiltered_page() {
+        let empty = json!({"items": [], "truncated": false});
+        for search in [None, Some("  ")] {
+            assert_eq!(
+                candidates(&empty, search).unwrap(),
+                ["No open changes eligible for review."]
+            );
+        }
+        assert_eq!(
+            candidates(&empty, Some("  fix\u{1b}[2J  ")).unwrap(),
+            ["No review candidates match \"fix\u{FFFD}[2J\". Try another search or omit --search."]
+        );
+    }
+
+    #[test]
+    fn candidates_show_the_local_number_and_plain_title_without_guessing_the_provider() {
+        // GitLab with and without a subgroup, then GitHub Enterprise Server.
+        // None of the three rows carries a host or a provider.
+        let long = "Retry ".repeat(50);
+        let item = |path: &str, number, title: &str| {
+            json!({"repository_full_name": path, "pull_request_number": number,
+                   "title": title, "head_sha": SHA})
+        };
         let list = json!({
-            "items": [{"repository_id": "x", "repository_full_name": "acme/api",
-                       "pull_request_number": 12, "title": "Add retries", "head_sha": SHA}],
+            "items": [
+                item("acme/ops/api", 12, &format!("{long}\u{1b}[2J\n*now*")),
+                item("acme/web", 12, "Add retries"),
+                item("team/api", 7, "Fix logging"),
+            ],
             "truncated": true
         });
         assert_eq!(
-            candidates(&list, Some("retries")).unwrap(),
+            candidates(&list, None).unwrap(),
             [
-                "REPOSITORY  PR  HEAD          TITLE",
-                "acme/api    12  4b825dc642cb  Add retries",
+                "REPOSITORY    NUMBER  HEAD          TITLE",
+                &format!("acme/ops/api  12      4b825dc642cb  {long}\u{FFFD}[2J *now*"),
+                "acme/web      12      4b825dc642cb  Add retries",
+                "team/api      7       4b825dc642cb  Fix logging",
                 "More match than this list shows; narrow the filters.",
             ]
         );
@@ -4709,6 +4801,80 @@ mod table_tests {
                 "review.paths  {\"exclude\":[\"x\"],\"include\":[\"src\"]}  organization revision 9",
                 "  /exclude                                         .proofline.yaml:4 at 4b825dc642cb",
                 "  /include                                         enterprise revision 2",
+            ]
+        );
+    }
+
+    #[test]
+    fn explained_settings_identify_clusters_even_when_their_pointers_change() {
+        let source = |id: &str| {
+            json!({"kind": "document", "layer": "organization", "resource_id": id, "revision": 1,
+                   "author_display_name": "Ada Lovelace", "written_at": "2026-12-08T10:00:00Z"})
+        };
+        let mut document = json!({"explain": {
+            "repository_clusters": {
+                "source": {"kind": "document", "layer": "organization", "resource_id": "org", "revision": 9},
+                "value": [{"id": "first", "name": "Application services", "members": []},
+                          {"id": "second", "name": "Infrastructure", "members": []}],
+                "member_sources": {"/0": source("first"), "/1": source("second")}
+            },
+            "review.paths": {
+                "source": {"kind": "defaults"}, "value": {"include": ["src"]},
+                "member_sources": {"/include": source("org")}
+            }
+        }});
+        let members = |lines: &[String]| {
+            lines
+                .iter()
+                .filter(|line| line.starts_with("  /"))
+                .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect::<Vec<_>>()
+        };
+        let lines = config_explain(&document).unwrap();
+        assert!(
+            lines[1].ends_with("…  organization revision 9"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            members(&lines),
+            [
+                "/0 cluster first revision 1 by Ada Lovelace at 2026-12-08T10:00:00Z",
+                "/1 cluster second revision 1 by Ada Lovelace at 2026-12-08T10:00:00Z",
+                "/include organization revision 1 by Ada Lovelace at 2026-12-08T10:00:00Z",
+            ]
+        );
+
+        // A selected-key read after the first cluster leaves the list.
+        document["explain"]
+            .as_object_mut()
+            .unwrap()
+            .remove("review.paths");
+        let clusters = &mut document["explain"]["repository_clusters"];
+        clusters["value"].as_array_mut().unwrap().remove(0);
+        clusters["member_sources"] = json!({"/0": source("second")});
+        assert_eq!(
+            members(&config_explain(&document).unwrap()),
+            ["/0 cluster second revision 1 by Ada Lovelace at 2026-12-08T10:00:00Z"]
+        );
+    }
+
+    #[test]
+    fn explained_settings_keep_cluster_sources_without_ids_and_on_one_line() {
+        let document = json!({"explain": {"repository_clusters": {
+            "source": {"kind": "document", "layer": "organization", "revision": 9},
+            "redacted": true, "value": [{"id": "hidden"}],
+            "member_sources": {
+                "/0": {"kind": "document", "layer": "organization", "revision": 3, "author": "sam"},
+                "/1": {"kind": "document", "layer": "organization", "resource_id": "two\nlines", "revision": 4}
+            }
+        }}});
+        assert_eq!(
+            config_explain(&document).unwrap(),
+            [
+                "SETTING              VALUE     SOURCE",
+                "repository_clusters  Redacted  organization revision 9",
+                "  /0                           organization revision 3 by sam",
+                "  /1                           cluster two lines revision 4",
             ]
         );
     }
@@ -5196,10 +5362,13 @@ mod table_tests {
     fn config_schema_shows_the_registry_limits_and_choices() {
         let document = serde_json::json!({"settings": [
             {"key": "sample_percent", "scopes": ["organization", "repository"],
+             "writable_scopes": ["repository"], "file_ownable": true,
              "schema": {"type": "integer", "minimum": 0, "maximum": 100}},
             {"key": "labels", "scopes": ["repository"],
+             "writable_scopes": ["repository"], "file_ownable": false,
              "schema": {"type": "array", "maxItems": 8, "items": {"type": "string", "minLength": 1, "maxLength": 64}}},
             {"key": "depth", "scopes": ["organization"],
+             "writable_scopes": [], "file_ownable": false,
              "schema": {"type": "string", "enum": ["QUICK", "DEEP"]}},
             {"key": "proof", "scopes": ["organization"], "schema": {"$ref": "#/$defs/codeModel"}}
         ]});
@@ -5207,13 +5376,77 @@ mod table_tests {
         assert_eq!(
             lines,
             [
-                "KEY             SCOPE                     TYPE       BOUNDS",
-                "sample_percent  organization, repository  integer    0–100",
-                "labels          repository                array      ≤8 items, each 1–64 characters",
-                "depth           organization              string     QUICK, DEEP",
-                "proof           organization              codeModel  -",
+                "KEY             STORED IN                 API WRITES  FILE ELIGIBLE  TYPE       BOUNDS",
+                "sample_percent  organization, repository  repository  yes            integer    0–100",
+                "labels          repository                repository  no             array      ≤8 items, each 1–64 characters",
+                "depth           organization              none        no             string     QUICK, DEEP",
+                "proof           organization              unknown     unknown        codeModel  -",
             ]
         );
+    }
+
+    #[test]
+    fn config_schema_explains_scheduled_reviews_only_when_listed() {
+        let schedules = json!({"key": "scheduled_reviews", "scopes": ["repository"],
+            "writable_scopes": ["repository"], "file_ownable": false, "schema": {"type": "array"}});
+        let other = json!({"key": "review_drafts", "scopes": ["repository"],
+            "schema": {"type": "boolean"}});
+        for settings in [json!([schedules]), json!([other, schedules])] {
+            let document = json!({"settings": settings});
+            let lines = config_schema(&document, Style::default()).unwrap();
+            let text = lines.join("\n");
+            assert_eq!(
+                text.matches("Scheduled scans private beta").count(),
+                1,
+                "{text}"
+            );
+            for phrase in [
+                "repository under API WRITES means the API supports repository-level changes",
+                "The registry doesn’t show your access",
+                "Planning a change or saving the list",
+                "organization’s own administrators",
+                "in a browser",
+                "Settings → Workspace → General & Notifications → Private beta",
+                "“Request access” for Scheduled scans",
+            ] {
+                assert!(text.contains(phrase), "missing {phrase:?}: {text}");
+            }
+            let colored = config_schema(&document, crate::style::Color::Always.stdout()).unwrap();
+            assert_eq!(colored[1..], lines[1..]);
+        }
+
+        let filtered = json!({"settings": [other]});
+        let lines = config_schema(&filtered, Style::default()).unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+    }
+
+    #[test]
+    fn config_schema_distinguishes_encoded_and_trimmed_lengths() {
+        let layers = ["enterprise", "organization", "repository"];
+        let document = serde_json::json!({"settings": [
+            {"key": "labels_include", "scopes": layers, "writable_scopes": layers, "file_ownable": true,
+             "schema": {"type": "array", "maxItems": 128, "items": {
+                 "type": "string", "minLength": 1, "maxLength": 256, "x-proofline-max-bytes": 256}}},
+            {"key": "paths_include", "scopes": layers, "writable_scopes": layers, "file_ownable": true,
+             "schema": {"type": "array", "maxItems": 128, "items": {
+                 "type": "string", "minLength": 1, "maxLength": 512, "x-proofline-max-bytes": 512}}},
+            {"key": "guideline_paths", "scopes": ["repository"], "writable_scopes": ["repository"],
+             "file_ownable": false, "schema": {"type": "array", "maxItems": 20, "items": {
+                 "type": "string", "minLength": 1, "x-proofline-max-trimmed-bytes": 1024}}},
+            {"key": "custom_provider_name", "scopes": ["organization"],
+             "schema": {"type": "string", "x-proofline-max-trimmed-utf16": 80}},
+            {"key": "other", "scopes": ["repository"],
+             "schema": {"type": "string", "x-proofline-max-trimmed-chars": 17, "x-proofline-max-bytes": 42}}
+        ]});
+        let lines = config_schema(&document, Style::default()).unwrap();
+        assert!(lines[1].ends_with("≤128 items, each 1–256 characters, each ≤256 UTF-8 bytes"));
+        assert!(lines[2].ends_with("≤128 items, each 1–512 characters, each ≤512 UTF-8 bytes"));
+        assert!(
+            lines[3]
+                .ends_with("≤20 items, each ≥1 character, each ≤1024 UTF-8 bytes after trimming")
+        );
+        assert!(lines[4].ends_with("≤80 UTF-16 code units after trimming"));
+        assert!(lines[5].ends_with("≤42 UTF-8 bytes, ≤17 characters after trimming"));
     }
 
     #[test]
@@ -5561,9 +5794,24 @@ pub(crate) fn config_summary(
         _ => anyhow::bail!("the service's configuration read names no target"),
     };
     let mut out = vec![style.paint(Sgr::Bold, &target).to_string()];
-    if let Some(reason) = served_word(&configuration["configuration_unavailable"]) {
+    let unavailable = &configuration["configuration_unavailable"];
+    let withheld = if unavailable == "REPOSITORY_ACCESS_LOST" {
+        out.push(
+            "Configuration unavailable: Proofline no longer has access to this repository."
+                .to_owned(),
+        );
+        true
+    } else if let Some(reason) = served_word(unavailable) {
         out.push(format!("Configuration unavailable: {reason}"));
-    }
+        true
+    } else if kind == Some("REPOSITORY") {
+        let withheld = withheld_settings(data, configuration, prefix);
+        let found = !withheld.is_empty();
+        out.extend(withheld);
+        found
+    } else {
+        false
+    };
     out.push(String::new());
     if environments.is_empty() {
         out.push("No environments.".to_owned());
@@ -5575,17 +5823,19 @@ pub(crate) fn config_summary(
     }
     out.push(String::new());
     let problems = data["problems"].as_array().map_or(&[][..], Vec::as_slice);
-    if problems.is_empty() {
-        out.push("No setup problems.".to_owned());
-    } else {
+    // An empty list beside withheld settings is no all-clear.
+    if !problems.is_empty() {
         out.push(style.paint(Sgr::Bold, "Problems").to_string());
         out.extend(
             problems
                 .iter()
                 .map(|problem| summary_problem(problem, prefix)),
         );
+        out.push(String::new());
+    } else if !withheld {
+        out.push("No setup problems.".to_owned());
+        out.push(String::new());
     }
-    out.push(String::new());
     let pending = &configuration["pending_changes"];
     let list = |key: &str| pending[key].as_array().map_or(&[][..], Vec::as_slice);
     let (sensitive, ordinary) = (list("sensitive"), list("ordinary"));
@@ -5614,6 +5864,37 @@ pub(crate) fn config_summary(
         style.paint(Sgr::Bold, "--json")
     ));
     Ok(out)
+}
+
+/// The effective settings a repository read withheld, as
+/// `effective_settings: {"effective": null, "error": {...}}`: the service's
+/// explanation and, for a retryable error, the read to run again. Empty
+/// when the settings were read or an older service sends no such field.
+fn withheld_settings(
+    data: &serde_json::Value,
+    configuration: &serde_json::Value,
+    prefix: &str,
+) -> Vec<String> {
+    let settings = &configuration["effective_settings"];
+    let error = &settings["error"];
+    if !settings["effective"].is_null() || !error.is_object() {
+        return Vec::new();
+    }
+    let mut out = vec![served_text(&error["message"]).map_or_else(
+        || "Effective settings unavailable.".to_owned(),
+        |message| format!("Effective settings unavailable: {message}"),
+    )];
+    if error["retryable"] == true {
+        let repository = data
+            .pointer("/target/repository_id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| uuid::Uuid::parse_str(id).ok());
+        out.push(repository.map_or_else(
+            || "Retry the read.".to_owned(),
+            |id| format!("Retry with `{prefix}config get --repo {id}`."),
+        ));
+    }
+    out
 }
 
 fn summary_operation(change: &serde_json::Value) -> String {
@@ -5881,6 +6162,101 @@ mod config_summary_tests {
                 "",
                 "Problems",
                 "  prod  Unreported deployments  cleared at the code host",
+                "",
+                "No pending changes.",
+                "",
+                "--json prints the complete document.",
+            ]
+        );
+    }
+
+    /// A repository read that withheld its effective settings names that
+    /// read, keeps the inventory and pending approvals, and prints no
+    /// all-clear for its empty problem list (#80252).
+    #[test]
+    fn withheld_effective_settings_are_reported_without_an_all_clear() {
+        let approval =
+            format!("https://proofline.sh/orgs/by-id/{ORG}/configuration-changes/{CHANGE}");
+        let read = |error: Value| {
+            result(
+                json!({"kind": "REPOSITORY", "repository_id": REPOSITORY}),
+                json!({
+                    "repository": {"full_name": {"untrusted_text": "acme/web"}},
+                    "effective_settings": {"effective": null, "error": error},
+                    "environments": [{"id": ENVIRONMENT, "external_key": "prod",
+                                      "participation": "DEPLOYS"}],
+                    "pending_changes": {"ordinary": [], "sensitive": [
+                        {"change_id": CHANGE, "operation": "security_policy.update",
+                         "approval_url": approval},
+                    ]},
+                }),
+                json!([]),
+            )
+        };
+        let retryable = read(json!({
+            "code": "BACKEND_UNAVAILABLE", "retryable": true,
+            "message": "The repository's configuration file\n at its default branch is not read yet; retry shortly.",
+        }));
+        let gone = read(json!({
+            "code": "RESOURCE_NOT_FOUND", "message": "Repository not found.", "retryable": false,
+        }));
+        let rest = [
+            String::new(),
+            "Environments".to_owned(),
+            "  prod  deploys".to_owned(),
+            String::new(),
+            "Pending changes".to_owned(),
+            format!("  security_policy.update  approve at {approval}"),
+            String::new(),
+            "--json prints the complete document.".to_owned(),
+        ];
+        let expected = |head: &[String]| [head, &rest[..]].concat();
+        assert_eq!(
+            summary(&retryable),
+            expected(&[
+                "Repository acme/web".to_owned(),
+                "Effective settings unavailable: The repository's configuration file  at its default branch is not read yet; retry shortly.".to_owned(),
+                format!("Retry with `proofline config get --repo {REPOSITORY}`."),
+            ])
+        );
+        assert_eq!(
+            summary(&gone),
+            expected(&[
+                "Repository acme/web".to_owned(),
+                "Effective settings unavailable: Repository not found.".to_owned(),
+            ])
+        );
+
+        // Problems the read found stay listed.
+        let mut problem = retryable;
+        problem["structuredContent"]["data"]["problems"] = json!([
+            {"kind": "UNREVIEWED_PULL_REQUESTS", "reason": "TRIGGER_DISABLED",
+             "cleared_by": "CONSOLE", "repair": null},
+        ]);
+        assert!(summary(&problem).contains(
+            &"  Unreviewed pull requests: trigger disabled  cleared in the console".to_owned()
+        ));
+    }
+
+    /// A repository Proofline lost access to gets one explanation, and its
+    /// empty problem list prints no all-clear.
+    #[test]
+    fn lost_repository_access_is_explained_once() {
+        let document = result(
+            json!({"kind": "REPOSITORY", "repository_id": REPOSITORY}),
+            json!({
+                "repository": {"full_name": {"untrusted_text": "acme/web"}},
+                "configuration_unavailable": "REPOSITORY_ACCESS_LOST",
+            }),
+            json!([]),
+        );
+        assert_eq!(
+            summary(&document),
+            [
+                "Repository acme/web",
+                "Configuration unavailable: Proofline no longer has access to this repository.",
+                "",
+                "No environments.",
                 "",
                 "No pending changes.",
                 "",

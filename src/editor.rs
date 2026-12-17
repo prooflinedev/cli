@@ -22,6 +22,10 @@ pub(crate) struct EditorResult<'a> {
     head: Option<String>,
     /// The provider's current head, when the server records one.
     current_head: Option<String>,
+    /// The repository's recorded source provider (`github`, `gitlab` or
+    /// `git`), which names the change the heads belong to. Null when the
+    /// server reports none.
+    source_provider: Option<&'a str>,
     /// The review's subjects, as the API returned them.
     subjects: &'a Value,
     /// `checked`, `not checked` or `unknown`; null when the server records no
@@ -141,6 +145,7 @@ pub(crate) fn result<'a>(
             .and_then(Value::as_str)
             .map(str::to_ascii_lowercase),
         head,
+        source_provider: raw.get("source_provider").and_then(Value::as_str),
         subjects: raw
             .get("subjects")
             .filter(|subjects| subjects.is_array())

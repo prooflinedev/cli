@@ -1,5 +1,6 @@
 //! Captures a metadata-only snapshot of a PostgreSQL database's catalog in
-//! customer CI and uploads it under the job's GitHub Actions identity.
+//! customer CI and uploads it under the job's GitHub Actions or GitLab CI
+//! identity.
 //!
 //! `psql` runs the fixed, read-only projection and connects through libpq's
 //! own environment (`PGHOST`, `PGUSER`, `PGPASSWORD`, `PGSERVICE` and the
@@ -16,14 +17,15 @@ use anyhow::{Context as _, bail};
 use clap::{Args, Subcommand};
 use reqwest::StatusCode;
 use reqwest::header;
-use secrecy::ExposeSecret as _;
+use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use uuid::Uuid;
 
 use crate::api::{ApiError, Http};
-use crate::github_actions::Issuer;
-use crate::text::terminal_safe;
+use crate::gitlab_ci::{self, Refusal};
+use crate::origin::Origin;
+use crate::{github_actions, text};
 
 /// The fixed catalog projection the server evaluates. The server checks that
 /// this copy matches its own byte for byte.
@@ -40,7 +42,13 @@ const DEFAULT_TIMEOUT_SECONDS: u64 = 180;
 /// The longest deadline `--timeout` accepts.
 const MAX_TIMEOUT_SECONDS: u64 = 600;
 /// The top-level members of the projection, and no others.
-const SNAPSHOT_KEYS: [&str; 4] = ["complete", "observed_at_ms", "connection_limits", "tables"];
+const SNAPSHOT_KEYS: [&str; 5] = [
+    "complete",
+    "observed_at_ms",
+    "connection_limits",
+    "tables",
+    "sequences",
+];
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
@@ -49,9 +57,10 @@ pub(crate) enum Command {
     /// Capture the catalog snapshot and upload it for a registered database.
     ///
     /// Runs only in a GitHub Actions job that grants `permissions: id-token:
-    /// write`: the job's OIDC identity authenticates the upload, so the
-    /// workflow stores no Proofline secret. Prints the upload ID that pins
-    /// this snapshot. Retrying the same job attempt returns the same ID.
+    /// write`, or a GitLab CI job whose `PROOFLINE_ID_TOKEN` ID token names
+    /// this origin's `/ci` audience: the job's identity authenticates the
+    /// upload, so the pipeline stores no Proofline secret. Prints the upload
+    /// ID that pins this snapshot. Retrying the same job returns the same ID.
     Upload(UploadArgs),
 }
 
@@ -157,19 +166,74 @@ pub(crate) async fn capture_command(args: &CaptureArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The CI job identity that authenticates an upload.
+#[derive(Debug)]
+enum Identity {
+    GitHubActions(github_actions::Issuer),
+    GitLab(gitlab_ci::Issuer),
+}
+
+impl Identity {
+    /// The job's identity: GitHub Actions' OIDC issuer when the job grants
+    /// one, else GitLab CI's ID token when GitLab runs the job. Anything else
+    /// is refused with what the job must declare.
+    fn choose(
+        origin: &Origin,
+        github: Option<github_actions::Issuer>,
+        gitlab: Option<Result<gitlab_ci::Issuer, Refusal>>,
+    ) -> anyhow::Result<Self> {
+        let entry = gitlab_ci::id_tokens_entry(origin);
+        match (github, gitlab) {
+            (Some(issuer), _) => Ok(Self::GitHubActions(issuer)),
+            (None, Some(Ok(issuer))) => Ok(Self::GitLab(issuer)),
+            (None, Some(Err(Refusal::Missing))) => bail!(
+                "postgres-catalog upload authenticates with the GitLab CI job's ID token, \
+                 and this job has no {}. Add {entry} to the job",
+                gitlab_ci::ID_TOKEN
+            ),
+            (None, Some(Err(Refusal::OtherAudience))) => bail!(
+                "postgres-catalog upload authenticates with the GitLab CI job's ID token, \
+                 and {} is not signed for {}. Declare it as {entry}",
+                gitlab_ci::ID_TOKEN,
+                origin.join(["ci"])
+            ),
+            (None, None) => bail!(
+                "postgres-catalog upload authenticates with the CI job's identity and found none. \
+                 In GitHub Actions, grant the job `permissions: id-token: write`. \
+                 In GitLab CI, add {entry} to the job"
+            ),
+        }
+    }
+
+    /// The bearer for the upload and the CI route that accepts it.
+    async fn credential(&self, http: &Http) -> anyhow::Result<(SecretString, &'static str)> {
+        match self {
+            Self::GitHubActions(issuer) => Ok((issuer.token(http).await?, "github-actions")),
+            Self::GitLab(issuer) => Ok((issuer.id_token().clone(), "gitlab")),
+        }
+    }
+}
+
+/// The upload route of `provider` for `binding`.
+fn upload_url(origin: &Origin, provider: &str, binding: Uuid) -> url::Url {
+    let mut url = origin.join(["api", "v1", "ci", provider, "postgres-catalog"]);
+    url.query_pairs_mut()
+        .append_pair("binding_id", &binding.to_string());
+    url
+}
+
 pub(crate) async fn upload_command(http: Http, args: &UploadArgs) -> anyhow::Result<()> {
-    let Some(issuer) = Issuer::from_environment() else {
-        bail!(
-            "postgres-catalog upload authenticates with the GitHub Actions job's OIDC identity, \
-             and ACTIONS_ID_TOKEN_REQUEST_URL and ACTIONS_ID_TOKEN_REQUEST_TOKEN are not set. \
-             Run it in a GitHub Actions job that grants `permissions: id-token: write`"
-        );
-    };
+    let origin = http.origin();
+    let identity = Identity::choose(
+        origin,
+        github_actions::Issuer::from_environment(),
+        gitlab_ci::Issuer::from_variables(origin, gitlab_ci::variable),
+    )?;
     let snapshot = capture(&args.psql).await?;
     if let Some(path) = &args.snapshot_out {
         write_snapshot(path, &snapshot).await?;
     }
-    let accepted = upload(&http, &issuer, args.binding, snapshot).await?;
+    let accepted = upload(&http, &identity, args.binding, snapshot).await?;
     let mut stdout = std::io::stdout().lock();
     if args.json {
         serde_json::to_writer(&mut stdout, &accepted)?;
@@ -327,7 +391,7 @@ fn redact(stderr: &[u8], password: &str) -> String {
     } else {
         text.replace(password, "[redacted]")
     };
-    terminal_safe(&text)
+    text::terminal_safe(&text)
 }
 
 /// The snapshot document from psql's output: one JSON object line with
@@ -362,21 +426,17 @@ fn validate(mut output: Vec<u8>) -> anyhow::Result<Vec<u8>> {
 /// returns the first upload's ID.
 async fn upload(
     http: &Http,
-    issuer: &Issuer,
+    identity: &Identity,
     binding: Uuid,
     snapshot: Vec<u8>,
 ) -> anyhow::Result<Accepted> {
-    let identity = issuer.token(http).await?;
-    let mut url = http
-        .origin()
-        .join(["api", "v1", "ci", "github-actions", "postgres-catalog"]);
-    url.query_pairs_mut()
-        .append_pair("binding_id", &binding.to_string());
+    let (bearer, provider) = identity.credential(http).await?;
+    let url = upload_url(http.origin(), provider, binding);
     let mut delay = 1;
     for attempt in 1..=UPLOAD_ATTEMPTS {
         let request = http
             .post(url.clone())
-            .bearer_auth(identity.expose_secret())
+            .bearer_auth(bearer.expose_secret())
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "application/json")
             .body(snapshot.clone());
@@ -422,7 +482,107 @@ async fn upload(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_SNAPSHOT_BYTES, redact, script, validate};
+    use base64::Engine as _;
+    use secrecy::{ExposeSecret as _, SecretString};
+    use uuid::Uuid;
+
+    use super::{Identity, MAX_SNAPSHOT_BYTES, redact, script, upload_url, validate};
+    use crate::github_actions;
+    use crate::gitlab_ci::{self, Refusal};
+    use crate::origin::Origin;
+
+    /// An unsigned ID token whose claims name `audience`.
+    fn id_token(audience: &str) -> String {
+        let encode = |part: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(part);
+        format!(
+            "{}.{}.signature",
+            encode("{}"),
+            encode(&format!(r#"{{"aud":"{audience}"}}"#))
+        )
+    }
+
+    fn gitlab_job(
+        origin: &Origin,
+        token: Option<String>,
+    ) -> Option<Result<gitlab_ci::Issuer, Refusal>> {
+        gitlab_ci::Issuer::from_variables(origin, |name| match name {
+            "GITLAB_CI" => Some("true".to_owned()),
+            gitlab_ci::ID_TOKEN => token.clone(),
+            _ => None,
+        })
+    }
+
+    fn github_job() -> github_actions::Issuer {
+        github_actions::Issuer::new(
+            url::Url::parse("https://token.actions.example/request").unwrap(),
+            SecretString::from("request-token"),
+        )
+    }
+
+    #[test]
+    fn github_actions_uploads_to_its_route() {
+        let origin = Origin::parse("https://app.proofline.sh").unwrap();
+        let identity = Identity::choose(&origin, Some(github_job()), None).unwrap();
+        assert!(matches!(identity, Identity::GitHubActions(_)));
+        let binding = Uuid::nil();
+        assert_eq!(
+            upload_url(&origin, "github-actions", binding).as_str(),
+            format!(
+                "https://app.proofline.sh/api/v1/ci/github-actions/postgres-catalog?binding_id={binding}"
+            )
+        );
+    }
+
+    #[test]
+    fn a_gitlab_job_uploads_with_its_id_token_to_a_self_managed_origin() {
+        let origin = Origin::parse("https://proofline.acme.example").unwrap();
+        let token = id_token("https://proofline.acme.example/ci");
+        let identity =
+            Identity::choose(&origin, None, gitlab_job(&origin, Some(token.clone()))).unwrap();
+        let Identity::GitLab(issuer) = identity else {
+            panic!("expected the GitLab issuer, got {identity:?}");
+        };
+        assert_eq!(issuer.id_token().expose_secret(), token);
+        let binding = Uuid::from_u128(7);
+        assert_eq!(
+            upload_url(&origin, "gitlab", binding).as_str(),
+            format!(
+                "https://proofline.acme.example/api/v1/ci/gitlab/postgres-catalog?binding_id={binding}"
+            )
+        );
+    }
+
+    #[test]
+    fn a_job_without_its_token_is_refused_with_what_each_provider_needs() {
+        let origin = Origin::parse("https://proofline.acme.example").unwrap();
+        let entry = "id_tokens: { PROOFLINE_ID_TOKEN: { aud: https://proofline.acme.example/ci } }";
+        let refusal = |gitlab| {
+            Identity::choose(&origin, None, gitlab)
+                .unwrap_err()
+                .to_string()
+        };
+        let outside = refusal(None);
+        assert!(
+            outside.contains("permissions: id-token: write"),
+            "{outside}"
+        );
+        assert!(outside.contains(entry), "{outside}");
+        let missing = refusal(gitlab_job(&origin, None));
+        assert!(missing.contains("has no PROOFLINE_ID_TOKEN"), "{missing}");
+        assert!(missing.contains(entry), "{missing}");
+        let foreign_token = id_token("https://app.proofline.sh/ci");
+        let other = refusal(gitlab_job(&origin, Some(foreign_token.clone())));
+        assert!(
+            other.contains("is not signed for https://proofline.acme.example/ci"),
+            "{other}"
+        );
+        assert!(!other.contains(&foreign_token), "{other}");
+        // GitHub Actions' issuer still wins when both are present.
+        assert!(matches!(
+            Identity::choose(&origin, Some(github_job()), gitlab_job(&origin, None)),
+            Ok(Identity::GitHubActions(_))
+        ));
+    }
 
     #[test]
     fn script_runs_the_projection_in_one_read_only_transaction() {
@@ -463,22 +623,23 @@ mod tests {
     #[test]
     fn only_one_projection_object_is_accepted() {
         let document =
-            br#"{"tables": [], "complete": true, "observed_at_ms": 1, "connection_limits": null}"#;
+            br#"{"tables": [], "sequences": [], "complete": true, "observed_at_ms": 1, "connection_limits": null}"#;
         let mut line = document.to_vec();
         line.push(b'\n');
         assert_eq!(validate(line).unwrap(), document);
         for refused in [
             &b"[]\n"[..],
             b"",
-            br#"{"tables": [], "complete": true, "observed_at_ms": 1}"#,
-            br#"{"tables": [], "complete": true, "observed_at_ms": 1, "connection_limits": null, "definition": "x"}"#,
-            br#"{"tables": [], "complete": true, "observed_at_ms": 1, "connection_limits": null}
+            br#"{"tables": [], "complete": true, "observed_at_ms": 1, "connection_limits": null}"#,
+            br#"{"tables": [], "sequences": [], "complete": true, "observed_at_ms": 1}"#,
+            br#"{"tables": [], "sequences": [], "complete": true, "observed_at_ms": 1, "connection_limits": null, "definition": "x"}"#,
+            br#"{"tables": [], "sequences": [], "complete": true, "observed_at_ms": 1, "connection_limits": null}
 {}"#,
         ] {
             assert!(validate(refused.to_vec()).is_err(), "{refused:?}");
         }
         let mut large =
-            br#"{"tables": [], "complete": true, "observed_at_ms": 1, "connection_limits": ""#
+            br#"{"tables": [], "sequences": [], "complete": true, "observed_at_ms": 1, "connection_limits": ""#
                 .to_vec();
         large.resize(MAX_SNAPSHOT_BYTES, b'x');
         large.extend_from_slice(b"\"}");

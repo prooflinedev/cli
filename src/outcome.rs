@@ -222,15 +222,20 @@ pub(crate) fn code_gap(code: &CodeAssessment) -> Option<Vec<String>> {
 /// The public cause of a review that credits could not pay for.
 pub(crate) const OUT_OF_CREDITS: &str = "OUT_OF_CREDITS";
 
-/// The next step for a review that credits could not pay for. An own model
-/// provider key funds code reviews only, so an environment assessment alone
-/// out of credits names adding credits alone.
+/// The next step for a review that credits could not pay for. An organization
+/// model provider key can fund eligible code reviews only, so each combination
+/// says which part a key can cover and which needs hosted credits.
 pub(crate) fn credit_repair(code: bool, environment: bool) -> Option<&'static str> {
     match (code, environment) {
-        (true, _) => Some(
-            "Connect your own model provider API key for the repository in Settings to use the Free tier, or add credits in Billing, then run the review again.",
+        (true, false) => Some(
+            "The code review ran out of credits. A model manager can use the Free tier when the repository's model uses the organization's active API key, unless the organization requires zero retention. Otherwise, fund hosted credits through Billing or sales. Then run the review again.",
         ),
-        (false, true) => Some("Add credits in Billing, then run the review again."),
+        (false, true) => Some(
+            "Environment checks ran out of credits. They need hosted credits, which an organization API key does not provide. Fund them through Billing or sales, then run the review again.",
+        ),
+        (true, true) => Some(
+            "The code review and environment checks ran out of credits. The organization's active API key on the repository's model can cover the code review under the Free tier, unless the organization requires zero retention. Environment checks still need hosted credits through Billing or sales before you run the review again.",
+        ),
         (false, false) => None,
     }
 }

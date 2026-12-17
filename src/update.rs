@@ -112,8 +112,9 @@ pub fn on_invocation() {
 
 /// Arguments whose commands print for a script, Git or a long-running
 /// session, so an update notice there would corrupt what they read.
-const QUIET_ARGUMENTS: [&str; 21] = [
+const QUIET_ARGUMENTS: [&str; 22] = [
     "reviews",
+    "walkthrough",
     "routing",
     "rules-applied",
     "run",

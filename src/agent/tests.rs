@@ -14,10 +14,10 @@ use clap::Parser as _;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::config::{ClaudeEntry, Launch};
+use super::config::ClaudeEntry;
 use super::{
-    Client, InstallArgs, InstallEnvironment, InstallError, McpPolicy, Outcome, Scope, SignIn,
-    ca_cert_argument, claude_mcp_policy, install, sign_in_hint,
+    Client, InstallArgs, InstallEnvironment, InstallError, McpPolicy, Outcome, Scope,
+    claude_mcp_policy, install, sign_in_hint,
 };
 use crate::origin::Origin;
 use crate::{Cli, Command as CliCommand};
@@ -46,33 +46,11 @@ fn invoke(
     origin: &Origin,
     codex_home: Option<&Path>,
 ) -> Invocation {
-    invoke_with(
-        home,
-        client,
-        print,
-        input,
-        &Launch {
-            origin,
-            ca_cert: None,
-        },
-        codex_home,
-    )
-}
-
-fn invoke_with(
-    home: &Path,
-    client: Client,
-    print: bool,
-    input: &mut impl BufRead,
-    launch: &Launch<'_>,
-    codex_home: Option<&Path>,
-) -> Invocation {
     let mut output = Vec::new();
     let mut diagnostics = Vec::new();
     let result = install(
         &InstallEnvironment {
             home,
-            printed_ca_cert: None,
             codex_home: codex_home.map(Path::as_os_str),
             claude_profile: None,
             managed: &home.join("managed-mcp.json"),
@@ -86,8 +64,7 @@ fn invoke_with(
             if_present: false,
             quiet: false,
         },
-        launch,
-        &|| SignIn::Device,
+        origin,
         input,
         &mut output,
         &mut diagnostics,
@@ -142,25 +119,13 @@ fn configuration(client: Client) -> Vec<u8> {
 }
 
 fn assert_new_server(client: Client, server: &Value, selected_origin: &str) {
-    assert_eq!(
-        server["command"],
-        std::env::current_exe().unwrap().to_str().unwrap()
-    );
-    assert_eq!(
-        server["args"],
-        json!(["--base-url", selected_origin, "mcp"])
-    );
-    assert_eq!(
-        server.as_object().unwrap().len(),
-        if matches!(client, Client::Cursor | Client::ClaudeCode) {
-            3
-        } else {
-            2
-        }
-    );
-    if matches!(client, Client::Cursor | Client::ClaudeCode) {
-        assert_eq!(server["type"], "stdio");
-    }
+    let url = format!("{selected_origin}/mcp");
+    let expected = match client {
+        Client::ClaudeCode => json!({"type": "http", "url": url}),
+        Client::Gemini => json!({"httpUrl": url}),
+        Client::Codex | Client::Cursor | Client::Kiro => json!({"url": url}),
+    };
+    assert_eq!(server, &expected, "{client}");
 }
 
 fn entries(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
@@ -186,7 +151,7 @@ fn entries(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
 }
 
 #[test]
-fn all_clients_preserve_private_settings_and_add_only_the_launcher() {
+fn all_clients_preserve_private_settings_and_add_only_the_hosted_server() {
     for client in CLIENTS {
         let home = TempDir::new().unwrap();
         let original = configuration(client);
@@ -210,20 +175,11 @@ fn all_clients_preserve_private_settings_and_add_only_the_launcher() {
                     .unwrap()
                     .remove("proofline")
                     .unwrap();
-                assert_eq!(
-                    server["command"].as_str(),
-                    std::env::current_exe().unwrap().to_str()
+                assert_new_server(
+                    client,
+                    &serde_json::to_value(&server).unwrap(),
+                    "https://proofline.sh",
                 );
-                assert_eq!(
-                    server["args"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|value| value.as_str().unwrap())
-                        .collect::<Vec<_>>(),
-                    ["--base-url", "https://proofline.sh", "mcp"]
-                );
-                assert_eq!(server.as_table().unwrap().len(), 2);
                 assert_eq!(parsed, expected);
             }
             Client::ClaudeCode | Client::Cursor | Client::Gemini | Client::Kiro => {
@@ -254,65 +210,72 @@ fn all_clients_preserve_private_settings_and_add_only_the_launcher() {
 }
 
 #[test]
-fn an_explicit_ca_bundle_reaches_the_installed_and_printed_entries() {
-    let origin = origin();
-    let bundle = "/etc/corp certs/root.pem";
-    let launch = Launch {
-        origin: &origin,
-        ca_cert: Some(bundle),
-    };
-    for client in [Client::ClaudeCode, Client::Codex] {
-        for print in [true, false] {
-            let home = TempDir::new().unwrap();
-            let result = invoke_with(
-                home.path(),
-                client,
-                print,
-                &mut Cursor::new(b"yes\n"),
-                &launch,
-                None,
-            );
-            let entry = if print {
-                assert_eq!(result.result.unwrap(), Outcome::Printed);
-                result.output
-            } else {
-                assert_eq!(result.result.unwrap(), Outcome::Installed);
-                fs::read_to_string(target(home.path(), client)).unwrap()
-            };
-            let args: Vec<String> = if client == Client::Codex {
-                let parsed: toml::Value = toml::from_str(&entry).unwrap();
-                parsed["mcp_servers"]["proofline"]["args"]
-                    .clone()
-                    .try_into()
-                    .unwrap()
-            } else {
-                let parsed: Value = serde_json::from_str(&entry).unwrap();
-                serde_json::from_value(parsed["mcpServers"]["proofline"]["args"].clone()).unwrap()
-            };
-            assert_eq!(
-                args,
-                [
-                    "--base-url",
-                    "https://proofline.sh",
-                    "--ca-cert",
-                    bundle,
-                    "mcp"
-                ],
-                "{client} print={print}"
-            );
-        }
+fn install_replaces_a_legacy_stdio_entry_with_the_hosted_server_of_its_base_url() {
+    let staging = Origin::parse("https://staging.example:8443").unwrap();
+    for client in CLIENTS {
+        let home = TempDir::new().unwrap();
+        let legacy = if client == Client::Codex {
+            format!(
+                "[mcp_servers.proofline]\ncommand = \"/usr/local/bin/proofline\"\nargs = [\"--base-url\", \"https://old.example\", \"--ca-cert\", \"/etc/ssl/root.pem\", \"mcp\"]\n\n[mcp_servers.other]\ncommand = \"other\"\nenv = {{ SECRET = \"{PRIVATE}\" }}\n"
+            )
+            .into_bytes()
+        } else {
+            serde_json::to_vec(&json!({"mcpServers": {
+                "proofline": {"command": "/usr/local/bin/proofline", "args": ["--base-url", "https://old.example", "mcp"]},
+                "other": {"command": "other", "env": {"SECRET": PRIVATE}}
+            }}))
+            .unwrap()
+        };
+        let path = seed(home.path(), client, &legacy);
+        let result = invoke(
+            home.path(),
+            client,
+            false,
+            &mut Cursor::new(b"yes\n"),
+            &staging,
+            None,
+        );
+        assert_eq!(result.result.unwrap(), Outcome::Installed, "{client}");
+        assert!(
+            result.diagnostics.contains(&format!(
+                "Replace the retired proofline stdio entry in {} with this {client} server",
+                path.display()
+            )),
+            "{}",
+            result.diagnostics
+        );
+        assert!(!result.diagnostics.contains(PRIVATE));
+        let actual = fs::read_to_string(&path).unwrap();
+        assert!(actual.contains(PRIVATE), "{client}");
+        let server = if client == Client::Codex {
+            let parsed: toml::Value = toml::from_str(&actual).unwrap();
+            serde_json::to_value(&parsed["mcp_servers"]["proofline"]).unwrap()
+        } else {
+            serde_json::from_str::<Value>(&actual).unwrap()["mcpServers"]["proofline"].clone()
+        };
+        assert_new_server(client, &server, "https://staging.example:8443");
+
+        let replay = confirmed(home.path(), client);
+        assert_eq!(replay.result.unwrap(), Outcome::Existing);
+        assert_eq!(fs::read_to_string(&path).unwrap(), actual);
     }
 }
 
 #[test]
-fn a_relative_ca_bundle_registers_as_an_absolute_path() {
-    let registered = ca_cert_argument(PathBuf::from("corp.pem")).unwrap();
-    assert!(Path::new(&registered).is_absolute());
-    assert!(registered.ends_with("corp.pem"));
-    assert_eq!(
-        ca_cert_argument(PathBuf::from("/etc/corp.pem")).unwrap(),
-        "/etc/corp.pem"
-    );
+fn a_custom_base_url_reaches_the_printed_hosted_entry() {
+    let staging = Origin::parse("https://staging.example").unwrap();
+    for client in CLIENTS {
+        let home = TempDir::new().unwrap();
+        let result = invoke(home.path(), client, true, &mut io::empty(), &staging, None);
+        assert_eq!(result.result.unwrap(), Outcome::Printed);
+        assert!(
+            result.output.contains("https://staging.example/mcp"),
+            "{client}: {}",
+            result.output
+        );
+        assert!(!result.output.contains("proofline.sh"));
+        assert!(!result.output.contains("command"));
+    }
 }
 
 #[test]
@@ -497,17 +460,10 @@ fn toml_inline_tables_and_separate_arguments_round_trip_in_unicode_homes() {
         parsed["mcp_servers"]["other"]["args"][0].as_str(),
         Some("x y")
     );
-    let args: Vec<&str> = parsed["mcp_servers"]["proofline"]["args"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|value| value.as_str().unwrap())
-        .collect();
-    assert_eq!(args, ["--base-url", "http://[::1]:8080", "mcp"]);
-    let cli =
-        Cli::try_parse_from(std::iter::once("proofline").chain(args.iter().copied())).unwrap();
-    assert_eq!(cli.base_url, "http://[::1]:8080");
-    assert!(matches!(cli.command, CliCommand::Mcp));
+    assert_eq!(
+        parsed["mcp_servers"]["proofline"]["url"].as_str(),
+        Some("http://[::1]:8080/mcp")
+    );
     for client in [
         Client::ClaudeCode,
         Client::Cursor,
@@ -1053,68 +1009,50 @@ fn install_warns_when_the_managed_policy_blocks_proofline_and_still_writes() {
 }
 
 #[test]
-fn sign_in_hint_names_the_mcp_consent_on_clerk_and_device_login_elsewhere() {
-    let clerk = sign_in_hint("proofline", &origin(), None, SignIn::Clerk);
-    assert_eq!(
-        clerk,
-        "The coding agent uses this CLI's MCP sign-in to https://proofline.sh, and none is stored yet. \
-         Run `proofline login` to choose your organization and `proofline status` to read its ID, \
-         then `proofline login --mcp --org ORGANIZATION_ID` to let the coding agent use it. \
-         If you are an administrator setting up the organization, run `proofline init` first."
-    );
-    let device = sign_in_hint("proofline", &origin(), None, SignIn::Device);
-    assert_eq!(
-        device,
-        "The coding agent uses this CLI's sign-in to https://proofline.sh, and none is stored yet. \
-         Run `proofline login` for review access, or `proofline init` if you are an administrator \
-         setting up the organization."
-    );
-    assert_eq!(
-        sign_in_hint("proofline", &origin(), None, SignIn::Stored),
-        "The coding agent uses this CLI's sign-in to https://proofline.sh."
-    );
-}
-
-#[test]
-fn sign_in_hint_commands_keep_a_non_default_origin_and_the_explicit_bundle() {
+fn sign_in_hint_names_each_clients_oauth_step_at_the_selected_deployment() {
     let staging = Origin::parse("https://staging.proofline.example").unwrap();
-    let bundle = std::path::absolute("corp.pem").unwrap();
-    let prefix = crate::setup::program_prefix("proofline", Some(&staging), None, Some(&bundle));
-    assert!(
-        prefix.contains("--base-url https://staging.proofline.example"),
-        "{prefix}"
+    assert_eq!(
+        sign_in_hint(Client::ClaudeCode, &staging),
+        "Claude Code connects to https://staging.proofline.example/mcp; run /mcp in Claude Code and choose proofline to sign in."
     );
-    assert!(prefix.contains("--ca-cert"), "{prefix}");
-    for (sign_in, commands) in [
-        (
-            SignIn::Clerk,
-            [
-                "login",
-                "status",
-                "login --mcp --org ORGANIZATION_ID",
-                "init",
-            ]
-            .as_slice(),
-        ),
-        (SignIn::Device, ["login", "init"].as_slice()),
-    ] {
-        let hint = sign_in_hint("proofline", &staging, Some(&bundle), sign_in);
-        for command in commands {
-            assert!(
-                hint.contains(&format!("`{prefix}{command}`")),
-                "{command}: {hint}"
-            );
-        }
-        assert_eq!(hint.matches("--ca-cert").count(), commands.len(), "{hint}");
+    assert_eq!(
+        sign_in_hint(Client::Codex, &origin()),
+        "Codex connects to https://proofline.sh/mcp; run `codex mcp login proofline` to sign in."
+    );
+    for client in CLIENTS {
+        let hint = sign_in_hint(client, &staging);
+        assert!(
+            hint.contains("https://staging.proofline.example/mcp"),
+            "{hint}"
+        );
+        assert!(!hint.contains("proofline login"), "{hint}");
     }
+    let home = TempDir::new().unwrap();
+    let result = invoke(
+        home.path(),
+        Client::Gemini,
+        false,
+        &mut Cursor::new(b"yes\n"),
+        &staging,
+        None,
+    );
+    assert_eq!(result.result.unwrap(), Outcome::Installed);
+    assert!(
+        result
+            .diagnostics
+            .ends_with(&format!("{}\n", sign_in_hint(Client::Gemini, &staging))),
+        "{}",
+        result.diagnostics
+    );
 }
 
 #[test]
-fn the_claude_entry_names_only_a_stdio_command() {
+fn the_claude_entry_names_a_stdio_command_or_a_remote_url() {
     let entry = |raw: &str| super::config::claude_entry(raw.as_bytes()).unwrap();
     let present = |command: Option<&str>| ClaudeEntry::Present {
         command: command.map(str::to_owned),
         args: Some(Vec::new()),
+        url: None,
     };
     assert_eq!(
         entry(r#"{"mcpServers":{"other":{"command":"/x"}}}"#),
@@ -1130,7 +1068,11 @@ fn the_claude_entry_names_only_a_stdio_command() {
     );
     assert_eq!(
         entry(r#"{"mcpServers":{"proofline":{"type":"http","url":"https://x","command":"/x"}}}"#),
-        present(None)
+        ClaudeEntry::Present {
+            command: None,
+            args: Some(Vec::new()),
+            url: Some("https://x".to_owned()),
+        }
     );
     assert_eq!(entry(r#"{"mcpServers":{"proofline":[]}}"#), present(None));
 }
@@ -1226,31 +1168,81 @@ fn command_rules_require_all_arguments_in_order_and_deny_wins() {
     );
 }
 
+fn hosted_policy(settings: &Value, url: &str) -> McpPolicy {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("managed-settings.json");
+    fs::write(&path, serde_json::to_vec(settings).unwrap()).unwrap();
+    let entry = super::config::claude_entry(
+        json!({"mcpServers":{"proofline":{"type":"http","url":url}}})
+            .to_string()
+            .as_bytes(),
+    )
+    .unwrap();
+    claude_mcp_policy(&path, Some(&entry))
+}
+
 #[test]
-fn install_compares_the_proposed_origin_and_ca_then_keeps_that_command() {
+fn url_rules_decide_a_hosted_entry_and_command_rules_leave_it_to_its_name() {
+    let url = "https://proofline.sh/mcp";
+    let proofline = json!({"serverName": "proofline"});
+    let command = json!({"serverCommand": ["proofline", "mcp"]});
+    for (settings, expected) in [
+        (
+            json!({"allowedMcpServers": [{"serverUrl": url}]}),
+            McpPolicy::Admits,
+        ),
+        (
+            json!({"allowedMcpServers": [{"serverUrl": "https://*.sh/*"}]}),
+            McpPolicy::Admits,
+        ),
+        (
+            json!({"allowedMcpServers": [proofline, {"serverUrl": "https://other.example/*"}]}),
+            McpPolicy::Blocks("allowedMcpServers"),
+        ),
+        (
+            json!({"allowedMcpServers": [{"serverUrl": "https://proofline.sh"}]}),
+            McpPolicy::Blocks("allowedMcpServers"),
+        ),
+        (
+            json!({"allowedMcpServers": [proofline, command]}),
+            McpPolicy::Admits,
+        ),
+        (
+            json!({"allowedMcpServers": [command]}),
+            McpPolicy::Blocks("allowedMcpServers"),
+        ),
+        (
+            json!({"allowedMcpServers": [proofline], "deniedMcpServers": [{"serverUrl": "https://proofline.sh/*"}]}),
+            McpPolicy::Blocks("deniedMcpServers"),
+        ),
+        (
+            json!({"allowedMcpServers": [{"serverUrl": "${HOST}/mcp"}]}),
+            McpPolicy::Unverified,
+        ),
+    ] {
+        assert_eq!(hosted_policy(&settings, url), expected, "{settings}");
+    }
+    assert_eq!(
+        hosted_policy(
+            &json!({"allowedMcpServers": [{"serverUrl": url}]}),
+            "${PROOFLINE_BASE_URL}/mcp"
+        ),
+        McpPolicy::Unverified
+    );
+}
+
+#[test]
+fn install_compares_the_proposed_url_with_the_policy_then_keeps_that_entry() {
     let dir = TempDir::new().unwrap();
     let settings = dir.path().join("managed-settings.json");
-    let executable = std::env::current_exe().unwrap();
-    let ca = dir.path().join("corp root.pem");
-    let rule = json!({"serverCommand":[executable,"--base-url","https://proofline.sh","--ca-cert",ca,"mcp"]});
+    let rule = json!({"serverUrl":"https://proofline.sh/*"});
     fs::write(&settings, json!({"deniedMcpServers":[rule]}).to_string()).unwrap();
-    let result = invoke_with(
-        dir.path(),
-        Client::ClaudeCode,
-        false,
-        &mut Cursor::new(b"yes\n"),
-        &Launch {
-            origin: &origin(),
-            ca_cert: ca.to_str(),
-        },
-        None,
-    );
+    let result = confirmed(dir.path(), Client::ClaudeCode);
     assert!(matches!(result.result, Ok(Outcome::Installed)));
     assert!(result.diagnostics.contains("deniedMcpServers"));
     let replay = confirmed(dir.path(), Client::ClaudeCode);
     assert!(matches!(replay.result, Ok(Outcome::Existing)));
     assert!(replay.diagnostics.contains("deniedMcpServers"));
-    assert!(!replay.diagnostics.contains("corp root.pem"));
     let codex = confirmed(dir.path(), Client::Codex);
     assert!(matches!(codex.result, Ok(Outcome::Installed)));
     assert!(!codex.diagnostics.contains("deniedMcpServers"));

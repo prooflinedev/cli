@@ -1238,13 +1238,24 @@
       },
       "AuthorChoice": {
         "properties": {
+          "developer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeveloperIdentity"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The author's developer identity, present when `author` takes it instead of\n the numeric `id`. Pass `gitlab:<provider_host>:<provider_object_id>` as `author`."
+          },
           "id": {
-            "description": "The pull request author's GitHub user ID, the value the `author` filter\n accepts.",
+            "description": "The provider's user ID. Pass this number as `author` for GitHub.",
             "format": "int64",
             "type": "integer"
           },
           "login": {
-            "description": "The author's most recently recorded GitHub login, a display label. Null\n when none is recorded.",
+            "description": "Most recently recorded login or username.",
             "type": [
               "string",
               "null"
@@ -1468,6 +1479,43 @@
           "REFUSED"
         ],
         "type": "string"
+      },
+      "BoundRepository": {
+        "properties": {
+          "environment_names": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "full_name": {
+            "type": "string"
+          },
+          "participation": {
+            "type": "string"
+          },
+          "provider": {
+            "description": "Recorded source provider (`github`, `gitlab`, etc.).",
+            "type": "string"
+          },
+          "provider_host": {
+            "description": "Recorded source host (`github.com`, `gitlab.com`, or an enterprise host).",
+            "type": "string"
+          },
+          "repository_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_id",
+          "full_name",
+          "provider",
+          "provider_host",
+          "participation",
+          "environment_names"
+        ],
+        "type": "object"
       },
       "Capability": {
         "description": "One credited capability's probe result.\n\n The three-way shape of AWS's `RdsInstancesCapability`, and\n for the same reason: a permission proven held, a permission the project\n reports it does not hold, and a probe that never reached a settled answer.\n Only an explicit `Denied` blocks a connection; an `Inconclusive` proves\n nothing and never downgrades one.",
@@ -1867,6 +1915,14 @@
             "type": "object"
           }
         ]
+      },
+      "CloudConnectionProvider": {
+        "enum": [
+          "AWS",
+          "GCP",
+          "AZURE"
+        ],
+        "type": "string"
       },
       "CloudMonitoringIntake": {
         "description": "An unrevoked intake, listed without its credential.",
@@ -2306,11 +2362,11 @@
         "description": "Pushed commits to review: the exact base the change is compared with and\n the exact head it ends at.",
         "properties": {
           "base_commit_sha": {
-            "description": "The full 40-character commit the change is compared with. GitHub must\n have it in this repository, and it must be an ancestor of the head.",
+            "description": "The full 40-character commit the change is compared with. The source\n host must have it in this repository, and it must be an ancestor of\n the head.",
             "type": "string"
           },
           "head_commit_sha": {
-            "description": "The full 40-character commit the change ends at. GitHub must have it\n in this repository.",
+            "description": "The full 40-character commit the change ends at. The source host must\n have it in this repository.",
             "type": "string"
           }
         },
@@ -2372,7 +2428,7 @@
             "description": "The effective value of each setting."
           },
           "explain": {
-            "description": "With `explain=true`: each setting's effective value and its source. A\n source names a layer, revision and author, or a file, commit and line.\n `lock_owner` is present when a layer locks the key, and `file_owner`\n when the repository's pinned file owns it; each has the shape of a\n source, and may differ from the source the value comes from.\n `member_sources` maps JSON Pointers relative to the setting, in\n lexicographic order, to the source of each member whose source differs\n from its nearest enclosing value; a member it omits has the nearest\n reported source, starting with the setting's `source`.\n A setting whose members are recorded one by one lists every recorded\n member, even when its source equals the setting's: each\n `document_pins` and `scheduled_reviews` entry, and each declared\n `outside_environment_paths` prefix.\n An inherited task model names the immediate fallback task in `inherited_from`.\n Recorded document provenance includes `author_display_name` (falling\n back to the author's login) and the RFC 3339 `written_at` timestamp.\n `redacted` is present and `true` when the setting is protected and its\n whole value is masked as `[redacted]`; such an entry has no\n `member_sources`. Other entries omit `redacted`."
+            "description": "With `explain=true`: each setting's effective value and its source. A\n source names a layer, revision and author, or a file, commit and line.\n `lock_owner` is present when a layer locks the key, and `file_owner`\n when the repository's pinned file owns it; each has the shape of a\n source, and may differ from the source the value comes from.\n `member_sources` maps JSON Pointers relative to the setting, in\n lexicographic order, to the source of each member whose source differs\n from its nearest enclosing value; a member it omits has the nearest\n reported source, starting with the setting's `source`.\n A setting whose members are recorded one by one lists every recorded\n member, even when its source equals the setting's: each\n `document_pins` and `scheduled_reviews` entry, and each declared\n `outside_environment_paths` prefix.\n An inherited task model names the immediate fallback task in `inherited_from`.\n For `inline_comment_ceiling` and `follow_up_inline_comment_limit`,\n `inherited_from` is `strictness` when the effective level supplies the\n limit. An explicit number or a ceiling locked to an earlier level omits it.\n Recorded document provenance includes `author_display_name` (falling\n back to the author's login) and the RFC 3339 `written_at` timestamp.\n `redacted` is present and `true` when the setting is protected and its\n whole value is masked as `[redacted]`; such an entry has no\n `member_sources`. Other entries omit `redacted`."
           },
           "ignored": {
             "description": "With `explain=true`, settings ignored in the pinned repository file.\n Empty for an organization or a commit with no file.",
@@ -3746,6 +3802,13 @@
               "null"
             ]
           },
+          "gitlab_note_url": {
+            "description": "The merge request note published for this occurrence of the\n finding: its diff discussion, or the note that replaced a refused one.\n A grouped finding links its group's note. Absent when this review\n confirmed none; earlier runs are never used as a fallback.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "description": "The finding's ID.",
             "format": "uuid",
@@ -3879,7 +3942,14 @@
             ]
           },
           "actor_name": {
-            "description": "The actor's GitHub profile name, when known. Lead with it; the login\n is the fallback. Null for the automatic decision.",
+            "description": "The actor's display name, when known. Lead with it; the login\n is the fallback. Null for the automatic decision.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "actor_profile_url": {
+            "description": "Profile of the source provider account that authorized the decision.",
             "type": [
               "string",
               "null"
@@ -4130,7 +4200,7 @@
             "type": "array"
           },
           "compare_url": {
-            "description": "The GitHub comparison of the base and head commits. Null unless both\n are pinned and the repository is known, and for a patch review, whose\n head GitHub does not have.",
+            "description": "The recorded source host's comparison of the base and head\n commits. Null unless both are exact pinned commits and the repository is\n known, and for a patch review, whose head the provider does not have.",
             "type": [
               "string",
               "null"
@@ -5030,6 +5100,38 @@
           }
         ]
       },
+      "DeveloperIdentity": {
+        "additionalProperties": false,
+        "description": "A developer's provider identity on the API.",
+        "properties": {
+          "provider": {
+            "$ref": "#/components/schemas/DeveloperProvider"
+          },
+          "provider_host": {
+            "description": "The provider host the developer was recorded on, such as a\n self-managed host. Null only for a GitHub developer of an\n organization whose GitHub host is not recorded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider_object_id": {
+            "description": "The provider's own ID for the user, as a decimal string.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "provider_object_id"
+        ],
+        "type": "object"
+      },
+      "DeveloperProvider": {
+        "enum": [
+          "github",
+          "gitlab"
+        ],
+        "type": "string"
+      },
       "DisconnectConflict": {
         "anyOf": [
           {
@@ -5724,6 +5826,100 @@
           }
         ]
       },
+      "EnvironmentListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/EnvironmentSummaryItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "EnvironmentSummaryItem": {
+        "properties": {
+          "cloud_connections": {
+            "items": {
+              "$ref": "#/components/schemas/LinkedCloudConnection"
+            },
+            "type": "array"
+          },
+          "delivery_mechanism": {
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "environment_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "external_key": {
+            "type": "string"
+          },
+          "repositories": {
+            "items": {
+              "$ref": "#/components/schemas/BoundRepository"
+            },
+            "type": "array"
+          },
+          "sync_status": {
+            "$ref": "#/components/schemas/KianInventorySyncStatus"
+          }
+        },
+        "required": [
+          "environment_id",
+          "external_key",
+          "display_name",
+          "delivery_mechanism",
+          "cloud_connections",
+          "repositories",
+          "sync_status"
+        ],
+        "type": "object"
+      },
+      "EnvironmentSyncStatusResponse": {
+        "properties": {
+          "cloud_connections": {
+            "items": {
+              "$ref": "#/components/schemas/LinkedCloudConnection"
+            },
+            "type": "array"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "environment_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "external_key": {
+            "type": "string"
+          },
+          "repositories": {
+            "items": {
+              "$ref": "#/components/schemas/BoundRepository"
+            },
+            "type": "array"
+          },
+          "sync_status": {
+            "$ref": "#/components/schemas/KianInventorySyncStatus"
+          }
+        },
+        "required": [
+          "environment_id",
+          "external_key",
+          "display_name",
+          "cloud_connections",
+          "repositories",
+          "sync_status"
+        ],
+        "type": "object"
+      },
       "ExistingProblemChannelView": {
         "properties": {
           "channel_id": {
@@ -5876,6 +6072,7 @@
         "enum": [
           "ui",
           "github_comment",
+          "gitlab_note",
           "proofline"
         ],
         "type": "string"
@@ -6519,6 +6716,11 @@
             "format": "int64",
             "type": "integer"
           },
+          "gitlab_reply": {
+            "description": "Series whose outcome comes from a merge request note (`gitlab_note`). Absent when zero.",
+            "format": "int64",
+            "type": "integer"
+          },
           "proofline": {
             "description": "Series whose outcome is `ALREADY_COVERED`, recorded by Proofline itself.",
             "format": "int64",
@@ -6757,6 +6959,21 @@
               "null"
             ]
           },
+          "actor_gitlab_host": {
+            "description": "The source host recorded with the actor, null when absent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "actor_gitlab_user_id": {
+            "description": "The actor's stable user ID on that source host, null when absent.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "actor_login": {
             "description": "The GitHub login captured as display metadata at validation time, null when none was\n captured.",
             "type": [
@@ -6837,7 +7054,7 @@
                 "$ref": "#/components/schemas/ExportValidationSource"
               }
             ],
-            "description": "Where the decision was recorded: `ui` or `github_comment` for a person, `proofline` for\n automatic coverage."
+            "description": "A person recorded the decision through `ui`, `github_comment` or `gitlab_note`.\n Automatic coverage uses `proofline`."
           },
           "validation": {
             "allOf": [
@@ -7471,6 +7688,66 @@
           }
         ]
       },
+      "KianInventorySyncStatus": {
+        "properties": {
+          "kian_authority_recorded_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "qualified_for_authority": {
+            "description": "Whether the latest complete receipt satisfies Kian authority\n (`outcome = 'COMPLETE'` and `created_at >= kian_authority_environments.recorded_at`).",
+            "type": "boolean"
+          },
+          "resource_count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/KianSyncState"
+          },
+          "synced_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workflow_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "status",
+          "qualified_for_authority"
+        ],
+        "type": "object"
+      },
+      "KianSyncState": {
+        "description": "Sync state of an environment's Kian inventory.\n\n `COMPLETE` is reported only when a `kian_inventory_sync_results` row with\n `outcome = 'COMPLETE'` was recorded at or after\n `kian_authority_environments.recorded_at` (Invariants #1 and #8).",
+        "enum": [
+          "NOT_STARTED",
+          "RUNNING",
+          "COMPLETE",
+          "FAILED"
+        ],
+        "type": "string"
+      },
       "LearningDecisionAction": {
         "enum": [
           "APPROVE",
@@ -7837,6 +8114,37 @@
             "type": "string"
           }
         ]
+      },
+      "LinkedCloudConnection": {
+        "properties": {
+          "account_id": {
+            "description": "AWS account ID, GCP project ID, or Azure subscription UUID.",
+            "type": "string"
+          },
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/CloudConnectionProvider"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "provider",
+          "account_id",
+          "status"
+        ],
+        "type": "object"
       },
       "LinkedIssueCapture": {
         "description": "The count and outcome of a review's linked-issue receipt. Issue numbers,\n titles and the receipt's gaps stay in the receipt.",
@@ -9185,10 +9493,10 @@
       },
       "PatchReviewRequest": {
         "additionalProperties": false,
-        "description": "Local changes to review: a unified diff against a commit GitHub has.",
+        "description": "Local changes to review: a unified diff against a commit the\n repository's source host has.",
         "properties": {
           "base_commit_sha": {
-            "description": "The full 40-character commit the patch applies to. GitHub must have\n it in this repository.",
+            "description": "The full 40-character commit the patch applies to. The source host\n must have it in this repository.",
             "type": "string"
           },
           "patch": {
@@ -11197,7 +11505,7 @@
       "ReviewFilters": {
         "properties": {
           "authors": {
-            "description": "Authors of visible pull request reviews, one per GitHub user.",
+            "description": "Authors of visible reviews, one per developer.",
             "items": {
               "$ref": "#/components/schemas/AuthorChoice"
             },
@@ -12943,7 +13251,7 @@
         "type": "object"
       },
       "ServiceAccountGrantAccess": {
-        "description": "What a grant admits. `WRITE` also admits review requests and reruns, and\n needs the granting administrator's own GitHub write access.",
+        "description": "What a grant admits. `WRITE` also admits review requests and reruns, and\n needs the granting administrator's own write access to the repository.",
         "enum": [
           "READ",
           "WRITE"
@@ -14691,7 +14999,7 @@
     },
     "/api/v1/organizations/{org_id}/repositories/{repo_id}/commit-reviews": {
       "post": {
-        "description": "Reviews the change from an exact base commit to an exact head commit, both of which GitHub has in the repository, and returns those commits' review when one exists. The base must be an ancestor of the head. The review reads only those two commits, and is never posted to a pull request. Requires live GitHub read access; the same commits always return the same review.",
+        "description": "Reviews the change from an exact base commit to an exact head commit, both of which the source host has in the repository, and returns those commits' review when one exists. The base must be an ancestor of the head. The review reads only those two commits, and is never posted to a pull request. Requires live repository read access (or the Developer role or higher on a hosted project); the same commits always return the same review.",
         "operationId": "request_commit_review",
         "parameters": [
           {
@@ -14925,7 +15233,7 @@
     },
     "/api/v1/organizations/{org_id}/repositories/{repo_id}/file-reviews": {
       "post": {
-        "description": "Reviews up to twenty exact file paths at one pushed commit. Requires live GitHub read access and verifies every path at that commit. The retained selection is immutable; a repeat by the same person returns its review. Results remain in Proofline and are never posted to GitHub.",
+        "description": "Reviews up to twenty exact file paths at one pushed commit. Requires live repository read access (or the Developer role or higher on a hosted project), and verifies every path at that commit. The retained selection is immutable; a repeat by the same person returns its review. Results remain in Proofline and are never posted to the source host.",
         "operationId": "request_file_review",
         "parameters": [
           {
@@ -15003,7 +15311,7 @@
     },
     "/api/v1/organizations/{org_id}/repositories/{repo_id}/patch-reviews": {
       "post": {
-        "description": "Reviews a unified diff against a commit GitHub has in the repository. The review reads only that commit and the patch, runs no assessment, and never posts to a pull request. With `verify_finding_ids`, the review detail lists one outcome for each named finding series, `PENDING` and then `NOT_VERIFIED`. For a kept check, `stored_check` gives its command and last result. Requires live GitHub read access. The same base, patch and set of findings return the same review.",
+        "description": "Reviews a unified diff against a commit the source host has in the repository. The review reads only that commit and the patch, runs no assessment, and never posts to a pull request. With `verify_finding_ids`, the review detail lists one outcome for each named finding series, `PENDING` and then `NOT_VERIFIED`. For a kept check, `stored_check` gives its command and last result. Requires live repository read access (or the Developer role or higher on a hosted project). The same base, patch and set of findings return the same review.",
         "operationId": "request_patch_review",
         "parameters": [
           {
@@ -15035,7 +15343,7 @@
               }
             }
           },
-          "description": "Local changes to review: a unified diff against a commit GitHub has.",
+          "description": "Local changes to review: a unified diff against a commit the\n repository's source host has.",
           "required": true
         },
         "responses": {
@@ -15382,11 +15690,11 @@
             "style": "form"
           },
           {
-            "description": "`mine` for the caller's own pull requests, or a GitHub user ID. `mine`\n needs a person's sign-in or token.",
+            "description": "A GitHub user ID or `gitlab:<provider_host>:<provider_object_id>` from\n the author choice. Use `mine` for the signed-in person's own reviews.",
             "in": "query",
             "name": "author",
             "schema": {
-              "description": "`mine` for the caller's own pull requests, or a GitHub user ID. `mine`\n needs a person's sign-in or token.",
+              "description": "A GitHub user ID or `gitlab:<provider_host>:<provider_object_id>` from\n the author choice. Use `mine` for the signed-in person's own reviews.",
               "type": [
                 "string",
                 "null"
@@ -15482,11 +15790,24 @@
             "style": "form"
           },
           {
-            "description": "Qualifiers, quoted values, AND/OR, groups and minus exclusions.\n Use `type:scan` in the query or set `kind=REVISION_SCAN` to list\n whole-repository reviews you can access, including retained reviews.",
+            "description": "For merge request organizations. With kind=PULL_REQUEST, return up to eight latest reviews\n by merge request update time. Matches a literal title substring without\n regard to case. Accepts limit and include_filters, no pagination.",
+            "in": "query",
+            "name": "merge_request_title",
+            "schema": {
+              "description": "For merge request organizations. With kind=PULL_REQUEST, return up to eight latest reviews\n by merge request update time. Matches a literal title substring without\n regard to case. Accepts limit and include_filters, no pagination.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Qualifiers, quoted values, AND/OR, groups and minus exclusions.\n Search for `author:@me` or `author:\"gitlab:<provider_host>:<provider_object_id>\"`.\n Use `type:scan` in the query or set `kind=REVISION_SCAN` to list\n whole-repository reviews you can access, including retained reviews.",
             "in": "query",
             "name": "query",
             "schema": {
-              "description": "Qualifiers, quoted values, AND/OR, groups and minus exclusions.\n Use `type:scan` in the query or set `kind=REVISION_SCAN` to list\n whole-repository reviews you can access, including retained reviews.",
+              "description": "Qualifiers, quoted values, AND/OR, groups and minus exclusions.\n Search for `author:@me` or `author:\"gitlab:<provider_host>:<provider_object_id>\"`.\n Use `type:scan` in the query or set `kind=REVISION_SCAN` to list\n whole-repository reviews you can access, including retained reviews.",
               "type": [
                 "string",
                 "null"
@@ -15706,11 +16027,11 @@
             "style": "form"
           },
           {
-            "description": "`mine` for the caller's own pull requests, or a GitHub user ID. `mine`\n needs a person's sign-in or token.",
+            "description": "A GitHub user ID or `gitlab:<provider_host>:<provider_object_id>` from\n the author choice. Use `mine` for the signed-in person's own reviews.",
             "in": "query",
             "name": "author",
             "schema": {
-              "description": "`mine` for the caller's own pull requests, or a GitHub user ID. `mine`\n needs a person's sign-in or token.",
+              "description": "A GitHub user ID or `gitlab:<provider_host>:<provider_object_id>` from\n the author choice. Use `mine` for the signed-in person's own reviews.",
               "type": [
                 "string",
                 "null"
@@ -15806,11 +16127,24 @@
             "style": "form"
           },
           {
-            "description": "Qualifiers, quoted values, AND/OR, groups and minus exclusions.\n Use `type:scan` in the query or set `kind=REVISION_SCAN` to list\n whole-repository reviews you can access, including retained reviews.",
+            "description": "For merge request organizations. With kind=PULL_REQUEST, return up to eight latest reviews\n by merge request update time. Matches a literal title substring without\n regard to case. Accepts limit and include_filters, no pagination.",
+            "in": "query",
+            "name": "merge_request_title",
+            "schema": {
+              "description": "For merge request organizations. With kind=PULL_REQUEST, return up to eight latest reviews\n by merge request update time. Matches a literal title substring without\n regard to case. Accepts limit and include_filters, no pagination.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "Qualifiers, quoted values, AND/OR, groups and minus exclusions.\n Search for `author:@me` or `author:\"gitlab:<provider_host>:<provider_object_id>\"`.\n Use `type:scan` in the query or set `kind=REVISION_SCAN` to list\n whole-repository reviews you can access, including retained reviews.",
             "in": "query",
             "name": "query",
             "schema": {
-              "description": "Qualifiers, quoted values, AND/OR, groups and minus exclusions.\n Use `type:scan` in the query or set `kind=REVISION_SCAN` to list\n whole-repository reviews you can access, including retained reviews.",
+              "description": "Qualifiers, quoted values, AND/OR, groups and minus exclusions.\n Search for `author:@me` or `author:\"gitlab:<provider_host>:<provider_object_id>\"`.\n Use `type:scan` in the query or set `kind=REVISION_SCAN` to list\n whole-repository reviews you can access, including retained reviews.",
               "type": [
                 "string",
                 "null"
@@ -19866,6 +20200,53 @@
         "x-proofline-token-scope": "org:read"
       }
     },
+    "/v2/orgs/{org_id}/environments": {
+      "get": {
+        "description": "Lists active environments for the organization with their linked AWS, GCP, and Azure cloud connections, bound repositories, and latest Kian inventory sync status. Reports COMPLETE only when a qualified kian_inventory_sync_results receipt was recorded at or after kian_authority_environments.recorded_at. Requires an organization session or unrestricted org:read bearer.",
+        "operationId": "list_environments",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentListResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List environments with cloud connections, repositories, and Kian sync status",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
     "/v2/orgs/{org_id}/environments/{env_id}/postgres-catalog-bindings": {
       "get": {
         "description": "Lists enabled bindings by creation time descending, then binding ID descending. Each item includes its saved settings, their revision and the most recently received upload's state. Use an organization session or an unrestricted org:read bearer. Pass next_cursor to continue in the same environment.",
@@ -19949,6 +20330,63 @@
           }
         ],
         "summary": "List an environment's PostgreSQL catalog bindings",
+        "x-proofline-token-scope": "org:read"
+      }
+    },
+    "/v2/orgs/{org_id}/environments/{env_id}/sync-status": {
+      "get": {
+        "description": "Returns one active environment's linked AWS, GCP, and Azure cloud connections, bound repositories, and latest Kian inventory sync receipt (NOT_STARTED, RUNNING, COMPLETE, or FAILED, with resource count and timestamp). Reports COMPLETE only when a qualified kian_inventory_sync_results receipt was recorded at or after kian_authority_environments.recorded_at. Requires an organization session or unrestricted org:read bearer.",
+        "operationId": "get_environment_sync_status",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "env_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentSyncStatusResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An RFC 9457 problem; the HTTP status remains authoritative."
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read an environment's Kian inventory sync status",
         "x-proofline-token-scope": "org:read"
       }
     },
@@ -21290,7 +21728,7 @@
         "x-proofline-token-scope": "org:read"
       },
       "patch": {
-        "description": "Takes a set map and an unset list. Supply the exact quoted configuration revision in If-Match and a request UUID in Idempotency-Key. An authorized retry returns the original revision. A sensitive change returns an approval link.",
+        "description": "Takes a set map and an unset list. Supply the exact quoted configuration revision in If-Match and a request UUID in Idempotency-Key. An authorized retry returns the original revision. A sensitive change returns an approval link. Changing `scheduled_reviews` requires a browser session as one of the customer's own organization administrators. An otherwise authorized caller gets 403 with the problem code `private_beta_required` if the organization lacks admission to the Scheduled scans private beta.",
         "operationId": "patch_repo_config",
         "parameters": [
           {
@@ -21454,7 +21892,7 @@
         "x-proofline-token-scope": "org:configure"
       },
       "put": {
-        "description": "Takes the complete override map. Supply the exact quoted configuration revision in If-Match and a request UUID in Idempotency-Key. An authorized retry returns the original revision. A sensitive change returns an approval link.",
+        "description": "Takes the complete override map. Supply the exact quoted configuration revision in If-Match and a request UUID in Idempotency-Key. An authorized retry returns the original revision. A sensitive change returns an approval link. Changing `scheduled_reviews` requires a browser session as one of the customer's own organization administrators. An otherwise authorized caller gets 403 with the problem code `private_beta_required` if the organization lacks admission to the Scheduled scans private beta.",
         "operationId": "replace_repo_config",
         "parameters": [
           {
@@ -21621,7 +22059,7 @@
     },
     "/v2/orgs/{org_id}/repos/{repo_id}/config:plan": {
       "post": {
-        "description": "Previews a replacement or patch and returns the base revision, changes by key, validation results and required approval categories. The preview hides protected values and saves no change or proposal.",
+        "description": "Previews a replacement or patch and returns the base revision, changes by key, validation results and required approval categories. The preview hides protected values and saves no change or proposal. Changing `scheduled_reviews` requires a browser session as one of the customer's own organization administrators. An otherwise authorized caller gets 403 with the problem code `private_beta_required` if the organization lacks admission to the Scheduled scans private beta.",
         "operationId": "plan_repository_configuration",
         "parameters": [
           {

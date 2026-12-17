@@ -308,6 +308,90 @@ async fn doctor_validates_a_full_path_and_qualified_remotes_with_one_request_eac
     assert_eq!(fake.bodies.lock().unwrap().len(), 5);
 }
 
+/// A remote whose host settles no provider is validated under each provider
+/// in turn until one has the repository: GitHub Enterprise Server on the first
+/// request, a self-managed GitLab on the second. A host no provider has, and
+/// an explicit provider that does not have it, fail without a result.
+#[tokio::test]
+async fn doctor_validates_an_unrecognized_host_under_the_provider_that_has_it() {
+    for (registered, selector, asked, valid) in [
+        (Some("github"), &[][..], &["github"][..], true),
+        (Some("gitlab"), &[], &["github", "gitlab"], true),
+        (Some("git"), &[], &["github", "gitlab", "git"], true),
+        (None, &[], &["github", "gitlab", "git"], false),
+        (
+            Some("gitlab"),
+            &["--source-provider", "gitlab"],
+            &["gitlab"],
+            true,
+        ),
+        (
+            Some("gitlab"),
+            &["--source-provider", "github"],
+            &["github"],
+            false,
+        ),
+    ] {
+        // The stand-in answers the n-th request as the provider asked n-th.
+        let turn = Arc::new(AtomicUsize::new(0));
+        let (origin, fake) = serve(Arc::new(move || {
+            let provider = asked[turn.fetch_add(1, Ordering::Relaxed)];
+            if Some(provider) == registered {
+                return Json(json!({"status":"VALID","notices":[]})).into_response();
+            }
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "type": "urn:proofline:api:v2:not_found",
+                    "title": "Not Found",
+                    "status": 404,
+                    "detail": "Not found.",
+                })),
+            )
+                .into_response()
+        }))
+        .await;
+        let checkout = tempfile::tempdir().unwrap();
+        let root = checkout.path();
+        for args in [
+            &["init", "--quiet"][..],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@code.example.test:group/sub/project.git",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        std::fs::write(root.join(".proofline.yaml"), YAML).unwrap();
+        let output = doctor_for(&origin, root, selector, &[]).await;
+        let stderr = text(&output.stderr);
+        let case = format!("{registered:?} {selector:?}: {stderr}");
+        assert_eq!(output.status.success(), valid, "{case}");
+        let sent: Vec<Value> = asked
+            .iter()
+            .map(|provider| {
+                json!({"provider": provider, "host": "code.example.test", "full_name": "group/sub/project"})
+            })
+            .collect();
+        assert_eq!(*fake.selectors.lock().unwrap(), sent, "{case}");
+        if registered.is_none() {
+            assert!(
+                stderr.contains("registers no repository group/sub/project on code.example.test")
+                    && stderr.contains("--source-provider")
+                    && stderr.contains("PROOFLINE_SOURCE_PROVIDER"),
+                "{case}"
+            );
+        }
+    }
+}
+
 /// With a repository ID in `--repo`, the API v2 validation is the only request.
 #[tokio::test]
 async fn doctor_with_a_repository_id_sends_only_the_validation() {
@@ -379,7 +463,11 @@ async fn doctor_without_a_file_names_the_change_in_the_remotes_provider_noun() {
     for (remote, change) in [
         ("https://github.com/acme/web.git", "pull request"),
         ("git@gitlab.com:acme/web.git", "merge request"),
-        ("https://github.example.com/acme/web.git", "pull request"),
+        // Before a file exists the CLI sends nothing, so a host that settles
+        // no provider gets the neutral noun: GitHub Enterprise Server and a
+        // self-managed GitLab alike.
+        ("https://github.example.com/acme/web.git", "change"),
+        ("git@code.example.com:group/sub/project.git", "change"),
     ] {
         let checkout = tempfile::tempdir().unwrap();
         for args in [
@@ -659,7 +747,7 @@ async fn doctor_reports_validation_refusals_with_only_the_supported_hint() {
         }
         if code == Some("private_beta_required") {
             assert!(
-                stderr.contains("Settings → Organization → Private beta"),
+                stderr.contains("Settings → Workspace → General & Notifications → Private beta"),
                 "{stderr}"
             );
         }
@@ -978,8 +1066,10 @@ async fn doctor_status_copied_commands_follow_the_running_cli_across_path_and_sp
     std::fs::create_dir_all(&spaced_bin).unwrap();
     std::fs::create_dir_all(&shadow_bin).unwrap();
     let binary = spaced_bin.join("proofline");
-    std::fs::copy(env!("CARGO_BIN_EXE_proofline"), &binary).unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if std::fs::hard_link(env!("CARGO_BIN_EXE_proofline"), &binary).is_err() {
+        std::fs::copy(env!("CARGO_BIN_EXE_proofline"), &binary).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let shadow = shadow_bin.join("proofline");
     std::fs::write(&shadow, "#!/bin/sh\nexit 99\n").unwrap();
     std::fs::set_permissions(&shadow, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1023,10 +1113,22 @@ async fn doctor_status_copied_commands_follow_the_running_cli_across_path_and_sp
             .current_dir(&root)
             .kill_on_drop(true);
         async move {
-            tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
-                .await
-                .unwrap()
-                .unwrap()
+            tokio::time::timeout(std::time::Duration::from_secs(15), async move {
+                // On Linux, a sibling test thread that forks while a copied
+                // binary's write descriptor is open can briefly trigger
+                // `ETXTBSY` until the child reaches `execve`.
+                loop {
+                    match command.output().await {
+                        Ok(output) => return output,
+                        Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                            tokio::task::yield_now().await;
+                        }
+                        Err(error) => panic!("failed to run command: {error}"),
+                    }
+                }
+            })
+            .await
+            .unwrap()
         }
     };
 
@@ -1473,6 +1575,143 @@ fn environment_preflight_refuses_unreadable_claude_configuration_alone() {
     assert!(!report.contains("CLI setup continues"), "{report}");
 }
 
+/// Claude Code connects to a remote entry through its own Node runtime,
+/// which reads only `NODE_EXTRA_CA_CERTS`; a stdio entry runs this CLI, which
+/// reads every CA setting.
+#[test]
+fn environment_preflight_names_node_extra_ca_certs_only_for_a_remote_entry() {
+    const NAME: &str = "Claude Code CA trust";
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem");
+    let binary = std::fs::canonicalize(env!("CARGO_BIN_EXE_proofline")).unwrap();
+    let run = |server: Value, env: &[(&str, &str)], args: &[&str]| {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join(".claude.json"),
+            json!({"mcpServers": {"proofline": server}}).to_string(),
+        )
+        .unwrap();
+        let mut command = std::process::Command::new(&binary);
+        command
+            .current_dir(directory.path())
+            .env("HOME", directory.path())
+            .env("PATH", binary.parent().unwrap());
+        for name in [
+            "CLAUDE_CONFIG_DIR",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "NODE_EXTRA_CA_CERTS",
+            "PROOFLINE_CA_CERT",
+        ] {
+            command.env_remove(name);
+        }
+        let output = command
+            .envs(env.iter().copied())
+            .args(args)
+            .args(["doctor", "--env", "--offline", "--json"])
+            .output()
+            .unwrap();
+        let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+        body["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == NAME)
+            .cloned()
+    };
+    let remote = || json!({"type": "http", "url": "https://mcp.example.invalid/mcp"});
+    for (env, args, setting) in [
+        (&[("SSL_CERT_FILE", fixture)][..], &[][..], "SSL_CERT_FILE"),
+        (
+            &[("REQUESTS_CA_BUNDLE", fixture)],
+            &[],
+            "REQUESTS_CA_BUNDLE",
+        ),
+        (&[], &["--ca-cert", fixture], "--ca-cert"),
+    ] {
+        let check = run(remote(), env, args).unwrap_or_else(|| panic!("no {NAME} for {setting}"));
+        assert!(
+            check["detail"].as_str().unwrap().contains(setting),
+            "{check}"
+        );
+        assert!(
+            check["fix"]
+                .as_str()
+                .unwrap()
+                .contains("Export NODE_EXTRA_CA_CERTS"),
+            "{check}"
+        );
+    }
+    let both = [("SSL_CERT_FILE", fixture), ("NODE_EXTRA_CA_CERTS", fixture)];
+    assert_eq!(run(remote(), &both, &[]), None);
+    assert_eq!(run(remote(), &[], &[]), None);
+    let stdio = json!({"type": "stdio", "command": "proofline"});
+    assert_eq!(run(stdio, &[("SSL_CERT_FILE", fixture)], &[]), None);
+}
+
+#[tokio::test]
+async fn environment_preflight_checks_plugin_trust_beside_local_stdio_offline() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path().canonicalize().unwrap();
+    let profile = cwd.join("work profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("settings.json"),
+        json!({"enabledPlugins":{"proofline@proofline":true}}).to_string(),
+    )
+    .unwrap();
+    let server = json!({"type":"stdio","command":"proofline","args":["argument-canary"]});
+    std::fs::write(
+        profile.join(".claude.json"),
+        json!({"projects":{cwd.to_str().unwrap():{"mcpServers":{"proofline":server}}}}).to_string(),
+    )
+    .unwrap();
+    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem");
+    let binary = Path::new(env!("CARGO_BIN_EXE_proofline"))
+        .canonicalize()
+        .unwrap();
+    let run = || {
+        let mut command = environment_doctor(&cwd, "https://proofline.sh");
+        command
+            .env("PATH", binary.parent().unwrap())
+            .env("CLAUDE_CONFIG_DIR", &profile)
+            .env("SSL_CERT_FILE", ca)
+            .env("HTTPS_PROXY", "http://user:proxy-canary@example.invalid")
+            .arg("--offline");
+        command
+    };
+    for json in [true, false] {
+        let mut command = run();
+        if json {
+            command.arg("--json");
+        }
+        let output = command.output().await.unwrap();
+        let report = text(&output.stdout);
+        assert!(!output.status.success(), "{report}");
+        assert!(
+            report.contains("effective local Proofline entry"),
+            "{report}"
+        );
+        assert!(report.contains("Export NODE_EXTRA_CA_CERTS"), "{report}");
+        for stream in [&report, &text(&output.stderr)] {
+            assert!(!stream.contains("proxy-canary") && !stream.contains("argument-canary"));
+        }
+        if json {
+            assert!(check_detail(&report, "Claude Code CA trust").contains("SSL_CERT_FILE"));
+        }
+    }
+    let fixed = run()
+        .env("NODE_EXTRA_CA_CERTS", ca)
+        .arg("--json")
+        .output()
+        .await
+        .unwrap();
+    let report = text(&fixed.stdout);
+    assert!(fixed.status.success(), "{report}");
+    assert!(!report.contains("Claude Code CA trust"), "{report}");
+}
+
 /// The installer keeps an existing entry, so only doctor can point at a
 /// registration whose absolute binary moved away.
 #[test]
@@ -1516,9 +1755,183 @@ fn environment_preflight_names_a_stale_absolute_claude_command() {
     assert!(!report.contains("does not exist"), "{report}");
 }
 
+/// The plugin is enabled in the selected profile's `settings.json`, and its
+/// server follows `PROOFLINE_BASE_URL`.
+#[test]
+fn environment_preflight_recognizes_the_plugin_in_the_selected_profile() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path();
+    let checkout = home.join("checkout");
+    let profile = home.join("work profile");
+    std::fs::create_dir_all(&checkout).unwrap();
+    let binary = std::fs::canonicalize(env!("CARGO_BIN_EXE_proofline")).unwrap();
+    let enable = |path: &Path, enabled: bool| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            json!({"enabledPlugins": {"proofline@proofline": enabled}}).to_string(),
+        )
+        .unwrap();
+    };
+    let run = |profile: Option<&Path>| {
+        let mut command = std::process::Command::new(&binary);
+        command
+            .current_dir(&checkout)
+            .env("HOME", home)
+            .env("PATH", binary.parent().unwrap())
+            .env("PROOFLINE_BASE_URL", "https://private.example")
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1");
+        for name in [
+            "CLAUDE_CONFIG_DIR",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "NODE_EXTRA_CA_CERTS",
+            "PROOFLINE_CA_CERT",
+        ] {
+            command.env_remove(name);
+        }
+        if let Some(profile) = profile {
+            command.env("CLAUDE_CONFIG_DIR", profile);
+        }
+        let output = command
+            .args(["doctor", "--env", "--offline", "--json"])
+            .output()
+            .unwrap();
+        (output.status.code(), text(&output.stdout))
+    };
+
+    let default_settings = home.join(".claude/settings.json");
+    let profile_settings = profile.join("settings.json");
+    enable(&default_settings, true);
+    enable(&profile_settings, false);
+    for (selected, settings, other) in [
+        (None, &default_settings, &profile_settings),
+        (
+            Some(profile.as_path()),
+            &profile_settings,
+            &default_settings,
+        ),
+    ] {
+        let (code, report) = run(selected);
+        assert_eq!(code, Some(0), "{report}");
+        assert_eq!(
+            check_detail(&report, "Claude Code plugin"),
+            format!(
+                "proofline@proofline is enabled in {} and its server URL is https://private.example/mcp",
+                settings.display()
+            )
+        );
+        assert!(!report.contains("agent install"), "{report}");
+
+        // Disabling it where Claude Code reads it leaves no registration.
+        enable(settings, false);
+        enable(other, true);
+        let (_, report) = run(selected);
+        assert_eq!(
+            check_detail(&report, "Claude Code plugin"),
+            format!("proofline@proofline is disabled in {}", settings.display())
+        );
+        assert!(
+            check_detail(&report, "Claude Code user config").contains("--scope user"),
+            "{report}"
+        );
+    }
+
+    // Beside a manual HTTP entry for the selected service, the plugin still
+    // starts its own server, so its destination is checked on its own.
+    enable(&default_settings, true);
+    let user = home.join(".claude.json");
+    let project = checkout.join(".mcp.json");
+    let matching = json!({"mcpServers": {"proofline": {"type": "http", "url": "https://private.example/mcp"}}}).to_string();
+    let run_beside = |plugin_base: Option<&str>, json_mode: bool| {
+        let mut command = std::process::Command::new(&binary);
+        command
+            .current_dir(&checkout)
+            .env("HOME", home)
+            .env("PATH", binary.parent().unwrap())
+            .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+            .env_remove("PROOFLINE_BASE_URL")
+            .env_remove("CLAUDE_CONFIG_DIR");
+        for name in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "NODE_EXTRA_CA_CERTS",
+            "PROOFLINE_CA_CERT",
+        ] {
+            command.env_remove(name);
+        }
+        if let Some(base) = plugin_base {
+            command.env("PROOFLINE_BASE_URL", base);
+        }
+        command.args([
+            "--base-url",
+            "https://private.example",
+            "doctor",
+            "--env",
+            "--offline",
+        ]);
+        if json_mode {
+            command.arg("--json");
+        }
+        let output = command.output().unwrap();
+        (output.status.code(), text(&output.stdout))
+    };
+    let fix =
+        "Set PROOFLINE_BASE_URL to https://private.example in the shell that starts Claude Code.";
+    for (path, name) in [
+        (&user, "Claude Code user config"),
+        (&project, "Claude Code project config"),
+    ] {
+        std::fs::write(path, &matching).unwrap();
+        for (plugin_base, plugin_url) in [
+            (None, "https://proofline.sh/mcp"),
+            (Some("https://other.example"), "https://other.example/mcp"),
+        ] {
+            let (code, report) = run_beside(plugin_base, false);
+            assert_eq!(code, Some(1), "{report}");
+            assert!(
+                report.contains(&format!(
+                    "its server URL is {plugin_url}, which targets a different Proofline deployment than https://private.example"
+                )),
+                "{report}"
+            );
+            assert!(report.contains(fix), "{report}");
+            let (code, report) = run_beside(plugin_base, true);
+            assert_eq!(code, Some(1), "{report}");
+            let parsed: Value = serde_json::from_str(&report).unwrap();
+            let row = |check: &str| {
+                parsed["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["name"] == check)
+                    .unwrap()
+                    .clone()
+            };
+            assert_eq!(row("Claude Code plugin")["fix"], fix, "{report}");
+            assert!(row(name).get("fix").is_none(), "{report}");
+        }
+        let (code, report) = run_beside(Some("https://private.example"), true);
+        assert_eq!(code, Some(0), "{report}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), matching);
+    }
+}
+
 #[cfg(unix)]
 #[test]
-fn claude_repairs_keep_the_running_binary_service_and_trust() {
+fn claude_repairs_keep_the_running_binary_and_service() {
     use std::os::unix::fs::PermissionsExt as _;
     use std::process::Command;
 
@@ -1615,8 +2028,6 @@ fn claude_repairs_keep_the_running_binary_service_and_trust() {
                 binary.to_str().unwrap(),
                 "--base-url",
                 origin,
-                "--ca-cert",
-                root.join(bundle).to_str().unwrap(),
                 "agent",
                 "install",
                 "claude-code",
@@ -1677,8 +2088,81 @@ fn check_detail(report: &str, name: &str) -> String {
         .to_owned()
 }
 
-/// A deployment's published issuer is the host `NO_PROXY` is checked against
-/// once the origin publishes it, and a bypass of it stays advisory.
+#[tokio::test]
+async fn environment_preflight_skips_the_unused_issuer_for_device_sign_in() {
+    use tokio::io::AsyncReadExt;
+
+    // Drop each request without an HTTP response so the selected issuer fails.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&hits);
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            if socket.read_u8().await.is_ok() {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+
+    let directory = tempfile::tempdir().unwrap();
+    let binary = std::fs::canonicalize(env!("CARGO_BIN_EXE_proofline")).unwrap();
+    let skipped = "not probed: the deployment uses Proofline device sign-in by default";
+    for default in [Some(false), None] {
+        let mut settings = json!({"issuer": issuer, "client_id": "cli"});
+        if let Some(value) = default {
+            settings["default"] = json!(value);
+        }
+        let app = Router::new().route(
+            "/auth/clerk/cli-config",
+            get(move || async move { Json(settings) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let doctor = || {
+            let mut command = environment_doctor(directory.path(), &origin);
+            command
+                .env("PATH", binary.parent().unwrap())
+                .env("NO_PROXY", "localhost");
+            command
+        };
+
+        let output = doctor().output().await.unwrap();
+        let stdout = text(&output.stdout);
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        assert!(output.status.success(), "{stdout}");
+        assert!(
+            stdout.contains(&format!("Clerk issuer: {skipped}")),
+            "{stdout}"
+        );
+
+        let output = doctor().arg("--json").output().await.unwrap();
+        let stdout = text(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert_eq!(check_detail(&stdout, "Clerk issuer"), skipped);
+        assert!(check_detail(&stdout, "Proofline origin").contains("is reachable (HTTP 200)"));
+        assert!(!check_detail(&stdout, "NO_PROXY").contains("matches localhost"));
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        let output = doctor()
+            .env("PROOFLINE_CLERK_DISCOVERY", "1")
+            .arg("--json")
+            .output()
+            .await
+            .unwrap();
+        let stdout = text(&output.stdout);
+        assert!(!output.status.success(), "{stdout}");
+        assert!(
+            check_detail(&stdout, "Clerk issuer").starts_with(&format!("{issuer} is unreachable"))
+        );
+        assert!(check_detail(&stdout, "NO_PROXY").contains("matches localhost"));
+        assert_eq!(hits.swap(0, Ordering::Relaxed), 1);
+    }
+}
+
+/// A bypass of the selected issuer stays advisory.
 #[tokio::test]
 async fn environment_preflight_checks_no_proxy_against_the_discovered_issuer() {
     let app = Router::new().route(
@@ -1992,7 +2476,7 @@ async fn environment_preflight_fails_on_unusable_published_clerk_settings_and_al
 
 #[cfg(unix)]
 #[tokio::test]
-async fn environment_preflight_detects_stale_claude_deployment_and_ca_without_touching_untrusted_targets()
+async fn environment_preflight_detects_stale_and_legacy_claude_entries_without_touching_their_targets()
  {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -2038,17 +2522,6 @@ async fn environment_preflight_detects_stale_claude_deployment_and_ca_without_to
     .unwrap();
     std::fs::set_permissions(&working_command, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let bundle_name = "team's root.pem";
-    let bundle_path = root.join(bundle_name);
-    std::fs::copy(
-        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca-cert.pem"),
-        &bundle_path,
-    )
-    .unwrap();
-    let foreign_ca = root.join("old-ca-canary.pem");
-    std::fs::write(&foreign_ca, b"untrusted-ca-canary").unwrap();
-    std::fs::set_permissions(&foreign_ca, std::fs::Permissions::from_mode(0o000)).unwrap();
-
     let binary = std::fs::canonicalize(env!("CARGO_BIN_EXE_proofline")).unwrap();
     let write_server = |path: &Path, server: Value| {
         std::fs::write(
@@ -2057,17 +2530,12 @@ async fn environment_preflight_detects_stale_claude_deployment_and_ca_without_to
         )
         .unwrap();
     };
-    let run = |offline: bool, json_mode: bool, ca_flag: Option<&str>, ca_env: Option<&Path>| {
+    let hosted = |origin: &str| json!({"type": "http", "url": format!("{origin}/mcp")});
+    let run = |offline: bool, json_mode: bool| {
         let mut command = environment_doctor(&root, &selected_origin);
         command
             .env("PATH", binary.parent().unwrap())
             .env("CLAUDE_CONFIG_DIR", &profile);
-        if let Some(ca_flag) = ca_flag {
-            command.args(["--ca-cert", ca_flag]);
-        }
-        if let Some(ca_env) = ca_env {
-            command.env("PROOFLINE_CA_CERT", ca_env);
-        }
         if offline {
             command.arg("--offline");
         }
@@ -2077,18 +2545,12 @@ async fn environment_preflight_detects_stale_claude_deployment_and_ca_without_to
         async move { command.output().await.unwrap() }
     };
 
-    // Online: a stale recorded deployment fails the user config check while the
-    // selected origin is reachable, distinguishing mismatch from failed connection.
-    write_server(
-        &user,
-        json!({
-            "type": "stdio",
-            "command": working_command,
-            "args": ["--base-url", &stale_origin, "mcp"]
-        }),
-    );
+    // Online: a hosted entry for another deployment fails the user config check
+    // while the selected origin is reachable, so a mismatch reads apart from a
+    // failed connection.
+    write_server(&user, hosted(&stale_origin));
     for json_mode in [false, true] {
-        let output = run(false, json_mode, None, None).await;
+        let output = run(false, json_mode).await;
         let stdout = text(&output.stdout);
         let stderr = text(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{stdout}");
@@ -2111,20 +2573,12 @@ async fn environment_preflight_detects_stale_claude_deployment_and_ca_without_to
                 check_detail(&stdout, "Proofline origin").contains("is reachable (HTTP 404)"),
                 "{stdout}"
             );
-            let parsed: Value = serde_json::from_str(&stdout).unwrap();
-            let origin_check = parsed["checks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|row| row["name"] == "Proofline origin")
-                .unwrap();
-            assert!(origin_check.get("fix").is_none(), "{stdout}");
         }
     }
     assert_eq!(selected_hits.load(Ordering::Relaxed), 2);
-    assert_eq!(stale_hits.load(Ordering::Relaxed), 0);
 
-    // Offline missing CA argument via --ca-cert and PROOFLINE_CA_CERT.
+    // A legacy bridge entry for the selected deployment still fails: the
+    // bridge it starts is retired.
     write_server(
         &user,
         json!({
@@ -2133,102 +2587,109 @@ async fn environment_preflight_detects_stale_claude_deployment_and_ca_without_to
             "args": ["--base-url", &selected_origin, "mcp"]
         }),
     );
-    for json_mode in [false, true] {
-        let output = run(true, json_mode, Some(bundle_name), None).await;
-        let stdout = text(&output.stdout);
-        assert_eq!(output.status.code(), Some(1), "{stdout}");
-        assert!(
-            stdout.contains("omits the required --ca-cert argument"),
-            "{stdout}"
-        );
-        assert!(stdout.contains("--ca-cert"), "{stdout}");
-        assert!(stdout.contains("not probed (--offline)"), "{stdout}");
-    }
-    let output = run(true, false, None, Some(&bundle_path)).await;
-    let stdout = text(&output.stdout);
-    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    let legacy = run(true, false).await;
+    let stdout = text(&legacy.stdout);
+    assert_eq!(legacy.status.code(), Some(1), "{stdout}");
     assert!(
-        stdout.contains("omits the required --ca-cert argument"),
+        stdout.contains("which starts the retired proofline mcp bridge"),
         "{stdout}"
     );
     assert!(
         stdout.contains(&format!(
-            "proofline --base-url {selected_origin} agent install claude-code --scope user."
+            "Run proofline --base-url {selected_origin} agent install claude-code --scope user to replace it with the hosted MCP server."
         )),
         "{stdout}"
     );
 
-    // Different CA argument is diagnosed without reading or printing the foreign
-    // path; omitting CA on the CLI treats the extra recorded CA as valid.
-    write_server(
-        &user,
-        json!({
-            "type": "stdio",
-            "command": working_command,
-            "args": [
-                "--base-url",
-                &selected_origin,
-                "--ca-cert",
-                &foreign_ca,
-                "mcp"
-            ]
-        }),
+    // A hand-written bare `mcp` launch of the Proofline command, by name or
+    // path, also starts the retired bridge. The installer keeps such an
+    // entry, so the fix removes it first. Doctor neither runs nor rewrites it.
+    let bare = |command: Value| json!({"command": command, "args": ["mcp"], "env": {"PROOFLINE_TOKEN": "bare-canary"}});
+    let user_fix = format!(
+        "Remove the proofline entry from {}, then run proofline --base-url {selected_origin} agent install claude-code --scope user.",
+        user.display()
     );
-    for json_mode in [false, true] {
-        let output = run(true, json_mode, Some(bundle_name), None).await;
-        let stdout = text(&output.stdout);
-        assert_eq!(output.status.code(), Some(1), "{stdout}");
-        assert!(
-            stdout.contains("selects a different --ca-cert argument"),
-            "{stdout}"
-        );
-        assert!(!stdout.contains("canary"), "{stdout}");
+    let project_fix = format!(
+        "Remove the proofline entry from {}, then run proofline --base-url {selected_origin} agent install claude-code --scope project.",
+        project.display()
+    );
+    let local_fix =
+        "Run claude mcp remove proofline --scope local in this directory, then rerun this check.";
+    let cases = [
+        (
+            "Claude Code user config",
+            &user,
+            bare(json!("proofline")),
+            user_fix.as_str(),
+        ),
+        (
+            "Claude Code user config",
+            &user,
+            bare(json!(working_command)),
+            user_fix.as_str(),
+        ),
+        (
+            "Claude Code project config",
+            &project,
+            bare(json!(binary)),
+            project_fix.as_str(),
+        ),
+        (
+            "Claude Code local config",
+            &user,
+            json!({"projects": {root.to_str().unwrap(): {"mcpServers": {"proofline": bare(json!("proofline"))}}}}),
+            local_fix,
+        ),
+    ];
+    for (name, path, server, fix) in cases {
+        if name == "Claude Code local config" {
+            std::fs::write(path, server.to_string()).unwrap();
+        } else {
+            write_server(path, server);
+        }
+        let before = std::fs::read(path).unwrap();
+        for json_mode in [false, true] {
+            let output = run(true, json_mode).await;
+            let stdout = text(&output.stdout);
+            assert_eq!(output.status.code(), Some(1), "{name}: {stdout}");
+            assert!(!stdout.contains("canary"), "{stdout}");
+            assert!(!text(&output.stderr).contains("canary"));
+            if json_mode {
+                let detail = check_detail(&stdout, name);
+                assert!(
+                    detail.contains("which starts the retired proofline mcp bridge"),
+                    "{name}: {stdout}"
+                );
+                let parsed: Value = serde_json::from_str(&stdout).unwrap();
+                let row = parsed["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["name"] == name)
+                    .unwrap();
+                assert_eq!(row["fix"], fix, "{stdout}");
+            } else {
+                assert!(
+                    stdout.contains("which starts the retired proofline mcp bridge"),
+                    "{stdout}"
+                );
+                assert!(stdout.contains(fix), "{stdout}");
+            }
+        }
+        assert_eq!(std::fs::read(path).unwrap(), before, "{name}");
+        std::fs::remove_file(path).unwrap();
     }
-    let extra_ca_allowed = run(true, false, None, None).await;
-    assert_eq!(
-        extra_ca_allowed.status.code(),
-        Some(0),
-        "{}",
-        text(&extra_ca_allowed.stdout)
-    );
 
-    // Matching normalized service and absolute CA pass.
-    write_server(
-        &user,
-        json!({
-            "type": "stdio",
-            "command": working_command,
-            "args": [
-                "--base-url",
-                format!("{selected_origin}/"),
-                "--ca-cert",
-                &bundle_path,
-                "mcp"
-            ]
-        }),
-    );
-    let matched = run(true, false, Some(bundle_name), None).await;
+    // The hosted entry of the selected deployment passes.
+    write_server(&user, hosted(&selected_origin));
+    let matched = run(true, false).await;
     assert_eq!(matched.status.code(), Some(0), "{}", text(&matched.stdout));
 
-    // Shadowed stale user entry passes when project matches, and a stale
-    // project entry overrides a matching user entry.
-    write_server(
-        &user,
-        json!({
-            "type": "stdio",
-            "command": working_command,
-            "args": ["--base-url", &stale_origin, "mcp"]
-        }),
-    );
-    write_server(
-        &project,
-        json!({
-            "type": "stdio",
-            "command": working_command,
-            "args": ["--base-url", &selected_origin, "mcp"]
-        }),
-    );
-    let shadowed = run(true, false, None, None).await;
+    // A matching project entry shadows a stale user entry, and a stale project
+    // entry overrides a matching user entry.
+    write_server(&user, hosted(&stale_origin));
+    write_server(&project, hosted(&selected_origin));
+    let shadowed = run(true, false).await;
     assert_eq!(
         shadowed.status.code(),
         Some(0),
@@ -2236,63 +2697,47 @@ async fn environment_preflight_detects_stale_claude_deployment_and_ca_without_to
         text(&shadowed.stdout)
     );
 
-    write_server(
-        &user,
-        json!({
-            "type": "stdio",
-            "command": working_command,
-            "args": ["--base-url", &selected_origin, "mcp"]
-        }),
-    );
-    write_server(
-        &project,
-        json!({
-            "type": "stdio",
-            "command": working_command,
-            "args": ["--base-url", &stale_origin, "mcp"]
-        }),
-    );
-    let project_stale = run(true, true, None, None).await;
+    write_server(&user, hosted(&selected_origin));
+    write_server(&project, hosted(&stale_origin));
+    let project_stale = run(true, true).await;
     let stdout = text(&project_stale.stdout);
     assert_eq!(project_stale.status.code(), Some(1), "{stdout}");
     let parsed: Value = serde_json::from_str(&stdout).unwrap();
-    let project_check = parsed["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["name"] == "Claude Code project config")
-        .unwrap();
-    let user_check = parsed["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["name"] == "Claude Code user config")
-        .unwrap();
+    let check = |name: &str| {
+        parsed["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap()
+            .clone()
+    };
     assert!(
-        project_check["fix"].as_str().unwrap().ends_with(&format!(
-            "proofline --base-url {selected_origin} agent install claude-code --scope project."
-        )),
+        check("Claude Code project config")["fix"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!(
+                "proofline --base-url {selected_origin} agent install claude-code --scope project."
+            )),
         "{stdout}"
     );
-    assert!(user_check.get("fix").is_none(), "{stdout}");
-
-    // Remote, indirect and malformed effective project entries stay unclassified
-    // and shadow a stale user entry.
-    write_server(
-        &user,
-        json!({
-            "type": "stdio",
-            "command": working_command,
-            "args": ["--base-url", &stale_origin, "mcp"]
-        }),
+    assert!(
+        check("Claude Code user config").get("fix").is_none(),
+        "{stdout}"
     );
+
+    // Indirect, non-MCP-path and malformed effective project entries stay
+    // unclassified and shadow a stale user entry.
+    write_server(&user, hosted(&stale_origin));
     for server in [
         json!({"type": "http", "url": &stale_origin}),
         json!({"command": "/bin/sh", "args": ["-c", format!("proofline --base-url {stale_origin} mcp")]}),
         json!({"command": working_command, "args": [1]}),
+        json!({"command": "/bin/sh", "args": ["mcp"]}),
+        json!({"command": "${PROOFLINE_BIN}", "args": ["mcp"]}),
     ] {
         write_server(&project, server);
-        let unclassified = run(true, false, None, None).await;
+        let unclassified = run(true, false).await;
         assert_eq!(
             unclassified.status.code(),
             Some(0),
@@ -2306,5 +2751,4 @@ async fn environment_preflight_detects_stale_claude_deployment_and_ca_without_to
         !sentinel.exists(),
         "doctor must never execute launch command"
     );
-    std::fs::set_permissions(&foreign_ca, std::fs::Permissions::from_mode(0o600)).unwrap();
 }

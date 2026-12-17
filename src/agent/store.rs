@@ -209,11 +209,11 @@ impl Layout {
         &self,
         before: &Snapshot,
         bytes: &[u8],
-        launch: &config::Launch<'_>,
+        origin: &crate::origin::Origin,
     ) -> Result<Saved, InstallError> {
         let after_prompt = self.read()?;
         if let config::Update::Existing(entry) =
-            config::prepare(self.client, after_prompt.bytes(), launch)?
+            config::prepare(self.client, after_prompt.bytes(), origin)?
         {
             return Ok(Saved::Existing(entry));
         }
@@ -235,7 +235,7 @@ impl Layout {
         let lease = self.acquire_lock()?;
         let current = self.read()?;
         if let config::Update::Existing(entry) =
-            config::prepare(self.client, current.bytes(), launch)?
+            config::prepare(self.client, current.bytes(), origin)?
         {
             return Ok(Saved::Existing(entry));
         }
@@ -471,6 +471,15 @@ pub(super) fn claude_registration(
 ) -> Result<Option<config::ClaudeEntry>, InstallError> {
     read_file(target)?
         .map(|file| config::claude_entry(&file.bytes))
+        .transpose()
+}
+
+pub(super) fn claude_project(
+    target: &Path,
+    project: &Path,
+) -> Result<Option<config::ClaudeProject>, InstallError> {
+    read_file(target)?
+        .map(|file| config::claude_project(&file.bytes, project))
         .transpose()
 }
 
