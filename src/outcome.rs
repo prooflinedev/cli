@@ -410,7 +410,6 @@ mod tests {
             remediation: None,
             evidence_refs: Vec::new(),
             rule_refs: Vec::new(),
-            latest_validation: None,
         }
     }
 

@@ -290,26 +290,6 @@ pub struct Finding {
     /// The bound review rules the reviewer cited. An older server omits it.
     #[serde(default)]
     pub rule_refs: Vec<FindingRuleRef>,
-    /// The latest decision recorded on the finding's series. An older server
-    /// omits it, and the CLI invents no decision in its place.
-    #[serde(default)]
-    pub latest_validation: Option<FindingValidation>,
-}
-
-/// One recorded decision on a finding's series, with who made it and where.
-#[derive(Debug, Deserialize, Serialize)]
-pub struct FindingValidation {
-    /// `CONFIRMED`, `DISMISSED`, `FIXED`, `ACCEPTED_RISK` or `ALREADY_COVERED`.
-    pub validation: String,
-    /// `UI`, `GITHUB_COMMENT` or `PROOFLINE`. An older server omits it.
-    #[serde(default)]
-    pub source: Option<String>,
-    /// The deciding person's profile name, when known.
-    #[serde(default)]
-    pub actor_name: Option<String>,
-    /// The deciding person's GitHub login, the fallback label.
-    #[serde(default)]
-    pub actor_login: Option<String>,
 }
 
 /// One review rule a finding cites, by key and the revisions its assessment

@@ -7,8 +7,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::model::{
-    Assessment, CodeAssessment, EnvironmentCoverage, EvidenceRef, Finding, FindingValidation,
-    ReviewDetail,
+    Assessment, CodeAssessment, EnvironmentCoverage, EvidenceRef, Finding, ReviewDetail,
 };
 use crate::outcome::{self, Outcome};
 
@@ -201,19 +200,7 @@ struct FindingResult<'a> {
     // unknown state is neither new nor unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     baseline_state: Option<&'static str>,
-    // Decisions a person or the platform recorded on the finding's series.
-    // A console reading results sees a dismissed or accepted risk as
-    // present, not open.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    suppressions: Vec<Suppression>,
     properties: FindingProperties<'a>,
-}
-
-#[derive(Debug, Serialize)]
-struct Suppression {
-    kind: &'static str,
-    status: &'static str,
-    justification: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -618,12 +605,6 @@ fn finding_result<'a>(
             .map(|proofline_finding| PartialFingerprints { proofline_finding }),
         related_locations,
         baseline_state: baseline_state(&finding.lifecycle_state),
-        suppressions: finding
-            .latest_validation
-            .as_ref()
-            .and_then(suppression)
-            .into_iter()
-            .collect(),
         properties: FindingProperties {
             finding_id: finding.id,
             assessment_id,
@@ -647,46 +628,6 @@ fn baseline_state(lifecycle_state: &str) -> Option<&'static str> {
         "RESOLVED" => Some("absent"),
         _ => None,
     }
-}
-
-/// The recorded decision on the finding's series, when it suppresses the
-/// result. A confirmed or fixed finding is not suppressed. The suppression is
-/// `external` because the decision is recorded in Proofline, not in the
-/// source, and its justification names who decided and where. SARIF's
-/// `suppression.guid` admits UUID v1 to v5 only, so the recorded `UUIDv7` is
-/// not emitted there.
-fn suppression(validation: &FindingValidation) -> Option<Suppression> {
-    let decision = match validation.validation.as_str() {
-        "DISMISSED" => "Dismissed",
-        "ACCEPTED_RISK" => "Accepted risk",
-        "ALREADY_COVERED" => "Already covered",
-        _ => return None,
-    };
-    let actor = validation
-        .actor_name
-        .as_deref()
-        .filter(|name| !name.trim().is_empty())
-        .or_else(|| {
-            validation
-                .actor_login
-                .as_deref()
-                .filter(|login| !login.trim().is_empty())
-        });
-    let via = match validation.source.as_deref() {
-        Some("UI") => " in the Proofline app",
-        Some("GITHUB_COMMENT") => " in a GitHub comment",
-        Some("PROOFLINE") => " by Proofline",
-        _ => "",
-    };
-    let justification = actor.map_or_else(
-        || format!("{decision}{via}"),
-        |actor| format!("{decision} by {}{via}", crate::text::one_line(actor)),
-    );
-    Some(Suppression {
-        kind: "external",
-        status: "accepted",
-        justification,
-    })
 }
 
 /// The file and lines `reference` places a finding on, under the same rules
