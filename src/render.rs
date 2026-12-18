@@ -2229,26 +2229,58 @@ fn listed<'a>(items: impl IntoIterator<Item = &'a String>) -> String {
     }
 }
 
-/// `proofline routing`: the recorded plan, then one block per finding's
-/// placement, in the order the record lists them.
-pub(crate) fn routing(document: &serde_json::Value, style: Style) -> anyhow::Result<Vec<String>> {
-    let (version, plan, findings) = match parse(document, "review routing")? {
-        Routing::NotRecorded => return Ok(vec!["This review recorded no routing.".to_owned()]),
-        Routing::Unsupported { version } => {
+/// Render one finding's placement, or the plan followed by every placement.
+pub(crate) fn routing(
+    document: &serde_json::Value,
+    finding_id: Option<uuid::Uuid>,
+    style: Style,
+) -> anyhow::Result<Vec<String>> {
+    let (version, plan, findings) = match (parse(document, "review routing")?, finding_id) {
+        (Routing::NotRecorded, None) => {
+            return Ok(vec!["This review recorded no routing.".to_owned()]);
+        }
+        (Routing::NotRecorded, Some(id)) => {
+            anyhow::bail!("Cannot show routing for finding {id}: this review recorded no routing.");
+        }
+        (Routing::Unsupported { version }, None) => {
             return Ok(vec![format!(
                 "This review's routing uses record version {}, which Proofline cannot show; --json prints the record.",
                 one_line(&version)
             )]);
         }
-        Routing::Supported {
-            version,
-            plan,
-            findings,
-        } => (version, plan, findings),
+        (Routing::Unsupported { version }, Some(id)) => {
+            anyhow::bail!(
+                "Cannot show routing for finding {id}: record version {} is unsupported. Run again without --finding and with --json to read the record.",
+                one_line(&version)
+            );
+        }
+        (Routing::Supported { findings, .. }, Some(id)) => {
+            let Some(finding) = findings
+                .iter()
+                .find(|finding| uuid::Uuid::parse_str(&finding.finding_id).ok() == Some(id))
+            else {
+                anyhow::bail!("No routing placement was recorded for finding {id} in this review.");
+            };
+            let mut out = Vec::new();
+            routed_finding(&mut out, finding, style);
+            return Ok(out);
+        }
+        (
+            Routing::Supported {
+                version,
+                plan,
+                findings,
+            },
+            None,
+        ) => (version, plan, findings),
     };
-    let heading = |text: &str| style.paint(Sgr::Bold, text).to_string();
     let mut out = vec![
-        heading(&format!("Routing plan (version {})", one_line(&version))),
+        style
+            .paint(
+                Sgr::Bold,
+                &format!("Routing plan (version {})", one_line(&version)),
+            )
+            .to_string(),
         format!(
             "  head {}  base {}",
             short_sha(Some(&plan.head_sha)),
@@ -2289,41 +2321,52 @@ pub(crate) fn routing(document: &serde_json::Value, style: Style) -> anyhow::Res
     }
     for finding in &findings {
         out.push(String::new());
-        out.push(heading(&format!(
-            "Finding {}: {}",
-            one_line(&finding.finding_id),
-            one_line(&finding.placement)
-        )));
-        out.push(format!("  rule: {}", one_line(&finding.rule)));
-        out.push(format!("  reasons: {}", listed(&finding.reason_codes)));
-        for (label, reason) in [
-            ("inline", &finding.inline_reason),
-            ("floor", &finding.floor_reason),
-            ("fallback", &finding.fallback_cause),
-        ] {
-            if let Some(reason) = reason {
-                out.push(format!("  {label}: {}", one_line(reason)));
-            }
-        }
-        if finding.inline_limit_exceeded {
-            out.push(format!(
-                "  {}",
-                style.paint(Sgr::Yellow, "inline comment limit exceeded")
-            ));
-        }
-        if let Some(promotion) = &finding.promotion {
-            out.push(format!(
-                "  promotion: {} by {} at {}",
-                one_line(&promotion.status),
-                one_line(&promotion.promoted_by_login),
-                one_line(&promotion.created_at)
-            ));
-            if let Some(detail) = &promotion.detail {
-                out.push(format!("    {}", one_line(detail)));
-            }
-        }
+        routed_finding(&mut out, finding, style);
     }
     Ok(out)
+}
+
+fn routed_finding(out: &mut Vec<String>, finding: &RoutedFinding, style: Style) {
+    out.push(
+        style
+            .paint(
+                Sgr::Bold,
+                &format!(
+                    "Finding {}: {}",
+                    one_line(&finding.finding_id),
+                    one_line(&finding.placement)
+                ),
+            )
+            .to_string(),
+    );
+    out.push(format!("  rule: {}", one_line(&finding.rule)));
+    out.push(format!("  reasons: {}", listed(&finding.reason_codes)));
+    for (label, reason) in [
+        ("inline", &finding.inline_reason),
+        ("floor", &finding.floor_reason),
+        ("fallback", &finding.fallback_cause),
+    ] {
+        if let Some(reason) = reason {
+            out.push(format!("  {label}: {}", one_line(reason)));
+        }
+    }
+    if finding.inline_limit_exceeded {
+        out.push(format!(
+            "  {}",
+            style.paint(Sgr::Yellow, "inline comment limit exceeded")
+        ));
+    }
+    if let Some(promotion) = &finding.promotion {
+        out.push(format!(
+            "  promotion: {} by {} at {}",
+            one_line(&promotion.status),
+            one_line(&promotion.promoted_by_login),
+            one_line(&promotion.created_at)
+        ));
+        if let Some(detail) = &promotion.detail {
+            out.push(format!("    {}", one_line(detail)));
+        }
+    }
 }
 
 /// One side of a planned change as one line, or `unset` when that side is
@@ -4495,7 +4538,7 @@ mod table_tests {
             ]
         });
         assert_eq!(
-            routing(&document, Style::default()).unwrap(),
+            routing(&document, None, Style::default()).unwrap(),
             [
                 "Routing plan (version v3)",
                 "  head 4b825dc642cb  base 4b825dc642cb",
@@ -4515,16 +4558,37 @@ mod table_tests {
                 "  promotion: PROMOTED by ana at 2026-12-08T10:00:00Z",
             ]
         );
-        let styled = routing(&document, crate::style::Color::Always.stdout()).unwrap();
+        let styled = routing(&document, None, crate::style::Color::Always.stdout()).unwrap();
         assert_eq!(styled[0], "\x1b[1mRouting plan (version v3)\x1b[0m");
     }
 
     #[test]
     fn routing_says_when_nothing_was_recorded() {
         assert_eq!(
-            routing(&json!({"status": "NOT_RECORDED"}), Style::default()).unwrap(),
+            routing(&json!({"status": "NOT_RECORDED"}), None, Style::default(),).unwrap(),
             ["This review recorded no routing."]
         );
+    }
+
+    #[test]
+    fn routing_explains_why_it_cannot_show_a_findings_placement() {
+        let id = uuid::Uuid::from_u128(1);
+        for (document, expected) in [
+            (
+                json!({"status": "NOT_RECORDED"}),
+                "this review recorded no routing",
+            ),
+            (
+                json!({"status": "UNSUPPORTED", "version": "v99"}),
+                "record version v99 is unsupported",
+            ),
+        ] {
+            let error = routing(&document, Some(id), Style::default())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&id.to_string()), "{error}");
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     #[test]
