@@ -235,6 +235,10 @@ pub(crate) enum ClaudeEntry {
         args: Option<Vec<String>>,
         /// The URL of a remote entry, and `None` for a stdio entry.
         url: Option<String>,
+        /// Whether the command, an argument, the URL or a header value uses
+        /// `${VAR}` expansion. Claude Code also expands `env`, which never
+        /// decides whether a managed server needs an allowlist entry.
+        expands: bool,
     },
 }
 
@@ -384,7 +388,26 @@ fn claude_value(server: &Value) -> ClaudeEntry {
         .find_map(|key| server.get(key).and_then(Value::as_str))
         .filter(|_| command.is_none())
         .map(str::to_owned);
-    ClaudeEntry::Present { command, args, url }
+    let expands = ["command", "args", "url", "headers"]
+        .into_iter()
+        .filter_map(|key| server.get(key))
+        .any(uses_variable);
+    ClaudeEntry::Present {
+        command,
+        args,
+        url,
+        expands,
+    }
+}
+
+/// Whether a string in `value` holds a `${VAR}` reference.
+fn uses_variable(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains("${"),
+        Value::Array(items) => items.iter().any(uses_variable),
+        Value::Object(fields) => fields.values().any(uses_variable),
+        _ => false,
+    }
 }
 
 /// The client's remote server entry: Claude Code needs the `http` type,

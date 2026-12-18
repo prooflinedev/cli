@@ -54,6 +54,7 @@ security-framework = "3.7"
 rustix = { version = "1", default-features = false, features = ["std", "process", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 windows-native-keyring-store = { version = "1", default-features = false }
 

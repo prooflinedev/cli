@@ -13,7 +13,7 @@ use anyhow::Context as _;
 use hyper_util::client::proxy::matcher::Matcher;
 use serde::Serialize;
 
-use crate::agent::ClaudeEntry;
+use crate::agent::{ClaudeEntry, ManagedSettings, Registration};
 use crate::origin::Origin;
 use crate::{Verdict, agent, text::one_line, tls};
 
@@ -135,6 +135,8 @@ struct LaunchTarget<'a> {
     binary: Option<&'a Path>,
     origin: Option<&'a Origin>,
     install: Option<&'a str>,
+    /// The entry `install --print` shows, which the managed advice names.
+    printed: Option<&'a ClaudeEntry>,
 }
 
 /// The files Claude Code reads its MCP servers from when it starts in `cwd`.
@@ -146,6 +148,9 @@ struct ClaudeFiles {
     user_settings: PathBuf,
     managed: PathBuf,
     managed_settings: PathBuf,
+    /// Reads the managed settings sources that the policy check ranks, each
+    /// time the check runs.
+    policy: fn(&Path) -> ManagedSettings,
     /// The plugin's server URL after Claude Code expands its variable.
     plugin_url: String,
 }
@@ -232,6 +237,7 @@ fn claude_checks(files: &ClaudeFiles, target: &LaunchTarget<'_>) -> ([Check; 6],
         command: None,
         args: Some(Vec::new()),
         url: Some(files.plugin_url.clone()),
+        expands: false,
     };
     let effective = effective_scope(
         &managed_entry,
@@ -256,6 +262,19 @@ fn claude_checks(files: &ClaudeFiles, target: &LaunchTarget<'_>) -> ([Check; 6],
         .ok()
         .and_then(Option::as_ref),
     };
+    // A managed file decides which servers start whenever one exists, even
+    // one that cannot be read, so the server is the organization's. The
+    // administrator adds the entry `install --print` shows to a managed file
+    // without one, so the policy check judges that entry.
+    let (registered, judged) = match (&managed_entry, effective) {
+        (Ok(None), Some(EffectiveScope::Plugin)) => (Registration::Plugin, entry),
+        (Ok(None), _) => (Registration::User, entry),
+        (Ok(Some(missing @ ClaudeEntry::Missing)), _) => {
+            (Registration::Managed, target.printed.or(Some(missing)))
+        }
+        (Ok(Some(_)) | Err(_), _) => (Registration::Managed, entry),
+    };
+    let policy = (files.policy)(&files.managed_settings);
     let resolution = Resolution {
         effective,
         declined,
@@ -288,7 +307,7 @@ fn claude_checks(files: &ClaudeFiles, target: &LaunchTarget<'_>) -> ([Check; 6],
             &resolution,
             &managed_entry,
         ),
-        mcp_policy(&files.managed_settings, entry),
+        mcp_policy(&policy, judged, registered),
         registration(
             EffectiveScope::Local,
             &files.user,
@@ -299,6 +318,7 @@ fn claude_checks(files: &ClaudeFiles, target: &LaunchTarget<'_>) -> ([Check; 6],
         plugin(
             &settings,
             &files.managed_settings,
+            &policy,
             &plugin_entry,
             target,
             effective,
@@ -472,6 +492,7 @@ fn registration(
 fn plugin(
     settings: &Result<claude::Settings, (PathBuf, String)>,
     managed_settings: &Path,
+    policy_sources: &ManagedSettings,
     entry: &ClaudeEntry,
     target: &LaunchTarget<'_>,
     effective: Option<EffectiveScope>,
@@ -541,12 +562,12 @@ fn plugin(
     // starts its own server unless managed-mcp.json is exclusive.
     let beside_manual = effective.is_some_and(EffectiveScope::allows_parallel_plugin);
     if beside_manual
-        && let agent::McpPolicy::Blocks(list) =
-            agent::claude_mcp_policy(managed_settings, Some(entry))
+        && let (location, agent::McpPolicy::Blocks(list)) =
+            agent::claude_mcp_policy(policy_sources, Some(entry), Registration::Plugin)
     {
         return Check::problem(
             name,
-            format!("{detail}, but {list} in {policy} blocks the plugin server"),
+            format!("{detail}, but {list} in {location} blocks the plugin server"),
             agent::policy_fix(list, Some(entry)),
         );
     }
@@ -563,10 +584,14 @@ fn plugin(
     Check::new(name, detail)
 }
 
-fn mcp_policy(path: &Path, entry: Option<&ClaudeEntry>) -> Check {
+fn mcp_policy(
+    settings: &ManagedSettings,
+    entry: Option<&ClaudeEntry>,
+    registration: Registration,
+) -> Check {
     const NAME: &str = "Claude Code managed MCP policy";
-    let location = path.display();
-    match agent::claude_mcp_policy(path, entry) {
+    let (location, policy) = agent::claude_mcp_policy(settings, entry, registration);
+    match policy {
         agent::McpPolicy::Absent => Check::new(NAME, format!("{location} is absent")),
         agent::McpPolicy::Admits => {
             Check::new(NAME, format!("{location} admits the proofline server"))
@@ -586,6 +611,10 @@ fn mcp_policy(path: &Path, entry: Option<&ClaudeEntry>) -> Check {
             format!("{location}: {reason}"),
             "Ask your administrator to make the managed settings readable JSON with allowedMcpServers and deniedMcpServers as lists of server rules.",
         ),
+        // Nothing on this device can clear it, so it is not a problem to fix.
+        agent::McpPolicy::Unsettled(reason) => {
+            Check::new(NAME, agent::unsettled_policy(&location, reason))
+        }
     }
 }
 
@@ -709,10 +738,12 @@ pub(crate) async fn inspect(
         let prefix = crate::setup::program_prefix(&program, Some(origin), None, None);
         format!("{prefix}agent install claude-code")
     });
+    let printed = origin.and_then(agent::printed_claude_entry);
     let target = LaunchTarget {
         binary: Some(&binary),
         origin,
         install: install.as_deref(),
+        printed: printed.as_ref(),
     };
     let files = ClaudeFiles {
         cwd,
@@ -720,6 +751,7 @@ pub(crate) async fn inspect(
         user_settings,
         managed: agent::managed_mcp_path().to_owned(),
         managed_settings: agent::managed_settings_path().to_owned(),
+        policy: |_| ManagedSettings::on_this_device(),
         plugin_url: claude::plugin_url(std::env::var("PROOFLINE_BASE_URL").ok().as_deref()),
     };
     let (claude, remote) = claude_checks(&files, &target);
@@ -1086,6 +1118,15 @@ mod tests {
         remote: false,
     };
 
+    /// These tests describe a device whose only managed settings are files.
+    fn mcp_policy(settings: &Path, entry: Option<&ClaudeEntry>) -> Check {
+        super::mcp_policy(
+            &ManagedSettings::in_files(settings),
+            entry,
+            Registration::User,
+        )
+    }
+
     #[test]
     fn proxy_urls_are_checked_in_both_cases_without_disclosing_credentials() {
         for names in [
@@ -1176,6 +1217,7 @@ mod tests {
             binary: None,
             origin: None,
             install,
+            printed: None,
         }
     }
 
@@ -1188,6 +1230,7 @@ mod tests {
             user_settings: directory.join("settings.json"),
             managed: directory.join("managed-mcp.json"),
             managed_settings: directory.join("managed-settings.json"),
+            policy: ManagedSettings::in_files,
             plugin_url: claude::plugin_url(None),
         }
     }
@@ -1271,12 +1314,214 @@ mod tests {
 
         std::fs::write(&settings, b"[").unwrap();
         assert!(mcp_policy(&settings, None).fix.is_some());
+        // A helper program computes the settings, so the lists here decide
+        // nothing, and nothing on this device can clear that.
+        std::fs::write(
+            &settings,
+            br#"{"policyHelper":{"path":"/opt/policy"},"allowedMcpServers":[{"serverName":"github"}]}"#,
+        )
+        .unwrap();
+        let unverified = mcp_policy(&settings, None);
+        assert!(unverified.fix.is_none());
+        assert!(
+            unverified
+                .detail
+                .contains("Could not verify the proofline server against")
+                && unverified.detail.contains("/status"),
+            "{}",
+            unverified.detail
+        );
         std::fs::write(
             &settings,
             br#"{"allowedMcpServers":[{"serverName":"proofline"}]}"#,
         )
         .unwrap();
         assert!(mcp_policy(&settings, None).fix.is_none());
+    }
+
+    #[test]
+    fn the_policy_check_follows_the_file_that_registers_proofline() {
+        let directory = tempfile::tempdir().unwrap();
+        let user = directory.path().join(".claude.json");
+        let managed = directory.path().join("managed-mcp.json");
+        let settings = directory.path().join("managed-settings.json");
+        let target = install_target(Some(INSTALL));
+        let policy = || {
+            let [_, _, _, policy, _, _] = claude_checks(&files(directory.path()), &target).0;
+            policy
+        };
+        std::fs::write(
+            &settings,
+            br#"{"allowedMcpServers":[{"serverName":"github"}],"strictPluginOnlyCustomization":["mcp"]}"#,
+        )
+        .unwrap();
+        let server = serde_json::json!({"mcpServers":{"proofline":{"type":"http","url":"https://proofline.sh/mcp"}}})
+            .to_string();
+        std::fs::write(&user, &server).unwrap();
+        let locked = policy();
+        assert!(
+            locked
+                .detail
+                .contains("through strictPluginOnlyCustomization"),
+            "{}",
+            locked.detail
+        );
+        assert!(
+            locked
+                .fix
+                .is_some_and(|fix| fix.contains("proofline@proofline plugin"))
+        );
+        // The lock leaves the plugin's server running, and the allowlist
+        // still applies to it.
+        std::fs::remove_file(&user).unwrap();
+        std::fs::write(
+            directory.path().join("settings.json"),
+            br#"{"enabledPlugins":{"proofline@proofline":true}}"#,
+        )
+        .unwrap();
+        let plugin = policy();
+        assert!(
+            plugin.detail.contains("through allowedMcpServers"),
+            "{}",
+            plugin.detail
+        );
+        std::fs::write(
+            &settings,
+            br#"{"allowedMcpServers":[{"serverUrl":"https://proofline.sh/*"}],"strictPluginOnlyCustomization":["mcp"]}"#,
+        )
+        .unwrap();
+        let plugin = policy();
+        assert!(
+            plugin.detail.ends_with("admits the proofline server"),
+            "{}",
+            plugin.detail
+        );
+        // Beside a user entry, the lock stops that entry but not the plugin's
+        // server.
+        std::fs::write(&user, &server).unwrap();
+        let [_, _, _, entry, _, plugin] = claude_checks(&files(directory.path()), &target).0;
+        assert!(
+            entry
+                .detail
+                .contains("through strictPluginOnlyCustomization"),
+            "{}",
+            entry.detail
+        );
+        assert!(plugin.fix.is_none(), "{}", plugin.detail);
+        std::fs::write(
+            directory.path().join("settings.json"),
+            br#"{"enabledPlugins":{"proofline@proofline":false}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &settings,
+            br#"{"allowedMcpServers":[{"serverName":"github"}],"strictPluginOnlyCustomization":["mcp"]}"#,
+        )
+        .unwrap();
+        // A managed file decides which servers start even when it cannot be
+        // read or names no proofline server, so the lock does not apply.
+        for content in [&b"{"[..], br#"{"mcpServers":{}}"#] {
+            std::fs::write(&managed, content).unwrap();
+            let check = policy();
+            assert!(
+                !check.detail.contains("strictPluginOnlyCustomization"),
+                "{}",
+                check.detail
+            );
+        }
+        // The managed advice names the entry `install --print` shows. The
+        // check judges that entry, which skips the allowlist, and compares its
+        // URL with the denylist.
+        let origin = Origin::parse("https://proofline.sh").unwrap();
+        let printed = agent::printed_claude_entry(&origin).unwrap();
+        let ClaudeEntry::Present { url: Some(url), .. } = &printed else {
+            panic!("the printed entry is not a hosted server: {printed:?}");
+        };
+        let advised = LaunchTarget {
+            printed: Some(&printed),
+            ..install_target(Some(INSTALL))
+        };
+        let judged = || {
+            let [_, _, _, policy, _, _] = claude_checks(&files(directory.path()), &advised).0;
+            policy
+        };
+        let admitted = judged();
+        assert!(
+            admitted.detail.ends_with("admits the proofline server"),
+            "{}",
+            admitted.detail
+        );
+        std::fs::write(
+            &settings,
+            serde_json::json!({"deniedMcpServers": [{"serverUrl": url}]}).to_string(),
+        )
+        .unwrap();
+        let denied = judged();
+        assert!(
+            denied.detail.contains("through deniedMcpServers"),
+            "{}",
+            denied.detail
+        );
+        // An unreadable managed file may hold another entry, so the check does
+        // not judge the printed one in its place and cannot tell whether the
+        // allowlist applies. A name in the denylist still decides.
+        std::fs::write(&managed, b"{").unwrap();
+        std::fs::write(
+            &settings,
+            br#"{"allowedMcpServers":[{"serverName":"github"}]}"#,
+        )
+        .unwrap();
+        let unread = judged();
+        assert!(
+            unread
+                .detail
+                .starts_with("Could not verify the proofline server against"),
+            "{}",
+            unread.detail
+        );
+        assert!(unread.fix.is_none());
+        std::fs::write(
+            &settings,
+            br#"{"deniedMcpServers":[{"serverName":"proofline"}]}"#,
+        )
+        .unwrap();
+        let denied = judged();
+        assert!(
+            denied.detail.contains("through deniedMcpServers"),
+            "{}",
+            denied.detail
+        );
+        std::fs::write(
+            &settings,
+            br#"{"allowedMcpServers":[{"serverName":"github"}],"strictPluginOnlyCustomization":["mcp"]}"#,
+        )
+        .unwrap();
+        // The organization's own server meets neither the lock nor the
+        // allowlist, unless a value outside `env` uses a variable.
+        std::fs::write(&managed, &server).unwrap();
+        let admitted = policy();
+        assert!(
+            admitted.detail.ends_with("admits the proofline server"),
+            "{}",
+            admitted.detail
+        );
+        assert!(admitted.fix.is_none());
+        std::fs::write(
+            &managed,
+            serde_json::json!({"mcpServers":{"proofline":{
+                "type":"http",
+                "url":"https://proofline.sh/mcp",
+                "headers":{"Authorization":"Bearer ${PROOFLINE_TOKEN}"}
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let expanded = policy();
+        assert!(
+            expanded.detail.contains("through allowedMcpServers"),
+            "{}",
+            expanded.detail
+        );
     }
 
     #[test]
@@ -2047,6 +2292,7 @@ mod tests {
             binary: Some(&running),
             origin: Some(&target_origin),
             install: Some(INSTALL),
+            printed: None,
         };
         let check_user = |server: serde_json::Value| {
             write_claude_server(&user, &server);
@@ -2169,6 +2415,7 @@ mod tests {
             binary: Some(&running),
             origin: Some(&origin),
             install: Some(INSTALL),
+            printed: None,
         };
         let bare = |command: &str| serde_json::json!({"command": command, "args": ["mcp"], "env": {"PROOFLINE_TOKEN": "secret-canary"}});
         let detail = "which starts the retired proofline mcp bridge";
@@ -2270,6 +2517,7 @@ mod tests {
             binary: Some(&running),
             origin: Some(&target_origin),
             install: Some(INSTALL),
+            printed: None,
         };
         let matching = serde_json::json!({"type": "http", "url": "https://current.example/mcp"});
         let stale = serde_json::json!({"type": "http", "url": "https://stale-canary.invalid/mcp"});
@@ -2363,6 +2611,7 @@ mod tests {
             binary: Some(&running),
             origin: Some(&target_origin),
             install: Some(INSTALL),
+            printed: None,
         };
         let matching = serde_json::json!({"type": "http", "url": "https://current.example/mcp"});
         let stale = serde_json::json!({"type": "http", "url": "https://stale-canary.invalid/mcp"});
@@ -2457,6 +2706,7 @@ mod tests {
             binary: Some(&running),
             origin: Some(&target_origin),
             install: Some(INSTALL),
+            printed: None,
         };
         let cases = [
             serde_json::json!({
@@ -2522,6 +2772,7 @@ mod tests {
             binary: Some(&running),
             origin: None,
             install: None,
+            printed: None,
         };
         let checks = claude_checks(&files(directory.path()), &invalid_target).0;
         assert!(checks[1].fix.is_none(), "{}", checks[1].detail);
@@ -2617,6 +2868,7 @@ mod tests {
             binary: None,
             origin: Some(&origin),
             install: Some(INSTALL),
+            printed: None,
         };
         let checks = claude_checks(&files, &target).0;
         assert!(checks[5].detail.ends_with(
@@ -2824,6 +3076,7 @@ mod tests {
             binary: None,
             origin: Some(&origin),
             install: Some(INSTALL),
+            printed: None,
         };
         let matching = serde_json::json!({"type": "http", "url": "https://current.example/mcp"});
         let stale = serde_json::json!({"type": "http", "url": "https://stale-canary.invalid/mcp"});
@@ -2913,6 +3166,7 @@ mod tests {
             binary: None,
             origin: Some(&origin),
             install: Some(INSTALL),
+            printed: None,
         };
         let cwd = directory.path().to_str().unwrap();
         write_claude_server(

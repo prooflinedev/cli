@@ -16,8 +16,8 @@ use tempfile::TempDir;
 
 use super::config::ClaudeEntry;
 use super::{
-    Client, InstallArgs, InstallEnvironment, InstallError, McpPolicy, Outcome, Scope,
-    claude_mcp_policy, install, sign_in_hint,
+    Client, InstallArgs, InstallEnvironment, InstallError, ManagedSettings, McpPolicy, Outcome,
+    Registration, Scope, install, printed_claude_entry, sign_in_hint,
 };
 use crate::origin::Origin;
 use crate::{Cli, Command as CliCommand};
@@ -54,7 +54,7 @@ fn invoke(
             codex_home: codex_home.map(Path::as_os_str),
             claude_profile: None,
             managed: &home.join("managed-mcp.json"),
-            managed_settings: &home.join("managed-settings.json"),
+            managed_settings: &|| ManagedSettings::in_files(&home.join("managed-settings.json")),
         },
         &InstallArgs {
             client,
@@ -900,6 +900,10 @@ fn managed_policy_returns_a_copyable_entry_without_writing_the_user_config() {
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
+fn claude_mcp_policy(path: &Path, entry: Option<&ClaudeEntry>) -> McpPolicy {
+    super::claude_mcp_policy(&ManagedSettings::in_files(path), entry, Registration::User).1
+}
+
 fn policy(settings: &Value) -> McpPolicy {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("managed-settings.json");
@@ -961,6 +965,196 @@ fn managed_settings_lists_decide_whether_claude_code_starts_proofline() {
 }
 
 #[test]
+fn a_server_in_managed_mcp_json_needs_no_allowlist_entry() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("managed-settings.json");
+    let decide = |settings: &Value, command: &str, args: &[&str], registration| {
+        fs::write(&path, settings.to_string()).unwrap();
+        let server = json!({"mcpServers": {"proofline": {"command": command, "args": args}}});
+        let entry = super::config::claude_entry(server.to_string().as_bytes()).unwrap();
+        super::claude_mcp_policy(
+            &ManagedSettings::in_files(&path),
+            Some(&entry),
+            registration,
+        )
+        .1
+    };
+    let installed = "/usr/local/bin/proofline";
+    let other = json!({"allowedMcpServers": [{"serverName": "github"}]});
+    assert_eq!(
+        decide(&other, installed, &["mcp"], Registration::Managed),
+        McpPolicy::Admits
+    );
+    assert_eq!(
+        decide(&other, installed, &["mcp"], Registration::User),
+        McpPolicy::Blocks("allowedMcpServers")
+    );
+    // A variable outside env brings the allowlist back, in the command or in
+    // an argument.
+    assert_eq!(
+        decide(
+            &other,
+            "${HOME}/bin/proofline",
+            &["mcp"],
+            Registration::Managed
+        ),
+        McpPolicy::Blocks("allowedMcpServers")
+    );
+    assert_eq!(
+        decide(
+            &other,
+            installed,
+            &["--base-url", "${PROOFLINE_URL}", "mcp"],
+            Registration::Managed
+        ),
+        McpPolicy::Blocks("allowedMcpServers")
+    );
+    let denied = json!({"deniedMcpServers": [{"serverName": "proofline"}]});
+    assert_eq!(
+        decide(&denied, installed, &["mcp"], Registration::Managed),
+        McpPolicy::Blocks("deniedMcpServers")
+    );
+    let broken = json!({"allowedMcpServers": "github"});
+    assert_eq!(
+        decide(&broken, installed, &["mcp"], Registration::Managed),
+        McpPolicy::Admits
+    );
+    // A managed file that could not be read leaves its entry unknown, so only
+    // an answer that holds for any entry is given.
+    let unknown = |settings: &Value| {
+        fs::write(&path, settings.to_string()).unwrap();
+        super::claude_mcp_policy(
+            &ManagedSettings::in_files(&path),
+            None,
+            Registration::Managed,
+        )
+        .1
+    };
+    assert!(matches!(unknown(&other), McpPolicy::Unsettled(_)));
+    let command = json!({"allowedMcpServers": [{"serverCommand": [installed, "mcp"]}]});
+    assert!(matches!(unknown(&command), McpPolicy::Unsettled(_)));
+    assert_eq!(unknown(&denied), McpPolicy::Blocks("deniedMcpServers"));
+    let named = json!({"allowedMcpServers": [{"serverName": "proofline"}]});
+    assert_eq!(unknown(&named), McpPolicy::Admits);
+    assert!(matches!(
+        decide(&broken, installed, &["mcp"], Registration::User),
+        McpPolicy::Unreadable(_)
+    ));
+}
+
+#[test]
+fn install_applies_the_rules_of_the_file_that_registers_proofline() {
+    let settings =
+        br#"{"allowedMcpServers":[{"serverName":"github"}],"strictPluginOnlyCustomization":true}"#;
+    let user = TempDir::new().unwrap();
+    fs::write(user.path().join("managed-settings.json"), settings).unwrap();
+    let result = confirmed(user.path(), Client::ClaudeCode);
+    assert!(matches!(result.result, Ok(Outcome::Installed)));
+    assert!(
+        result
+            .diagnostics
+            .contains("excludes the proofline server through strictPluginOnlyCustomization"),
+        "{}",
+        result.diagnostics
+    );
+    let managed = TempDir::new().unwrap();
+    fs::write(managed.path().join("managed-settings.json"), settings).unwrap();
+    fs::write(
+        managed.path().join("managed-mcp.json"),
+        json!({"mcpServers": {"proofline": {"command": "/usr/local/bin/proofline", "args": ["mcp"]}}})
+            .to_string(),
+    )
+    .unwrap();
+    let result = confirmed(managed.path(), Client::ClaudeCode);
+    assert!(
+        matches!(result.result, Ok(Outcome::Existing)),
+        "{:?}",
+        result.result
+    );
+    assert!(
+        !result.diagnostics.contains("excludes"),
+        "{}",
+        result.diagnostics
+    );
+    // So does the entry it prints for a managed file without one.
+    let proposed = TempDir::new().unwrap();
+    fs::write(proposed.path().join("managed-settings.json"), settings).unwrap();
+    fs::write(
+        proposed.path().join("managed-mcp.json"),
+        br#"{"mcpServers":{}}"#,
+    )
+    .unwrap();
+    let result = confirmed(proposed.path(), Client::ClaudeCode);
+    assert!(
+        matches!(result.result, Err(InstallError::Managed(_))),
+        "{:?}",
+        result.result
+    );
+    assert!(result.output.contains("\"proofline\""), "{}", result.output);
+    assert!(
+        !result.diagnostics.contains("excludes"),
+        "{}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn the_doctor_judges_the_entry_install_prints() {
+    let home = TempDir::new().unwrap();
+    let staging = Origin::parse("https://staging.proofline.example").unwrap();
+    for origin in [origin(), staging] {
+        let printed = invoke(
+            home.path(),
+            Client::ClaudeCode,
+            true,
+            &mut Cursor::new(b""),
+            &origin,
+            None,
+        );
+        assert_eq!(printed.result.unwrap(), Outcome::Printed);
+        assert_eq!(
+            printed_claude_entry(&origin),
+            Some(super::config::claude_entry(printed.output.as_bytes()).unwrap()),
+            "{}",
+            printed.output
+        );
+    }
+}
+
+#[test]
+fn an_entry_added_during_confirmation_is_judged_as_the_users() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("managed-settings.json"),
+        br#"{"strictPluginOnlyCustomization":true}"#,
+    )
+    .unwrap();
+    let user = dir.path().join(".claude.json");
+    let config =
+        json!({"mcpServers":{"proofline":{"command":"/usr/local/bin/proofline","args":["mcp"]}}});
+    let mut input = AtConfirmation::new(|| fs::write(&user, config.to_string()).unwrap());
+    let result = invoke(
+        dir.path(),
+        Client::ClaudeCode,
+        false,
+        &mut input,
+        &origin(),
+        None,
+    );
+    assert!(matches!(result.result, Ok(Outcome::Existing)));
+    // Once for the entry it proposed and once for the one it found.
+    assert_eq!(
+        result
+            .diagnostics
+            .matches("excludes the proofline server through strictPluginOnlyCustomization")
+            .count(),
+        2,
+        "{}",
+        result.diagnostics
+    );
+}
+
+#[test]
 fn an_absent_or_unreadable_policy_is_not_reported_as_admitting() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("managed-settings.json");
@@ -1009,6 +1203,59 @@ fn install_warns_when_the_managed_policy_blocks_proofline_and_still_writes() {
 }
 
 #[test]
+fn install_reads_the_managed_policy_only_to_warn_about_claude_code() {
+    let reads = std::cell::Cell::new(0);
+    let run = |client, print, quiet| {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("managed-settings.json"),
+            br#"{"policyHelper": {"path": "/opt/policy"}}"#,
+        )
+        .unwrap();
+        let mut diagnostics = Vec::new();
+        install(
+            &InstallEnvironment {
+                home: dir.path(),
+                codex_home: None,
+                claude_profile: None,
+                managed: &dir.path().join("managed-mcp.json"),
+                managed_settings: &|| {
+                    reads.set(reads.get() + 1);
+                    ManagedSettings::in_files(&dir.path().join("managed-settings.json"))
+                },
+            },
+            &InstallArgs {
+                client,
+                scope: Scope::User,
+                print,
+                yes: true,
+                if_present: false,
+                quiet,
+            },
+            &origin(),
+            &mut Cursor::new(b""),
+            &mut Vec::new(),
+            &mut diagnostics,
+        )
+        .unwrap();
+        String::from_utf8(diagnostics).unwrap()
+    };
+    run(Client::Codex, false, false);
+    run(Client::ClaudeCode, true, false);
+    run(Client::ClaudeCode, false, true);
+    assert_eq!(reads.get(), 0);
+
+    let warned = run(Client::ClaudeCode, false, false);
+    assert_eq!(reads.get(), 1);
+    assert!(
+        warned.contains("Could not verify the proofline server against")
+            && warned.contains("policyHelper")
+            && warned.contains("/status"),
+        "{warned}"
+    );
+}
+
+#[test]
 fn sign_in_hint_names_each_clients_oauth_step_at_the_selected_deployment() {
     let staging = Origin::parse("https://staging.proofline.example").unwrap();
     assert_eq!(
@@ -1047,12 +1294,40 @@ fn sign_in_hint_names_each_clients_oauth_step_at_the_selected_deployment() {
 }
 
 #[test]
+fn a_variable_outside_env_marks_the_entry() {
+    let expands = |server: Value| {
+        let config = json!({"mcpServers": {"proofline": server}}).to_string();
+        match super::config::claude_entry(config.as_bytes()).unwrap() {
+            ClaudeEntry::Present { expands, .. } => expands,
+            ClaudeEntry::Missing => panic!("no proofline entry"),
+        }
+    };
+    assert!(!expands(
+        json!({"type": "http", "url": "https://proofline.sh/mcp"})
+    ));
+    assert!(!expands(
+        json!({"command": "/opt/server", "args": ["--port", "1"], "env": {"TOKEN": "${TOKEN}"}})
+    ));
+    assert!(expands(json!({"type": "http", "url": "${BASE}/mcp"})));
+    assert!(expands(json!({
+        "type": "http",
+        "url": "https://proofline.sh/mcp",
+        "headers": {"Authorization": "Bearer ${TOKEN}"}
+    })));
+    assert!(expands(json!({"command": "${HOME}/bin/server"})));
+    assert!(expands(
+        json!({"command": "server", "args": ["--token", "${TOKEN}"]})
+    ));
+}
+
+#[test]
 fn the_claude_entry_names_a_stdio_command_or_a_remote_url() {
     let entry = |raw: &str| super::config::claude_entry(raw.as_bytes()).unwrap();
     let present = |command: Option<&str>| ClaudeEntry::Present {
         command: command.map(str::to_owned),
         args: Some(Vec::new()),
         url: None,
+        expands: false,
     };
     assert_eq!(
         entry(r#"{"mcpServers":{"other":{"command":"/x"}}}"#),
@@ -1072,6 +1347,7 @@ fn the_claude_entry_names_a_stdio_command_or_a_remote_url() {
             command: None,
             args: Some(Vec::new()),
             url: Some("https://x".to_owned()),
+            expands: false,
         }
     );
     assert_eq!(entry(r#"{"mcpServers":{"proofline":[]}}"#), present(None));
