@@ -1273,15 +1273,21 @@ async fn verify_connection(
                 return Err(refusal(error));
             };
             if json {
-                tools::json(&json!({
-                    "type": "urn:proofline:api:v2:approval_required",
-                    "approval_id": approval_id,
-                    "approval_url": approval_url,
-                    "approval_categories": approval_categories,
-                }))?;
+                tools::json(&approval_document(
+                    &approval_id,
+                    &approval_url,
+                    &approval_categories,
+                    key,
+                ))?;
             } else {
                 let mut out = std::io::stdout().lock();
-                for line in approval(provider, connection_id, &approval_url, &approval_categories) {
+                for line in approval(
+                    provider,
+                    connection_id,
+                    &approval_url,
+                    &approval_categories,
+                    key,
+                ) {
                     writeln!(out, "{line}")?;
                 }
             }
@@ -1334,6 +1340,7 @@ fn approval(
     connection_id: Uuid,
     url: &str,
     categories: &[String],
+    idempotency_key: Uuid,
 ) -> Vec<String> {
     let mut lines = vec![
         format!(
@@ -1341,12 +1348,28 @@ fn approval(
             provider.wire()
         ),
         format!("Approve: {url}"),
+        format!("Idempotency key {idempotency_key}"),
     ];
     if !categories.is_empty() {
         let categories: Vec<String> = categories.iter().map(|text| one_line(text)).collect();
         lines.push(format!("Categories: {}", categories.join(", ")));
     }
     lines
+}
+
+fn approval_document(
+    approval_id: &str,
+    approval_url: &str,
+    approval_categories: &[String],
+    idempotency_key: Uuid,
+) -> Value {
+    json!({
+        "type": "urn:proofline:api:v2:approval_required",
+        "approval_id": approval_id,
+        "approval_url": approval_url,
+        "approval_categories": approval_categories,
+        "idempotency_key": idempotency_key,
+    })
 }
 
 /// The verification result as the service reported it.
@@ -1474,6 +1497,46 @@ mod tests {
                 crate::style::Color::Always.stdout()
             ),
             "\x1b[32mDisconnected\x1b[0m Slack connection 0190f3a4-5b6c-7d8e-9f00-112233445566"
+        );
+    }
+
+    #[test]
+    fn a_verification_approval_prints_the_key_needed_to_read_its_result() {
+        let key = Uuid::parse_str("0190f3a4-5b6c-7d8e-9f00-112233445566").unwrap();
+        assert_eq!(
+            approval(
+                Provider::Gcp,
+                Uuid::nil(),
+                "https://proofline.sh/approvals/example",
+                &["cloud_trust".to_owned()],
+                key,
+            ),
+            [
+                "Verifying the GCP connection 00000000-0000-0000-0000-000000000000 waits for an administrator's approval.",
+                "Approve: https://proofline.sh/approvals/example",
+                "Idempotency key 0190f3a4-5b6c-7d8e-9f00-112233445566",
+                "Categories: cloud_trust",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_verification_approval_json_includes_the_key_needed_to_read_its_result() {
+        let key = Uuid::parse_str("0190f3a4-5b6c-7d8e-9f00-112233445566").unwrap();
+        assert_eq!(
+            approval_document(
+                "0190f3a0-0000-7000-8000-0000000000a1",
+                "https://proofline.sh/approvals/example",
+                &["cloud_trust".to_owned()],
+                key,
+            ),
+            json!({
+                "type": "urn:proofline:api:v2:approval_required",
+                "approval_id": "0190f3a0-0000-7000-8000-0000000000a1",
+                "approval_url": "https://proofline.sh/approvals/example",
+                "approval_categories": ["cloud_trust"],
+                "idempotency_key": "0190f3a4-5b6c-7d8e-9f00-112233445566",
+            })
         );
     }
 
