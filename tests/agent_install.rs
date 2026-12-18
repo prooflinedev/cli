@@ -116,9 +116,10 @@ fn unattended_registration_preserves_settings_and_adds_the_hosted_server() {
 #[test]
 fn install_messages_name_the_configuration_by_its_plain_path() {
     let root = TempDir::new().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
     // A space and a backslash would show as escapes in a quoted Debug path;
     // Windows paths hold backslashes already.
-    let home = root.path().join(if cfg!(windows) {
+    let home = root_path.join(if cfg!(windows) {
         "home with space"
     } else {
         "home with \\ space"
