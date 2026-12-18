@@ -387,6 +387,27 @@ proofline --org ORG_ID ask --repo owner/name 'production: why did checkout fail?
 
 Only you can read the private investigation. At a terminal, `ask` shows its status and any ranked changes, cited review records, telemetry windows, and evidence gaps. Use `--json` or pipe the output to get the full receipt. If the investigation is still running, repeat the same command on the same UTC day to see its progress or answer. Device credentials and the hosted MCP tool return a pointer for environment questions.
 
+### Repositories that use this one
+
+When you change a library, `proofline consumers` asks Proofline where the repositories that use the library call the functions you changed. List those repositories once in the library's checkout. Git keeps the list in `.git/config`, so it stays on your machine:
+
+```sh
+git config --add proofline.consumer acme/app
+git config --add proofline.consumer acme/web
+```
+
+Then run the command in the library's checkout before you push:
+
+```sh
+proofline consumers
+```
+
+The command reads your local changes against the same base as `proofline review`, with the same `--staged`, `--include-untracked` and `--remote` options. It takes the name of each changed function from the diff and asks Proofline one code question per listed repository, such as `Which files and lines in acme/app call or import these functions from acme/core: parse? List every place with its file and line.` `--repo OWNER/NAME`, repeated for several repositories, replaces the configured list for one run. The command sends the function names and the repository names, and it sends no code from your checkout.
+
+Each changed line takes its name from the nearest line above it that starts in the first column with a letter, `_` or `$`, the rule Git uses for the line it writes after each `@@` header. The name is the word before the first `(` of that line, so `export function parse(input)` gives `parse` and a changed `def round_price(value):` line gives `round_price`. A change inside an indented method takes the name of its class when the class line has a `(`, and no name otherwise. One question carries at most 20 names; the command says how many it left out.
+
+Proofline answers from its newest index of each listed repository, and each answer names the commit of that index. The command needs the MCP sign-in from `proofline login --mcp --org ORGANIZATION_ID` with `reviews:read` and `knowledge:read`, like `ask`. At a terminal, each repository gets its own section with the answer and the files and lines it cites. With `--json`, or when the output is not a terminal, the command prints one document with the library, the function names and each repository's question and tool result. Proofline can still be working on an answer: then the command exits 2, and running it again with the same changes reads the answer. It exits 1 when Proofline refuses a question and 0 when every repository has an answer.
+
 ## Configuration
 
 If you plan to change settings and read the effective document, add both `org:read` and `org:configure` to your sign-in. Approve both permissions in the browser as an organization administrator. A new login replaces the stored sign-in for this origin; `--add-scope` carries its scopes into the new one.
