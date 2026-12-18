@@ -538,6 +538,32 @@ pub async fn config(dir: &Path, key: &str) -> Result<Option<String>, GitError> {
     }
 }
 
+/// Returns every value of `key` in the Git configuration that `dir` reads, in
+/// the order Git lists them, and no value when the key is unset.
+pub async fn config_all(dir: &Path, key: &str) -> Result<Vec<String>, GitError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["config", "--get-all", key])
+        .output()
+        .await
+        .map_err(|error| GitError::Unavailable(error.to_string()))?;
+    match output.status.code() {
+        Some(0) => Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .collect()),
+        // `git config --get-all` exits 1 for a key that is not set.
+        Some(1) => Ok(Vec::new()),
+        _ => Err(GitError::Failed {
+            command: format!("config --get-all {key}"),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        }),
+    }
+}
+
 /// The directory Git runs this repository's hooks from. Linked worktrees
 /// share it.
 pub async fn hooks_dir(dir: &Path) -> Result<PathBuf, GitError> {

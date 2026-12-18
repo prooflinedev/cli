@@ -129,7 +129,7 @@ impl AskArgs {
 
 /// The MCP credential for these commands. Its `login --mcp` recovery names
 /// the running executable, this deployment and the explicit `ca_cert`.
-async fn credential(
+pub(crate) async fn credential(
     origin: &Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
