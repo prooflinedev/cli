@@ -406,6 +406,9 @@ enum Command {
     /// Read the routing decisions of a review.
     Routing {
         review_id: Uuid,
+        /// Print only this finding's recorded placement and reasons, even when piped.
+        #[arg(long, value_name = "FINDING_ID", conflicts_with = "json")]
+        finding: Option<Uuid>,
         /// Print the service's JSON document instead of the decisions.
         #[arg(long)]
         json: bool,
@@ -1406,16 +1409,22 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             };
             tools::read(&found, args.json, render::reviews)
         }
-        Command::Routing { review_id, json } => {
+        Command::Routing {
+            review_id,
+            finding,
+            json,
+        } => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;
             let document = api
                 .get(api.url_get_review_routing(&review_id.to_string()))
                 .await?;
-            if tools::prints_json(json, std::io::IsTerminal::is_terminal(&std::io::stdout())) {
+            if finding.is_none()
+                && tools::prints_json(json, std::io::IsTerminal::is_terminal(&std::io::stdout()))
+            {
                 return tools::json(&document);
             }
             let mut out = std::io::stdout().lock();
-            for line in render::routing(&document, color.stdout())? {
+            for line in render::routing(&document, finding, color.stdout())? {
                 writeln!(out, "{line}")?;
             }
             Ok(Verdict::Done)

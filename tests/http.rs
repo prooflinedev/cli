@@ -3070,11 +3070,23 @@ async fn history_and_run_send_the_matched_name_without_its_owner() {
 }
 
 #[tokio::test]
-async fn routing_off_a_terminal_and_with_json_prints_the_unchanged_document() {
+async fn routing_in_a_pipe_prints_json_unless_a_finding_is_selected() {
+    let finding = "0190f3a0-0000-7000-8000-0000000000ab";
+    let other_finding = "0190f3a0-0000-7000-8000-0000000000ac";
+    let unknown_finding = "0190f3a0-0000-7000-8000-0000000000ad";
     let routing = json!({"status": "SUPPORTED", "version": "v3",
-        "plan": {"repository_id": REPOSITORY, "base_sha": "a", "head_sha": "b",
-                 "change_digest_sha256": "c", "files": [], "assessments": [], "fallback_causes": []},
-        "findings": []});
+    "plan": {"repository_id": REPOSITORY, "base_sha": "a", "head_sha": "b",
+             "change_digest_sha256": "c", "files": [], "assessments": [], "fallback_causes": []},
+    "findings": [
+        {"finding_id": other_finding, "placement": "INLINE", "rule": "changed_line",
+         "reason_codes": ["CHANGED_LINE"], "inline_limit_exceeded": false},
+        {"finding_id": finding, "placement": "SUMMARY", "rule": "inline_cap",
+         "reason_codes": ["INLINE_CAP", "SERIOUS"], "inline_limit_exceeded": true,
+         "inline_reason": "limit reached", "floor_reason": "severity floor",
+         "fallback_cause": "no available line",
+         "promotion": {"status": "PROMOTED", "promoted_by_login": "ana",
+                       "created_at": "2026-12-08T10:00:00Z", "detail": "reviewer requested it"}}
+    ]});
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&requests);
     let body = routing.clone();
@@ -3096,6 +3108,14 @@ async fn routing_off_a_terminal_and_with_json_prints_the_unchanged_document() {
         axum::serve(listener, app).await.unwrap();
     });
     let path = format!("/api/v1/organizations/{ORG}/reviews/{SELECTED_REVIEW}/routing");
+    let review_reads = || {
+        requests
+            .lock()
+            .unwrap()
+            .drain(..)
+            .filter(|sent| sent.contains("/reviews/"))
+            .collect::<Vec<_>>()
+    };
     for args in [
         vec!["routing", SELECTED_REVIEW],
         vec!["routing", SELECTED_REVIEW, "--json"],
@@ -3107,13 +3127,60 @@ async fn routing_off_a_terminal_and_with_json_prints_the_unchanged_document() {
             routing,
             "{args:?}"
         );
-        let sent: Vec<String> = requests
-            .lock()
-            .unwrap()
-            .drain(..)
-            .filter(|sent| sent.contains("/reviews/"))
-            .collect();
-        assert_eq!(sent, std::slice::from_ref(&path), "{args:?}");
+        assert_eq!(review_reads(), std::slice::from_ref(&path), "{args:?}");
+    }
+
+    let uppercase_id = finding.to_ascii_uppercase();
+    let output = cli(
+        &origin,
+        &["routing", SELECTED_REVIEW, "--finding", &uppercase_id],
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let heading = format!("Finding {finding}: SUMMARY");
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [
+            heading.as_str(),
+            "  rule: inline_cap",
+            "  reasons: INLINE_CAP, SERIOUS",
+            "  inline: limit reached",
+            "  floor: severity floor",
+            "  fallback: no available line",
+            "  inline comment limit exceeded",
+            "  promotion: PROMOTED by ana at 2026-12-08T10:00:00Z",
+            "    reviewer requested it",
+        ]
+    );
+    assert_eq!(review_reads(), std::slice::from_ref(&path));
+
+    let output = cli(
+        &origin,
+        &["routing", SELECTED_REVIEW, "--finding", unknown_finding],
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("No routing placement was recorded"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(unknown_finding), "{stderr}");
+    assert_eq!(review_reads(), std::slice::from_ref(&path));
+
+    for (flags, expected) in [
+        (&["--finding", "not-a-uuid"][..], "invalid value"),
+        (&["--finding", finding, "--json"][..], "cannot be used with"),
+    ] {
+        let mut args = vec!["routing", SELECTED_REVIEW];
+        args.extend_from_slice(flags);
+        let output = cli(&origin, &args).await;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(requests.lock().unwrap().is_empty(), "{args:?}");
     }
     server.abort();
 }
