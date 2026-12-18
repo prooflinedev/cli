@@ -275,13 +275,51 @@ const TOKEN_SHAPES: &[TokenShape] = &[
     },
 ];
 
-/// Literal private-key markers and distinctive credential prefixes. This
-/// check refuses the original bytes; it never rewrites the reviewed patch.
-fn secret_shape(text: &str) -> Option<&'static str> {
-    if (text.contains("-----BEGIN ") || text.contains("-----END "))
+fn private_key_marker(text: &str) -> bool {
+    (text.contains("-----BEGIN ") || text.contains("-----END "))
         && (text.contains("PRIVATE KEY-----") || text.contains("PRIVATE KEY BLOCK-----"))
-    {
+}
+
+/// `-----BEGIN ` in standard base64, as it appears at the start of an
+/// encoded PEM document.
+const ENCODED_BEGIN: &str = "LS0tLS1CRUdJTi";
+
+/// Enough standard base64 to decode the longest PEM private-key header.
+const ENCODED_HEADER: usize = 64;
+
+fn base64_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/')
+}
+
+/// A PEM private key stored as standard base64, the form kubeconfig
+/// `client-key-data` and Kubernetes Secret `data` values take. Only the
+/// header is decoded, so certificates and public keys stay allowed.
+fn encoded_private_key(text: &str) -> bool {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let bytes = text.as_bytes();
+    text.match_indices(ENCODED_BEGIN).any(|(start, _)| {
+        let run: Vec<u8> = bytes
+            .iter()
+            .skip(start)
+            .take(ENCODED_HEADER)
+            .take_while(|byte| base64_byte(**byte))
+            .copied()
+            .collect();
+        STANDARD
+            .decode(run.get(..run.len() - run.len() % 4).unwrap_or_default())
+            .is_ok_and(|header| private_key_marker(&String::from_utf8_lossy(&header)))
+    })
+}
+
+/// Literal and base64-encoded private-key markers and distinctive
+/// credential prefixes. This check refuses the original bytes; it never
+/// rewrites the reviewed patch.
+fn secret_shape(text: &str) -> Option<&'static str> {
+    if private_key_marker(text) {
         return Some("a private-key marker");
+    }
+    if encoded_private_key(text) {
+        return Some("a base64-encoded private key");
     }
     TOKEN_SHAPES
         .iter()
@@ -379,6 +417,43 @@ mod tests {
             }
         }
         assert_eq!(secret_shape("-----BEGIN CERTIFICATE-----"), None);
+    }
+
+    #[test]
+    fn base64_private_keys_refuse_kubeconfig_and_secret_values_but_accept_certificates() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let body = "\nMIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun\n";
+        for kind in [
+            "PRIVATE KEY",
+            "RSA PRIVATE KEY",
+            "EC PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
+        ] {
+            let encoded = STANDARD.encode(format!("-----BEGIN {kind}-----{body}"));
+            for line in [
+                format!("    client-key-data: {encoded}"),
+                format!("  tls.key: {encoded}"),
+                format!("\"key\": \"{encoded}\","),
+            ] {
+                assert_eq!(
+                    secret_shape(&line),
+                    Some("a base64-encoded private key"),
+                    "{kind} in {line:?}"
+                );
+            }
+        }
+        let certificate = STANDARD.encode(format!("-----BEGIN CERTIFICATE-----{body}"));
+        assert_eq!(
+            secret_shape(&format!("    client-certificate-data: {certificate}")),
+            None
+        );
+        let public = STANDARD.encode(format!("-----BEGIN PUBLIC KEY-----{body}"));
+        assert_eq!(secret_shape(&format!("  tls.pub: {public}")), None);
+        // A header cut off before the key type cannot be told apart from a
+        // certificate, so it is not refused.
+        let truncated = STANDARD.encode("-----BEGIN RSA ");
+        assert_eq!(secret_shape(&format!("  tls.key: {truncated}")), None);
     }
 
     #[test]

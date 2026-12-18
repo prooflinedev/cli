@@ -1206,6 +1206,33 @@ async fn local_path_keeps_secret_preflight_and_can_select_a_deleted_file() {
 }
 
 #[tokio::test]
+async fn local_review_refuses_a_kubeconfig_client_key_before_upload() {
+    let checkout = Checkout::new(&[("kubeconfig.yaml", "apiVersion: v1\n")]).await;
+    let server = Server::start(true).await;
+    let encoded = "LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQpNSUlFb3dJQkFBS0NBUUVBdTFTVTFMZlZMUEhDb3pNeEgyTW80bGdPRWVQek5tMHRSZ2VMZXpWNmZmQXQwZ3VuCg==";
+    checkout
+        .write(
+            "kubeconfig.yaml",
+            &format!(
+                "apiVersion: v1\nusers:\n- name: admin\n  user:\n    client-key-data: {encoded}\n"
+            ),
+        )
+        .await;
+    let refused = checkout
+        .review(&server, &[], &["--path", "kubeconfig.yaml"])
+        .await;
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("a base64-encoded private key at \"kubeconfig.yaml\":5"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(encoded));
+    server.assert_no_requests();
+    server.close().await;
+}
+
+#[tokio::test]
 async fn local_path_never_expands_a_file_replaced_by_a_directory() {
     let checkout = Checkout::new(&[("selected", "base\n")]).await;
     tokio::fs::remove_file(checkout.root().join("selected"))
