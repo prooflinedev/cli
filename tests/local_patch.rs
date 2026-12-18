@@ -368,6 +368,22 @@ impl Checkout {
             .unwrap()
     }
 
+    async fn blob_id(&self, path: &str) -> String {
+        String::from_utf8(self.git(&["hash-object", "--no-filters", "--", path]).await)
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    async fn has_object(&self, sha: &str) -> bool {
+        let mut command = Command::new("git");
+        command
+            .current_dir(self.root())
+            .args(["cat-file", "-e", sha]);
+        self.git_environment(&mut command);
+        command.output().await.unwrap().status.success()
+    }
+
     async fn review(&self, server: &Server, allowed: &[&str], flags: &[&str]) -> Output {
         let mut flags = flags.to_vec();
         flags.push("--no-wait");
@@ -1221,5 +1237,99 @@ async fn local_path_never_expands_a_file_replaced_by_a_directory() {
     assert!(!output.status.success());
     server.assert_no_requests();
     assert_eq!(checkout.index().await, index);
+    server.close().await;
+}
+
+#[tokio::test]
+async fn local_review_keeps_new_objects_out_of_the_checkout_and_refuses_before_upload() {
+    let checkout = Checkout::new(&[
+        ("a.txt", "base\n"),
+        ("b.txt", "keep\n"),
+        (".gitignore", "ignored/\n"),
+    ])
+    .await;
+    checkout.write("a.txt", "tracked change\n").await;
+    checkout.write("new file.txt", "fresh\n").await;
+    checkout.write("ignored/out", "not reviewed\n").await;
+    let tracked_blob = checkout.blob_id("a.txt").await;
+    let untracked_blob = checkout.blob_id("new file.txt").await;
+    assert!(!checkout.has_object(&tracked_blob).await);
+    assert!(!checkout.has_object(&untracked_blob).await);
+    let index = checkout.index().await;
+
+    let server = Server::start(true).await;
+    let tracked = checkout.review(&server, &[], &[]).await;
+    assert!(
+        tracked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tracked.stderr)
+    );
+    assert!(!checkout.has_object(&tracked_blob).await);
+    assert_eq!(checkout.index().await, index);
+    {
+        let uploads = server.fixture.uploads.lock().unwrap();
+        assert_eq!(uploads.len(), 1);
+        let patch = uploads[0]["patch"].as_str().unwrap();
+        assert!(patch.contains("+tracked change"));
+        assert!(!patch.contains("+fresh"));
+    }
+
+    checkout.write("a.txt", "untracked selection\n").await;
+    checkout.write("new file.txt", "included\n").await;
+    let tracked_blob = checkout.blob_id("a.txt").await;
+    let untracked_blob = checkout.blob_id("new file.txt").await;
+    assert!(!checkout.has_object(&tracked_blob).await);
+    assert!(!checkout.has_object(&untracked_blob).await);
+    let included = checkout
+        .review(&server, &[], &["--include-untracked"])
+        .await;
+    assert!(
+        included.status.success(),
+        "{}",
+        String::from_utf8_lossy(&included.stderr)
+    );
+    assert!(!checkout.has_object(&tracked_blob).await);
+    assert!(!checkout.has_object(&untracked_blob).await);
+    assert_eq!(checkout.index().await, index);
+    {
+        let uploads = server.fixture.uploads.lock().unwrap();
+        assert_eq!(uploads.len(), 2);
+        let patch = uploads[1]["patch"].as_str().unwrap();
+        assert!(patch.contains("+included"));
+        assert!(!patch.contains("not reviewed"));
+    }
+
+    checkout.write("a.txt", "staged bytes\n").await;
+    checkout.git(&["add", "a.txt"]).await;
+    checkout.write("a.txt", "unstaged bytes\n").await;
+    let unstaged_blob = checkout.blob_id("a.txt").await;
+    let staged_index = checkout.index().await;
+    let staged = checkout.review(&server, &[], &["--staged"]).await;
+    assert!(
+        staged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&staged.stderr)
+    );
+    assert!(!checkout.has_object(&unstaged_blob).await);
+    assert_eq!(checkout.index().await, staged_index);
+    {
+        let uploads = server.fixture.uploads.lock().unwrap();
+        let patch = uploads[2]["patch"].as_str().unwrap();
+        assert!(patch.contains("+staged bytes"));
+        assert!(!patch.contains("+unstaged bytes"));
+    }
+    server.close().await;
+
+    let secret = format!("-----BEGIN PRIVATE KEY-----\n{}\n", "a".repeat(64));
+    checkout.write("a.txt", &secret).await;
+    let secret_blob = checkout.blob_id("a.txt").await;
+    assert!(!checkout.has_object(&secret_blob).await);
+    let server = Server::start(true).await;
+    let refused = checkout.review(&server, &[], &[]).await;
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&refused.stderr).contains(&secret));
+    assert!(!checkout.has_object(&secret_blob).await);
+    assert_eq!(checkout.index().await, staged_index);
+    server.assert_no_requests();
     server.close().await;
 }
