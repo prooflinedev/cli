@@ -486,10 +486,22 @@ fn diff_paths(mut output: &[u8]) -> Result<(Vec<PatchPaths>, &[u8]), GitError> {
                 old: Some(first),
                 new: Some(diff_path(&mut output)?),
             },
-            b'M' | b'T' => PatchPaths {
+            b'M' => PatchPaths {
                 old: Some(first.clone()),
                 new: Some(first),
             },
+            // Git prints a type change, such as a file replaced by a
+            // symbolic link, as a deletion followed by a creation.
+            b'T' => {
+                paths.push(PatchPaths {
+                    old: Some(first.clone()),
+                    new: None,
+                });
+                PatchPaths {
+                    old: None,
+                    new: Some(first),
+                }
+            }
             _ => return Err(GitError::InvalidDiff),
         };
         paths.push(file);

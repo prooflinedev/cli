@@ -1223,3 +1223,57 @@ async fn local_path_never_expands_a_file_replaced_by_a_directory() {
     assert_eq!(checkout.index().await, index);
     server.close().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_replaced_by_a_symlink_uploads_its_two_sections_for_the_server() {
+    let checkout = Checkout::new(&[("linked.txt", "base\n"), ("target.txt", "target\n")]).await;
+    tokio::fs::remove_file(checkout.root().join("linked.txt"))
+        .await
+        .unwrap();
+    tokio::fs::symlink("target.txt", checkout.root().join("linked.txt"))
+        .await
+        .unwrap();
+    for flags in [vec![], vec!["--path", "linked.txt"]] {
+        let server = Server::start(true).await;
+        let output = checkout.review(&server, &[], &flags).await;
+        assert!(
+            output.status.success(),
+            "{flags:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        {
+            let uploads = server.fixture.uploads.lock().unwrap();
+            assert_eq!(uploads.len(), 1);
+            let patch = uploads[0]["patch"].as_str().unwrap();
+            assert_eq!(
+                patch
+                    .matches("diff --git a/linked.txt b/linked.txt")
+                    .count(),
+                2,
+                "{patch}"
+            );
+            assert!(patch.contains("deleted file mode 100644"), "{patch}");
+            assert!(patch.contains("new file mode 120000"), "{patch}");
+        }
+        server.close().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_secret_in_a_file_replaced_by_a_symlink_is_still_refused() {
+    let secret = "-----BEGIN PRIVATE KEY-----";
+    let checkout = Checkout::new(&[("key.pem", "base\n")]).await;
+    checkout.git(&["rm", "-q", "key.pem"]).await;
+    tokio::fs::symlink(secret, checkout.root().join("key.pem"))
+        .await
+        .unwrap();
+    let server = Server::start(true).await;
+    let output = checkout
+        .review(&server, &[], &["--include-untracked"])
+        .await;
+    assert_refusal(&output, "key.pem", secret);
+    server.assert_no_requests();
+    server.close().await;
+}
