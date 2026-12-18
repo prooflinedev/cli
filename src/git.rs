@@ -64,7 +64,7 @@ pub struct PushedChange {
 
 /// The one commit `revision` names in the checkout at `dir`. A revision
 /// that starts with `-` would be read as an option, so it is refused.
-async fn resolve(dir: &Path, revision: &str) -> Result<String, GitError> {
+pub async fn resolve(dir: &Path, revision: &str) -> Result<String, GitError> {
     if revision.is_empty() || revision.starts_with('-') {
         return Err(GitError::UnknownRevision(revision.to_owned()));
     }
@@ -547,6 +547,135 @@ pub async fn hooks_dir(dir: &Path) -> Result<PathBuf, GitError> {
     )
     .await
     .map(PathBuf::from)
+}
+
+/// Whether `remote` has a tracking branch named `branch` in this checkout.
+pub async fn has_remote_branch(dir: &Path, remote: &str, branch: &str) -> bool {
+    let tracking = format!("refs/remotes/{remote}/{branch}");
+    line_in(dir, &["rev-parse", "--verify", "--quiet", &tracking])
+        .await
+        .is_ok()
+}
+
+/// The URLs `git push` sends `remote` to, after `pushurl` and `insteadOf`.
+pub async fn push_urls(dir: &Path, remote: &str) -> Vec<String> {
+    git_in(
+        dir,
+        None,
+        &["remote", "get-url", "--push", "--all", "--", remote],
+    )
+    .await
+    .map(|output| {
+        String::from_utf8_lossy(&output)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// The remote `git push` with no arguments pushes the current branch to:
+/// its `pushRemote`, then `remote.pushDefault`, then its upstream's remote,
+/// then `origin`.
+pub async fn push_remote(dir: &Path) -> String {
+    let branch = line_in(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .await
+        .ok()
+        .filter(|branch| !branch.is_empty());
+    let mut keys = Vec::new();
+    if let Some(branch) = &branch {
+        keys.push(format!("branch.{branch}.pushRemote"));
+    }
+    keys.push("remote.pushDefault".to_owned());
+    if let Some(branch) = &branch {
+        keys.push(format!("branch.{branch}.remote"));
+    }
+    for key in keys {
+        if let Ok(Some(remote)) = config(dir, &key).await
+            && !remote.is_empty()
+            && remote != "."
+        {
+            return remote;
+        }
+    }
+    "origin".to_owned()
+}
+
+/// Whether a tracking branch of `remote` has `commit`.
+pub async fn on_remote(dir: &Path, remote: &str, commit: &str) -> bool {
+    let not_remote = format!("--remotes={remote}");
+    line_in(
+        dir,
+        &["rev-list", "--max-count=1", commit, "--not", &not_remote],
+    )
+    .await
+    .is_ok_and(|ahead| ahead.is_empty())
+}
+
+/// Local branches with commits that neither a tracking branch of `remote`
+/// nor `reviewed` has. Empty when `remote` is not a configured remote, such
+/// as a push to a URL, whose tracking branches cannot be known.
+pub async fn unpushed_branches(dir: &Path, remote: &str, reviewed: &[String]) -> Vec<String> {
+    if !matches!(
+        config(dir, &format!("remote.{remote}.url")).await,
+        Ok(Some(_))
+    ) {
+        return Vec::new();
+    }
+    let Ok(refs) = git_in(
+        dir,
+        None,
+        &["for-each-ref", "--format=%(refname)", "refs/heads"],
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    let not_remote = format!("--remotes={remote}");
+    let mut unpushed = Vec::new();
+    for branch in String::from_utf8_lossy(&refs).lines() {
+        let mut args = vec!["rev-list", "--max-count=1", branch, "--not", &not_remote];
+        args.extend(reviewed.iter().map(String::as_str));
+        let ahead = line_in(dir, &args).await;
+        if ahead.is_ok_and(|commit| !commit.is_empty()) {
+            unpushed.push(
+                branch
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(branch)
+                    .to_owned(),
+            );
+        }
+    }
+    unpushed
+}
+
+/// The checkout's top-level directory.
+pub async fn top_level(dir: &Path) -> Result<String, GitError> {
+    line_in(dir, &["rev-parse", "--show-toplevel"]).await
+}
+
+/// The commands of Git's configuration-based hooks (`hook.NAME.command`, Git
+/// 2.54 and later) that run for `event`.
+pub async fn config_hook_commands(dir: &Path, event: &str) -> Vec<String> {
+    let Ok(events) = line_in(dir, &["config", "--get-regexp", r"^hook\..*\.event$"]).await else {
+        return Vec::new();
+    };
+    let mut commands = Vec::new();
+    for line in events.lines() {
+        let Some((key, value)) = line.split_once(' ') else {
+            continue;
+        };
+        if value != event {
+            continue;
+        }
+        let Some(name) = key.strip_suffix(".event") else {
+            continue;
+        };
+        if let Ok(Some(command)) = config(dir, &format!("{name}.command")).await {
+            commands.push(command);
+        }
+    }
+    commands
 }
 
 /// The full repository path of the remote.
