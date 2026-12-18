@@ -538,15 +538,25 @@ pub async fn config(dir: &Path, key: &str) -> Result<Option<String>, GitError> {
     }
 }
 
-/// The directory Git runs this repository's hooks from. Linked worktrees
-/// share it.
+/// This repository's own hooks directory, where `hooks install` writes scripts.
+/// Linked worktrees share the common Git directory. Unlike `--git-path hooks`,
+/// this does not follow `core.hooksPath` into another tool's directory.
 pub async fn hooks_dir(dir: &Path) -> Result<PathBuf, GitError> {
-    line_in(
+    let output = git_in(
         dir,
-        &["rev-parse", "--path-format=absolute", "--git-path", "hooks"],
+        None,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )
-    .await
-    .map(PathBuf::from)
+    .await?;
+    Ok(common_dir_from_output(&output).join("hooks"))
+}
+
+fn common_dir_from_output(output: &[u8]) -> PathBuf {
+    // Git adds a line ending; a space at the end of the path is still part of
+    // the directory name and must not be removed with `trim()`.
+    let path = output.strip_suffix(b"\n").unwrap_or(&output);
+    let path = path.strip_suffix(b"\r").unwrap_or(path);
+    PathBuf::from(String::from_utf8_lossy(path).into_owned())
 }
 
 /// The full repository path of the remote.
@@ -636,6 +646,12 @@ pub fn full_name(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_common_dir_keeps_trailing_spaces() {
+        assert_eq!(common_dir_from_output(b"repo \n"), PathBuf::from("repo "));
+        assert_eq!(common_dir_from_output(b"repo \r\n"), PathBuf::from("repo "));
+    }
 
     #[test]
     fn reads_owner_and_name_from_remote_urls() {
