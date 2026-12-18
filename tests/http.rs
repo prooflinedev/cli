@@ -2945,6 +2945,515 @@ async fn native_tools_keep_tenant_paths_and_reruns_make_one_attempt() {
     server.abort();
 }
 
+const EXPORT_HORIZON: &str = "2026-10-24T23:55:00Z";
+
+/// One page of a fake export.
+#[derive(Clone)]
+struct ExportPage {
+    /// A refusal to answer with instead of the page.
+    refusal: Option<(StatusCode, Value)>,
+    content_type: &'static str,
+    version: &'static str,
+    horizon: Option<&'static str>,
+    next: Option<&'static str>,
+    body: &'static [u8],
+    /// The server answers with this page only once the test lets it.
+    hold: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl ExportPage {
+    fn csv(body: &'static str, next: Option<&'static str>) -> Self {
+        Self {
+            refusal: None,
+            content_type: "text/csv; charset=utf-8",
+            version: "2",
+            horizon: Some(EXPORT_HORIZON),
+            next,
+            body: body.as_bytes(),
+            hold: None,
+        }
+    }
+
+    fn ndjson(body: &'static str, next: Option<&'static str>) -> Self {
+        Self {
+            content_type: "application/x-ndjson",
+            ..Self::csv(body, next)
+        }
+    }
+
+    fn response(&self) -> Response {
+        if let Some((status, problem)) = &self.refusal {
+            return (*status, Json(problem.clone())).into_response();
+        }
+        let mut response = Response::builder()
+            .header("content-type", self.content_type)
+            .header("x-proofline-export-version", self.version);
+        if let Some(horizon) = self.horizon {
+            response = response.header("x-proofline-export-settled-until", horizon);
+        }
+        if let Some(next) = self.next {
+            response = response.header("x-proofline-export-next-cursor", next);
+        }
+        response.body(axum::body::Body::from(self.body)).unwrap()
+    }
+}
+
+/// The dataset and decoded query of each export request, in order.
+type ExportRequests = Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>;
+
+/// Serves `pages` as one export: the first page to a request without a
+/// cursor, and each later page to the cursor the page before it returned.
+async fn export_console(pages: Vec<ExportPage>) -> (String, ExportRequests) {
+    let requests = ExportRequests::default();
+    let seen = Arc::clone(&requests);
+    let app = Router::new().route(
+        &format!("/api/v1/organizations/{ORG}/exports/{{dataset}}"),
+        get(
+            move |Path(dataset): Path<String>,
+                  headers: HeaderMap,
+                  axum::extract::RawQuery(query): axum::extract::RawQuery| {
+                let seen = Arc::clone(&seen);
+                let pages = pages.clone();
+                async move {
+                    assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {TOKEN}"));
+                    let query: Vec<(String, String)> =
+                        url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+                            .into_owned()
+                            .collect();
+                    let cursor = query
+                        .iter()
+                        .find(|(name, _)| name == "cursor")
+                        .map(|(_, value)| value.clone());
+                    seen.lock().unwrap().push((dataset, query));
+                    let index = cursor.as_deref().map_or(Some(0), |cursor| {
+                        pages
+                            .iter()
+                            .position(|page| page.next == Some(cursor))
+                            .map(|before| before + 1)
+                    });
+                    let Some(page) = index.and_then(|index| pages.get(index)) else {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "detail": "unknown cursor" })),
+                        )
+                            .into_response();
+                    };
+                    if let Some(hold) = &page.hold {
+                        hold.notified().await;
+                    }
+                    page.response()
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (origin, requests)
+}
+
+/// `export DATASET --all` over the fixed window, with `extra` arguments.
+fn export_all_args<'a>(dataset: &'a str, format: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec![
+        "export",
+        dataset,
+        "--from",
+        "2026-10-01T00:00:00Z",
+        "--to",
+        "2026-10-25T00:00:00Z",
+        "--format",
+        format,
+        "--all",
+    ];
+    args.extend(extra);
+    args
+}
+
+/// The query the fixed window sends for one page.
+fn export_query(format: &str, more: &[(&str, &str)]) -> Vec<(String, String)> {
+    [
+        ("from", "2026-10-01T00:00:00Z"),
+        ("to", "2026-10-25T00:00:00Z"),
+        ("format", format),
+    ]
+    .iter()
+    .chain(more)
+    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+    .collect()
+}
+
+/// The lines of stderr that report a horizon or a cursor.
+fn export_notes(output: &std::process::Output) -> Vec<String> {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|line| line.contains("settled-until") || line.contains("next-cursor"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn export_all_joins_three_csv_pages_under_one_header_with_unchanged_filters() {
+    // Signed cursors are opaque: these hold characters a query must encode.
+    let mut pages = vec![
+        ExportPage::csv(
+            "group,opened,note\r\nacme/app,2,\"first, with a comma\"\r\n",
+            Some("opaque+1/=="),
+        ),
+        // A cell may hold a line break, so a row is not a line.
+        ExportPage::csv(
+            "group,opened,note\r\nacme/web,1,\"two\r\nlines\"\r\nacme/www,3,\r\n",
+            Some("opaque+2/=="),
+        ),
+        ExportPage::csv("group,opened,note\r\nacme/zed,5,last\r\n", None),
+    ];
+    for page in &mut pages {
+        page.version = "1";
+    }
+    let (origin, requests) = export_console(pages).await;
+    let output = cli(
+        &origin,
+        &export_all_args("finding_outcomes", "csv", &["--group-by", "repository"]),
+    )
+    .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout.clone()).unwrap(),
+        "group,opened,note\r\n\
+         acme/app,2,\"first, with a comma\"\r\n\
+         acme/web,1,\"two\r\nlines\"\r\n\
+         acme/www,3,\r\n\
+         acme/zed,5,last\r\n"
+    );
+    // The horizon once, and no cursor: nothing is left to continue.
+    assert_eq!(
+        export_notes(&output),
+        [format!("settled-until: {EXPORT_HORIZON}")]
+    );
+    let group = ("group_by", "repository");
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [
+            ("finding_outcomes".to_owned(), export_query("csv", &[group])),
+            (
+                "finding_outcomes".to_owned(),
+                export_query("csv", &[group, ("cursor", "opaque+1/==")])
+            ),
+            (
+                "finding_outcomes".to_owned(),
+                export_query("csv", &[group, ("cursor", "opaque+2/==")])
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn export_all_concatenates_ndjson_pages() {
+    let (origin, requests) = export_console(vec![
+        ExportPage::ndjson("{\"n\":1}\n{\"n\":2}\n", Some("c1")),
+        // A page may hold no rows and still continue.
+        ExportPage::ndjson("", Some("c2")),
+        ExportPage::ndjson("{\"n\":3,\"text\":\"caf\u{e9}\"}\n", None),
+    ])
+    .await;
+    let output = cli(&origin, &export_all_args("findings", "ndjson", &[])).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout.clone()).unwrap(),
+        "{\"n\":1}\n{\"n\":2}\n{\"n\":3,\"text\":\"caf\u{e9}\"}\n"
+    );
+    assert_eq!(
+        export_notes(&output),
+        [format!("settled-until: {EXPORT_HORIZON}")]
+    );
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [
+            ("findings".to_owned(), export_query("ndjson", &[])),
+            (
+                "findings".to_owned(),
+                export_query("ndjson", &[("cursor", "c1")])
+            ),
+            (
+                "findings".to_owned(),
+                export_query("ndjson", &[("cursor", "c2")])
+            ),
+        ]
+    );
+}
+
+/// The contract does not say whether a CSV page without rows still carries
+/// the header, so both shapes are accepted, wherever they fall.
+#[tokio::test]
+async fn export_all_takes_the_csv_header_from_the_first_page_that_has_one() {
+    let (origin, _) = export_console(vec![
+        ExportPage::csv("", Some("c1")),
+        ExportPage::csv("id,claim\n1,a\n", Some("c2")),
+        ExportPage::csv("id,claim\n", Some("c3")),
+        ExportPage::csv("", Some("c4")),
+        ExportPage::csv("id,claim\n2,b\n", None),
+    ])
+    .await;
+    let output = cli(&origin, &export_all_args("findings", "csv", &[])).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"id,claim\n1,a\n2,b\n");
+
+    // An export without rows succeeds with whatever the one page held.
+    for (body, expected) in [("", ""), ("id,claim\n", "id,claim\n")] {
+        let (origin, _) = export_console(vec![ExportPage::csv(body, None)]).await;
+        let output = cli(&origin, &export_all_args("findings", "csv", &[])).await;
+        assert!(output.status.success(), "{body:?}");
+        assert_eq!(output.stdout, expected.as_bytes(), "{body:?}");
+        assert_eq!(
+            export_notes(&output),
+            [format!("settled-until: {EXPORT_HORIZON}")]
+        );
+    }
+}
+
+/// `export --all` prints each page when it arrives, not when the export
+/// ends: the second page is held back until the first has been read from the
+/// command's standard output.
+#[tokio::test]
+async fn export_all_prints_each_page_as_it_arrives() {
+    use tokio::io::AsyncReadExt as _;
+
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut held = ExportPage::csv("id,claim\r\n2,b\r\n", None);
+    held.hold = Some(Arc::clone(&release));
+    let (origin, requests) = export_console(vec![
+        ExportPage::csv("id,claim\r\n1,a\r\n", Some("c1")),
+        held,
+    ])
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+        .args(["--base-url", &origin, "--org", ORG])
+        .args(export_all_args("findings", "csv", &[]))
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/proofline-test-unavailable-bus",
+        )
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .env("PATH", "")
+        .current_dir(directory.path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let limit = std::time::Duration::from_secs(15);
+
+    // The whole first page is readable while the server still holds the
+    // second one.
+    let mut first = [0; 15];
+    tokio::time::timeout(limit, stdout.read_exact(&mut first))
+        .await
+        .expect("the first page was not printed before the export ended")
+        .unwrap();
+    assert_eq!(&first, b"id,claim\r\n1,a\r\n");
+
+    release.notify_one();
+    let mut rest = Vec::new();
+    tokio::time::timeout(limit, stdout.read_to_end(&mut rest))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rest, b"2,b\r\n");
+    let output = tokio::time::timeout(limit, child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        export_notes(&output),
+        [format!("settled-until: {EXPORT_HORIZON}")]
+    );
+    assert_eq!(requests.lock().unwrap().len(), 2);
+}
+
+/// How one page of an otherwise sound three-page CSV export goes wrong.
+struct ExportFailure {
+    name: &'static str,
+    /// The page that fails, counted from one.
+    page: usize,
+    spoil: fn(&mut ExportPage),
+    /// What the error says about the cause.
+    reason: &'static str,
+}
+
+const EXPORT_FAILURES: &[ExportFailure] = &[
+    ExportFailure {
+        name: "a server error",
+        page: 2,
+        spoil: |page| {
+            page.refusal = Some((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "detail": "the export worker stopped" }),
+            ));
+        },
+        reason: "returned HTTP 500: the export worker stopped",
+    },
+    ExportFailure {
+        name: "a version this CLI does not read",
+        page: 2,
+        spoil: |page| page.version = "9",
+        reason: "the server returned an unsupported export format or version",
+    },
+    ExportFailure {
+        name: "the wrong content type",
+        page: 2,
+        spoil: |page| page.content_type = "application/x-ndjson",
+        reason: "the server returned an unsupported export format or version",
+    },
+    ExportFailure {
+        name: "bytes that are not UTF-8",
+        page: 2,
+        spoil: |page| page.body = b"id,claim\r\n2,\xff\r\n",
+        reason: "the export is not UTF-8",
+    },
+    ExportFailure {
+        name: "another version the dataset accepts",
+        page: 2,
+        spoil: |page| page.version = "1",
+        reason: "the export version changed from 2 to 1, so the pages are not one snapshot",
+    },
+    ExportFailure {
+        name: "a changed horizon",
+        page: 2,
+        spoil: |page| page.horizon = Some("2026-10-24T23:56:00Z"),
+        reason: "the settled horizon changed from 2026-10-24T23:55:00Z to 2026-10-24T23:56:00Z, \
+                 so the pages are not one snapshot",
+    },
+    ExportFailure {
+        name: "a failure on the last page",
+        page: 3,
+        spoil: |page| {
+            page.refusal = Some((StatusCode::BAD_GATEWAY, json!({ "detail": "bad gateway" })));
+        },
+        reason: "returned HTTP 502: bad gateway",
+    },
+    ExportFailure {
+        name: "a refusal of the first page",
+        page: 1,
+        spoil: |page| {
+            page.refusal = Some((
+                StatusCode::FORBIDDEN,
+                json!({ "detail": "Forbidden", "code": "private_beta_required" }),
+            ));
+        },
+        reason: "Settings → Organization → Private beta",
+    },
+];
+
+/// Whatever goes wrong on whichever page, the run exits 1 and names the
+/// page. Standard output holds the pages before it, whole, and no part of
+/// the page that failed: the exit status is what marks the export incomplete.
+#[tokio::test]
+async fn export_all_stops_at_a_failed_page_and_says_the_output_is_incomplete() {
+    let printed_before = ["", "id,claim\r\n1,a\r\n", "id,claim\r\n1,a\r\n2,b\r\n"];
+    for failure in EXPORT_FAILURES {
+        let name = failure.name;
+        let mut pages = vec![
+            ExportPage::csv("id,claim\r\n1,a\r\n", Some("c1")),
+            ExportPage::csv("id,claim\r\n2,b\r\n", Some("c2")),
+            ExportPage::csv("id,claim\r\n3,c\r\n", None),
+        ];
+        (failure.spoil)(&mut pages[failure.page - 1]);
+        let (origin, requests) = export_console(pages).await;
+        let output = cli(&origin, &export_all_args("findings", "csv", &[])).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{name}: {stderr}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            printed_before[failure.page - 1],
+            "{name}"
+        );
+        let said = if failure.page == 1 {
+            "page 1 of the export failed before any output was written: ".to_owned()
+        } else {
+            format!(
+                "page {} of the export failed, so the output is incomplete: ",
+                failure.page
+            )
+        };
+        assert!(stderr.contains(&said), "{name}: {stderr}");
+        assert!(stderr.contains(failure.reason), "{name}: {stderr}");
+        // No horizon line: on stderr it marks an export that finished.
+        assert!(export_notes(&output).is_empty(), "{name}: {stderr}");
+        // The export stops at the page that failed.
+        assert_eq!(requests.lock().unwrap().len(), failure.page, "{name}");
+    }
+}
+
+/// A page that fails after only empty pages has still printed nothing.
+#[tokio::test]
+async fn export_all_reports_no_output_when_only_empty_pages_came_before_the_failure() {
+    let mut failing = ExportPage::ndjson("{\"n\":1}\n", None);
+    failing.refusal = Some((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({ "detail": "the export worker stopped" }),
+    ));
+    let (origin, _) = export_console(vec![
+        ExportPage::ndjson("", Some("c1")),
+        ExportPage::ndjson("", Some("c2")),
+        failing,
+    ])
+    .await;
+    let output = cli(&origin, &export_all_args("findings", "ndjson", &[])).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("page 3 of the export failed before any output was written: "),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn export_refuses_all_with_a_cursor_before_any_request() {
+    let (origin, requests) = export_console(vec![ExportPage::ndjson("{\"n\":1}\n", None)]).await;
+    for extra in [["--all", "--cursor", "c1"], ["--cursor", "c1", "--all"]] {
+        let args: Vec<&str> = [
+            "export",
+            "findings",
+            "--from",
+            "2026-10-01T00:00:00Z",
+            "--to",
+            "2026-10-25T00:00:00Z",
+        ]
+        .into_iter()
+        .chain(extra)
+        .collect();
+        let output = cli(&origin, &args).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{extra:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "{extra:?}");
+        for flag in ["--all", "--cursor"] {
+            assert!(stderr.contains(flag), "{extra:?}: {stderr}");
+        }
+    }
+    assert!(requests.lock().unwrap().is_empty());
+}
+
 /// The pull-request review routes take the repository's name without its
 /// owner. The CLI takes `owner/name`, sends the name, and uses the runs only
 /// when the response's filters confirm that full name, so another owner's

@@ -535,7 +535,7 @@ enum Command {
     /// Fix prompts are in private beta (`beta-fixes`).
     #[command(after_long_help = api::PRIVATE_BETA_GUIDANCE)]
     FixPrompt { finding_id: Uuid },
-    /// Export one page of analytics as CSV or NDJSON.
+    /// Export one page of analytics as CSV or NDJSON, or every page with `--all`.
     ///
     /// Analytics exports are in private beta (`beta-pr-automation`).
     #[command(after_long_help = api::PRIVATE_BETA_GUIDANCE)]
