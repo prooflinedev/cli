@@ -9,6 +9,7 @@ pub mod clerk_pkce;
 pub mod clerk_sign_in;
 mod config;
 mod connections;
+mod consumers;
 mod coverage;
 pub mod credentials;
 mod deploy;
@@ -257,6 +258,7 @@ const COMMAND_GROUPS: [(&str, &[&str]); 5] = [
             "recheck",
             "session",
             "ask",
+            "consumers",
             "scan",
             "export",
             "coverage",
@@ -438,6 +440,17 @@ enum Command {
     /// Environment investigations are in private beta.
     #[command(after_long_help = api::PRIVATE_BETA_GUIDANCE)]
     Ask(knowledge::AskArgs),
+    /// Ask where the repositories that use this one call the functions the
+    /// local changes touch.
+    ///
+    /// List those repositories once in this checkout with
+    /// `git config --add proofline.consumer OWNER/NAME`, or pass `--repo`.
+    /// The command reads the local changes against the same base as
+    /// `review`, takes each changed function's name from the diff, and asks
+    /// Proofline one code question per repository. Proofline answers from its
+    /// newest index of that repository. It needs the MCP sign-in from
+    /// `proofline login --mcp --org ORGANIZATION_ID`.
+    Consumers(consumers::ConsumersArgs),
     /// Read an environment's published architecture document.
     Architecture {
         environment_id: Uuid,
@@ -1326,6 +1339,17 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         }
         Command::Ask(args) => {
             knowledge::ask(
+                origin,
+                token,
+                cli.org,
+                follow_ca.as_deref(),
+                args,
+                color.stdout(),
+            )
+            .await
+        }
+        Command::Consumers(args) => {
+            consumers::run(
                 origin,
                 token,
                 cli.org,
