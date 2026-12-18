@@ -276,7 +276,7 @@ pub async fn local_changes(
     dir: &Path,
     remote: &str,
     selection: LocalSelection,
-    path: Option<&str>,
+    paths: &[String],
 ) -> Result<LocalChanges, GitError> {
     let root = line_in(dir, &["rev-parse", "--show-toplevel"]).await?;
     let root = Path::new(&root);
@@ -298,10 +298,8 @@ pub async fn local_changes(
         )
         .await?;
     }
-    if let Some(path) = path {
-        check_one_path(root, &index, &base_commit_sha, path).await?;
-    }
-    diff(root, Some(&index), base_commit_sha, None, path).await
+    check_paths(root, &index, &base_commit_sha, paths).await?;
+    diff(root, Some(&index), base_commit_sha, None, paths).await
 }
 
 /// Copies the repository's index to `index`. A repository with nothing
@@ -322,49 +320,49 @@ async fn copy_index(root: &Path, index: &Path) -> Result<(), GitError> {
 }
 
 /// Refuses a `--path` that is not one literal file: a malformed segment, a
-/// directory in the scratch `index` or the base, or a path in neither.
-async fn check_one_path(
+/// directory in the scratch `index` or the base, or a path in neither. Git
+/// lists every selected path in one call to the index and one to the base.
+async fn check_paths(
     root: &Path,
     index: &Path,
     base_commit_sha: &str,
-    path: &str,
+    paths: &[String],
 ) -> Result<(), GitError> {
-    if path.contains('\0') || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
-        return Err(GitError::InvalidLocalPath(path.to_owned()));
+    if paths.is_empty() {
+        return Ok(());
     }
-    let indexed = git_in(
-        root,
-        Some(index),
-        &["--literal-pathspecs", "ls-files", "-z", "--", path],
-    )
-    .await?;
-    let base_paths = git_in(
-        root,
-        None,
-        &[
-            "--literal-pathspecs",
-            "ls-tree",
-            "-r",
-            "--name-only",
-            "-z",
-            base_commit_sha,
-            "--",
-            path,
-        ],
-    )
-    .await?;
-    let exact = |entries: &[u8]| {
-        entries
-            .split(|byte| *byte == 0)
-            .any(|entry| entry == path.as_bytes())
-    };
-    let prefix = format!("{path}/");
-    let descendants = indexed
+    if let Some(path) = paths.iter().find(|path| {
+        path.contains('\0') || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+    }) {
+        return Err(GitError::InvalidLocalPath(path.clone()));
+    }
+    let mut ls_files = vec!["--literal-pathspecs", "ls-files", "-z", "--"];
+    ls_files.extend(paths.iter().map(String::as_str));
+    let indexed = git_in(root, Some(index), &ls_files).await?;
+    let mut ls_tree = vec![
+        "--literal-pathspecs",
+        "ls-tree",
+        "-r",
+        "--name-only",
+        "-z",
+        base_commit_sha,
+        "--",
+    ];
+    ls_tree.extend(paths.iter().map(String::as_str));
+    let base_paths = git_in(root, None, &ls_tree).await?;
+    let entries: Vec<&[u8]> = indexed
         .split(|byte| *byte == 0)
         .chain(base_paths.split(|byte| *byte == 0))
-        .any(|entry| entry.starts_with(prefix.as_bytes()));
-    if descendants || (!exact(&indexed) && !exact(&base_paths)) {
-        return Err(GitError::InvalidLocalPath(path.to_owned()));
+        .collect();
+    for path in paths {
+        let prefix = format!("{path}/");
+        let exact = entries.contains(&path.as_bytes());
+        let descendants = entries
+            .iter()
+            .any(|entry| entry.starts_with(prefix.as_bytes()));
+        if descendants || !exact {
+            return Err(GitError::InvalidLocalPath(path.clone()));
+        }
     }
     Ok(())
 }
@@ -375,7 +373,7 @@ async fn check_one_path(
 pub async fn range_changes(dir: &Path, base: &str, head: &str) -> Result<LocalChanges, GitError> {
     let root = line_in(dir, &["rev-parse", "--show-toplevel"]).await?;
     let head = commit_sha(head)?;
-    diff(Path::new(&root), None, commit_sha(base)?, Some(&head), None).await
+    diff(Path::new(&root), None, commit_sha(base)?, Some(&head), &[]).await
 }
 
 /// The base of a branch the remote does not have yet: its merge-base with
@@ -386,13 +384,13 @@ pub async fn new_branch_base(dir: &Path, remote: &str, head: &str) -> Result<Str
 }
 
 /// The patch from `base_commit_sha` to `head`, or to `index` when `head` is
-/// `None`.
+/// `None`, limited to `paths` when any are named.
 async fn diff(
     root: &Path,
     index: Option<&Path>,
     base_commit_sha: String,
     head: Option<&str>,
-    path: Option<&str>,
+    paths: &[String],
 ) -> Result<LocalChanges, GitError> {
     let mut args = vec![
         "--literal-pathspecs",
@@ -431,7 +429,7 @@ async fn diff(
     ]);
     args.extend(head);
     args.push("--");
-    args.extend(path);
+    args.extend(paths.iter().map(String::as_str));
     let output = git_in(root, index, &args).await?;
     let (paths, patch) = diff_paths(&output)?;
     if patch.len() > MAX_PATCH_BYTES {
@@ -783,7 +781,7 @@ mod tests {
             ],
         );
 
-        let unchanged = local_changes(dir, "origin", LocalSelection::Tracked, None)
+        let unchanged = local_changes(dir, "origin", LocalSelection::Tracked, &[])
             .await
             .unwrap();
         assert_eq!(
@@ -827,7 +825,7 @@ mod tests {
                 ],
             ),
         ] {
-            let changes = local_changes(dir, "origin", selection, None).await.unwrap();
+            let changes = local_changes(dir, "origin", selection, &[]).await.unwrap();
             assert_eq!(changes.base_commit_sha, base);
             let mut expected = vec![
                 "diff --git a/committed.txt b/committed.txt",
