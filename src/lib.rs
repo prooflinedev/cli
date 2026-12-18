@@ -24,6 +24,7 @@ mod init;
 mod mcp;
 mod memory;
 pub mod model;
+mod notes;
 mod notifications;
 mod organization_name;
 pub mod origin;
@@ -229,6 +230,7 @@ const COMMAND_GROUPS: [(&str, &[&str]); 5] = [
             "stop",
             "ci",
             "hooks",
+            "notes",
         ],
     ),
     (
@@ -638,6 +640,8 @@ enum Command {
     PostgresCatalog(postgres_catalog::Command),
     /// Install or remove Git hooks that review each commit and push.
     Hooks(hooks::HooksArgs),
+    /// Attach, inspect, and verify Proofline review receipts in Git notes (`refs/notes/proofline`).
+    Notes(notes::NotesArgs),
     /// Run an installed Git hook; Git calls this from the hook script.
     #[command(hide = true)]
     Hook(hooks::HookArgs),
@@ -774,7 +778,7 @@ struct LoginArgs {
 }
 
 #[derive(Debug, Args)]
-struct RepositoryArgs {
+pub(crate) struct RepositoryArgs {
     /// Connected repository name or clone URL. Defaults to the checkout's remote.
     #[arg(long, value_name = "NAME_OR_URL")]
     repo: Option<String>,
@@ -971,7 +975,7 @@ struct ReviewArgs {
 
 #[derive(Debug, Args)]
 #[group(multiple = false)]
-struct Selector {
+pub(crate) struct Selector {
     /// Latest review of this pull request.
     #[arg(long, value_name = "NUMBER")]
     pr: Option<u64>,
@@ -1617,6 +1621,29 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             ci_ending(result)
         }
         Command::Hooks(args) => hooks::manage(args).await.map(|()| Verdict::Done),
+        Command::Notes(args) => match args.command {
+            notes::NotesCommand::Show(show_args) => {
+                let dir = std::env::current_dir()?;
+                let style = show_args.format.color.unwrap_or(color).stdout();
+                notes::show(&dir, &show_args, style).await
+            }
+            notes::NotesCommand::Verify(verify_args) => {
+                let dir = std::env::current_dir()?;
+                let style = verify_args.format.color.unwrap_or(color).stdout();
+                notes::verify(&dir, &verify_args, style).await
+            }
+            notes::NotesCommand::Attach(attach_args) => {
+                let dir = std::env::current_dir()?;
+                let expected = notes::preflight_attach(
+                    &dir,
+                    &attach_args.notes_ref,
+                    attach_args.selector.head.as_deref(),
+                )
+                .await?;
+                let api = connect(Http::new(origin)?, token, cli.org).await?;
+                notes_attach(&dir, &api, &attach_args, expected, color).await
+            }
+        },
         Command::Coverage(coverage::Command::Upload(args)) => {
             let request = coverage::request(&args).await?;
             let api = connect(Http::new(origin)?, token, cli.org).await?;
@@ -3243,6 +3270,73 @@ async fn findings(api: &Api, args: &FindingsArgs) -> anyhow::Result<Verdict> {
         OutputFormat::from_json(args.output.json)
     };
     show(api, review_id, args.wait, &args.output, format, None).await
+}
+
+async fn notes_attach(
+    dir: &std::path::Path,
+    api: &Api,
+    args: &notes::AttachArgs,
+    expected_head: Option<String>,
+    color: Color,
+) -> anyhow::Result<Verdict> {
+    let (review_id, expected_commit) = match (&args.selector.review, args.selector.pr) {
+        (Some(id), _) => (*id, None),
+        (None, Some(number)) => (
+            pull_request_review(api, &args.repository, number).await?,
+            None,
+        ),
+        (None, None) => {
+            let sha = match expected_head {
+                Some(sha) => sha,
+                None => git::head().await?,
+            };
+            let (name, repository_id, provider) =
+                locate_repository(api, &args.repository, RepositoryRead::History).await?;
+            let id = latest(api, repository_id, &sha, |item| {
+                item.audit_mode.is_none()
+                    && item
+                        .head_commit_sha
+                        .as_deref()
+                        .is_some_and(|recorded| recorded.eq_ignore_ascii_case(&sha))
+            })
+            .await?
+            .with_context(|| provider.no_head_review(&name, &sha))?;
+            (id, Some(sha))
+        }
+    };
+    let deadline = if args.wait {
+        Some(poll_deadline(args.timeout)?)
+    } else {
+        None
+    };
+    let Some((raw, detail, state)) = read_review(api, review_id, deadline, false).await? else {
+        say_not_established(api, review_id, args.timeout);
+        return Ok(Verdict::Unavailable);
+    };
+    if state.is_none() && args.wait {
+        say_not_established(api, review_id, args.timeout);
+        return Ok(Verdict::Unavailable);
+    }
+    let review_url = api.review_url(detail.id);
+    let document = notes::build_note(
+        &detail,
+        &raw,
+        state,
+        review_url.as_str(),
+        args.allow_incomplete,
+    )?;
+    let style = args.format.color.unwrap_or(color).stdout();
+    notes::attach_note(
+        dir,
+        &args.notes_ref,
+        &args.repository.remote,
+        expected_commit.as_deref(),
+        document,
+        args.force,
+        args.format.json,
+        style,
+    )
+    .await
 }
 
 #[derive(Debug, thiserror::Error)]

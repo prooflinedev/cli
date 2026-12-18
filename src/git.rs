@@ -1,8 +1,11 @@
 //! What the current checkout names: its source repository, its commit and its
 //! local changes.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
+use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 
 /// The largest patch the server reviews.
@@ -51,6 +54,12 @@ pub enum GitError {
     InvalidLocalPath(String),
     #[error("{0:?} is not a regular tracked file at commit {1}; no review was requested")]
     NotTrackedFile(String, String),
+    #[error("notes ref {0:?} must begin with `refs/notes/` and be a valid Git reference")]
+    InvalidNotesRef(String),
+    #[error("not inside a Git repository: {0}")]
+    NotRepository(String),
+    #[error("commit range {0:?} contains no commits")]
+    EmptyRange(String),
 }
 
 /// Two exact commits of a pushed change: the head, and the base it is
@@ -76,6 +85,277 @@ async fn resolve(dir: &Path, revision: &str) -> Result<String, GitError> {
             error => error,
         })?;
     commit_sha(String::from_utf8_lossy(&output).trim())
+}
+
+/// Resolves `revision` to one exact commit SHA in the checkout at `dir`.
+pub(crate) async fn resolve_commit(dir: &Path, revision: &str) -> Result<String, GitError> {
+    resolve(dir, revision).await
+}
+
+/// Confirms `dir` is inside a Git work tree or repository.
+pub(crate) async fn ensure_repo(dir: &Path) -> Result<(), GitError> {
+    git_in(dir, None, &["rev-parse", "--git-dir"])
+        .await
+        .map(|_| ())
+        .map_err(|error| match error {
+            GitError::Failed { stderr, .. } => GitError::NotRepository(stderr),
+            other => other,
+        })
+}
+
+/// Validates that `notes_ref` is a well-formed Git reference under `refs/notes/`.
+pub(crate) async fn validate_notes_ref(dir: &Path, notes_ref: &str) -> Result<(), GitError> {
+    if !notes_ref.starts_with("refs/notes/")
+        || notes_ref.len() <= "refs/notes/".len()
+        || notes_ref.chars().any(char::is_control)
+        || notes_ref.contains(char::is_whitespace)
+    {
+        return Err(GitError::InvalidNotesRef(notes_ref.to_owned()));
+    }
+    git_in(dir, None, &["check-ref-format", notes_ref])
+        .await
+        .map(|_| ())
+        .map_err(|error| match error {
+            GitError::Failed { .. } => GitError::InvalidNotesRef(notes_ref.to_owned()),
+            other => other,
+        })
+}
+
+/// Resolves a single revision (`HEAD`, branch, tag, SHA), a two-dot range
+/// (`BASE..HEAD`), or a three-dot range (`BASE...HEAD`) to commits in
+/// chronological order.
+///
+/// For `BASE...HEAD`, resolves `merge-base(BASE, HEAD)` and lists only the
+/// commits on the `HEAD` side (`<merge-base>..HEAD`), matching pull-request
+/// diff semantics rather than `git rev-list`'s symmetric difference.
+pub(crate) async fn rev_list_target(dir: &Path, target: &str) -> Result<Vec<String>, GitError> {
+    if target.is_empty() || target.starts_with('-') {
+        return Err(GitError::UnknownRevision(target.to_owned()));
+    }
+    let rev_range = if let Some((base, head)) = target.split_once("...") {
+        if base.is_empty() || head.is_empty() || head.contains("..") || base.contains("..") {
+            return Err(GitError::NotRange(target.to_owned()));
+        }
+        let base_sha = resolve(dir, base).await?;
+        let head_sha = resolve(dir, head).await?;
+        let merge_base_sha =
+            commit_sha(&line_in(dir, &["merge-base", &base_sha, &head_sha]).await?)?;
+        Some(format!("{merge_base_sha}..{head_sha}"))
+    } else if let Some((base, head)) = target.split_once("..") {
+        if base.is_empty() || head.is_empty() || head.contains("..") || base.contains("..") {
+            return Err(GitError::NotRange(target.to_owned()));
+        }
+        let base_sha = resolve(dir, base).await?;
+        let head_sha = resolve(dir, head).await?;
+        Some(format!("{base_sha}..{head_sha}"))
+    } else {
+        None
+    };
+
+    let Some(range) = rev_range else {
+        return Ok(vec![resolve(dir, target).await?]);
+    };
+
+    let output = git_in(dir, None, &["rev-list", "--reverse", &range, "--"]).await?;
+    let mut commits = Vec::new();
+    for line in String::from_utf8_lossy(&output).lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            commits.push(commit_sha(trimmed)?);
+        }
+    }
+    if commits.is_empty() {
+        return Err(GitError::EmptyRange(target.to_owned()));
+    }
+    Ok(commits)
+}
+
+/// Checks whether `notes_ref` exists and resolves to a readable tree.
+/// Returns `Ok(false)` when the ref does not exist yet, and `Err` when the
+/// ref exists but is corrupt or unreadable.
+async fn notes_ref_tree_exists(dir: &Path, notes_ref: &str) -> Result<bool, GitError> {
+    let tree_spec = format!("{notes_ref}^{{tree}}");
+    if git_in(dir, None, &["rev-parse", "--verify", "--quiet", &tree_spec])
+        .await
+        .is_ok()
+    {
+        return Ok(true);
+    }
+    // Distinguish "ref absent" from "ref present but corrupt/unreadable".
+    if git_in(dir, None, &["show-ref", "--verify", "--quiet", notes_ref])
+        .await
+        .is_ok()
+    {
+        return Err(GitError::Failed {
+            command: format!("rev-parse --verify {tree_spec}"),
+            stderr: format!("notes ref {notes_ref:?} exists but does not resolve to a valid tree"),
+        });
+    }
+    Ok(false)
+}
+
+/// Lists every note in `notes_ref` in one Git invocation, returning a map of
+/// lowercase `annotated_commit_sha -> note_blob_oid`.
+pub(crate) async fn list_notes(
+    dir: &Path,
+    notes_ref: &str,
+) -> Result<BTreeMap<String, String>, GitError> {
+    if !notes_ref_tree_exists(dir, notes_ref).await? {
+        return Ok(BTreeMap::new());
+    }
+    let output = git_in_c_locale(dir, &["notes", "--ref", notes_ref, "list"]).await?;
+    let mut map = BTreeMap::new();
+    for line in String::from_utf8_lossy(&output).lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(blob_oid), Some(target_sha)) = (parts.next(), parts.next()) {
+            map.insert(target_sha.to_ascii_lowercase(), blob_oid.to_owned());
+        }
+    }
+    Ok(map)
+}
+
+/// Reads a Git blob object by OID without newline stripping.
+pub(crate) async fn read_blob(dir: &Path, oid: &str) -> Result<Vec<u8>, GitError> {
+    git_in_c_locale(dir, &["cat-file", "blob", oid]).await
+}
+
+/// Reads the raw note bytes attached to `commit` in `notes_ref`, or `Ok(None)`
+/// when either `notes_ref` does not exist or `commit` has no note. Never
+/// parses localized Git error text.
+pub(crate) async fn read_note(
+    dir: &Path,
+    notes_ref: &str,
+    commit: &str,
+) -> Result<Option<Vec<u8>>, GitError> {
+    if !notes_ref_tree_exists(dir, notes_ref).await? {
+        return Ok(None);
+    }
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .args(["notes", "--ref", notes_ref, "list", commit])
+        .output()
+        .await
+        .map_err(|error| GitError::Unavailable(error.to_string()))?;
+    if output.status.success() {
+        let blob_oid = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if blob_oid.is_empty() {
+            return Ok(None);
+        }
+        return read_blob(dir, &blob_oid).await.map(Some);
+    }
+    // `git notes list <object>` exits 1 with empty stdout when no note is
+    // attached to an existing valid commit.
+    if output.status.code() == Some(1) && output.stdout.is_empty() {
+        return Ok(None);
+    }
+    Err(GitError::Failed {
+        command: format!("notes --ref {notes_ref} list {commit}"),
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    })
+}
+
+async fn has_git_ident(dir: &Path, var_name: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["var", var_name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|status| status.success())
+}
+
+/// Writes `payload` to `notes_ref` on `commit` with `--no-stripspace`.
+///
+/// Only passes `-f` when `overwrite` is `true`, preventing TOCTOU overwrites
+/// when another writer attaches a note concurrently. Checks both author and
+/// committer Git identities and supplies a fallback config only when either is
+/// unset (for example in CI jobs).
+pub(crate) async fn write_note(
+    dir: &Path,
+    notes_ref: &str,
+    commit: &str,
+    payload: &[u8],
+    overwrite: bool,
+) -> Result<(), GitError> {
+    let has_author = has_git_ident(dir, "GIT_AUTHOR_IDENT").await;
+    let has_committer = has_git_ident(dir, "GIT_COMMITTER_IDENT").await;
+
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(dir)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .kill_on_drop(true);
+    if !has_author || !has_committer {
+        command.args([
+            "-c",
+            "user.name=proofline-cli",
+            "-c",
+            "user.email=proofline-cli@users.noreply.github.com",
+        ]);
+    }
+    command.args(["notes", "--ref", notes_ref, "add", "--no-stripspace"]);
+    if overwrite {
+        command.arg("-f");
+    }
+    command
+        .args(["-F", "-", commit])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command
+        .spawn()
+        .map_err(|error| GitError::Unavailable(error.to_string()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(error) = stdin.write_all(payload).await
+            && error.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(GitError::Unavailable(error.to_string()));
+        }
+        if let Err(error) = stdin.shutdown().await
+            && error.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(GitError::Unavailable(error.to_string()));
+        }
+        drop(stdin);
+    }
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|error| GitError::Unavailable(error.to_string()))?;
+    if !output.status.success() {
+        return Err(GitError::Failed {
+            command: format!("notes --ref {notes_ref} add {commit}"),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    Ok(())
+}
+
+async fn git_in_c_locale(dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .args(args)
+        .output()
+        .await
+        .map_err(|error| GitError::Unavailable(error.to_string()))?;
+    if !output.status.success() {
+        return Err(GitError::Failed {
+            command: args.join(" "),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    Ok(output.stdout)
 }
 
 /// Resolve a whole-file selection once, using only the named commit's tree.
