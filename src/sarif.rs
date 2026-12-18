@@ -194,6 +194,12 @@ struct FindingResult<'a> {
     partial_fingerprints: Option<PartialFingerprints<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     related_locations: Vec<Location>,
+    // The finding's recorded lifecycle relative to an earlier run, so a code
+    // scanning consumer can tell a new occurrence from a persisting one.
+    // Omitted for a lifecycle this CLI does not recognise, because an
+    // unknown state is neither new nor unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    baseline_state: Option<&'static str>,
     properties: FindingProperties<'a>,
 }
 
@@ -598,6 +604,7 @@ fn finding_result<'a>(
             .as_deref()
             .map(|proofline_finding| PartialFingerprints { proofline_finding }),
         related_locations,
+        baseline_state: baseline_state(&finding.lifecycle_state),
         properties: FindingProperties {
             finding_id: finding.id,
             assessment_id,
@@ -609,6 +616,18 @@ fn finding_result<'a>(
             evidence_references,
         },
     })
+}
+
+/// The recorded lifecycle as a SARIF baseline state. A lifecycle this CLI
+/// does not know returns `None`: the state is omitted rather than reported
+/// as new or unchanged.
+fn baseline_state(lifecycle_state: &str) -> Option<&'static str> {
+    match lifecycle_state {
+        "NEW" | "REINTRODUCED" => Some("new"),
+        "UNCHANGED" => Some("unchanged"),
+        "RESOLVED" => Some("absent"),
+        _ => None,
+    }
 }
 
 /// The file and lines `reference` places a finding on, under the same rules

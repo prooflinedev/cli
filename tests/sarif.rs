@@ -998,6 +998,40 @@ async fn sarif_keeps_partial_findings_and_names_every_gap_with_exit_two() {
 }
 
 #[tokio::test]
+async fn sarif_projects_recorded_lifecycle_as_baseline_state() {
+    let schema = schema();
+    // Each recorded lifecycle maps to its SARIF baseline state. An
+    // unrecognised lifecycle is omitted rather than reported as new or
+    // unchanged.
+    for (lifecycle, state) in [
+        ("NEW", Some("new")),
+        ("REINTRODUCED", Some("new")),
+        ("UNCHANGED", Some("unchanged")),
+        ("RESOLVED", Some("absent")),
+        ("ACTIVE", None),
+        ("", None),
+    ] {
+        let mut recorded = finding(1, "SERIOUS", Vec::new());
+        recorded["lifecycle_state"] = json!(lifecycle);
+        let console = Console::new(review(vec![recorded]));
+        let origin = serve(console).await;
+        let output = export(&origin).await;
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let document = report(&output, &schema);
+        let result = &document["runs"][0]["results"][0];
+        assert_eq!(
+            result.get("baselineState").and_then(Value::as_str),
+            state,
+            "{lifecycle}"
+        );
+        // A recorded decision never suppresses a result: only the server
+        // knows whether a dismissal or risk acceptance is still active, and
+        // the export says nothing about it.
+        assert_eq!(result.get("suppressions"), None, "{lifecycle}");
+    }
+}
+
+#[tokio::test]
 async fn sarif_authentication_and_scope_refusals_emit_no_result_or_fallback() {
     for (status, organization, token) in [
         (StatusCode::UNAUTHORIZED, ORG, TOKEN),
