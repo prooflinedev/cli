@@ -28,6 +28,7 @@ mod notifications;
 mod organization_name;
 pub mod origin;
 pub mod outcome;
+mod overlap;
 mod postgres_catalog;
 mod preflight;
 mod progress;
@@ -1384,6 +1385,13 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                 json,
                 |document| render::candidates(document, search.as_deref()),
             )
+        }
+        Command::Reviews {
+            command: Some(tools::ReviewsCommand::Overlap(args)),
+            ..
+        } => {
+            let api = connect(Http::new(origin)?, token, cli.org).await?;
+            overlap::run(&api, &args).await
         }
         Command::Reviews { list: args, .. } => {
             let api = connect(Http::new(origin)?, token, cli.org).await?;

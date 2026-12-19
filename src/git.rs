@@ -64,7 +64,7 @@ pub struct PushedChange {
 
 /// The one commit `revision` names in the checkout at `dir`. A revision
 /// that starts with `-` would be read as an option, so it is refused.
-async fn resolve(dir: &Path, revision: &str) -> Result<String, GitError> {
+pub(crate) async fn resolve(dir: &Path, revision: &str) -> Result<String, GitError> {
     if revision.is_empty() || revision.starts_with('-') {
         return Err(GitError::UnknownRevision(revision.to_owned()));
     }
@@ -301,7 +301,7 @@ pub async fn local_changes(
     if let Some(path) = path {
         check_one_path(root, &index, &base_commit_sha, path).await?;
     }
-    diff(root, Some(&index), base_commit_sha, None, path).await
+    diff(root, Some(&index), base_commit_sha, None, path, &[]).await
 }
 
 /// Copies the repository's index to `index`. A repository with nothing
@@ -375,7 +375,101 @@ async fn check_one_path(
 pub async fn range_changes(dir: &Path, base: &str, head: &str) -> Result<LocalChanges, GitError> {
     let root = line_in(dir, &["rev-parse", "--show-toplevel"]).await?;
     let head = commit_sha(head)?;
-    diff(Path::new(&root), None, commit_sha(base)?, Some(&head), None).await
+    diff(
+        Path::new(&root),
+        None,
+        commit_sha(base)?,
+        Some(&head),
+        None,
+        &[],
+    )
+    .await
+}
+
+/// [`range_changes`] without the paths that the `excluded` glob patterns
+/// match, so they count toward neither the patch size nor the file count.
+pub(crate) async fn range_changes_excluding(
+    dir: &Path,
+    base: &str,
+    head: &str,
+    excluded: &[&str],
+) -> Result<LocalChanges, GitError> {
+    let root = line_in(dir, &["rev-parse", "--show-toplevel"]).await?;
+    let head = commit_sha(head)?;
+    let excluded: Vec<String> = excluded
+        .iter()
+        .map(|glob| format!(":(exclude,glob){glob}"))
+        .collect();
+    diff(
+        Path::new(&root),
+        None,
+        commit_sha(base)?,
+        Some(&head),
+        None,
+        &excluded,
+    )
+    .await
+}
+
+/// Whether `sha` names a commit in the checkout.
+pub(crate) async fn has_commit(dir: &Path, sha: &str) -> bool {
+    git_in(dir, None, &["cat-file", "-e", &format!("{sha}^{{commit}}")])
+        .await
+        .is_ok()
+}
+
+/// Fetches the commits of those `refs` that `remote` has, with no ref, tag or
+/// `FETCH_HEAD` change in the checkout. One missing ref, such as a deleted
+/// pull request branch, would fail a fetch of all of them, so the remote's
+/// list is read first.
+pub(crate) async fn fetch_refs(dir: &Path, remote: &str, refs: &[String]) -> Result<(), GitError> {
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let mut list = vec!["ls-remote", remote];
+    list.extend(refs.iter().map(String::as_str));
+    let listed = line_in(dir, &list).await?;
+    let present: Vec<&str> = listed
+        .lines()
+        .filter_map(|line| line.split_once('\t').map(|(_, name)| name))
+        .filter(|name| refs.iter().any(|wanted| wanted == name))
+        .collect();
+    if present.is_empty() {
+        return Ok(());
+    }
+    let mut fetch = vec![
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        // An empty refmap keeps configured `remote.<name>.fetch` mappings,
+        // such as one for pull request refs, from updating tracking refs, and
+        // a fetched gitlink must not fetch into a checked-out submodule.
+        "--refmap=",
+        "--no-recurse-submodules",
+        remote,
+    ];
+    fetch.extend(present);
+    git_in(dir, None, &fetch).await.map(drop)
+}
+
+/// The commit `remote`'s `HEAD` names now, as the remote reports it, or
+/// `None` when the remote does not answer.
+pub(crate) async fn remote_head(dir: &Path, remote: &str) -> Option<String> {
+    let listed = line_in(dir, &["ls-remote", remote, "HEAD"]).await.ok()?;
+    listed
+        .lines()
+        .find_map(|line| line.strip_suffix("\tHEAD"))
+        .and_then(|sha| commit_sha(sha).ok())
+}
+
+/// The merge-base of two commits.
+pub(crate) async fn merge_base_of(
+    dir: &Path,
+    commit: &str,
+    other: &str,
+) -> Result<String, GitError> {
+    commit_sha(&line_in(dir, &["merge-base", commit, other]).await?)
 }
 
 /// The base of a branch the remote does not have yet: its merge-base with
@@ -393,9 +487,16 @@ async fn diff(
     base_commit_sha: String,
     head: Option<&str>,
     path: Option<&str>,
+    excluded: &[String],
 ) -> Result<LocalChanges, GitError> {
-    let mut args = vec![
-        "--literal-pathspecs",
+    // A named path is literal. Exclusions are glob pathspecs, which literal
+    // pathspecs would turn off; no caller passes both.
+    let mut args = if excluded.is_empty() {
+        vec!["--literal-pathspecs"]
+    } else {
+        Vec::new()
+    };
+    args.extend([
         "-c",
         "core.quotePath=false",
         // The server accepts renames and refuses copies, whatever the
@@ -405,7 +506,7 @@ async fn diff(
         "-c",
         "diff.suppressBlankEmpty=false",
         "diff",
-    ];
+    ]);
     if head.is_none() {
         args.push("--cached");
     }
@@ -432,6 +533,7 @@ async fn diff(
     args.extend(head);
     args.push("--");
     args.extend(path);
+    args.extend(excluded.iter().map(String::as_str));
     let output = git_in(root, index, &args).await?;
     let (paths, patch) = diff_paths(&output)?;
     if patch.len() > MAX_PATCH_BYTES {

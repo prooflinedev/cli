@@ -387,6 +387,9 @@ pub(crate) enum ReviewsCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Group open GitHub pull requests or GitLab merge requests that make the
+    /// same change, comparing what each one adds in the local checkout.
+    Overlap(crate::overlap::OverlapArgs),
 }
 
 #[derive(Debug, Args)]

@@ -889,6 +889,28 @@ impl Api {
         self.get(url).await
     }
 
+    /// One page of a repository's pull requests, each at its latest review,
+    /// without the collection's filter choices.
+    pub(crate) async fn pull_request_reviews_page(
+        &self,
+        repository: Uuid,
+        cursor: Option<&str>,
+    ) -> Result<serde_json::Value, ApiError> {
+        let mut url = self.url_list_reviews();
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("limit", "50")
+                .append_pair("repository", &repository.to_string())
+                .append_pair("kind", "PULL_REQUEST")
+                .append_pair("include_filters", "false");
+            if let Some(cursor) = cursor {
+                query.append_pair("cursor", cursor);
+            }
+        }
+        self.get(url).await
+    }
+
     pub(crate) async fn history(
         &self,
         repository: &str,
