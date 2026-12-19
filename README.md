@@ -297,7 +297,7 @@ At a terminal, `proofline review` and the installed Git hooks print the code res
 
 `proofline findings --editor` prints the editor result, `proofline.editor-result.v1`, that the VS Code and JetBrains extensions read. The command reads the review under the same completeness and location rules as the terminal, `--json` and SARIF outputs, and exits with the same status. The result holds the reviewed head, the provider's current head, the repository's recorded source provider, the review's subjects, environment coverage, one line per incomplete environment or code assessment, and each finding with its evidence and the lines it marks at the reviewed head. It leaves out the API document, which `--json` prints.
 
-In GitHub Actions, `proofline ci review --annotations` prints unresolved findings as workflow annotations at verified cited lines. Findings without a verified head location appear on the job. The review link contains the full result.
+In GitHub Actions, `proofline ci review --annotations` prints unresolved findings as workflow annotations at verified cited lines. Findings without a verified head location appear on the job. A gap in the review, its code lane or an environment appears as an error annotation, and findings from an incomplete lane are marked partial. The review link contains the full result.
 
 Verify is in private beta. An organization administrator can [request access](#request-private-beta-access). Until the organization is admitted, Proofline records no checks for the organization's deploys, and `proofline ci deploy` mentions the beta when it finds no checked deploy.
 
