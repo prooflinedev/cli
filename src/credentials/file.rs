@@ -86,6 +86,13 @@ impl CredentialFile {
         before: &Stored,
         next: Stored,
     ) -> Result<bool, CredentialError> {
+        if !self
+            .directory
+            .try_exists()
+            .map_err(|error| self.io_error(&error))?
+        {
+            return Ok(false);
+        }
         self.private_directory()?;
         let _lock = self.lock_directory()?;
         let mut entries = self.for_write()?;
@@ -412,6 +419,14 @@ mod tests {
         assert!(file.remove(&b).unwrap());
         assert!(!file.path().exists());
         assert!(!file.remove(&b).unwrap());
+    }
+
+    #[test]
+    fn conditional_write_skips_a_missing_directory() {
+        let (_root, file) = file();
+        let result = file.write_if_unchanged("https://a.example", &stored(1), stored(2));
+        assert!(matches!(result, Ok(false)));
+        assert!(!file.directory.exists());
     }
 
     #[test]
