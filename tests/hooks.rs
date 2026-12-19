@@ -1171,6 +1171,37 @@ async fn empty_input_without_gits_arguments_is_not_a_clean_push() {
     assert!(uploads.lock().unwrap().is_empty());
 }
 
+/// On a branch with unpushed commits, `git push origin main` with nothing to
+/// send looks to lefthook's command like a hidden push. The hook stays on the
+/// safe side, and its message must not blame a `use_stdin` that is already set.
+#[tokio::test]
+async fn an_up_to_date_push_beside_unpushed_commits_says_it_may_have_nothing_to_send() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "WARNING", false).await;
+    checkout
+        .git(&["config", "proofline.hook.pre-push.onIncomplete", "block"])
+        .await;
+    let main = checkout.git(&["rev-parse", "HEAD"]).await;
+    checkout
+        .git(&["update-ref", "refs/remotes/origin/main", main.trim()])
+        .await;
+    checkout.git(&["switch", "-c", "topic"]).await;
+    checkout
+        .commit("orders.rs", "fn main() { unpushed() }\n")
+        .await;
+    let output = checkout
+        .proofline_with(&origin, &["hook", "run", "pre-push"], "", &[])
+        .await;
+    let text = stderr(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.contains("If that is already set, this push had nothing to send"),
+        "{text}"
+    );
+    assert!(uploads.lock().unwrap().is_empty());
+}
+
 /// Run by hand or at another stage, pre-commit names no push: that is a gap,
 /// never a clean push.
 #[tokio::test]

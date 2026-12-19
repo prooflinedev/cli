@@ -465,9 +465,13 @@ fn push_input(
         }));
     }
     if stdin.is_none() || caller == Caller::Bare {
-        return Ok(PushInput::Hidden(
-            "Git's push input did not reach the hook. If lefthook runs it, set `use_stdin: true` on the Proofline command".to_owned(),
-        ));
+        let mut reason = "Git's push input did not reach the hook. If lefthook runs it, set `use_stdin: true` on the Proofline command".to_owned();
+        // lefthook gives the same empty input for a push it hid and, with
+        // `use_stdin`, for a push with nothing to send.
+        if stdin.is_some() {
+            reason.push_str(". If that is already set, this push had nothing to send");
+        }
+        return Ok(PushInput::Hidden(reason));
     }
     Ok(PushInput::Refs(Vec::new()))
 }
@@ -657,7 +661,9 @@ pub(crate) async fn run(
         .map_or("origin", String::as_str);
     // lefthook passes no arguments, with or without `use_stdin`, and Git runs
     // the hook with no lines when the remote already has everything. Empty
-    // input then hides a push only if the remote lacks HEAD.
+    // input then hides a push only if the remote lacks HEAD. This is a guess: on
+    // a branch with unpushed commits, pushing another branch that is up to date
+    // still counts as hidden, because the two cannot be told apart.
     if caller == Caller::Bare
         && pre_commit.is_none()
         && stdin
