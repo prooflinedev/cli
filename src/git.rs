@@ -301,7 +301,7 @@ pub async fn local_changes(
     if let Some(path) = path {
         check_one_path(root, &index, &base_commit_sha, path).await?;
     }
-    diff(root, Some(&index), base_commit_sha, None, path).await
+    diff(root, Some(&index), base_commit_sha, None, path, &[]).await
 }
 
 /// Copies the repository's index to `index`. A repository with nothing
@@ -375,7 +375,40 @@ async fn check_one_path(
 pub async fn range_changes(dir: &Path, base: &str, head: &str) -> Result<LocalChanges, GitError> {
     let root = line_in(dir, &["rev-parse", "--show-toplevel"]).await?;
     let head = commit_sha(head)?;
-    diff(Path::new(&root), None, commit_sha(base)?, Some(&head), None).await
+    diff(
+        Path::new(&root),
+        None,
+        commit_sha(base)?,
+        Some(&head),
+        None,
+        &[],
+    )
+    .await
+}
+
+/// [`range_changes`] without the paths that the `excluded` glob patterns
+/// match, so they count toward neither the patch size nor the file count.
+pub(crate) async fn range_changes_excluding(
+    dir: &Path,
+    base: &str,
+    head: &str,
+    excluded: &[&str],
+) -> Result<LocalChanges, GitError> {
+    let root = line_in(dir, &["rev-parse", "--show-toplevel"]).await?;
+    let head = commit_sha(head)?;
+    let excluded: Vec<String> = excluded
+        .iter()
+        .map(|glob| format!(":(exclude,glob){glob}"))
+        .collect();
+    diff(
+        Path::new(&root),
+        None,
+        commit_sha(base)?,
+        Some(&head),
+        None,
+        &excluded,
+    )
+    .await
 }
 
 /// Whether `sha` names a commit in the checkout.
@@ -454,9 +487,16 @@ async fn diff(
     base_commit_sha: String,
     head: Option<&str>,
     path: Option<&str>,
+    excluded: &[String],
 ) -> Result<LocalChanges, GitError> {
-    let mut args = vec![
-        "--literal-pathspecs",
+    // A named path is literal. Exclusions are glob pathspecs, which literal
+    // pathspecs would turn off; no caller passes both.
+    let mut args = if excluded.is_empty() {
+        vec!["--literal-pathspecs"]
+    } else {
+        Vec::new()
+    };
+    args.extend([
         "-c",
         "core.quotePath=false",
         // The server accepts renames and refuses copies, whatever the
@@ -466,7 +506,7 @@ async fn diff(
         "-c",
         "diff.suppressBlankEmpty=false",
         "diff",
-    ];
+    ]);
     if head.is_none() {
         args.push("--cached");
     }
@@ -493,6 +533,7 @@ async fn diff(
     args.extend(head);
     args.push("--");
     args.extend(path);
+    args.extend(excluded.iter().map(String::as_str));
     let output = git_in(root, index, &args).await?;
     let (paths, patch) = diff_paths(&output)?;
     if patch.len() > MAX_PATCH_BYTES {

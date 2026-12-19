@@ -182,11 +182,19 @@ pub(crate) async fn run(api: &Api, args: &OverlapArgs) -> anyhow::Result<Verdict
     // remote's current default branch is asked for, since a tracking ref left
     // behind would add its newer commits to every pull request's diff; the
     // checkout's record of it stands in when the remote does not answer.
-    let default = match git::remote_head(dir, remote).await {
-        Some(head) => {
-            git::fetch_refs(dir, remote, &["HEAD".to_owned()]).await?;
-            head
-        }
+    let mut current = git::remote_head(dir, remote).await;
+    if current.is_some() {
+        git::fetch_refs(dir, remote, &["HEAD".to_owned()]).await?;
+    }
+    // A default branch rewritten between the two reads leaves that commit
+    // out of the fetch; the checkout's record is then the base.
+    if let Some(head) = &current
+        && !git::has_commit(dir, head).await
+    {
+        current = None;
+    }
+    let default = match current {
+        Some(head) => head,
         None => git::resolve(dir, &format!("refs/remotes/{remote}/HEAD"))
             .await
             .map_err(|error| match error {
@@ -383,9 +391,17 @@ async fn diff(
     let base = git::merge_base_of(dir, &pr.head, default)
         .await
         .map_err(|error| error.to_string())?;
-    git::range_changes(dir, &base, &pr.head)
+    git::range_changes_excluding(dir, &base, &pr.head, EXCLUDED)
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| match error {
+            git::GitError::TooLarge(mib) => format!(
+                "its diff outside tests and generated files is {mib} MiB; this command reads up to 5 MiB"
+            ),
+            git::GitError::TooManyFiles(files) => format!(
+                "its diff outside tests and generated files changes {files} files; this command reads up to 3,000"
+            ),
+            error => error.to_string(),
+        })
 }
 
 /// Lowercased words of every identifier, and each multi-word identifier
@@ -444,29 +460,36 @@ fn split(identifier: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Tests, lockfiles and build output say how a change is checked or built,
-/// not what it changes.
-pub(crate) fn ignored(path: &str) -> bool {
-    let (directories, name) = path.rsplit_once('/').unwrap_or(("", path));
-    directories.split('/').any(|directory| {
-        matches!(
-            directory,
-            "test" | "tests" | "__tests__" | "spec" | "dist" | "build" | "vendor" | "node_modules"
-        )
-    }) || path.split('/').any(|segment| segment.starts_with("test_"))
-        || [
-            ".test.", "_test.", "-test.", ".spec.", "_spec.", "-spec.", ".min.",
-        ]
-        .iter()
-        .any(|marker| path.contains(marker))
-        || [".lock", "-lock.json", "-lock.yaml", ".snap"]
-            .iter()
-            .any(|suffix| name.ends_with(suffix))
-}
+/// Paths left out of every diff, as Git glob pathspecs: tests, lockfiles,
+/// snapshots and build output say how a change is checked or built, not what
+/// it changes. Git leaves them out before reading the patch, so they count
+/// toward neither its size nor its file count.
+const EXCLUDED: &[&str] = &[
+    "**/test/**",
+    "**/tests/**",
+    "**/__tests__/**",
+    "**/spec/**",
+    "**/dist/**",
+    "**/build/**",
+    "**/vendor/**",
+    "**/node_modules/**",
+    "**/test_*",
+    "**/test_*/**",
+    "**/*.test.*",
+    "**/*_test.*",
+    "**/*-test.*",
+    "**/*.spec.*",
+    "**/*_spec.*",
+    "**/*-spec.*",
+    "**/*.min.*",
+    "**/*.lock",
+    "**/*-lock.json",
+    "**/*-lock.yaml",
+    "**/*.snap",
+];
 
-/// Weighted term counts: the title (×3), and from each changed file outside
-/// tests and build output, its path, the functions the diff touches (×2) and
-/// the lines it adds.
+/// Weighted term counts: the title (×3), and from each changed file, its
+/// path, the functions the diff touches (×2) and the lines it adds.
 fn terms(title: &str, changes: &git::LocalChanges) -> HashMap<String, f64> {
     let mut counts = HashMap::new();
     let mut add = |text: &str, weight: f64| {
@@ -476,26 +499,21 @@ fn terms(title: &str, changes: &git::LocalChanges) -> HashMap<String, f64> {
     };
     add(title, 3.0);
     let mut paths = changes.paths.iter();
-    let mut kept = false;
     for line in changes.patch.lines() {
         if line.starts_with("diff --git ") {
-            let path = paths
+            if let Some(path) = paths
                 .next()
                 .and_then(|paths| paths.new.as_deref().or(paths.old.as_deref()))
-                .unwrap_or_default();
-            kept = !ignored(path);
-            if kept {
+            {
                 add(path, 1.0);
             }
-        } else if kept {
-            if let Some(context) = line
-                .strip_prefix("@@")
-                .and_then(|hunk| hunk.split_once("@@"))
-            {
-                add(context.1, 2.0);
-            } else if line.starts_with('+') && !line.starts_with("+++") {
-                add(line, 1.0);
-            }
+        } else if let Some(context) = line
+            .strip_prefix("@@")
+            .and_then(|hunk| hunk.split_once("@@"))
+        {
+            add(context.1, 2.0);
+        } else if line.starts_with('+') && !line.starts_with("+++") {
+            add(line, 1.0);
         }
     }
     counts
@@ -735,31 +753,86 @@ mod tests {
         assert_eq!(words("2fa abc12 classes"), ["abc12", "classe"]);
     }
 
-    #[test]
-    fn tests_lockfiles_and_build_output_are_ignored() {
-        for path in [
-            "tests/http.rs",
-            "src/__tests__/a.ts",
-            "pkg/foo_test.go",
-            "app.test.mjs",
-            "test_client.py",
-            "Cargo.lock",
-            "package-lock.json",
-            "pnpm-lock.yaml",
-            "dist/index.js",
-            "web/app.min.js",
-            "ui/__snapshots__/x.snap",
-        ] {
-            assert!(ignored(path), "{path}");
-        }
-        for path in [
+    #[tokio::test]
+    async fn git_leaves_tests_lockfiles_and_build_output_out_of_the_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t.test",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let write = |path: &str, text: &str| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        git(&["init", "--quiet"]);
+        write("README.md", "app\n");
+        git(&["add", "--all"]);
+        git(&["commit", "--quiet", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        let kept = [
+            "README.md",
+            "docs/build.md",
+            "src/contest/mod.rs",
             "src/lib.rs",
             "src/testing.rs",
-            "src/contest/mod.rs",
-            "README.md",
-        ] {
-            assert!(!ignored(path), "{path}");
+        ];
+        let left_out = [
+            "Cargo.lock",
+            "build/out.js",
+            "dist/index.js",
+            "node_modules/a/index.js",
+            "package-lock.json",
+            "pkg/foo_test.go",
+            "pnpm-lock.yaml",
+            "spec/a_spec.rb",
+            "src/__tests__/a.ts",
+            "test/a.js",
+            "test_client.py",
+            "test_utils/helper.py",
+            "tests/http.rs",
+            "ui/__snapshots__/x.snap",
+            "vendor/lib/x.c",
+            "web/app.min.js",
+            "web/app.test.mjs",
+        ];
+        for path in kept.iter().chain(&left_out) {
+            write(path, "changed\n");
         }
+        // Alone, this lockfile would be over the 5 MiB patch limit.
+        write("yarn.lock", &"x".repeat(6 << 20));
+        git(&["add", "--all"]);
+        git(&["commit", "--quiet", "-m", "head"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let changes = git::range_changes_excluding(dir.path(), &base, &head, EXCLUDED)
+            .await
+            .unwrap();
+        let mut paths: Vec<String> = changes
+            .paths
+            .iter()
+            .filter_map(|paths| paths.new.clone())
+            .collect();
+        paths.sort();
+        assert_eq!(paths, kept);
     }
 
     #[test]
