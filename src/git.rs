@@ -410,8 +410,10 @@ pub(crate) async fn fetch_refs(dir: &Path, remote: &str, refs: &[String]) -> Res
         "--no-tags",
         "--no-write-fetch-head",
         // An empty refmap keeps configured `remote.<name>.fetch` mappings,
-        // such as one for pull request refs, from updating tracking refs.
+        // such as one for pull request refs, from updating tracking refs, and
+        // a fetched gitlink must not fetch into a checked-out submodule.
         "--refmap=",
+        "--no-recurse-submodules",
         remote,
     ];
     fetch.extend(present);

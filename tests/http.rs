@@ -7568,6 +7568,7 @@ async fn reviews_overlap_groups_open_pull_requests_by_what_they_add() {
         std::process::Command::new("git")
             .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
             .current_dir(&checkout)
+            .stderr(std::process::Stdio::null())
             .status()
             .unwrap()
             .success()
@@ -7681,5 +7682,117 @@ async fn reviews_overlap_groups_open_pull_requests_by_what_they_add() {
         .filter(|uri| uri.contains("limit=50"))
         .count();
     assert_eq!(listed, 20);
+    server.abort();
+}
+
+#[tokio::test]
+async fn reviews_overlap_leaves_a_checked_out_submodule_alone() {
+    let root = tempfile::tempdir().unwrap();
+    git_at(root.path(), &["init", "--quiet", "--bare", "lib.git"]);
+    git_at(root.path(), &["init", "--quiet", "--bare", "app.git"]);
+    for dir in ["libwork", "appwork"] {
+        std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        git_at(&root.path().join(dir), &["init", "--quiet"]);
+    }
+    let lib = root.path().join("libwork");
+    let app = root.path().join("appwork");
+    commit_files(&lib, None, &[("a.txt", "a\n")], "a");
+    git_at(
+        &lib,
+        &["push", "--quiet", "../lib.git", "HEAD:refs/heads/main"],
+    );
+    git_at(
+        &app,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "--quiet",
+            "add",
+            "../lib.git",
+            "lib",
+        ],
+    );
+    let main = commit_files(&app, None, &[("app.txt", "app\n")], "Add lib");
+    git_at(
+        &app,
+        &[
+            "push",
+            "--quiet",
+            "../app.git",
+            &format!("{main}:refs/heads/main"),
+        ],
+    );
+    // The checkout's submodule has only the first library commit.
+    git_at(
+        root.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "clone",
+            "--quiet",
+            "--no-local",
+            "--recurse-submodules",
+            "app.git",
+            "checkout",
+        ],
+    );
+    let checkout = root.path().join("checkout");
+    git_at(&checkout, &["config", "protocol.file.allow", "always"]);
+    commit_files(&lib, None, &[("b.txt", "b\n")], "b");
+    git_at(
+        &lib,
+        &["push", "--quiet", "../lib.git", "HEAD:refs/heads/main"],
+    );
+    git_at(
+        &app.join("lib"),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "pull",
+            "--quiet",
+            "origin",
+            "main",
+        ],
+    );
+    git_at(&app, &["add", "lib"]);
+    git_at(&app, &["commit", "--quiet", "-m", "Bump lib"]);
+    let bump = git_at(&app, &["rev-parse", "HEAD"]);
+    git_at(
+        &app,
+        &[
+            "push",
+            "--quiet",
+            "../app.git",
+            &format!("{bump}:refs/pull/1/head"),
+        ],
+    );
+
+    let page = json!({"items": [{
+        "id": Uuid::now_v7(), "kind": "PULL_REQUEST", "status": "COMPLETED", "created_at": "2026-12-19T00:00:00Z",
+        "pull_request_number": 1, "pull_request_title": "Bump lib", "pull_request_state": "OPEN",
+        "head_commit_sha": bump, "source_provider": "github",
+    }], "next_cursor": null, "truncated": false, "filters": {"repositories": [{"id": REPOSITORY, "name": "acme/app"}]}});
+    let app_router = Router::new()
+        .fallback(move |_: axum::extract::Request| std::future::ready(Json(page.clone())));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app_router).await.unwrap() });
+
+    let submodule_refs = git_at(&checkout.join("lib"), &["for-each-ref"]);
+    let output = cli_with_git(
+        &origin,
+        &["reviews", "overlap", "--repo", "acme/app", "--json"],
+        &checkout,
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["compared"], 1, "{document}");
+    assert_eq!(
+        git_at(&checkout.join("lib"), &["for-each-ref"]),
+        submodule_refs
+    );
+    assert!(!checkout.join(".git/modules/lib/FETCH_HEAD").exists());
     server.abort();
 }
