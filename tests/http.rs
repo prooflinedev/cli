@@ -7435,32 +7435,44 @@ async fn reviews_overlap_groups_open_pull_requests_by_what_they_add() {
         );
     }
     let missing = "e".repeat(40);
-    let row = |number: u64, title: &str, state: &str, head: &str| {
+    let row = |number: u64, title: &str, state: &str, head: Value| {
         json!({
             "id": Uuid::now_v7(), "kind": "PULL_REQUEST", "status": "COMPLETED",
             "pull_request_number": number, "pull_request_title": title,
             "pull_request_state": state, "head_commit_sha": head, "source_provider": "github",
         })
     };
+    // Newest first, as the review list orders them.
     let pages = [
         json!({"items": [
-            row(2, "Abort a review wait", "OPEN", &abort),
-            row(4, "Cancel a review wait (closed)", "CLOSED", &cancel),
-            row(1, "Let callers cancel waitForReview with an AbortSignal", "OPEN", &cancel),
+            row(2, "Abort a review wait", "OPEN", json!(abort)),
+            row(4, "Cancel a review wait (closed)", "CLOSED", json!(cancel)),
+            row(1, "Let callers cancel waitForReview with an AbortSignal", "OPEN", json!(cancel)),
         ], "next_cursor": "c2", "truncated": false, "filters": {"repositories": []}}),
         json!({"items": [
-            row(3, "Bound coverage reads by the upload budget", "OPEN", &budget),
-            row(5, "Deleted branch", "OPEN", &missing),
-            row(6, "Patch review", "OPEN", "not-a-commit"),
+            row(3, "Bound coverage reads by the upload budget", "OPEN", json!(budget)),
+            row(5, "Deleted branch", "OPEN", json!(missing)),
+            row(6, "Patch review", "OPEN", json!("not-a-commit")),
+            row(7, "No head", "OPEN", Value::Null),
         ], "next_cursor": null, "truncated": false, "filters": {"repositories": []}}),
     ];
+    // Above zero, every page leads to another, to reach the page bound.
+    let endless = Arc::new(AtomicUsize::new(0));
+    let pages_read = Arc::clone(&endless);
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&requests);
     let app = Router::new().fallback(move |request: axum::extract::Request| {
         let uri = request.uri().to_string();
         seen.lock().unwrap().push(uri.clone());
-        let body = if uri.contains("/review-repository-source?full_name=acme%2Fapi") {
+        let body = if uri.contains("/review-repository-source?") {
             json!({"repository_id": REPOSITORY})
+        } else if uri.ends_with("/reviews?limit=1") {
+            json!({"items": [], "next_cursor": null, "truncated": false,
+                "filters": {"repositories": [{"id": REPOSITORY, "name": "acme/api"}]}})
+        } else if pages_read.load(Ordering::SeqCst) > 0 {
+            let page = pages_read.fetch_add(1, Ordering::SeqCst);
+            json!({"items": [], "next_cursor": format!("p{page}"), "truncated": false,
+                "filters": {"repositories": []}})
         } else if uri.contains("cursor=c2") {
             pages[1].clone()
         } else {
@@ -7471,6 +7483,25 @@ async fn reviews_overlap_groups_open_pull_requests_by_what_they_add() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let overlap = |args: &'static [&'static str], directory: std::path::PathBuf| {
+        let origin = origin.clone();
+        async move {
+            let mut all = vec!["reviews", "overlap"];
+            all.extend(args);
+            cli_with_git(&origin, &all, &directory).await
+        }
+    };
+    let failure = |output: &std::process::Output| {
+        assert!(!output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let numbers = |list: &Value| -> Vec<u64> {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["number"].as_u64().unwrap())
+            .collect()
+    };
 
     // A remote whose default branch is unknown stops the command before any
     // request, with the fix.
@@ -7486,19 +7517,12 @@ async fn reviews_overlap_groups_open_pull_requests_by_what_they_add() {
     );
     let unreachable = root.path().join("unreachable");
     git_at(&unreachable, &["remote", "add", "other", "../origin.git"]);
-    let output = cli_with_git(
-        &origin,
-        &[
-            "reviews", "overlap", "--repo", "acme/api", "--remote", "other",
-        ],
-        &unreachable,
+    let output = overlap(
+        &["--repo", "acme/api", "--remote", "other"],
+        unreachable.clone(),
     )
     .await;
-    assert!(!output.status.success(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("run `git remote set-head other --auto`"),
-        "{output:?}"
-    );
+    assert!(failure(&output).contains("run `git remote set-head other --auto`"));
     assert!(requests.lock().unwrap().is_empty());
 
     // An unreachable remote: nothing can be fetched, so every open pull
@@ -7507,39 +7531,39 @@ async fn reviews_overlap_groups_open_pull_requests_by_what_they_add() {
         &unreachable,
         &["remote", "set-url", "origin", "../missing.git"],
     );
-    let output = cli_with_git(
-        &origin,
-        &["reviews", "overlap", "--repo", "acme/api", "--json"],
-        &unreachable,
-    )
-    .await;
+    let output = overlap(&["--repo", "acme/api", "--json"], unreachable.clone()).await;
     assert!(output.status.success(), "{output:?}");
     let document: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(document["compared"], 0);
-    let skipped = document["skipped"].as_array().unwrap();
-    assert_eq!(
-        skipped
-            .iter()
-            .map(|entry| entry["number"].as_u64().unwrap())
-            .collect::<Vec<_>>(),
-        [1, 2, 3, 5]
-    );
-    assert!(
-        skipped.iter().all(|entry| entry["reason"]
-            .as_str()
-            .unwrap()
-            .contains("could not be fetched")),
-        "{skipped:?}"
-    );
+    assert_eq!(numbers(&document["skipped"]), [1, 2, 3, 5, 6, 7]);
+    for entry in document["skipped"].as_array().unwrap().iter().take(4) {
+        assert!(
+            entry["reason"]
+                .as_str()
+                .unwrap()
+                .contains("could not be fetched"),
+            "{entry}"
+        );
+    }
     requests.lock().unwrap().clear();
 
     // Like a network clone, this one has no pull request head until the
-    // command fetches it.
+    // command fetches it, and it maps pull request refs to tracking refs, which
+    // the command must not touch.
     git_at(
         root.path(),
         &["clone", "--quiet", "--no-local", "origin.git", "checkout"],
     );
     let checkout = root.path().join("checkout");
+    git_at(
+        &checkout,
+        &[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "+refs/pull/*/head:refs/remotes/origin/pr/*",
+        ],
+    );
     let present = |sha: &str| {
         std::process::Command::new("git")
             .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
@@ -7550,12 +7574,7 @@ async fn reviews_overlap_groups_open_pull_requests_by_what_they_add() {
     };
     assert!(!present(&cancel) && !present(&abort) && !present(&budget));
     let refs_before = git_at(&checkout, &["for-each-ref"]);
-    let output = cli_with_git(
-        &origin,
-        &["reviews", "overlap", "--repo", "acme/api", "--json"],
-        &checkout,
-    )
-    .await;
+    let output = overlap(&["--repo", "acme/api", "--json"], checkout.clone()).await;
     assert!(output.status.success(), "{output:?}");
     let document: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(document["repository"], "acme/api");
@@ -7564,14 +7583,7 @@ async fn reviews_overlap_groups_open_pull_requests_by_what_they_add() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|group| {
-            group["pull_requests"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|pr| pr["number"].as_u64().unwrap())
-                .collect()
-        })
+        .map(|group| numbers(&group["pull_requests"]))
         .collect();
     assert_eq!(groups, [[1, 2]], "{document}");
     assert!(
@@ -7582,15 +7594,18 @@ async fn reviews_overlap_groups_open_pull_requests_by_what_they_add() {
             .any(|term| term == "abortsignal"),
         "{document}"
     );
-    assert_eq!(
-        document["skipped"].as_array().unwrap().len(),
-        1,
-        "{document}"
-    );
-    assert_eq!(document["skipped"][0]["number"], 5);
+    assert_eq!(numbers(&document["skipped"]), [5, 6, 7], "{document}");
     assert_eq!(
         document["skipped"][0]["reason"],
         format!("head commit {missing} is not in this checkout")
+    );
+    assert_eq!(
+        document["skipped"][1]["reason"],
+        "its latest review's head \"not-a-commit\" is not a commit"
+    );
+    assert_eq!(
+        document["skipped"][2]["reason"],
+        "its latest review records no head commit"
     );
     assert_eq!(document["truncated"], false);
     let list = format!(
@@ -7599,7 +7614,7 @@ async fn reviews_overlap_groups_open_pull_requests_by_what_they_add() {
     assert_eq!(
         std::mem::take(&mut *requests.lock().unwrap()),
         [
-            format!("/api/v1/organizations/{ORG}/review-repository-source?full_name=acme%2Fapi"),
+            format!("/api/v1/organizations/{ORG}/reviews?limit=1"),
             list.clone(),
             format!("{list}&cursor=c2"),
         ]
@@ -7610,52 +7625,61 @@ async fn reviews_overlap_groups_open_pull_requests_by_what_they_add() {
     assert!(!checkout.join(".git/FETCH_HEAD").exists());
     assert_eq!(git_at(&checkout, &["status", "--porcelain"]), "");
 
-    let output = cli_with_git(
-        &origin,
+    // A clone URL resolves on its host under its provider, as other
+    // repository commands do.
+    let output = overlap(
         &[
-            "reviews", "overlap", "--repo", "acme/api", "--pr", "2", "--json",
+            "--repo",
+            "https://github.com/acme/api.git",
+            "--pr",
+            "2",
+            "--json",
         ],
-        &checkout,
+        checkout.clone(),
     )
     .await;
     assert!(output.status.success(), "{output:?}");
     let document: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(document["pull_request"]["number"], 2);
     let overlaps = document["overlaps"].as_array().unwrap();
-    assert_eq!(overlaps.len(), 1, "{document}");
-    assert_eq!(overlaps[0]["number"], 1);
+    assert_eq!(numbers(&document["overlaps"]), [1], "{document}");
     assert!(overlaps[0]["similarity"].as_f64().unwrap() >= 0.3);
+    assert_eq!(
+        requests.lock().unwrap()[0],
+        format!(
+            "/api/v1/organizations/{ORG}/review-repository-source?provider=github&host=github.com&full_name=acme%2Fapi&history=true"
+        )
+    );
 
-    let output = cli_with_git(
-        &origin,
-        &["reviews", "overlap", "--repo", "acme/api", "--pr", "4"],
-        &checkout,
+    let output = overlap(&["--repo", "acme/api", "--pr", "4"], checkout.clone()).await;
+    assert!(failure(&output).contains("#4 is not an open pull request with a review in acme/api"));
+    let output = overlap(&["--repo", "acme/api", "--pr", "6"], checkout.clone()).await;
+    assert!(failure(&output).contains(
+        "#6 cannot be compared: its latest review's head \"not-a-commit\" is not a commit"
+    ));
+    let output = overlap(
+        &["--repo", "acme/api", "--threshold", "1.5"],
+        checkout.clone(),
     )
     .await;
-    assert!(!output.status.success(), "{output:?}");
+    assert!(failure(&output).contains("--threshold takes a number between 0 and 1"));
+
+    // The list stops after 20 pages, and says so rather than call an older
+    // pull request closed.
+    requests.lock().unwrap().clear();
+    endless.store(1, Ordering::SeqCst);
+    let output = overlap(&["--repo", "acme/api", "--pr", "999"], checkout.clone()).await;
     assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("#4 is not an open pull request with a review in acme/api"),
-        "{output:?}"
+        failure(&output).contains(
+            "#999 is not among the 1000 most recently reviewed pull requests of acme/api"
+        )
     );
-    let output = cli_with_git(
-        &origin,
-        &[
-            "reviews",
-            "overlap",
-            "--repo",
-            "acme/api",
-            "--threshold",
-            "1.5",
-        ],
-        &checkout,
-    )
-    .await;
-    assert!(!output.status.success(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("--threshold takes a number between 0 and 1"),
-        "{output:?}"
-    );
+    let listed = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|uri| uri.contains("limit=50"))
+        .count();
+    assert_eq!(listed, 20);
     server.abort();
 }

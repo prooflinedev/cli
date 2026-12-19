@@ -120,20 +120,16 @@ const STOP: &[&str] = &[
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct OverlapArgs {
-    /// The repository's full path, as connected to Proofline. Defaults to the
-    /// one the Git remote names.
-    #[arg(long, value_name = "OWNER/NAME")]
-    pub repo: Option<String>,
     /// List only the open pull requests that overlap this one.
     #[arg(long, value_name = "NUMBER")]
     pub pr: Option<u64>,
     /// Similarity two pull requests need to group, between 0 and 1.
     #[arg(long, default_value_t = 0.3)]
     pub threshold: f64,
-    /// Git remote that serves the pull request heads and whose default branch
-    /// each change is compared with.
-    #[arg(long, default_value = "origin")]
-    pub remote: String,
+    /// The repository, and with `--remote` the Git remote that serves its pull
+    /// request heads and whose default branch each change is compared with.
+    #[command(flatten)]
+    pub repository: crate::RepositoryArgs,
     /// Print the JSON document instead of the groups. Output that is not a
     /// terminal is always JSON.
     #[arg(long)]
@@ -164,6 +160,15 @@ struct Open {
     provider: Option<String>,
 }
 
+/// The repository's open pull requests, those whose latest review names no
+/// head commit to compare, and whether the list stopped before its last page.
+#[derive(Debug, Default)]
+struct Listing {
+    open: Vec<Open>,
+    unusable: Vec<serde_json::Value>,
+    truncated: bool,
+}
+
 type Vector = HashMap<String, f64>;
 
 pub(crate) async fn run(api: &Api, args: &OverlapArgs) -> anyhow::Result<Verdict> {
@@ -171,29 +176,42 @@ pub(crate) async fn run(api: &Api, args: &OverlapArgs) -> anyhow::Result<Verdict
         anyhow::bail!("--threshold takes a number between 0 and 1");
     }
     let dir = Path::new(".");
-    // Every change is compared with the remote's default branch, so check it
-    // once rather than skip each pull request for it.
-    if !git::has_commit(dir, &format!("refs/remotes/{}/HEAD", args.remote)).await {
-        anyhow::bail!(
-            "the default branch of Git remote {0:?} is unknown in this checkout; run `git remote set-head {0} --auto`",
-            args.remote
-        );
-    }
-    let name = match &args.repo {
-        Some(name) => name.clone(),
-        None => git::repository(&args.remote).await?,
-    };
-    let repository = api.review_repository_by_name(&name).await?;
-    let (open, truncated) = open_pull_requests(api, repository).await?;
+    let remote = &args.repository.remote;
+    // Resolved once, so every change is compared with the same commit, and
+    // checked before any request rather than skipping each pull request for it.
+    let default = git::resolve(dir, &format!("refs/remotes/{remote}/HEAD"))
+        .await
+        .map_err(|error| match error {
+            git::GitError::UnknownRevision(_) => anyhow::anyhow!(
+                "the default branch of Git remote {remote:?} is unknown in this checkout; run `git remote set-head {remote} --auto`"
+            ),
+            error => error.into(),
+        })?;
+    let (name, repository) =
+        crate::resolve_repository(api, &args.repository, crate::RepositoryRead::History).await?;
+    let listing = open_pull_requests(api, repository).await?;
     if let Some(number) = args.pr
-        && !open.iter().any(|pr| pr.number == number)
+        && !listing.open.iter().any(|pr| pr.number == number)
     {
+        if let Some(entry) = listing
+            .unusable
+            .iter()
+            .find(|entry| entry["number"] == number)
+        {
+            anyhow::bail!("#{number} cannot be compared: {}", reason(entry));
+        }
+        if listing.truncated {
+            anyhow::bail!(
+                "#{number} is not among the {} most recently reviewed pull requests of {name}",
+                MAX_PAGES * 50
+            );
+        }
         anyhow::bail!("#{number} is not an open pull request with a review in {name}");
     }
 
     let missing: Vec<String> = {
         let mut missing = Vec::new();
-        for pr in &open {
+        for pr in &listing.open {
             if !git::has_commit(dir, &pr.head).await {
                 missing.extend(head_ref(pr));
             }
@@ -202,16 +220,16 @@ pub(crate) async fn run(api: &Api, args: &OverlapArgs) -> anyhow::Result<Verdict
     };
     // A head that cannot be fetched is reported with the others skipped; the
     // rest are still compared.
-    let fetch_error = git::fetch_refs(dir, &args.remote, &missing)
+    let fetch_error = git::fetch_refs(dir, remote, &missing)
         .await
         .err()
         .map(|error| error.to_string());
 
     let mut compared = Vec::new();
     let mut documents = Vec::new();
-    let mut skipped = Vec::new();
-    for pr in &open {
-        let changes = match diff(dir, &args.remote, pr, fetch_error.as_deref()).await {
+    let mut skipped = listing.unusable;
+    for pr in &listing.open {
+        let changes = match diff(dir, &default, pr, fetch_error.as_deref()).await {
             Ok(changes) => changes,
             Err(reason) => {
                 skipped.push(json!({"number": pr.number, "title": pr.title, "reason": reason}));
@@ -224,10 +242,15 @@ pub(crate) async fn run(api: &Api, args: &OverlapArgs) -> anyhow::Result<Verdict
     skipped.sort_by_key(|entry| entry["number"].as_u64());
     let vectors = vectors(&documents);
     let entry = |i: usize| json!({"number": compared[i].number, "title": compared[i].title});
+    let truncated = listing.truncated;
 
     let document = if let Some(number) = args.pr {
         let Some(i) = compared.iter().position(|pr| pr.number == number) else {
-            anyhow::bail!("#{number} could not be compared: see `skipped` with --json");
+            let entry = skipped.iter().find(|entry| entry["number"] == number);
+            anyhow::bail!(
+                "#{number} could not be compared: {}",
+                entry.map(reason).unwrap_or_default()
+            );
         };
         let mut hits: Vec<(usize, f64)> = (0..compared.len())
             .filter(|&j| j != i)
@@ -273,13 +296,16 @@ pub(crate) async fn run(api: &Api, args: &OverlapArgs) -> anyhow::Result<Verdict
     crate::tools::read(&document, args.json, |document| Ok(render(document)))
 }
 
+fn reason(entry: &serde_json::Value) -> &str {
+    entry["reason"].as_str().unwrap_or_default()
+}
+
 /// The repository's open pull requests at the head of their latest review,
-/// newest first, and whether the list stopped before the last page.
-async fn open_pull_requests(
-    api: &Api,
-    repository: uuid::Uuid,
-) -> anyhow::Result<(Vec<Open>, bool)> {
-    let mut open: Vec<Open> = Vec::new();
+/// newest first. An open pull request whose latest review names no commit is
+/// kept with the reason, so it is reported rather than left out.
+async fn open_pull_requests(api: &Api, repository: uuid::Uuid) -> anyhow::Result<Listing> {
+    let mut listing = Listing::default();
+    let mut seen = std::collections::HashSet::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_PAGES {
         let page: Page = serde_json::from_value(
@@ -287,28 +313,39 @@ async fn open_pull_requests(
                 .await?,
         )?;
         for row in page.items {
-            let (Some(number), Some(head)) = (row.pull_request_number, row.head_commit_sha) else {
+            let Some(number) = row.pull_request_number else {
                 continue;
             };
-            if row.pull_request_state.as_deref() != Some("OPEN")
-                || git::commit_sha(&head).is_err()
-                || open.iter().any(|pr| pr.number == number)
-            {
+            if row.pull_request_state.as_deref() != Some("OPEN") || !seen.insert(number) {
                 continue;
             }
-            open.push(Open {
-                number,
-                title: row.pull_request_title.unwrap_or_default(),
-                head,
-                provider: row.source_provider,
-            });
+            let title = row.pull_request_title.unwrap_or_default();
+            match row.head_commit_sha.as_deref().map(git::commit_sha) {
+                Some(Ok(head)) => listing.open.push(Open {
+                    number,
+                    title,
+                    head,
+                    provider: row.source_provider,
+                }),
+                Some(Err(_)) => listing.unusable.push(json!({
+                    "number": number,
+                    "title": title,
+                    "reason": format!("its latest review's head {:?} is not a commit", row.head_commit_sha.unwrap_or_default()),
+                })),
+                None => listing.unusable.push(json!({
+                    "number": number,
+                    "title": title,
+                    "reason": "its latest review records no head commit",
+                })),
+            }
         }
         match page.next_cursor {
             Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
-            _ => return Ok((open, false)),
+            _ => return Ok(listing),
         }
     }
-    Ok((open, true))
+    listing.truncated = true;
+    Ok(listing)
 }
 
 /// The ref a provider keeps each pull request's head under.
@@ -320,11 +357,11 @@ fn head_ref(pr: &Open) -> Option<String> {
     }
 }
 
-/// The pull request's change against its merge-base with the remote's
-/// default branch, or why it cannot be compared.
+/// The pull request's change against its merge-base with `default`, the
+/// remote's default branch, or why it cannot be compared.
 async fn diff(
     dir: &Path,
-    remote: &str,
+    default: &str,
     pr: &Open,
     fetch_error: Option<&str>,
 ) -> Result<git::LocalChanges, String> {
@@ -334,7 +371,7 @@ async fn diff(
             |error| format!("head commit {} could not be fetched: {error}", pr.head),
         ));
     }
-    let base = git::new_branch_base(dir, remote, &pr.head)
+    let base = git::merge_base_of(dir, &pr.head, default)
         .await
         .map_err(|error| error.to_string())?;
     git::range_changes(dir, &base, &pr.head)

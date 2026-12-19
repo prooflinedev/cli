@@ -64,7 +64,7 @@ pub struct PushedChange {
 
 /// The one commit `revision` names in the checkout at `dir`. A revision
 /// that starts with `-` would be read as an option, so it is refused.
-async fn resolve(dir: &Path, revision: &str) -> Result<String, GitError> {
+pub(crate) async fn resolve(dir: &Path, revision: &str) -> Result<String, GitError> {
     if revision.is_empty() || revision.starts_with('-') {
         return Err(GitError::UnknownRevision(revision.to_owned()));
     }
@@ -409,10 +409,22 @@ pub(crate) async fn fetch_refs(dir: &Path, remote: &str, refs: &[String]) -> Res
         "--quiet",
         "--no-tags",
         "--no-write-fetch-head",
+        // An empty refmap keeps configured `remote.<name>.fetch` mappings,
+        // such as one for pull request refs, from updating tracking refs.
+        "--refmap=",
         remote,
     ];
     fetch.extend(present);
     git_in(dir, None, &fetch).await.map(drop)
+}
+
+/// The merge-base of two commits.
+pub(crate) async fn merge_base_of(
+    dir: &Path,
+    commit: &str,
+    other: &str,
+) -> Result<String, GitError> {
+    commit_sha(&line_in(dir, &["merge-base", commit, other]).await?)
 }
 
 /// The base of a branch the remote does not have yet: its merge-base with
