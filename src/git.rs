@@ -378,6 +378,43 @@ pub async fn range_changes(dir: &Path, base: &str, head: &str) -> Result<LocalCh
     diff(Path::new(&root), None, commit_sha(base)?, Some(&head), None).await
 }
 
+/// Whether `sha` names a commit in the checkout.
+pub(crate) async fn has_commit(dir: &Path, sha: &str) -> bool {
+    git_in(dir, None, &["cat-file", "-e", &format!("{sha}^{{commit}}")])
+        .await
+        .is_ok()
+}
+
+/// Fetches the commits of those `refs` that `remote` has, with no ref, tag or
+/// `FETCH_HEAD` change in the checkout. One missing ref, such as a deleted
+/// pull request branch, would fail a fetch of all of them, so the remote's
+/// list is read first.
+pub(crate) async fn fetch_refs(dir: &Path, remote: &str, refs: &[String]) -> Result<(), GitError> {
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let mut list = vec!["ls-remote", remote];
+    list.extend(refs.iter().map(String::as_str));
+    let listed = line_in(dir, &list).await?;
+    let present: Vec<&str> = listed
+        .lines()
+        .filter_map(|line| line.split_once('\t').map(|(_, name)| name))
+        .filter(|name| refs.iter().any(|wanted| wanted == name))
+        .collect();
+    if present.is_empty() {
+        return Ok(());
+    }
+    let mut fetch = vec![
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        remote,
+    ];
+    fetch.extend(present);
+    git_in(dir, None, &fetch).await.map(drop)
+}
+
 /// The base of a branch the remote does not have yet: its merge-base with
 /// `remote`'s default branch.
 pub async fn new_branch_base(dir: &Path, remote: &str, head: &str) -> Result<String, GitError> {

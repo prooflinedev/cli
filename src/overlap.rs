@@ -1,0 +1,797 @@
+//! `proofline reviews overlap`: open pull requests that make the same change.
+//!
+//! Each open pull request is compared at the head commit of its latest
+//! review, against its merge-base with the remote's default branch in the
+//! local checkout. Titles and the code each diff adds are weighted by TF-IDF
+//! and grouped by average-linkage cosine similarity, so a group names
+//! pull requests a maintainer would merge only one of.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::Verdict;
+use crate::api::Api;
+use crate::git;
+use crate::text::one_line;
+
+/// Pages of the review list read at most: 1,000 pull requests.
+const MAX_PAGES: usize = 20;
+/// Terms named for a group or a pair.
+const SHARED_TERMS: usize = 5;
+
+/// Keywords of common languages and English filler, which say nothing about
+/// what a change does.
+const STOP: &[&str] = &[
+    "abstract",
+    "and",
+    "any",
+    "are",
+    "array",
+    "assert",
+    "async",
+    "await",
+    "boolean",
+    "break",
+    "but",
+    "can",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "def",
+    "default",
+    "del",
+    "delete",
+    "deep",
+    "describe",
+    "does",
+    "elif",
+    "else",
+    "equal",
+    "export",
+    "expect",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "from",
+    "function",
+    "has",
+    "have",
+    "impl",
+    "import",
+    "in",
+    "instanceof",
+    "interface",
+    "into",
+    "is",
+    "isinstance",
+    "its",
+    "let",
+    "mut",
+    "new",
+    "none",
+    "not",
+    "null",
+    "number",
+    "object",
+    "of",
+    "or",
+    "pass",
+    "private",
+    "protected",
+    "pub",
+    "public",
+    "raise",
+    "readonly",
+    "return",
+    "self",
+    "should",
+    "static",
+    "strict",
+    "string",
+    "struct",
+    "super",
+    "that",
+    "the",
+    "then",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "type",
+    "typeof",
+    "undefined",
+    "unknown",
+    "use",
+    "var",
+    "void",
+    "was",
+    "when",
+    "while",
+    "will",
+    "with",
+    "yield",
+];
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct OverlapArgs {
+    /// The repository's full path, as connected to Proofline. Defaults to the
+    /// one the Git remote names.
+    #[arg(long, value_name = "OWNER/NAME")]
+    pub repo: Option<String>,
+    /// List only the open pull requests that overlap this one.
+    #[arg(long, value_name = "NUMBER")]
+    pub pr: Option<u64>,
+    /// Similarity two pull requests need to group, between 0 and 1.
+    #[arg(long, default_value_t = 0.3)]
+    pub threshold: f64,
+    /// Git remote that serves the pull request heads and whose default branch
+    /// each change is compared with.
+    #[arg(long, default_value = "origin")]
+    pub remote: String,
+    /// Print the JSON document instead of the groups. Output that is not a
+    /// terminal is always JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct Page {
+    items: Vec<Row>,
+    next_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Row {
+    pull_request_number: Option<u64>,
+    pull_request_title: Option<String>,
+    pull_request_state: Option<String>,
+    head_commit_sha: Option<String>,
+    source_provider: Option<String>,
+}
+
+/// An open pull request at its latest reviewed head.
+#[derive(Debug)]
+struct Open {
+    number: u64,
+    title: String,
+    head: String,
+    provider: Option<String>,
+}
+
+type Vector = HashMap<String, f64>;
+
+pub(crate) async fn run(api: &Api, args: &OverlapArgs) -> anyhow::Result<Verdict> {
+    if !(args.threshold > 0.0 && args.threshold < 1.0) {
+        anyhow::bail!("--threshold takes a number between 0 and 1");
+    }
+    let dir = Path::new(".");
+    // Every change is compared with the remote's default branch, so check it
+    // once rather than skip each pull request for it.
+    if !git::has_commit(dir, &format!("refs/remotes/{}/HEAD", args.remote)).await {
+        anyhow::bail!(
+            "the default branch of Git remote {0:?} is unknown in this checkout; run `git remote set-head {0} --auto`",
+            args.remote
+        );
+    }
+    let name = match &args.repo {
+        Some(name) => name.clone(),
+        None => git::repository(&args.remote).await?,
+    };
+    let repository = api.review_repository_by_name(&name).await?;
+    let (open, truncated) = open_pull_requests(api, repository).await?;
+    if let Some(number) = args.pr
+        && !open.iter().any(|pr| pr.number == number)
+    {
+        anyhow::bail!("#{number} is not an open pull request with a review in {name}");
+    }
+
+    let missing: Vec<String> = {
+        let mut missing = Vec::new();
+        for pr in &open {
+            if !git::has_commit(dir, &pr.head).await {
+                missing.extend(head_ref(pr));
+            }
+        }
+        missing
+    };
+    // A head that cannot be fetched is reported with the others skipped; the
+    // rest are still compared.
+    let fetch_error = git::fetch_refs(dir, &args.remote, &missing)
+        .await
+        .err()
+        .map(|error| error.to_string());
+
+    let mut compared = Vec::new();
+    let mut documents = Vec::new();
+    let mut skipped = Vec::new();
+    for pr in &open {
+        let changes = match diff(dir, &args.remote, pr, fetch_error.as_deref()).await {
+            Ok(changes) => changes,
+            Err(reason) => {
+                skipped.push(json!({"number": pr.number, "title": pr.title, "reason": reason}));
+                continue;
+            }
+        };
+        documents.push(terms(&pr.title, &changes));
+        compared.push(pr);
+    }
+    skipped.sort_by_key(|entry| entry["number"].as_u64());
+    let vectors = vectors(&documents);
+    let entry = |i: usize| json!({"number": compared[i].number, "title": compared[i].title});
+
+    let document = if let Some(number) = args.pr {
+        let Some(i) = compared.iter().position(|pr| pr.number == number) else {
+            anyhow::bail!("#{number} could not be compared: see `skipped` with --json");
+        };
+        let mut hits: Vec<(usize, f64)> = (0..compared.len())
+            .filter(|&j| j != i)
+            .map(|j| (j, cosine(&vectors[i], &vectors[j])))
+            .filter(|&(_, similarity)| similarity >= args.threshold)
+            .collect();
+        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        json!({
+            "repository": name,
+            "threshold": args.threshold,
+            "pull_request": entry(i),
+            "overlaps": hits.iter().map(|&(j, similarity)| json!({
+                "number": compared[j].number,
+                "title": compared[j].title,
+                "similarity": (similarity * 100.0).round() / 100.0,
+                "shared": shared(&vectors[i], &vectors[j]),
+            })).collect::<Vec<_>>(),
+            "skipped": skipped,
+            "truncated": truncated,
+        })
+    } else {
+        let similarity: Vec<Vec<f64>> = vectors
+            .iter()
+            .map(|a| vectors.iter().map(|b| cosine(a, b)).collect())
+            .collect();
+        let groups = cluster(&similarity, args.threshold);
+        json!({
+            "repository": name,
+            "threshold": args.threshold,
+            "compared": compared.len(),
+            "groups": groups.iter().map(|group| {
+                let mut members = group.clone();
+                members.sort_by_key(|&i| compared[i].number);
+                json!({
+                    "pull_requests": members.into_iter().map(entry).collect::<Vec<_>>(),
+                    "shared": group_terms(&group.iter().map(|&i| &vectors[i]).collect::<Vec<_>>()),
+                })
+            }).collect::<Vec<_>>(),
+            "skipped": skipped,
+            "truncated": truncated,
+        })
+    };
+    crate::tools::read(&document, args.json, |document| Ok(render(document)))
+}
+
+/// The repository's open pull requests at the head of their latest review,
+/// newest first, and whether the list stopped before the last page.
+async fn open_pull_requests(
+    api: &Api,
+    repository: uuid::Uuid,
+) -> anyhow::Result<(Vec<Open>, bool)> {
+    let mut open: Vec<Open> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_PAGES {
+        let page: Page = serde_json::from_value(
+            api.pull_request_reviews_page(repository, cursor.as_deref())
+                .await?,
+        )?;
+        for row in page.items {
+            let (Some(number), Some(head)) = (row.pull_request_number, row.head_commit_sha) else {
+                continue;
+            };
+            if row.pull_request_state.as_deref() != Some("OPEN")
+                || git::commit_sha(&head).is_err()
+                || open.iter().any(|pr| pr.number == number)
+            {
+                continue;
+            }
+            open.push(Open {
+                number,
+                title: row.pull_request_title.unwrap_or_default(),
+                head,
+                provider: row.source_provider,
+            });
+        }
+        match page.next_cursor {
+            Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
+            _ => return Ok((open, false)),
+        }
+    }
+    Ok((open, true))
+}
+
+/// The ref a provider keeps each pull request's head under.
+fn head_ref(pr: &Open) -> Option<String> {
+    match pr.provider.as_deref() {
+        Some("github") => Some(format!("refs/pull/{}/head", pr.number)),
+        Some("gitlab") => Some(format!("refs/merge-requests/{}/head", pr.number)),
+        _ => None,
+    }
+}
+
+/// The pull request's change against its merge-base with the remote's
+/// default branch, or why it cannot be compared.
+async fn diff(
+    dir: &Path,
+    remote: &str,
+    pr: &Open,
+    fetch_error: Option<&str>,
+) -> Result<git::LocalChanges, String> {
+    if !git::has_commit(dir, &pr.head).await {
+        return Err(fetch_error.map_or_else(
+            || format!("head commit {} is not in this checkout", pr.head),
+            |error| format!("head commit {} could not be fetched: {error}", pr.head),
+        ));
+    }
+    let base = git::new_branch_base(dir, remote, &pr.head)
+        .await
+        .map_err(|error| error.to_string())?;
+    git::range_changes(dir, &base, &pr.head)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Lowercased words of every identifier, and each multi-word identifier
+/// joined, so `iter_items` and `iterItems` match.
+pub(crate) fn words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut identifier = String::new();
+    for c in text.chars().chain([' ']) {
+        if c.is_ascii_alphabetic() || c == '_' || (c.is_ascii_digit() && !identifier.is_empty()) {
+            identifier.push(c);
+        } else if !identifier.is_empty() {
+            split(&identifier, &mut out);
+            identifier.clear();
+        }
+    }
+    out
+}
+
+fn split(identifier: &str, out: &mut Vec<String>) {
+    let chars: Vec<char> = identifier.chars().collect();
+    let mut parts = Vec::new();
+    let mut part = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        let previous = i.checked_sub(1).map(|p| chars[p]);
+        let next = chars.get(i + 1).copied();
+        // `camelCase`, `HTTPServer` and `snake_case` each split into words.
+        let boundary = c == '_'
+            || (c.is_ascii_uppercase()
+                && previous.is_some_and(|p| {
+                    p.is_ascii_lowercase()
+                        || p.is_ascii_digit()
+                        || (p.is_ascii_uppercase() && next.is_some_and(|n| n.is_ascii_lowercase()))
+                }));
+        if boundary && !part.is_empty() {
+            parts.push(std::mem::take(&mut part));
+        }
+        if c != '_' {
+            part.push(c.to_ascii_lowercase());
+        }
+    }
+    parts.push(part);
+    let parts: Vec<String> = parts
+        .into_iter()
+        .filter(|word| word.len() > 2 && !STOP.contains(&word.as_str()))
+        .map(|word| match word.strip_suffix('s') {
+            Some(stem) if word.len() > 4 && !word.ends_with("ss") => stem.to_owned(),
+            _ => word,
+        })
+        .collect();
+    if parts.len() > 1 {
+        let joined = parts.concat();
+        out.extend(parts);
+        out.push(joined);
+    } else {
+        out.extend(parts);
+    }
+}
+
+/// Tests, lockfiles and build output say how a change is checked or built,
+/// not what it changes.
+pub(crate) fn ignored(path: &str) -> bool {
+    let (directories, name) = path.rsplit_once('/').unwrap_or(("", path));
+    directories.split('/').any(|directory| {
+        matches!(
+            directory,
+            "test" | "tests" | "__tests__" | "spec" | "dist" | "build" | "vendor" | "node_modules"
+        )
+    }) || path.split('/').any(|segment| segment.starts_with("test_"))
+        || [
+            ".test.", "_test.", "-test.", ".spec.", "_spec.", "-spec.", ".min.",
+        ]
+        .iter()
+        .any(|marker| path.contains(marker))
+        || [".lock", "-lock.json", "-lock.yaml", ".snap"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
+/// Weighted term counts: the title (×3), and from each changed file outside
+/// tests and build output, its path, the functions the diff touches (×2) and
+/// the lines it adds.
+fn terms(title: &str, changes: &git::LocalChanges) -> HashMap<String, f64> {
+    let mut counts = HashMap::new();
+    let mut add = |text: &str, weight: f64| {
+        for word in words(text) {
+            *counts.entry(word).or_insert(0.0) += weight;
+        }
+    };
+    add(title, 3.0);
+    let mut paths = changes.paths.iter();
+    let mut kept = false;
+    for line in changes.patch.lines() {
+        if line.starts_with("diff --git ") {
+            let path = paths
+                .next()
+                .and_then(|paths| paths.new.as_deref().or(paths.old.as_deref()))
+                .unwrap_or_default();
+            kept = !ignored(path);
+            if kept {
+                add(path, 1.0);
+            }
+        } else if kept {
+            if let Some(context) = line
+                .strip_prefix("@@")
+                .and_then(|hunk| hunk.split_once("@@"))
+            {
+                add(context.1, 2.0);
+            } else if line.starts_with('+') && !line.starts_with("+++") {
+                add(line, 1.0);
+            }
+        }
+    }
+    counts
+}
+
+/// Unit TF-IDF vectors, with sublinear term frequency. The `N + 1` keeps a
+/// term every pull request has above zero, so two open pull requests that
+/// make the same change still match.
+pub(crate) fn vectors(documents: &[HashMap<String, f64>]) -> Vec<Vector> {
+    let mut frequency: HashMap<&str, f64> = HashMap::new();
+    for document in documents {
+        for word in document.keys() {
+            *frequency.entry(word).or_insert(0.0) += 1.0;
+        }
+    }
+    let total = documents.len() as f64 + 1.0;
+    documents
+        .iter()
+        .map(|document| {
+            let mut vector: Vector = document
+                .iter()
+                .map(|(word, &count)| {
+                    let weight = (1.0 + count.ln()) * (total / frequency[word.as_str()]).ln();
+                    (word.clone(), weight)
+                })
+                .collect();
+            let norm = vector
+                .values()
+                .fold(0.0, |sum: f64, x| x.mul_add(*x, sum))
+                .sqrt();
+            if norm > 0.0 {
+                for weight in vector.values_mut() {
+                    *weight /= norm;
+                }
+            }
+            vector
+        })
+        .collect()
+}
+
+pub(crate) fn cosine(a: &Vector, b: &Vector) -> f64 {
+    let (small, large) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    small.iter().fold(0.0, |sum, (word, x)| {
+        large.get(word).map_or(sum, |y| x.mul_add(*y, sum))
+    })
+}
+
+/// The terms that add most to two vectors' similarity.
+fn shared(a: &Vector, b: &Vector) -> Vec<String> {
+    top(a
+        .iter()
+        .filter_map(|(word, x)| b.get(word).map(|y| (word, x * y))))
+}
+
+/// The terms at least two members of a group share, ranked by what they add
+/// to the members' pairwise similarity.
+fn group_terms(group: &[&Vector]) -> Vec<String> {
+    let mut sums: HashMap<&String, (f64, f64, usize)> = HashMap::new();
+    for vector in group {
+        for (word, &x) in *vector {
+            let (sum, squares, count) = sums.entry(word).or_insert((0.0, 0.0, 0));
+            *sum += x;
+            *squares = x.mul_add(x, *squares);
+            *count += 1;
+        }
+    }
+    top(sums
+        .into_iter()
+        .filter(|(_, (_, _, count))| *count > 1)
+        .map(|(word, (sum, squares, _))| (word, sum.mul_add(sum, -squares) / 2.0)))
+}
+
+/// The highest-scoring terms, ties broken by the term so output is stable.
+fn top<'a>(scores: impl Iterator<Item = (&'a String, f64)>) -> Vec<String> {
+    let mut scores: Vec<_> = scores.collect();
+    scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    scores
+        .into_iter()
+        .take(SHARED_TERMS)
+        .map(|(word, _)| word.clone())
+        .collect()
+}
+
+/// Average-linkage clustering: merge the two most similar groups while their
+/// members average at least `threshold`. Groups of one are left out.
+pub(crate) fn cluster(similarity: &[Vec<f64>], threshold: f64) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = (0..similarity.len()).map(|i| vec![i]).collect();
+    loop {
+        let mut best: Option<(usize, usize, f64)> = None;
+        for a in 0..groups.len() {
+            for b in a + 1..groups.len() {
+                let total: f64 = groups[a]
+                    .iter()
+                    .flat_map(|&x| groups[b].iter().map(move |&y| similarity[x][y]))
+                    .sum();
+                let average = total / (groups[a].len() * groups[b].len()) as f64;
+                if average >= threshold && best.is_none_or(|(_, _, score)| average > score) {
+                    best = Some((a, b, average));
+                }
+            }
+        }
+        let Some((a, b, _)) = best else {
+            groups.retain(|group| group.len() > 1);
+            for group in &mut groups {
+                group.sort_unstable();
+            }
+            groups.sort_by(|x, y| y.len().cmp(&x.len()).then(x[0].cmp(&y[0])));
+            return groups;
+        };
+        let merged = groups.remove(b);
+        groups[a].extend(merged);
+    }
+}
+
+/// The terminal form of the document.
+fn render(document: &serde_json::Value) -> Vec<String> {
+    let number = |entry: &serde_json::Value| entry["number"].as_u64().unwrap_or_default();
+    let title = |entry: &serde_json::Value| one_line(entry["title"].as_str().unwrap_or_default());
+    let mut out = Vec::new();
+    if let Some(pr) = document.get("pull_request") {
+        let overlaps = document["overlaps"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        if overlaps.is_empty() {
+            out.push(format!(
+                "#{} overlaps no open pull request at threshold {}.",
+                number(pr),
+                document["threshold"]
+            ));
+        } else {
+            out.push(format!("#{} {}", number(pr), title(pr)));
+            out.push(format!(
+                "overlaps {} open pull request{}:",
+                overlaps.len(),
+                if overlaps.len() == 1 { "" } else { "s" }
+            ));
+            for hit in overlaps {
+                out.push(format!("  #{} {}", number(hit), title(hit)));
+                out.push(format!(
+                    "      similarity {:.2}; shared: {}",
+                    hit["similarity"].as_f64().unwrap_or_default(),
+                    terms_line(&hit["shared"])
+                ));
+            }
+        }
+    } else {
+        let groups = document["groups"].as_array().map_or(&[][..], Vec::as_slice);
+        let covered: usize = groups
+            .iter()
+            .map(|group| group["pull_requests"].as_array().map_or(0, Vec::len))
+            .sum();
+        let groups_cover = if groups.len() == 1 {
+            "1 overlap group covers".to_owned()
+        } else {
+            format!("{} overlap groups cover", groups.len())
+        };
+        out.push(format!(
+            "{} open pull requests compared; {groups_cover} {covered} of them (threshold {}).",
+            document["compared"], document["threshold"]
+        ));
+        for group in groups {
+            let members = group["pull_requests"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            out.push(String::new());
+            out.push(format!(
+                "{} pull requests; shared: {}",
+                members.len(),
+                terms_line(&group["shared"])
+            ));
+            for member in members {
+                out.push(format!("  #{} {}", number(member), title(member)));
+            }
+        }
+    }
+    let skipped = document["skipped"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    if !skipped.is_empty() {
+        out.push(String::new());
+        for entry in skipped {
+            out.push(format!(
+                "Skipped #{}: {}",
+                number(entry),
+                one_line(entry["reason"].as_str().unwrap_or_default())
+            ));
+        }
+    }
+    if document["truncated"].as_bool() == Some(true) {
+        out.push(format!(
+            "Compared the {} most recently reviewed pull requests; older ones were not read.",
+            MAX_PAGES * 50
+        ));
+    }
+    out
+}
+
+fn terms_line(terms: &serde_json::Value) -> String {
+    terms
+        .as_array()
+        .map(|terms| {
+            terms
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(one_line)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vector(entries: &[(&str, f64)]) -> Vector {
+        entries
+            .iter()
+            .map(|&(word, weight)| (word.to_owned(), weight))
+            .collect()
+    }
+
+    fn document(text: &str) -> HashMap<String, f64> {
+        let mut counts = HashMap::new();
+        for word in words(text) {
+            *counts.entry(word).or_insert(0.0) += 1.0;
+        }
+        counts
+    }
+
+    #[test]
+    fn identifiers_match_across_camel_case_and_snake_case() {
+        assert!(words("iterPullRequestReviews").contains(&"iterpullrequestreview".to_owned()));
+        assert!(words("iter_pull_request_reviews").contains(&"iterpullrequestreview".to_owned()));
+        assert_eq!(words("HTTPServer"), ["http", "server", "httpserver"]);
+        assert_eq!(words("const x = new Map()"), ["map"]);
+        assert_eq!(words("2fa abc12 classes"), ["abc12", "classe"]);
+    }
+
+    #[test]
+    fn tests_lockfiles_and_build_output_are_ignored() {
+        for path in [
+            "tests/http.rs",
+            "src/__tests__/a.ts",
+            "pkg/foo_test.go",
+            "app.test.mjs",
+            "test_client.py",
+            "Cargo.lock",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "dist/index.js",
+            "web/app.min.js",
+            "ui/__snapshots__/x.snap",
+        ] {
+            assert!(ignored(path), "{path}");
+        }
+        for path in [
+            "src/lib.rs",
+            "src/testing.rs",
+            "src/contest/mod.rs",
+            "README.md",
+        ] {
+            assert!(!ignored(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn the_same_change_groups_and_an_unrelated_one_does_not() {
+        let documents = [
+            document(
+                "Let callers cancel waitForReview with an AbortSignal signal.throwIfAborted addEventListener abort",
+            ),
+            document(
+                "Abort a review wait waitForReview options.abortSignal aborted addEventListener abort",
+            ),
+            document(
+                "Bound coverage file reads by the upload budget encodedSize report RangeError",
+            ),
+            document("Retry uploads of coverage reports uploadReport attempt retries"),
+        ];
+        let vectors = vectors(&documents);
+        let similarity: Vec<Vec<f64>> = vectors
+            .iter()
+            .map(|a| vectors.iter().map(|b| cosine(a, b)).collect())
+            .collect();
+        assert_eq!(cluster(&similarity, 0.3), [[0, 1]]);
+        assert!(
+            similarity[0][1] > 2.0 * similarity[0][2].max(similarity[2][3]),
+            "{similarity:?}"
+        );
+    }
+
+    #[test]
+    fn two_open_pull_requests_that_make_the_same_change_still_match() {
+        let same = document("Abort a review wait with an AbortSignal");
+        let vectors = vectors(&[same.clone(), same]);
+        assert!(cosine(&vectors[0], &vectors[1]) > 0.99);
+    }
+
+    #[test]
+    fn group_terms_are_ones_at_least_two_members_share() {
+        let a = vector(&[("only", 0.99), ("cursor", 0.1)]);
+        let b = vector(&[("cursor", 0.1), ("page", 0.2)]);
+        let c = vector(&[("page", 0.3)]);
+        assert_eq!(group_terms(&[&a, &b, &c]), ["page", "cursor"]);
+    }
+
+    #[test]
+    fn clusters_merge_by_average_similarity_and_sort_by_size() {
+        let similarity = [
+            vec![1.0, 0.9, 0.0, 0.0],
+            vec![0.9, 1.0, 0.0, 0.0],
+            vec![0.0, 0.0, 1.0, 0.0],
+            vec![0.0, 0.0, 0.0, 1.0],
+        ];
+        assert_eq!(cluster(&similarity, 0.3), [[0, 1]]);
+        assert!(cluster(&similarity, 0.95).is_empty());
+    }
+
+    #[test]
+    fn terminal_text_is_one_line_per_title() {
+        let lines = render(&json!({
+            "repository": "acme/api", "threshold": 0.3, "compared": 2,
+            "groups": [{"pull_requests": [
+                {"number": 1, "title": "Abort\n\u{1b}[2J"}, {"number": 2, "title": "Cancel"}
+            ], "shared": ["abort"]}],
+            "skipped": [{"number": 3, "title": "x", "reason": "head commit a is not in this checkout"}],
+            "truncated": false,
+        }));
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains('\n') && !line.contains('\u{1b}')),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines[0],
+            "2 open pull requests compared; 1 overlap group covers 2 of them (threshold 0.3)."
+        );
+        assert_eq!(
+            lines.last().unwrap(),
+            "Skipped #3: head commit a is not in this checkout"
+        );
+    }
+}

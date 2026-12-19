@@ -7320,3 +7320,342 @@ fn on(origin: &str, text: &str) -> String {
         &format!("{} --base-url {origin} --org", program_word()),
     )
 }
+
+/// Runs git in `dir` without user or system configuration and returns its
+/// trimmed output.
+fn git_at(dir: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// Commits `files` in `dir`, on `parent` when one is named, and returns the
+/// commit.
+fn commit_files(
+    dir: &std::path::Path,
+    parent: Option<&str>,
+    files: &[(&str, &str)],
+    message: &str,
+) -> String {
+    if let Some(parent) = parent {
+        git_at(dir, &["checkout", "--quiet", "--detach", parent]);
+    }
+    for (path, text) in files {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    git_at(dir, &["add", "--all"]);
+    git_at(dir, &["commit", "--quiet", "-m", message]);
+    git_at(dir, &["rev-parse", "HEAD"])
+}
+
+#[tokio::test]
+async fn reviews_overlap_groups_open_pull_requests_by_what_they_add() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    git_at(root.path(), &["init", "--quiet", "--bare", "origin.git"]);
+    git_at(&work, &["init", "--quiet"]);
+    let client = "export class Client {\n  async waitForReview(id: string) {}\n}\n";
+    let main = commit_files(&work, None, &[("src/client.ts", client)], "Start");
+    let cancel = commit_files(
+        &work,
+        Some(&main),
+        &[(
+            "src/client.ts",
+            "export class Client {\n  async waitForReview(id: string, { signal }: { signal?: AbortSignal } = {}) {\n    signal?.throwIfAborted();\n    signal?.addEventListener('abort', stop);\n  }\n}\n",
+        )],
+        "Let callers cancel waitForReview",
+    );
+    let abort = commit_files(
+        &work,
+        Some(&main),
+        &[(
+            "src/client.ts",
+            "export class Client {\n  async waitForReview(id: string, options: { abortSignal?: AbortSignal }) {\n    if (options.abortSignal?.aborted) throw options.abortSignal.reason;\n    options.abortSignal?.addEventListener('abort', stop);\n  }\n}\n",
+        )],
+        "Abort a review wait",
+    );
+    let budget = commit_files(
+        &work,
+        Some(&main),
+        &[
+            (
+                "src/coverage.ts",
+                "export const budget = (report: Report) => MAX_UPLOAD_BYTES - encodedSize(report);\n",
+            ),
+            // Tests say how a change is checked, so they do not make it overlap.
+            (
+                "tests/coverage.test.ts",
+                "abortSignal waitForReview addEventListener cancel throwIfAborted\n",
+            ),
+        ],
+        "Bound coverage reads by the upload budget",
+    );
+    git_at(&work, &["remote", "add", "origin", "../origin.git"]);
+    git_at(
+        &work,
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            &format!("{main}:refs/heads/main"),
+        ],
+    );
+    for (number, head) in [(1, &cancel), (2, &abort), (3, &budget), (4, &cancel)] {
+        git_at(
+            &work,
+            &[
+                "push",
+                "--quiet",
+                "origin",
+                &format!("{head}:refs/pull/{number}/head"),
+            ],
+        );
+    }
+    let missing = "e".repeat(40);
+    let row = |number: u64, title: &str, state: &str, head: &str| {
+        json!({
+            "id": Uuid::now_v7(), "kind": "PULL_REQUEST", "status": "COMPLETED",
+            "pull_request_number": number, "pull_request_title": title,
+            "pull_request_state": state, "head_commit_sha": head, "source_provider": "github",
+        })
+    };
+    let pages = [
+        json!({"items": [
+            row(2, "Abort a review wait", "OPEN", &abort),
+            row(4, "Cancel a review wait (closed)", "CLOSED", &cancel),
+            row(1, "Let callers cancel waitForReview with an AbortSignal", "OPEN", &cancel),
+        ], "next_cursor": "c2", "truncated": false, "filters": {"repositories": []}}),
+        json!({"items": [
+            row(3, "Bound coverage reads by the upload budget", "OPEN", &budget),
+            row(5, "Deleted branch", "OPEN", &missing),
+            row(6, "Patch review", "OPEN", "not-a-commit"),
+        ], "next_cursor": null, "truncated": false, "filters": {"repositories": []}}),
+    ];
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    let app = Router::new().fallback(move |request: axum::extract::Request| {
+        let uri = request.uri().to_string();
+        seen.lock().unwrap().push(uri.clone());
+        let body = if uri.contains("/review-repository-source?full_name=acme%2Fapi") {
+            json!({"repository_id": REPOSITORY})
+        } else if uri.contains("cursor=c2") {
+            pages[1].clone()
+        } else {
+            pages[0].clone()
+        };
+        std::future::ready(Json(body))
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    // A remote whose default branch is unknown stops the command before any
+    // request, with the fix.
+    git_at(
+        root.path(),
+        &[
+            "clone",
+            "--quiet",
+            "--no-local",
+            "origin.git",
+            "unreachable",
+        ],
+    );
+    let unreachable = root.path().join("unreachable");
+    git_at(&unreachable, &["remote", "add", "other", "../origin.git"]);
+    let output = cli_with_git(
+        &origin,
+        &[
+            "reviews", "overlap", "--repo", "acme/api", "--remote", "other",
+        ],
+        &unreachable,
+    )
+    .await;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("run `git remote set-head other --auto`"),
+        "{output:?}"
+    );
+    assert!(requests.lock().unwrap().is_empty());
+
+    // An unreachable remote: nothing can be fetched, so every open pull
+    // request is skipped with the reason, and the command still answers.
+    git_at(
+        &unreachable,
+        &["remote", "set-url", "origin", "../missing.git"],
+    );
+    let output = cli_with_git(
+        &origin,
+        &["reviews", "overlap", "--repo", "acme/api", "--json"],
+        &unreachable,
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["compared"], 0);
+    let skipped = document["skipped"].as_array().unwrap();
+    assert_eq!(
+        skipped
+            .iter()
+            .map(|entry| entry["number"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 5]
+    );
+    assert!(
+        skipped.iter().all(|entry| entry["reason"]
+            .as_str()
+            .unwrap()
+            .contains("could not be fetched")),
+        "{skipped:?}"
+    );
+    requests.lock().unwrap().clear();
+
+    // Like a network clone, this one has no pull request head until the
+    // command fetches it.
+    git_at(
+        root.path(),
+        &["clone", "--quiet", "--no-local", "origin.git", "checkout"],
+    );
+    let checkout = root.path().join("checkout");
+    let present = |sha: &str| {
+        std::process::Command::new("git")
+            .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+            .current_dir(&checkout)
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(!present(&cancel) && !present(&abort) && !present(&budget));
+    let refs_before = git_at(&checkout, &["for-each-ref"]);
+    let output = cli_with_git(
+        &origin,
+        &["reviews", "overlap", "--repo", "acme/api", "--json"],
+        &checkout,
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["repository"], "acme/api");
+    assert_eq!(document["compared"], 3, "{document}");
+    let groups: Vec<Vec<u64>> = document["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| {
+            group["pull_requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|pr| pr["number"].as_u64().unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(groups, [[1, 2]], "{document}");
+    assert!(
+        document["groups"][0]["shared"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|term| term == "abortsignal"),
+        "{document}"
+    );
+    assert_eq!(
+        document["skipped"].as_array().unwrap().len(),
+        1,
+        "{document}"
+    );
+    assert_eq!(document["skipped"][0]["number"], 5);
+    assert_eq!(
+        document["skipped"][0]["reason"],
+        format!("head commit {missing} is not in this checkout")
+    );
+    assert_eq!(document["truncated"], false);
+    let list = format!(
+        "/api/v1/organizations/{ORG}/reviews?limit=50&repository={REPOSITORY}&kind=PULL_REQUEST&include_filters=false"
+    );
+    assert_eq!(
+        std::mem::take(&mut *requests.lock().unwrap()),
+        [
+            format!("/api/v1/organizations/{ORG}/review-repository-source?full_name=acme%2Fapi"),
+            list.clone(),
+            format!("{list}&cursor=c2"),
+        ]
+    );
+    // The heads were fetched as commits only: no ref, FETCH_HEAD or file changed.
+    assert!(present(&cancel) && present(&abort) && present(&budget));
+    assert_eq!(git_at(&checkout, &["for-each-ref"]), refs_before);
+    assert!(!checkout.join(".git/FETCH_HEAD").exists());
+    assert_eq!(git_at(&checkout, &["status", "--porcelain"]), "");
+
+    let output = cli_with_git(
+        &origin,
+        &[
+            "reviews", "overlap", "--repo", "acme/api", "--pr", "2", "--json",
+        ],
+        &checkout,
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["pull_request"]["number"], 2);
+    let overlaps = document["overlaps"].as_array().unwrap();
+    assert_eq!(overlaps.len(), 1, "{document}");
+    assert_eq!(overlaps[0]["number"], 1);
+    assert!(overlaps[0]["similarity"].as_f64().unwrap() >= 0.3);
+
+    let output = cli_with_git(
+        &origin,
+        &["reviews", "overlap", "--repo", "acme/api", "--pr", "4"],
+        &checkout,
+    )
+    .await;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("#4 is not an open pull request with a review in acme/api"),
+        "{output:?}"
+    );
+    let output = cli_with_git(
+        &origin,
+        &[
+            "reviews",
+            "overlap",
+            "--repo",
+            "acme/api",
+            "--threshold",
+            "1.5",
+        ],
+        &checkout,
+    )
+    .await;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("--threshold takes a number between 0 and 1"),
+        "{output:?}"
+    );
+    server.abort();
+}
