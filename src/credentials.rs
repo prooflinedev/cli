@@ -556,12 +556,48 @@ impl Stores {
         kept.insert(origin.as_key(), answer);
         result
     }
+
+    /// Applies `next` to `slot` only when the record still holds `before`.
+    /// A refresh takes seconds, and another process may sign out or sign in
+    /// meanwhile: its result must win over a renewal that started earlier, so
+    /// a renewal never replaces a record it did not renew. Returns what the
+    /// keychain held, because an empty slot means the record is in the file.
+    async fn change_kept(
+        &self,
+        origin: &Origin,
+        slot: Slot,
+        before: Stored,
+        next: Stored,
+    ) -> Result<SlotChange, KeychainFailure> {
+        self.change(origin, move |records| match records.slot(slot) {
+            None => SlotChange::Missing,
+            Some(current) if *current == before => {
+                *records.slot_mut(slot) = Some(next);
+                SlotChange::Written
+            }
+            Some(_) => SlotChange::Differs,
+        })
+        .await
+    }
 }
 
 #[derive(Clone, Copy)]
 enum Read {
     Once,
     Again,
+}
+
+/// What the keychain held for a renewal's slot when it was asked to change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotChange {
+    /// The record this renewal started from, which now holds the renewed one.
+    Written,
+    /// No record at all: the sign-in it renewed came from the credential
+    /// file, so the file holds the record the renewal has to update.
+    Missing,
+    /// A different record: another process signed in or out meanwhile, and
+    /// its result stays.
+    Differs,
 }
 
 /// Which of an origin's sign-ins a credential is. The credential file, and
@@ -946,7 +982,7 @@ async fn stored_for_with_prefix(
         if stored.renewal.is_none() || organization.is_some_and(|id| id != stored.organization_id) {
             return Err(expired);
         }
-        return match renewed(stores, origin, resource, stored).await {
+        return match renewed(stores, origin, resource, stored, source).await {
             Ok(renewed) => Ok(renewed),
             Err(Unrenewed::Refused) => Err(expired),
             Err(Unrenewed::Store(error)) => Err(error),
@@ -978,8 +1014,11 @@ async fn renewed(
     origin: &Origin,
     resource: Resource,
     stored: Stored,
+    source: Source,
 ) -> Result<(Stored, Source), Unrenewed> {
     let slot = Slot::Clerk(resource);
+    // What the store must still hold for this renewal to be kept.
+    let before = stored.clone();
     let kept = stored.renewal.as_ref().ok_or(Unrenewed::Refused)?;
     let renewal = Renewal {
         refresh_token: SecretString::from(kept.refresh_token.clone()),
@@ -1022,10 +1061,12 @@ async fn renewed(
             ..renewal
         })),
     };
-    let source = store_stored(stores, origin, slot, &next)
+    let written = store_renewed(stores, origin, slot, &before, &next, source)
         .await
         .map_err(Unrenewed::Store)?;
-    Ok((next, source))
+    // A record this renewal did not start from is left as it is; the token
+    // above still serves this process.
+    Ok((next, written.unwrap_or(source)))
 }
 
 fn expired(stored: &Stored, now: u64) -> bool {
@@ -1156,6 +1197,52 @@ async fn store_stored(
     }
 }
 
+/// Keeps a renewed record only where the slot still holds `before`, the record
+/// the refresh started from. `None` says a `logout` or a newer sign-in landed
+/// while the request was in flight; the caller keeps the token it renewed for
+/// its own request, and the store keeps its record.
+async fn store_renewed(
+    stores: &Stores,
+    origin: &Origin,
+    slot: Slot,
+    before: &Stored,
+    next: &Stored,
+    source: Source,
+) -> Result<Option<Source>, CredentialError> {
+    let changed = stores
+        .change_kept(origin, slot, before.clone(), next.clone())
+        .await;
+    match changed {
+        Ok(SlotChange::Written) => Ok(Some(Source::Keychain)),
+        // The keychain has no record for this sign-in: where the platform has
+        // a credential file, the record lives there and the renewal goes there
+        // under the same unchanged-record rule. Where it has none, there is
+        // nothing to write and the renewal serves this request only.
+        Ok(SlotChange::Missing) => fallback::write_without_a_keychain_record(
+            stores,
+            &slot.key(origin),
+            before,
+            next.clone(),
+        ),
+        // A different keychain record stays. A renewal that started from the
+        // file still updates that file when it still holds `before`.
+        Ok(SlotChange::Differs) if source == Source::File => fallback::write_if_unchanged(
+            stores,
+            &slot.key(origin),
+            before,
+            next.clone(),
+            "the keychain holds a different record for this sign-in".to_owned(),
+        )
+        .map(|written| written.then_some(Source::File)),
+        Ok(SlotChange::Differs) => Ok(None),
+        Err(KeychainFailure::Unreachable(detail)) => {
+            fallback::write_if_unchanged(stores, &slot.key(origin), before, next.clone(), detail)
+                .map(|written| written.then_some(Source::File))
+        }
+        Err(KeychainFailure::Refused(detail)) => Err(CredentialError::Keychain(detail)),
+    }
+}
+
 /// Which kinds of sign-in [`remove`] found for one origin. Each is ended
 /// remotely by a different console control, so `logout` names each one.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1279,7 +1366,7 @@ async fn remove_slots(
 /// keychain's failure, if any, so a platform without the file reports it.
 #[cfg(unix)]
 mod fallback {
-    use super::{CredentialError, Stored, Stores};
+    use super::{CredentialError, Source, Stored, Stores};
 
     /// With a working keychain, a host with no configuration directory simply
     /// has no file.
@@ -1312,6 +1399,39 @@ mod fallback {
             .map_err(|error| unusable(&keychain, &error))
     }
 
+    /// Keeps a renewal the keychain has no record for in the credential file,
+    /// which is the store the sign-in came from.
+    pub(super) fn write_without_a_keychain_record(
+        stores: &Stores,
+        key: &str,
+        before: &Stored,
+        next: Stored,
+    ) -> Result<Option<Source>, CredentialError> {
+        match (stores.file)() {
+            Ok(file) => file
+                .write_if_unchanged(key, before, next)
+                .map(|written| written.then_some(Source::File))
+                .map_err(|error| unusable("the keychain holds no record for this sign-in", &error)),
+            // A host with no configuration directory has no file to update;
+            // the keychain answered, so the renewal serves this request only.
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Writes only when the file still holds `before`, so a renewal cannot
+    /// undo a `logout` or a newer sign-in that landed while it was in flight.
+    pub(super) fn write_if_unchanged(
+        stores: &Stores,
+        key: &str,
+        before: &Stored,
+        next: Stored,
+        keychain: String,
+    ) -> Result<bool, CredentialError> {
+        (stores.file)()
+            .and_then(|file| file.write_if_unchanged(key, before, next))
+            .map_err(|error| unusable(&keychain, &error))
+    }
+
     pub(super) fn remove(
         stores: &Stores,
         keys: &[String],
@@ -1334,7 +1454,7 @@ mod fallback {
 /// failure stands.
 #[cfg(not(unix))]
 mod fallback {
-    use super::{CredentialError, Stored, Stores};
+    use super::{CredentialError, Source, Stored, Stores};
 
     pub(super) fn read(
         _stores: &Stores,
@@ -1355,6 +1475,28 @@ mod fallback {
         keychain: String,
     ) -> Result<(), CredentialError> {
         Err(CredentialError::Keychain(keychain))
+    }
+
+    pub(super) fn write_if_unchanged(
+        _stores: &Stores,
+        _key: &str,
+        _before: &Stored,
+        _next: Stored,
+        keychain: String,
+    ) -> Result<bool, CredentialError> {
+        Err(CredentialError::Keychain(keychain))
+    }
+
+    /// Windows keeps every sign-in in the Credential Manager, so a slot that
+    /// another process removed has no file to fall back to. The renewal still
+    /// serves the request that made it.
+    pub(super) fn write_without_a_keychain_record(
+        _stores: &Stores,
+        _key: &str,
+        _before: &Stored,
+        _next: Stored,
+    ) -> Result<Option<Source>, CredentialError> {
+        Ok(None)
     }
 
     pub(super) fn remove(
@@ -1753,6 +1895,232 @@ mod resource_tests {
                 assert!(!path.exists());
             }
         }
+    }
+
+    /// #193: the refresh takes seconds, and another process can `logout` or
+    /// sign in while it is in flight. The record the refresh started from is
+    /// gone by then, so its result is not written.
+    #[tokio::test]
+    async fn a_renewal_keeps_only_the_record_it_started_from() {
+        for (keychain, store) in [
+            (Keychain::Answers, Source::Keychain),
+            (Keychain::Unreachable, Source::File),
+        ] {
+            let origin = origin("a.example");
+            let slot = Slot::Clerk(Resource::Api);
+            let later = device::now() + 3600;
+            let before = Stored::from(&credential("old", "reviews:read", 1));
+            let next = Stored::from(&credential("renewed", "reviews:read", later));
+
+            // The slot is unchanged: the renewal is kept.
+            let fixture = Fixture::new();
+            let stores = fixture.stores(keychain);
+            assert_eq!(
+                store_slot(
+                    &stores,
+                    &origin,
+                    slot,
+                    &credential("old", "reviews:read", 1)
+                )
+                .await
+                .unwrap(),
+                store
+            );
+            let written = store_renewed(&stores, &origin, slot, &before, &next, store)
+                .await
+                .unwrap();
+            assert_eq!(written, Some(store), "{keychain:?}");
+            let kept = read(&stores, &origin, slot, Read::Again).await.unwrap();
+            assert_eq!(kept.unwrap().0.token, "renewed", "{keychain:?}");
+
+            // `logout` wins over the renewal.
+            let fixture = Fixture::new();
+            let stores = fixture.stores(keychain);
+            store_slot(
+                &stores,
+                &origin,
+                slot,
+                &credential("old", "reviews:read", 1),
+            )
+            .await
+            .unwrap();
+            assert!(remove_slots(&stores, &origin, &[slot]).await.unwrap().clerk);
+            assert_eq!(
+                store_renewed(&stores, &origin, slot, &before, &next, store)
+                    .await
+                    .unwrap(),
+                None,
+                "{keychain:?}"
+            );
+            assert!(
+                read(&stores, &origin, slot, Read::Again)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{keychain:?}"
+            );
+
+            // A newer sign-in wins over the renewal.
+            let fixture = Fixture::new();
+            let stores = fixture.stores(keychain);
+            store_slot(
+                &stores,
+                &origin,
+                slot,
+                &credential("old", "reviews:read", 1),
+            )
+            .await
+            .unwrap();
+            store_slot(
+                &stores,
+                &origin,
+                slot,
+                &credential("newer", "reviews:read", later),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                store_renewed(&stores, &origin, slot, &before, &next, store)
+                    .await
+                    .unwrap(),
+                None,
+                "{keychain:?}"
+            );
+            let kept = read(&stores, &origin, slot, Read::Again).await.unwrap();
+            assert_eq!(kept.unwrap().0.token, "newer", "{keychain:?}");
+        }
+    }
+
+    /// #195: a renewal read from the file while the keychain was unreachable
+    /// must be written back to the file when the keychain returns with no
+    /// record for that sign-in. The keychain is not the record it renewed.
+    #[tokio::test]
+    async fn a_file_renewal_is_kept_when_the_keychain_returns_empty() {
+        let fixture = Fixture::new();
+        let origin = origin("a.example");
+        let slot = Slot::Clerk(Resource::Api);
+        let later = device::now() + 3600;
+        let before = Stored::from(&credential("old", "reviews:read", 1));
+        let next = Stored::from(&credential("renewed", "reviews:read", later));
+
+        // The first process cannot reach the keychain, so the record is in the
+        // credential file.
+        let stores = fixture.stores(Keychain::Unreachable);
+        assert_eq!(
+            store_slot(
+                &stores,
+                &origin,
+                slot,
+                &credential("old", "reviews:read", 1)
+            )
+            .await
+            .unwrap(),
+            Source::File
+        );
+
+        // The next one reaches it, and it holds nothing for this sign-in.
+        let stores = fixture.stores(Keychain::Answers);
+        let written = store_renewed(&stores, &origin, slot, &before, &next, Source::File)
+            .await
+            .unwrap();
+        assert_eq!(written, Some(Source::File));
+        let kept = read(&stores, &origin, slot, Read::Again).await.unwrap();
+        assert_eq!(kept.unwrap().0.token, "renewed");
+    }
+
+    /// A renewal read from the keychain while the host has no credential
+    /// file: a slot another process removed leaves the renewed token usable
+    /// for this request, with no missing-file error.
+    #[tokio::test]
+    async fn a_vanished_keychain_slot_without_a_file_backend_keeps_the_token() {
+        let fixture = Fixture::new();
+        let origin = origin("a.example");
+        let slot = Slot::Clerk(Resource::Api);
+        let later = device::now() + 3600;
+        let before = Stored::from(&credential("old", "reviews:read", 1));
+        let next = Stored::from(&credential("renewed", "reviews:read", later));
+        let store = Arc::clone(&fixture.keychain);
+        let stores = Stores {
+            layout: || Ok(Layout::Legacy),
+            keychain: Arc::new(move || Ok(Arc::clone(&store))),
+            file: Box::new(|| {
+                Err(CredentialError::File(
+                    "no configuration directory: set HOME or XDG_CONFIG_HOME".to_owned(),
+                ))
+            }),
+            kept: tokio::sync::Mutex::default(),
+        };
+        assert_eq!(
+            store_slot(
+                &stores,
+                &origin,
+                slot,
+                &credential("old", "reviews:read", 1)
+            )
+            .await
+            .unwrap(),
+            Source::Keychain
+        );
+        assert!(remove_slots(&stores, &origin, &[slot]).await.unwrap().clerk);
+        assert_eq!(
+            store_renewed(&stores, &origin, slot, &before, &next, Source::Keychain)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            read(&stores, &origin, slot, Read::Again)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A renewal read from the file while the keychain was unreachable: when
+    /// the keychain returns with a different, older record, that record stays
+    /// and the unchanged file still receives the renewed record.
+    #[tokio::test]
+    async fn a_file_renewal_is_kept_when_the_keychain_holds_another_record() {
+        let fixture = Fixture::new();
+        let origin = origin("a.example");
+        let slot = Slot::Clerk(Resource::Api);
+        let later = device::now() + 3600;
+        let before = Stored::from(&credential("old", "reviews:read", 1));
+        let next = Stored::from(&credential("renewed", "reviews:read", later));
+
+        let stores = fixture.stores(Keychain::Unreachable);
+        assert_eq!(
+            store_slot(
+                &stores,
+                &origin,
+                slot,
+                &credential("old", "reviews:read", 1)
+            )
+            .await
+            .unwrap(),
+            Source::File
+        );
+
+        // The keychain recovers with a different, older record.
+        let stores = fixture.stores(Keychain::Answers);
+        store_slot(
+            &stores,
+            &origin,
+            slot,
+            &credential("older-keychain", "reviews:read", 1),
+        )
+        .await
+        .unwrap();
+
+        let written = store_renewed(&stores, &origin, slot, &before, &next, Source::File)
+            .await
+            .unwrap();
+        assert_eq!(written, Some(Source::File));
+        let kept = read(&stores, &origin, slot, Read::Again).await.unwrap();
+        assert_eq!(kept.unwrap().0.token, "older-keychain");
+        let file = fixture.file();
+        let renewed = file.read(&slot.key(&origin)).unwrap().unwrap();
+        assert_eq!(renewed.token, "renewed");
     }
 
     #[tokio::test]
