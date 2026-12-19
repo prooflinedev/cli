@@ -206,6 +206,16 @@ pub(crate) async fn run(api: &Api, args: &OverlapArgs) -> anyhow::Result<Verdict
     };
     let (name, repository) =
         crate::resolve_repository(api, &args.repository, crate::RepositoryRead::History).await?;
+    // In a fork's checkout, `origin` is the fork: its heads and default
+    // branch are not the selected repository's.
+    if let Ok(named) = git::remote_repository(remote).await
+        && !named.full_name.eq_ignore_ascii_case(&name)
+    {
+        eprintln!(
+            "Git remote {remote:?} names {}, not {name}; pull request heads and the default branch come from that remote. Pass --remote with the remote of {name}.",
+            named.full_name
+        );
+    }
     let listing = open_pull_requests(api, repository).await?;
     if let Some(number) = args.pr
         && !listing.open.iter().any(|pr| pr.number == number)
@@ -244,6 +254,7 @@ pub(crate) async fn run(api: &Api, args: &OverlapArgs) -> anyhow::Result<Verdict
 
     let mut compared = Vec::new();
     let mut documents = Vec::new();
+    let mut fingerprints = Vec::new();
     let mut skipped = listing.unusable;
     for pr in &listing.open {
         let changes = match diff(dir, &default, pr, fetch_error.as_deref()).await {
@@ -254,10 +265,12 @@ pub(crate) async fn run(api: &Api, args: &OverlapArgs) -> anyhow::Result<Verdict
             }
         };
         documents.push(terms(&pr.title, &changes));
+        fingerprints.push(fingerprint(&changes));
         compared.push(pr);
     }
     skipped.sort_by_key(|entry| entry["number"].as_u64());
     let vectors = vectors(&documents);
+    let similarity = |i: usize, j: usize| pair(&vectors, &fingerprints, i, j);
     let entry = |i: usize| json!({"number": compared[i].number, "title": compared[i].title});
     let truncated = listing.truncated;
 
@@ -271,7 +284,7 @@ pub(crate) async fn run(api: &Api, args: &OverlapArgs) -> anyhow::Result<Verdict
         };
         let mut hits: Vec<(usize, f64)> = (0..compared.len())
             .filter(|&j| j != i)
-            .map(|j| (j, cosine(&vectors[i], &vectors[j])))
+            .map(|j| (j, similarity(i, j)))
             .filter(|&(_, similarity)| similarity >= args.threshold)
             .collect();
         hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -289,11 +302,10 @@ pub(crate) async fn run(api: &Api, args: &OverlapArgs) -> anyhow::Result<Verdict
             "truncated": truncated,
         })
     } else {
-        let similarity: Vec<Vec<f64>> = vectors
-            .iter()
-            .map(|a| vectors.iter().map(|b| cosine(a, b)).collect())
+        let matrix: Vec<Vec<f64>> = (0..compared.len())
+            .map(|i| (0..compared.len()).map(|j| similarity(i, j)).collect())
             .collect();
-        let groups = cluster(&similarity, args.threshold);
+        let groups = cluster(&matrix, args.threshold);
         json!({
             "repository": name,
             "threshold": args.threshold,
@@ -552,6 +564,38 @@ pub(crate) fn vectors(documents: &[HashMap<String, f64>]) -> Vec<Vector> {
             vector
         })
         .collect()
+}
+
+/// What a change adds and removes in each file, without hunk positions or
+/// blob IDs, so the same change made on different bases compares equal.
+fn fingerprint(changes: &git::LocalChanges) -> String {
+    let mut out = String::new();
+    let mut paths = changes.paths.iter();
+    for line in changes.patch.lines() {
+        if line.starts_with("diff --git ") {
+            let path = paths
+                .next()
+                .and_then(|paths| paths.new.as_deref().or(paths.old.as_deref()));
+            out.push_str(path.unwrap_or_default());
+            out.push('\n');
+        } else if (line.starts_with('+') && !line.starts_with("+++"))
+            || (line.starts_with('-') && !line.starts_with("---"))
+        {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// How alike two compared pull requests are: identical changes are alike
+/// whatever their titles say, and the rest are compared by their terms.
+fn pair(vectors: &[Vector], fingerprints: &[String], i: usize, j: usize) -> f64 {
+    if i != j && !fingerprints[i].is_empty() && fingerprints[i] == fingerprints[j] {
+        1.0
+    } else {
+        cosine(&vectors[i], &vectors[j])
+    }
 }
 
 pub(crate) fn cosine(a: &Vector, b: &Vector) -> f64 {
@@ -866,6 +910,36 @@ mod tests {
         let same = document("Abort a review wait with an AbortSignal");
         let vectors = vectors(&[same.clone(), same]);
         assert!(cosine(&vectors[0], &vectors[1]) > 0.99);
+    }
+
+    #[test]
+    fn the_same_change_on_different_bases_matches_whatever_the_titles() {
+        let change = |hunk: &str, index: &str| git::LocalChanges {
+            base_commit_sha: String::new(),
+            patch: format!(
+                "diff --git a/src/a.rs b/src/a.rs\nindex {index}\n--- a/src/a.rs\n+++ b/src/a.rs\n{hunk}\n-old();\n+cap(report);\n"
+            ),
+            paths: vec![git::PatchPaths {
+                old: Some("src/a.rs".to_owned()),
+                new: Some("src/a.rs".to_owned()),
+            }],
+        };
+        let a = fingerprint(&change(
+            "@@ -3,1 +3,1 @@ fn upload()",
+            "1111111..2222222 100644",
+        ));
+        let b = fingerprint(&change(
+            "@@ -9,1 +9,1 @@ fn upload()",
+            "3333333..4444444 100644",
+        ));
+        assert_eq!(a, b);
+        let other = vector(&[("other", 1.0)]);
+        let titles = [vector(&[("bound", 1.0)]), vector(&[("cap", 1.0)]), other];
+        let fingerprints = [a, b, "src/b.rs\n+else();\n".to_owned()];
+        assert!((pair(&titles, &fingerprints, 0, 1) - 1.0).abs() < f64::EPSILON);
+        assert!(pair(&titles, &fingerprints, 0, 2).abs() < f64::EPSILON);
+        let empty = [String::new(), String::new(), String::new()];
+        assert!(pair(&titles, &empty, 0, 1).abs() < f64::EPSILON);
     }
 
     #[test]

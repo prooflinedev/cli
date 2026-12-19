@@ -7652,6 +7652,29 @@ async fn reviews_overlap_groups_open_pull_requests_by_what_they_add() {
         )
     );
 
+    // A remote that names another repository, as `origin` does in a fork's
+    // checkout, is named on stderr, since heads and the base come from it.
+    git_at(
+        &checkout,
+        &[
+            "remote",
+            "add",
+            "fork",
+            "https://github.invalid/someone/api.git",
+        ],
+    );
+    git_at(&checkout, &["update-ref", "refs/remotes/fork/HEAD", &main]);
+    let output = overlap(
+        &["--repo", "acme/api", "--remote", "fork", "--json"],
+        checkout.clone(),
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Git remote \"fork\" names someone/api, not acme/api"),
+        "{output:?}"
+    );
     let output = overlap(&["--repo", "acme/api", "--pr", "4"], checkout.clone()).await;
     assert!(failure(&output).contains("#4 is not an open pull request with a review in acme/api"));
     let output = overlap(&["--repo", "acme/api", "--pr", "6"], checkout.clone()).await;
