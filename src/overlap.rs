@@ -178,15 +178,24 @@ pub(crate) async fn run(api: &Api, args: &OverlapArgs) -> anyhow::Result<Verdict
     let dir = Path::new(".");
     let remote = &args.repository.remote;
     // Resolved once, so every change is compared with the same commit, and
-    // checked before any request rather than skipping each pull request for it.
-    let default = git::resolve(dir, &format!("refs/remotes/{remote}/HEAD"))
-        .await
-        .map_err(|error| match error {
-            git::GitError::UnknownRevision(_) => anyhow::anyhow!(
-                "the default branch of Git remote {remote:?} is unknown in this checkout; run `git remote set-head {remote} --auto`"
-            ),
-            error => error.into(),
-        })?;
+    // before any request rather than skipping each pull request for it. The
+    // remote's current default branch is asked for, since a tracking ref left
+    // behind would add its newer commits to every pull request's diff; the
+    // checkout's record of it stands in when the remote does not answer.
+    let default = match git::remote_head(dir, remote).await {
+        Some(head) => {
+            git::fetch_refs(dir, remote, &["HEAD".to_owned()]).await?;
+            head
+        }
+        None => git::resolve(dir, &format!("refs/remotes/{remote}/HEAD"))
+            .await
+            .map_err(|error| match error {
+                git::GitError::UnknownRevision(_) => anyhow::anyhow!(
+                    "the default branch of Git remote {remote:?} is unknown: the remote did not answer and this checkout has no record of it; run `git remote set-head {remote} --auto`"
+                ),
+                error => error.into(),
+            })?,
+    };
     let (name, repository) =
         crate::resolve_repository(api, &args.repository, crate::RepositoryRead::History).await?;
     let listing = open_pull_requests(api, repository).await?;

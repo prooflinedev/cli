@@ -420,6 +420,16 @@ pub(crate) async fn fetch_refs(dir: &Path, remote: &str, refs: &[String]) -> Res
     git_in(dir, None, &fetch).await.map(drop)
 }
 
+/// The commit `remote`'s `HEAD` names now, as the remote reports it, or
+/// `None` when the remote does not answer.
+pub(crate) async fn remote_head(dir: &Path, remote: &str) -> Option<String> {
+    let listed = line_in(dir, &["ls-remote", remote, "HEAD"]).await.ok()?;
+    listed
+        .lines()
+        .find_map(|line| line.strip_suffix("\tHEAD"))
+        .and_then(|sha| commit_sha(sha).ok())
+}
+
 /// The merge-base of two commits.
 pub(crate) async fn merge_base_of(
     dir: &Path,

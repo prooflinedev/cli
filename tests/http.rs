@@ -7516,7 +7516,7 @@ async fn reviews_overlap_groups_open_pull_requests_by_what_they_add() {
         ],
     );
     let unreachable = root.path().join("unreachable");
-    git_at(&unreachable, &["remote", "add", "other", "../origin.git"]);
+    git_at(&unreachable, &["remote", "add", "other", "../missing.git"]);
     let output = overlap(
         &["--repo", "acme/api", "--remote", "other"],
         unreachable.clone(),
@@ -7794,5 +7794,116 @@ async fn reviews_overlap_leaves_a_checked_out_submodule_alone() {
         submodule_refs
     );
     assert!(!checkout.join(".git/modules/lib/FETCH_HEAD").exists());
+    server.abort();
+}
+
+#[tokio::test]
+async fn reviews_overlap_compares_with_the_remotes_current_default_branch() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    git_at(root.path(), &["init", "--quiet", "--bare", "origin.git"]);
+    git_at(&work, &["init", "--quiet"]);
+    git_at(&work, &["remote", "add", "origin", "../origin.git"]);
+    let first = commit_files(&work, None, &[("README.md", "app\n")], "Start");
+    git_at(
+        &work,
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            &format!("{first}:refs/heads/main"),
+        ],
+    );
+    // The checkout's tracking ref stays at the first commit.
+    git_at(
+        root.path(),
+        &["clone", "--quiet", "--no-local", "origin.git", "checkout"],
+    );
+    let checkout = root.path().join("checkout");
+    let retries = "export const retryPolicy = { backoffJitter: true, maxRetries: 5, retryableStatuses: [429, 503], circuitBreaker: 'halfOpen' };\n";
+    let second = commit_files(
+        &work,
+        Some(&first),
+        &[("src/retry.ts", retries)],
+        "Add a retry policy",
+    );
+    git_at(
+        &work,
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            &format!("{second}:refs/heads/main"),
+        ],
+    );
+    let coverage = commit_files(
+        &work,
+        Some(&second),
+        &[(
+            "src/coverage.ts",
+            "export const coverageBudget = uploadBytes - encodedReport;\n",
+        )],
+        "Bound coverage uploads",
+    );
+    let docs = commit_files(
+        &work,
+        Some(&second),
+        &[("src/locale.ts", "export const localeFallback = 'en-GB';\n")],
+        "Choose a locale fallback",
+    );
+    for (number, head) in [(1, &coverage), (2, &docs)] {
+        git_at(
+            &work,
+            &[
+                "push",
+                "--quiet",
+                "origin",
+                &format!("{head}:refs/pull/{number}/head"),
+            ],
+        );
+    }
+    let row = |number: u64, title: &str, head: &str| {
+        json!({
+            "id": Uuid::now_v7(), "kind": "PULL_REQUEST", "status": "COMPLETED",
+            "created_at": "2026-12-19T00:00:00Z", "pull_request_number": number,
+            "pull_request_title": title, "pull_request_state": "OPEN",
+            "head_commit_sha": head, "source_provider": "github",
+        })
+    };
+    let page = json!({
+        "items": [row(1, "Bound coverage uploads", &coverage), row(2, "Choose a locale fallback", &docs)],
+        "next_cursor": null, "truncated": false,
+        "filters": {"repositories": [{"id": REPOSITORY, "name": "acme/app"}]},
+    });
+    let app = Router::new()
+        .fallback(move |_: axum::extract::Request| std::future::ready(Json(page.clone())));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let refs_before = git_at(&checkout, &["for-each-ref"]);
+    let output = cli_with_git(
+        &origin,
+        &[
+            "reviews",
+            "overlap",
+            "--repo",
+            "acme/app",
+            "--threshold",
+            "0.1",
+            "--json",
+        ],
+        &checkout,
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    // Compared with the stale tracking ref, both diffs would carry the retry
+    // policy and group; compared with the remote's default branch, neither does.
+    assert_eq!(document["compared"], 2, "{document}");
+    assert_eq!(document["groups"], json!([]), "{document}");
+    assert_eq!(git_at(&checkout, &["for-each-ref"]), refs_before);
+    assert_eq!(git_at(&checkout, &["rev-parse", "origin/main"]), first);
     server.abort();
 }
