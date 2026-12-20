@@ -35,12 +35,63 @@ struct Billing {
     /// credit.
     #[serde(default)]
     used_microcredits: Option<i64>,
-    /// The organization's monthly limit in credits, or null when it has none.
-    #[serde(default)]
-    monthly_credit_limit: Option<i64>,
+    /// The organization's monthly limit in credits, `null` when it has none,
+    /// and absent when the service did not report it.
+    #[serde(default, deserialize_with = "deserialize_limit")]
+    monthly_credit_limit: Limit,
     /// The first instant of the calendar month in progress, UTC.
     #[serde(default)]
     period_start: Option<String>,
+}
+
+/// The organization's monthly credit limit as the service reports it. The
+/// service sends the limit, or `null` when the organization has none, and a
+/// document that leaves the field out reports nothing at all — which is not
+/// the same as an organization without a limit.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Limit {
+    /// The service did not report the limit.
+    #[default]
+    Missing,
+    /// The organization has no monthly limit.
+    None,
+    /// The limit in whole credits.
+    Credits(i64),
+}
+
+impl Limit {
+    /// The remainder against this limit, or `None` when nothing bounds the
+    /// rest of the month. A limit the service did not report leaves the
+    /// remainder unknown, because there may be a bound the CLI cannot see.
+    fn remainder(self, used_microcredits: Option<i64>) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::Missing => Some(UNKNOWN.to_owned()),
+            Self::Credits(limit) => Some(used_microcredits.map_or_else(
+                || UNKNOWN.to_owned(),
+                |used| credits(i128::from(limit) * MICROCREDITS_PER_CREDIT - i128::from(used)),
+            )),
+        }
+    }
+
+    /// The limit as the readout prints it.
+    fn readout(self) -> String {
+        match self {
+            Self::Missing => UNKNOWN.to_owned(),
+            Self::None => NONE.to_owned(),
+            Self::Credits(limit) => credits(i128::from(limit) * MICROCREDITS_PER_CREDIT),
+        }
+    }
+}
+
+/// Reads the limit the service sent: a number of credits, or `null` for an
+/// organization without one. A document that leaves the field out keeps
+/// [`Limit::Missing`].
+fn deserialize_limit<'de, D>(deserializer: D) -> Result<Limit, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<i64>::deserialize(deserializer)?.map_or(Limit::None, Limit::Credits))
 }
 
 #[derive(Debug, Args)]
@@ -123,10 +174,7 @@ fn fields(billing: &Billing) -> Vec<Field> {
     let used = billing
         .used_microcredits
         .map_or_else(|| UNKNOWN.to_owned(), |used| credits(i128::from(used)));
-    let limit = billing.monthly_credit_limit.map_or_else(
-        || NONE.to_owned(),
-        |limit| credits(i128::from(limit) * MICROCREDITS_PER_CREDIT),
-    );
+    let limit = billing.monthly_credit_limit.readout();
     let mut fields = vec![
         Field {
             label: "Period start",
@@ -147,11 +195,10 @@ fn fields(billing: &Billing) -> Vec<Field> {
             value: limit,
         },
     ];
-    if let Some(limit) = billing.monthly_credit_limit {
-        let remaining = billing.used_microcredits.map_or_else(
-            || UNKNOWN.to_owned(),
-            |used| credits(i128::from(limit) * MICROCREDITS_PER_CREDIT - i128::from(used)),
-        );
+    if let Some(remaining) = billing
+        .monthly_credit_limit
+        .remainder(billing.used_microcredits)
+    {
         fields.push(Field {
             label: "Remaining",
             key: "remaining",
@@ -177,11 +224,13 @@ fn credits(microcredits: i128) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn billing(
         used_microcredits: Option<i64>,
-        monthly_credit_limit: Option<i64>,
+        monthly_credit_limit: Limit,
         period_start: Option<&str>,
     ) -> Billing {
         Billing {
@@ -189,6 +238,10 @@ mod tests {
             monthly_credit_limit,
             period_start: period_start.map(str::to_owned),
         }
+    }
+
+    fn with_limit(limit: Option<i64>) -> Limit {
+        limit.map_or(Limit::None, Limit::Credits)
     }
 
     #[test]
@@ -215,7 +268,7 @@ mod tests {
         assert_eq!(
             readout(&billing(
                 Some(12_345_678),
-                Some(100),
+                with_limit(Some(100)),
                 Some("2026-12-01T00:00:00Z")
             )),
             [
@@ -232,7 +285,7 @@ mod tests {
         assert_eq!(
             readout(&billing(
                 Some(12_345_678),
-                None,
+                Limit::None,
                 Some("2026-12-01T00:00:00Z")
             )),
             [
@@ -246,15 +299,16 @@ mod tests {
     #[test]
     fn a_document_without_the_readable_fields_says_so() {
         assert_eq!(
-            readout(&billing(None, None, None)),
+            readout(&billing(None, Limit::Missing, None)),
             [
                 "Period start:   unknown",
                 "Credits used:   unknown",
-                "Monthly limit:  none",
+                "Monthly limit:  unknown",
+                "Remaining:      unknown",
             ]
         );
         assert_eq!(
-            readout(&billing(None, Some(100), None)),
+            readout(&billing(None, with_limit(Some(100)), None)),
             [
                 "Period start:   unknown",
                 "Credits used:   unknown",
@@ -264,12 +318,65 @@ mod tests {
         );
     }
 
+    /// A limit the service omits and a limit it sends as `null` are different
+    /// answers: the first says nothing, the second says the organization has
+    /// none. A reader must not learn one as the other.
+    #[test]
+    fn an_omitted_limit_is_not_a_limit_of_none() {
+        let omitted: Billing = serde_json::from_value(json!({
+            "period_start": "2026-12-01T00:00:00Z",
+            "used_microcredits": 12_345_678,
+        }))
+        .unwrap();
+        assert_eq!(omitted.monthly_credit_limit, Limit::Missing);
+        assert_eq!(
+            readout(&omitted),
+            [
+                "Period start:   2026-12-01T00:00:00Z",
+                "Credits used:   12.345678",
+                "Monthly limit:  unknown",
+                "Remaining:      unknown",
+            ]
+        );
+        let none: Billing = serde_json::from_value(json!({
+            "period_start": "2026-12-01T00:00:00Z",
+            "used_microcredits": 12_345_678,
+            "monthly_credit_limit": null,
+        }))
+        .unwrap();
+        assert_eq!(none.monthly_credit_limit, Limit::None);
+        assert_eq!(
+            readout(&none),
+            [
+                "Period start:   2026-12-01T00:00:00Z",
+                "Credits used:   12.345678",
+                "Monthly limit:  none",
+            ]
+        );
+        let limit: Billing = serde_json::from_value(json!({
+            "period_start": "2026-12-01T00:00:00Z",
+            "used_microcredits": 12_345_678,
+            "monthly_credit_limit": 100,
+        }))
+        .unwrap();
+        assert_eq!(limit.monthly_credit_limit, Limit::Credits(100));
+        assert_eq!(
+            readout(&limit),
+            [
+                "Period start:   2026-12-01T00:00:00Z",
+                "Credits used:   12.345678",
+                "Monthly limit:  100",
+                "Remaining:      87.654322",
+            ]
+        );
+    }
+
     #[test]
     fn the_period_start_is_printed_on_one_line() {
         assert_eq!(
             readout(&billing(
                 Some(0),
-                None,
+                Limit::None,
                 Some("2026-12-01T00:00:00Z\u{1b}[2J\u{202E}")
             )),
             [
@@ -298,7 +405,7 @@ mod tests {
         assert_eq!(
             readout(&billing(
                 Some(100_000_000),
-                Some(100),
+                with_limit(Some(100)),
                 Some("2026-12-01T00:00:00Z")
             )),
             [
@@ -313,7 +420,7 @@ mod tests {
     #[test]
     fn a_limit_of_zero_leaves_a_negative_remainder() {
         assert_eq!(
-            piped_lines(&billing(Some(500_000), Some(0), None)),
+            piped_lines(&billing(Some(500_000), with_limit(Some(0)), None)),
             [
                 "period_start: unknown",
                 "credits_used: 0.5",
@@ -326,7 +433,11 @@ mod tests {
     #[test]
     fn the_period_start_loses_its_newlines_and_tabs() {
         assert_eq!(
-            readout(&billing(Some(0), None, Some("2026-12-01\n2027-01-01\tx"))),
+            readout(&billing(
+                Some(0),
+                Limit::None,
+                Some("2026-12-01\n2027-01-01\tx")
+            )),
             [
                 "Period start:   2026-12-01 2027-01-01 x",
                 "Credits used:   0",
@@ -338,7 +449,7 @@ mod tests {
     #[test]
     fn an_unknown_value_is_never_a_zero() {
         // A spend the service did not report is not a spend of nothing.
-        let lines = piped_lines(&billing(None, Some(100), None));
+        let lines = piped_lines(&billing(None, with_limit(Some(100)), None));
         assert!(
             lines.contains(&"credits_used: unknown".to_owned()),
             "{lines:?}"
@@ -349,11 +460,16 @@ mod tests {
     #[test]
     fn both_readings_carry_the_same_facts() {
         for billing in [
-            billing(Some(12_345_678), Some(100), Some("2026-12-01T00:00:00Z")),
-            billing(Some(12_345_678), None, Some("2026-12-01T00:00:00Z")),
-            billing(None, Some(100), None),
-            billing(None, None, None),
-            billing(Some(0), Some(0), Some("2026-12-01T00:00:00Z")),
+            billing(
+                Some(12_345_678),
+                with_limit(Some(100)),
+                Some("2026-12-01T00:00:00Z"),
+            ),
+            billing(Some(12_345_678), Limit::None, Some("2026-12-01T00:00:00Z")),
+            billing(None, with_limit(Some(100)), None),
+            billing(None, Limit::None, None),
+            billing(None, Limit::Missing, None),
+            billing(Some(0), with_limit(Some(0)), Some("2026-12-01T00:00:00Z")),
         ] {
             let terminal = readout(&billing);
             let piped = piped_lines(&billing);
@@ -383,7 +499,7 @@ mod tests {
         assert_eq!(
             piped_lines(&billing(
                 Some(12_345_678),
-                Some(100),
+                with_limit(Some(100)),
                 Some("2026-12-01T00:00:00Z")
             )),
             [
@@ -394,7 +510,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            piped_lines(&billing(Some(1_000_000), None, None)),
+            piped_lines(&billing(Some(1_000_000), Limit::None, None)),
             [
                 "period_start: unknown",
                 "credits_used: 1",

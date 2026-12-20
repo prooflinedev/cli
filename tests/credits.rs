@@ -261,6 +261,26 @@ async fn an_organization_without_a_limit_has_no_remainder() {
     );
 }
 
+/// A limit the service leaves out says nothing; a limit it sends as `null`
+/// says the organization has none. The two must not read alike.
+#[tokio::test]
+async fn a_limit_the_service_omits_is_unknown_and_not_none() {
+    let (origin, _) = serve(answer(json!({
+        "period_start": "2026-12-01T00:00:00Z",
+        "used_microcredits": 12_345_678,
+    })))
+    .await;
+    let output = Run::new(&origin).with_organization().run().await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "period_start: 2026-12-01T00:00:00Z\n\
+         credits_used: 12.345678\n\
+         monthly_limit: unknown\n\
+         remaining: unknown\n"
+    );
+}
+
 #[tokio::test]
 async fn a_spend_over_the_limit_stays_negative() {
     let (origin, _) = serve(answer(json!({

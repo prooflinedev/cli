@@ -951,7 +951,7 @@ Monthly limit:  100
 Remaining:      87.654322
 ```
 
-The service counts the spend in millionths of a credit and the limit in whole credits; the command prints both as credits, with as few digits as keep the value exact. `Monthly limit` is `none` when the organization has no limit, and then there is no `Remaining` line, because nothing bounds the rest of the month. A spend over the limit leaves a negative remainder.
+The service counts the spend in millionths of a credit and the limit in whole credits; the command prints both as credits, with as few digits as keep the value exact. `Monthly limit` is `none` when the organization has no limit, and then there is no `Remaining` line, because nothing bounds the rest of the month. A limit the service does not report is `unknown`, and its `Remaining` line is `unknown` too, because there may be a bound the CLI cannot see. A spend over the limit leaves a negative remainder.
 
 A pipe reads the same facts under the keys a script greps for:
 
