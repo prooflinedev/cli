@@ -38,7 +38,7 @@ pub(crate) enum Command {
     /// Propose creating a Kian environment bound to cloud connections and
     /// repositories.
     ///
-    /// Needs an `org:configure` grant (and `org:read` when resolving `--repo`
+    /// Needs an `org:configure` grant (and `org:read` when resolving repository
     /// names). Proposes `environment.create` and prints the administrator
     /// browser approval link on exit 2.
     ///
@@ -63,10 +63,23 @@ pub(crate) enum Command {
         #[arg(long, default_value = DEFAULT_AWS_REGION)]
         region: String,
         /// Repository `OWNER/REPO` (GitHub, GitHub Enterprise Server, or GitLab)
-        /// or repository UUID to bind to the environment. Repeat for multiple
+        /// or repository UUID to bind to the environment, optionally followed by
+        /// `=` and the comma-separated GitHub Environments it deploys through
+        /// (`acme/api=production,staging`). Without `=`, the repository is
+        /// declared to deploy without a GitHub Environment. Repeat for multiple
         /// repositories.
-        #[arg(long = "repo", value_name = "OWNER/REPO|UUID")]
+        #[arg(long = "repo", value_name = "OWNER/REPO|UUID[=ENVIRONMENT,...]")]
         repos: Vec<String>,
+        /// Repository `OWNER/REPO` or UUID to bind for review context only
+        /// (`CODE_ONLY`): Proofline reads it at pinned commits and watches none
+        /// of its deployments. Repeat for multiple repositories.
+        #[arg(long = "code-only", value_name = "OWNER/REPO|UUID")]
+        code_only: Vec<String>,
+        /// Repository `OWNER/REPO` or UUID to bind as deploying without a
+        /// GitHub Environment (`workflow_only`), stated rather than implied by a
+        /// `--repo` without `=`. Repeat for multiple repositories.
+        #[arg(long = "workflow-only", value_name = "OWNER/REPO|UUID")]
+        workflow_only: Vec<String>,
         /// Reuse a previous request's UUID with the same inputs.
         #[arg(long)]
         idempotency_key: Option<Uuid>,
@@ -77,8 +90,9 @@ pub(crate) enum Command {
     /// Propose binding repositories or cloud connections to an existing Kian
     /// environment.
     ///
-    /// Needs an `org:configure` grant (and `org:read` when resolving `--repo`
-    /// names). Proposes `environment.update` and prints the administrator
+    /// Needs an `org:configure` grant, and `org:read` when resolving repository
+    /// names or keeping the stored selection of a repository named without
+    /// `=`. Proposes `environment.update` and prints the administrator
     /// browser approval link on exit 2.
     ///
     /// Exit status:
@@ -90,9 +104,24 @@ pub(crate) enum Command {
         /// The existing environment's ID.
         environment_id: Uuid,
         /// Repository `OWNER/REPO` (GitHub, GitHub Enterprise Server, or GitLab)
-        /// or repository UUID to bind. Repeat to supply all bound repositories.
-        #[arg(long = "repo", value_name = "OWNER/REPO|UUID")]
+        /// or repository UUID to bind, optionally followed by `=` and the
+        /// comma-separated GitHub Environments it deploys through
+        /// (`acme/api=production,staging`).
+        /// Without `=`, a repository the environment already binds keeps its
+        /// stored selection, and a new one is declared to deploy without a
+        /// GitHub Environment. Repeat to supply all bound repositories.
+        #[arg(long = "repo", value_name = "OWNER/REPO|UUID[=ENVIRONMENT,...]")]
         repos: Vec<String>,
+        /// Repository `OWNER/REPO` or UUID to bind for review context only
+        /// (`CODE_ONLY`). Repeat for multiple repositories; with `--repo` and
+        /// `--workflow-only` it supplies the whole repository set.
+        #[arg(long = "code-only", value_name = "OWNER/REPO|UUID")]
+        code_only: Vec<String>,
+        /// Repository `OWNER/REPO` or UUID to bind as deploying without a
+        /// GitHub Environment (`workflow_only`), replacing any stored
+        /// selection. Repeat for multiple repositories.
+        #[arg(long = "workflow-only", value_name = "OWNER/REPO|UUID")]
+        workflow_only: Vec<String>,
         /// AWS connection ID (or `UUID:REGION`) to bind. Repeat for multiple
         /// connections.
         #[arg(long = "connection", value_name = "CONNECTION_ID[:REGION]")]
@@ -181,6 +210,44 @@ struct BoundRepo {
     provider: String,
     provider_host: String,
     participation: String,
+    /// The GitHub Environments the repository contributes to the environment.
+    environment_names: Vec<String>,
+    /// Whether an empty `environment_names` is the repository's declared
+    /// answer rather than a gap. A service that predates the member omits it.
+    workflow_only: Option<bool>,
+}
+
+impl BoundRepo {
+    /// The `workflow_only` declaration to send back unchanged. A service that
+    /// omits it gives no answer; an empty `DELIVERY` selection then keeps the
+    /// declaration this CLI has always sent for one.
+    fn declared_workflow_only(&self) -> bool {
+        self.workflow_only.unwrap_or_else(|| {
+            self.environment_names.is_empty() && self.participation == "DELIVERY"
+        })
+    }
+}
+
+/// What one `--repo`, `--code-only` or `--workflow-only` value asks for,
+/// before its repository is resolved.
+#[derive(Debug, PartialEq, Eq)]
+struct RepoSpec {
+    /// `OWNER/REPO` or a repository UUID, as given.
+    repository: String,
+    selection: Selection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Selection {
+    /// `--repo REPO`: the command line names no GitHub Environment.
+    Unstated,
+    /// `--repo REPO=ENVIRONMENT,...`: the GitHub Environments the repository
+    /// deploys through.
+    Environments(Vec<String>),
+    /// `--code-only REPO`: review context only.
+    CodeOnly,
+    /// `--workflow-only REPO`: deploys without a GitHub Environment.
+    WorkflowOnly,
 }
 
 #[derive(Debug, Deserialize)]
@@ -231,6 +298,8 @@ pub(crate) async fn run(
             connections: cloud_connections,
             region,
             repos,
+            code_only,
+            workflow_only,
             idempotency_key,
             json,
         } => {
@@ -242,7 +311,9 @@ pub(crate) async fn run(
                 key,
                 cloud_connections,
                 region,
-                repos,
+                &repos,
+                &code_only,
+                &workflow_only,
                 idempotency_key,
                 json,
             )
@@ -251,6 +322,8 @@ pub(crate) async fn run(
         Command::Bind {
             environment_id,
             repos,
+            code_only,
+            workflow_only,
             connections: cloud_connections,
             region,
             idempotency_key,
@@ -261,7 +334,9 @@ pub(crate) async fn run(
                 token,
                 org,
                 environment_id,
-                repos,
+                &repos,
+                &code_only,
+                &workflow_only,
                 cloud_connections,
                 region,
                 idempotency_key,
@@ -328,7 +403,9 @@ async fn create(
     key: Option<String>,
     cloud_connections: Vec<String>,
     region: String,
-    repos: Vec<String>,
+    repos: &[String],
+    code_only: &[String],
+    workflow_only: &[String],
     idempotency_key: Option<Uuid>,
     json: bool,
 ) -> anyhow::Result<Verdict> {
@@ -340,8 +417,9 @@ async fn create(
         Some(explicit) => validate_external_key(explicit.trim())?,
         None => slugify_external_key(&display_name)?,
     };
-    let repositories = resolve_repositories(&origin, &mut token, &mut org, &repos).await?;
+    let specs = parse_repo_specs(repos, code_only, workflow_only)?;
     let aws_connections = parse_connection_scopes(&cloud_connections, &region)?;
+    let repositories = repository_scopes(&origin, &mut token, &mut org, &specs, None).await?;
     let input = json!({
         "external_key": external_key,
         "display_name": display_name,
@@ -376,23 +454,44 @@ async fn bind(
     mut token: Option<SecretString>,
     mut org: Option<Uuid>,
     environment_id: Uuid,
-    repos: Vec<String>,
+    repos: &[String],
+    code_only: &[String],
+    workflow_only: &[String],
     cloud_connections: Vec<String>,
     region: String,
     idempotency_key: Option<Uuid>,
     json: bool,
 ) -> anyhow::Result<Verdict> {
-    if repos.is_empty() && cloud_connections.is_empty() {
-        bail!("pass at least one --repo or --connection to bind to the environment");
+    let specs = parse_repo_specs(repos, code_only, workflow_only)?;
+    if specs.is_empty() && cloud_connections.is_empty() {
+        bail!(
+            "pass at least one --repo, --code-only, --workflow-only or --connection to bind to the environment"
+        );
     }
     let mut input = Map::new();
-    if !repos.is_empty() {
-        let resolved = resolve_repositories(&origin, &mut token, &mut org, &repos).await?;
-        input.insert("repositories".to_owned(), Value::Array(resolved));
-    }
     if !cloud_connections.is_empty() {
         let scopes = parse_connection_scopes(&cloud_connections, &region)?;
         input.insert("aws_connections".to_owned(), Value::Array(scopes));
+    }
+    if !specs.is_empty() {
+        // `environment.update` replaces the repository set with every scope
+        // it is sent, so a repository named without `=` must carry the
+        // selection it already has, or the update would erase it.
+        let stored = if specs
+            .iter()
+            .any(|spec| spec.selection == Selection::Unstated)
+        {
+            pin_sign_in(&origin, &mut token, &mut org).await?;
+            Some(bound_repositories(&origin, token.as_ref(), org, environment_id).await?)
+        } else {
+            None
+        };
+        let resolved =
+            repository_scopes(&origin, &mut token, &mut org, &specs, stored.as_deref()).await?;
+        input.insert("repositories".to_owned(), Value::Array(resolved));
+        if let Some(expected) = stored.as_deref().and_then(expected_repositories) {
+            input.insert("expected_repositories".to_owned(), expected);
+        }
     }
     let request_id = idempotency_key.unwrap_or_else(Uuid::now_v7);
     let body = json!({
@@ -431,7 +530,8 @@ async fn status(
 ) -> anyhow::Result<Verdict> {
     let env_id = environment_id.to_string();
     let Some(wait_seconds) = wait else {
-        let document = fetch_sync_status(&origin, token.clone(), org, &env_id).await?;
+        let document =
+            fetch_sync_status(&origin, token.clone(), org, &env_id, "env status").await?;
         if json {
             return tools::json(&document);
         }
@@ -471,7 +571,7 @@ async fn status(
         if Instant::now() >= deadline {
             return report_timeout(wait_seconds, last, json, style);
         }
-        let fetch = fetch_sync_status(&origin, Some(token.clone()), org, &env_id);
+        let fetch = fetch_sync_status(&origin, Some(token.clone()), org, &env_id, "env status");
         let Ok(document) = tokio::time::timeout_at(deadline.into(), fetch).await else {
             return report_timeout(wait_seconds, last, json, style);
         };
@@ -544,6 +644,7 @@ async fn fetch_sync_status(
     token: Option<SecretString>,
     org: Option<Uuid>,
     env_id: &str,
+    command: &str,
 ) -> anyhow::Result<Value> {
     let (_, answer) = config::organization_request(
         origin.clone(),
@@ -557,7 +658,7 @@ async fn fetch_sync_status(
         None,
     )
     .await?;
-    answer.map_err(|error| env_read_refusal(error, "env status"))
+    answer.map_err(|error| env_read_refusal(error, command))
 }
 
 fn env_read_refusal(error: ApiError, command: &str) -> anyhow::Error {
@@ -570,40 +671,264 @@ fn env_read_refusal(error: ApiError, command: &str) -> anyhow::Error {
     )
 }
 
-async fn resolve_repositories(
+/// Pin the stored sign-in, so every read and the proposal use one grant.
+async fn pin_sign_in(
     origin: &Origin,
     token: &mut Option<SecretString>,
     org: &mut Option<Uuid>,
-    specs: &[String],
+) -> anyhow::Result<()> {
+    if token.is_none() {
+        let grant = crate::credentials::load_api(origin, None, *org)
+            .await
+            .map_err(|error| crate::sign_in_for(error, "the proposal", config::PLAN_LOGIN))?
+            .credential;
+        *token = Some(grant.token);
+        *org = Some(grant.organization_id);
+    }
+    Ok(())
+}
+
+/// The repositories `environment_id` binds now, with their stored scopes,
+/// read from that one environment's status.
+async fn bound_repositories(
+    origin: &Origin,
+    token: Option<&SecretString>,
+    org: Option<Uuid>,
+    environment_id: Uuid,
+) -> anyhow::Result<Vec<BoundRepo>> {
+    let document = fetch_sync_status(
+        origin,
+        token.cloned(),
+        org,
+        &environment_id.to_string(),
+        "env bind",
+    )
+    .await?;
+    let status: EnvironmentStatusResponse = serde_json::from_value(document)
+        .context("the service's environment sync status is not the published document")?;
+    if status.environment_id != environment_id {
+        bail!(
+            "Proofline answered for environment {} instead of {environment_id}",
+            status.environment_id
+        );
+    }
+    Ok(status.repositories)
+}
+
+/// The stored set, quoted as `expected_repositories`, so the service refuses
+/// the update with a conflict when the set changed after it was read instead
+/// of replacing a selection nobody saw. Only a service that states
+/// `workflow_only` for every repository can be quoted exactly.
+fn expected_repositories(stored: &[BoundRepo]) -> Option<Value> {
+    stored
+        .iter()
+        .map(|repo| {
+            Some(json!({
+                "repository_id": repo.repository_id,
+                "github_environment_names": repo.environment_names,
+                "participation": repo.participation,
+                "workflow_only": repo.workflow_only?,
+            }))
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(Value::Array)
+}
+
+fn parse_repo_specs(
+    repos: &[String],
+    code_only: &[String],
+    workflow_only: &[String],
+) -> anyhow::Result<Vec<RepoSpec>> {
+    let mut specs = Vec::with_capacity(repos.len() + code_only.len() + workflow_only.len());
+    for value in repos {
+        specs.push(parse_repo(value)?);
+    }
+    for (values, flag, selection) in [
+        (code_only, "--code-only", Selection::CodeOnly),
+        (workflow_only, "--workflow-only", Selection::WorkflowOnly),
+    ] {
+        for value in values {
+            let repository = value.trim();
+            if repository.is_empty() {
+                bail!("{flag} value cannot be empty");
+            }
+            if repository.contains('=') {
+                bail!(
+                    "{flag} `{}` takes no GitHub Environments; use `--repo REPO=ENVIRONMENT` to select them",
+                    one_line(repository)
+                );
+            }
+            specs.push(RepoSpec {
+                repository: repository.to_owned(),
+                selection: selection.clone(),
+            });
+        }
+    }
+    Ok(specs)
+}
+
+/// Parse `REPO` or `REPO=ENVIRONMENT,...`. GitHub compares Environment names
+/// without regard to case, so a name repeated in another case is refused
+/// rather than sent twice.
+fn parse_repo(value: &str) -> anyhow::Result<RepoSpec> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        bail!("--repo value cannot be empty");
+    }
+    let Some((repository, names)) = trimmed.split_once('=') else {
+        return Ok(RepoSpec {
+            repository: trimmed.to_owned(),
+            selection: Selection::Unstated,
+        });
+    };
+    let repository = repository.trim();
+    if repository.is_empty() {
+        bail!(
+            "--repo `{}` names no repository before `=`",
+            one_line(trimmed)
+        );
+    }
+    if names.trim().is_empty() {
+        bail!(
+            "--repo `{}` names no GitHub Environment after `=`",
+            one_line(trimmed)
+        );
+    }
+    let mut selected: Vec<String> = Vec::new();
+    for name in names.split(',') {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!(
+                "--repo `{}` has an empty GitHub Environment name; separate names with single commas",
+                one_line(trimmed)
+            );
+        }
+        let folded = name.to_lowercase();
+        if selected.iter().any(|seen| seen.to_lowercase() == folded) {
+            bail!(
+                "--repo `{}` names the GitHub Environment `{}` more than once",
+                one_line(trimmed),
+                one_line(name)
+            );
+        }
+        selected.push(name.to_owned());
+    }
+    Ok(RepoSpec {
+        repository: repository.to_owned(),
+        selection: Selection::Environments(selected),
+    })
+}
+
+/// Resolve every spec to the `RepositoryScope` the proposal sends. `stored`
+/// holds the environment's current repositories on `env bind`, for specs
+/// that name no selection. Notes on what a spec without `=` sends go to
+/// stderr once every spec has resolved.
+async fn repository_scopes(
+    origin: &Origin,
+    token: &mut Option<SecretString>,
+    org: &mut Option<Uuid>,
+    specs: &[RepoSpec],
+    stored: Option<&[BoundRepo]>,
 ) -> anyhow::Result<Vec<Value>> {
     let mut scopes = Vec::with_capacity(specs.len());
+    let mut seen: Vec<(Uuid, &str)> = Vec::with_capacity(specs.len());
+    let mut notes = Vec::new();
     for spec in specs {
-        let trimmed = spec.trim();
-        if trimmed.is_empty() {
-            bail!("--repo value cannot be empty");
-        }
-        let repository_id = if let Ok(id) = Uuid::parse_str(trimmed) {
+        let repository_id = if let Ok(id) = Uuid::parse_str(&spec.repository) {
             id
         } else {
             // Pin the stored sign-in for every page, subsequent path and the proposal.
-            if token.is_none() {
-                let grant = crate::credentials::load_api(origin, None, *org)
-                    .await
-                    .map_err(|error| crate::sign_in_for(error, "the proposal", config::PLAN_LOGIN))?
-                    .credential;
-                *token = Some(grant.token);
-                *org = Some(grant.organization_id);
-            }
-            resolve_repository_path(origin, token.as_ref(), *org, trimmed).await?
+            pin_sign_in(origin, token, org).await?;
+            resolve_repository_path(origin, token.as_ref(), *org, &spec.repository).await?
         };
-        scopes.push(json!({
-            "repository_id": repository_id,
-            "github_environment_names": [],
-            "participation": "DELIVERY",
-            "workflow_only": true,
-        }));
+        if let Some((_, first)) = seen.iter().find(|(id, _)| *id == repository_id) {
+            bail!(
+                "repository `{}` is passed more than once (also as `{}`); pass each repository once",
+                one_line(first),
+                one_line(&spec.repository)
+            );
+        }
+        seen.push((repository_id, &spec.repository));
+        let bound = stored.and_then(|repos| {
+            repos
+                .iter()
+                .find(|repo| repo.repository_id == repository_id)
+        });
+        if spec.selection == Selection::Unstated {
+            notes.push(bound.map_or_else(
+                || {
+                    format!(
+                        "`{repo}` is declared to deploy without a GitHub Environment; pass `--repo {repo}=ENVIRONMENT[,ENVIRONMENT]` to cover its GitHub Environments, or `--workflow-only {repo}` to state the declaration.",
+                        repo = one_line(&spec.repository)
+                    )
+                },
+                |bound| {
+                    format!(
+                        "Keeping the stored selection of `{}` ({}).",
+                        one_line(&spec.repository),
+                        participation_summary(bound)
+                    )
+                },
+            ));
+        }
+        scopes.push(repository_scope(repository_id, &spec.selection, bound));
+    }
+    let mut err = std::io::stderr().lock();
+    for note in notes {
+        let _ = writeln!(err, "{note}");
     }
     Ok(scopes)
+}
+
+/// The `RepositoryScope` for one repository. An empty `DELIVERY` selection
+/// is a configuration gap unless `workflow_only` declares it the answer, so
+/// a repository named without `=` and not bound yet keeps the declaration
+/// this command has always sent, and a bound one keeps its stored scope.
+fn repository_scope(
+    repository_id: Uuid,
+    selection: &Selection,
+    stored: Option<&BoundRepo>,
+) -> Value {
+    let (names, participation, workflow_only) = match (selection, stored) {
+        (Selection::Environments(names), _) => (names.clone(), "DELIVERY", false),
+        (Selection::CodeOnly, _) => (Vec::new(), "CODE_ONLY", false),
+        (Selection::WorkflowOnly, _) | (Selection::Unstated, None) => {
+            (Vec::new(), "DELIVERY", true)
+        }
+        (Selection::Unstated, Some(bound)) => (
+            bound.environment_names.clone(),
+            bound.participation.as_str(),
+            bound.declared_workflow_only(),
+        ),
+    };
+    json!({
+        "repository_id": repository_id,
+        "github_environment_names": names,
+        "participation": participation,
+        "workflow_only": workflow_only,
+    })
+}
+
+/// How a bound repository takes part in its environment, from the service's
+/// own fields: the GitHub Environments it selected, or what an empty
+/// selection means. A service that omits `workflow_only` leaves an empty
+/// selection unexplained rather than guessed.
+fn participation_summary(repo: &BoundRepo) -> String {
+    let participation = one_line(&repo.participation);
+    if let [names @ .., last] = repo.environment_names.as_slice() {
+        let names: Vec<String> = names.iter().map(|name| one_line(name)).collect();
+        let last = one_line(last);
+        return if names.is_empty() {
+            format!("{participation} via {last}")
+        } else {
+            format!("{participation} via {} and {last}", names.join(", "))
+        };
+    }
+    match (repo.participation.as_str(), repo.workflow_only) {
+        ("DELIVERY", Some(true)) => format!("{participation}, no GitHub Environment"),
+        ("DELIVERY", Some(false)) => format!("{participation}, no GitHub Environment selected"),
+        _ => participation,
+    }
 }
 
 async fn resolve_repository_path(
@@ -874,7 +1199,7 @@ fn print_status(status: &EnvironmentStatusResponse, style: Style) -> anyhow::Res
                 one_line(&repo.full_name),
                 one_line(&repo.provider),
                 one_line(&repo.provider_host),
-                one_line(&repo.participation),
+                participation_summary(repo),
                 repo.repository_id
             )?;
         }
@@ -934,5 +1259,259 @@ mod tests {
             ..unqualified
         };
         assert_eq!(format_sync_summary(&qualified), "COMPLETE (12 resources)");
+    }
+
+    fn bound(participation: &str, names: &[&str], workflow_only: Option<bool>) -> BoundRepo {
+        BoundRepo {
+            repository_id: Uuid::nil(),
+            full_name: "acme/api".to_owned(),
+            provider: "github".to_owned(),
+            provider_host: "github.com".to_owned(),
+            participation: participation.to_owned(),
+            environment_names: names.iter().map(|name| (*name).to_owned()).collect(),
+            workflow_only,
+        }
+    }
+
+    fn scope(names: &[&str], participation: &str, workflow_only: bool) -> Value {
+        json!({
+            "repository_id": Uuid::nil(),
+            "github_environment_names": names,
+            "participation": participation,
+            "workflow_only": workflow_only,
+        })
+    }
+
+    fn environments(names: &[&str]) -> Selection {
+        Selection::Environments(names.iter().map(|name| (*name).to_owned()).collect())
+    }
+
+    fn owned(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn parses_repositories_with_and_without_github_environments() {
+        assert_eq!(
+            parse_repo(" acme/api ").unwrap(),
+            RepoSpec {
+                repository: "acme/api".to_owned(),
+                selection: Selection::Unstated,
+            }
+        );
+        assert_eq!(
+            parse_repo("acme/api = production , staging").unwrap(),
+            RepoSpec {
+                repository: "acme/api".to_owned(),
+                selection: environments(&["production", "staging"]),
+            }
+        );
+        // Only commas separate names; a name keeps its inner spaces.
+        assert_eq!(
+            parse_repo("group/team/api=Production EU")
+                .unwrap()
+                .selection,
+            environments(&["Production EU"])
+        );
+        let id = Uuid::nil().to_string();
+        assert_eq!(
+            parse_repo(&format!("{id}=production")).unwrap().repository,
+            id
+        );
+        for (value, message) in [
+            ("  ", "cannot be empty"),
+            ("=production", "names no repository before `=`"),
+            ("acme/api= ", "names no GitHub Environment after `=`"),
+            ("acme/api=production,", "empty GitHub Environment name"),
+            (
+                "acme/api=production,,staging",
+                "empty GitHub Environment name",
+            ),
+            // GitHub compares Environment names without regard to case.
+            (
+                "acme/api=production,Production",
+                "`Production` more than once",
+            ),
+            ("acme/api=Ünit,ünit", "`ünit` more than once"),
+        ] {
+            let error = parse_repo(value).unwrap_err().to_string();
+            assert!(error.contains(message), "{value}: {error}");
+        }
+    }
+
+    #[test]
+    fn code_only_and_workflow_only_repositories_select_no_github_environment() {
+        let specs = parse_repo_specs(
+            &owned(&["acme/api=production"]),
+            &owned(&[" acme/docs "]),
+            &owned(&["acme/worker"]),
+        )
+        .unwrap();
+        assert_eq!(
+            specs,
+            [
+                RepoSpec {
+                    repository: "acme/api".to_owned(),
+                    selection: environments(&["production"]),
+                },
+                RepoSpec {
+                    repository: "acme/docs".to_owned(),
+                    selection: Selection::CodeOnly,
+                },
+                RepoSpec {
+                    repository: "acme/worker".to_owned(),
+                    selection: Selection::WorkflowOnly,
+                },
+            ]
+        );
+        for (code_only, workflow_only, message) in [
+            (
+                &["acme/docs=production"][..],
+                &[][..],
+                "--code-only `acme/docs=production` takes no GitHub Environments",
+            ),
+            (
+                &[],
+                &["acme/worker=production"],
+                "--workflow-only `acme/worker=production` takes no GitHub Environments",
+            ),
+            (&[" "], &[], "--code-only value cannot be empty"),
+            (&[], &[""], "--workflow-only value cannot be empty"),
+        ] {
+            let error =
+                parse_repo_specs(&[], &owned(code_only), &owned(workflow_only)).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn each_selection_sends_the_scope_the_contract_defines() {
+        let id = Uuid::nil();
+        assert_eq!(
+            repository_scope(id, &environments(&["production", "staging"]), None),
+            scope(&["production", "staging"], "DELIVERY", false)
+        );
+        assert_eq!(
+            repository_scope(id, &Selection::CodeOnly, None),
+            scope(&[], "CODE_ONLY", false)
+        );
+        assert_eq!(
+            repository_scope(id, &Selection::WorkflowOnly, None),
+            scope(&[], "DELIVERY", true)
+        );
+        // A repository the environment does not bind yet gets the declaration
+        // earlier releases sent for every repository.
+        assert_eq!(
+            repository_scope(id, &Selection::Unstated, None),
+            scope(&[], "DELIVERY", true)
+        );
+        // A selection on the command line replaces the stored one.
+        let stored = bound("DELIVERY", &["production"], Some(false));
+        for (selection, expected) in [
+            (
+                environments(&["staging"]),
+                scope(&["staging"], "DELIVERY", false),
+            ),
+            (Selection::WorkflowOnly, scope(&[], "DELIVERY", true)),
+            (Selection::CodeOnly, scope(&[], "CODE_ONLY", false)),
+        ] {
+            assert_eq!(
+                repository_scope(id, &selection, Some(&stored)),
+                expected,
+                "{selection:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_repository_named_without_a_selection_keeps_its_stored_scope() {
+        for (stored, expected) in [
+            (
+                bound("DELIVERY", &["production", "staging"], Some(false)),
+                scope(&["production", "staging"], "DELIVERY", false),
+            ),
+            // An open gap stays open for the administrator to close.
+            (
+                bound("DELIVERY", &[], Some(false)),
+                scope(&[], "DELIVERY", false),
+            ),
+            (
+                bound("DELIVERY", &[], Some(true)),
+                scope(&[], "DELIVERY", true),
+            ),
+            (
+                bound("CODE_ONLY", &[], Some(false)),
+                scope(&[], "CODE_ONLY", false),
+            ),
+            // A service that omits `workflow_only`: a selection implies false,
+            // and an empty DELIVERY selection keeps what earlier releases sent.
+            (
+                bound("DELIVERY", &["production"], None),
+                scope(&["production"], "DELIVERY", false),
+            ),
+            (bound("DELIVERY", &[], None), scope(&[], "DELIVERY", true)),
+            (
+                bound("CODE_ONLY", &[], None),
+                scope(&[], "CODE_ONLY", false),
+            ),
+        ] {
+            assert_eq!(
+                repository_scope(Uuid::nil(), &Selection::Unstated, Some(&stored)),
+                expected,
+                "{stored:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_stored_set_is_quoted_exactly_or_not_at_all() {
+        let mut stored = vec![
+            bound("DELIVERY", &["production"], Some(false)),
+            bound("CODE_ONLY", &[], Some(false)),
+        ];
+        assert_eq!(
+            expected_repositories(&stored),
+            Some(json!([
+                scope(&["production"], "DELIVERY", false),
+                scope(&[], "CODE_ONLY", false),
+            ]))
+        );
+        assert_eq!(expected_repositories(&[]), Some(json!([])));
+        // A guessed `workflow_only` could turn the stale-read guard into a
+        // spurious conflict, so a service that omits it gets no guard.
+        stored.push(bound("DELIVERY", &[], None));
+        assert_eq!(expected_repositories(&stored), None);
+    }
+
+    #[test]
+    fn participation_names_the_selection_or_what_an_empty_one_means() {
+        for (repo, expected) in [
+            (
+                bound("DELIVERY", &["production", "staging", "qa"], Some(false)),
+                "DELIVERY via production, staging and qa",
+            ),
+            (
+                bound("DELIVERY", &["production"], Some(false)),
+                "DELIVERY via production",
+            ),
+            (
+                bound("DELIVERY", &[], Some(true)),
+                "DELIVERY, no GitHub Environment",
+            ),
+            (
+                bound("DELIVERY", &[], Some(false)),
+                "DELIVERY, no GitHub Environment selected",
+            ),
+            // Without `workflow_only` an empty selection is not explained.
+            (bound("DELIVERY", &[], None), "DELIVERY"),
+            (bound("CODE_ONLY", &[], Some(false)), "CODE_ONLY"),
+            // Server text never reaches the terminal as a control sequence.
+            (
+                bound("DELIVERY", &["prod\u{1b}[2J"], Some(false)),
+                "DELIVERY via prod\u{FFFD}[2J",
+            ),
+        ] {
+            assert_eq!(participation_summary(&repo), expected, "{repo:?}");
+        }
     }
 }

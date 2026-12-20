@@ -720,24 +720,61 @@ per invocation.
 ### Environment repositories
 
 `proofline env create --name NAME` and `proofline env bind ENVIRONMENT_ID` accept
-`--repo` with a full path such as `acme/api` or `group/team/api`, or a repository
-UUID. Both commands need `org:configure`. A path also needs `org:read`.
+`--repo`, `--workflow-only` and `--code-only` with a full path such as `acme/api`
+or `group/team/api`, or a repository UUID. Both commands need `org:configure`. A path also needs `org:read`.
 
 The CLI searches up to 100 pages for each path. It proposes a change only
 when the search finishes and exactly one repository you can read matches the
 full path, ignoring case. If the path is ambiguous or the search cannot finish,
 use the repository UUID from `proofline repos list` to skip the search.
 
-On `env bind`, supplying `--repo` replaces the repository bindings. Repeat
-`--repo` for every repository to keep. Omit it to leave repositories unchanged
-when updating connections. If an administrator must approve the proposal,
-the command prints the browser link and exits 2.
+Deployment coverage is keyed off the GitHub Environments a repository deploys
+through. Name them after `=`, separated by commas (a name cannot contain one):
+
+```sh
+proofline env create --name Production \
+  --repo acme/api=production,staging \
+  --workflow-only acme/worker \
+  --code-only acme/shared-lib
+```
+
+- `--repo acme/api=production,staging` covers deployments to those GitHub
+  Environments. Proofline checks each name against the Environments the
+  repository declares. GitHub compares Environment names without regard to
+  case, so the CLI refuses a name given twice in any case before it sends
+  anything.
+- `--workflow-only acme/worker` declares that the repository deploys without a
+  GitHub Environment.
+- `--code-only acme/shared-lib` keeps a repository readable for review context
+  at pinned commits. Proofline watches none of its deployments.
+- `--repo acme/worker` without `=` sends the same declaration as
+  `--workflow-only` for a repository the environment does not bind yet, and
+  says so on stderr.
+
+On `env bind`, the repositories you pass with `--repo`, `--workflow-only` and
+`--code-only` replace the repository bindings. Pass every repository to keep.
+A repository named with `--repo` but without `=` that the environment already
+binds keeps its stored selection, including GitHub Environments an
+administrator chose in the console, and the command says on stderr which
+selection it kept. To keep it, the command reads the environment's status
+first, which needs `org:read`, and sends the set it read with the proposal, so
+Proofline refuses the change with a conflict if the bindings changed in the
+meantime. Name every selection with `=`, `--workflow-only` or `--code-only` to
+skip the read. Omit all three flags to leave repositories unchanged when
+updating connections. If an administrator must approve the proposal, the
+command prints the browser link and exits 2.
 
 ### Environment sync status
 
 `proofline env status ENVIRONMENT_ID` reads the latest Kian inventory sync
 status once. Add `--wait` to poll until Kian records a qualified `COMPLETE`
 receipt, the sync fails, or the wait times out. Neither command starts a sync.
+
+The status also lists each bound repository with its participation and the
+GitHub Environments it deploys through, such as `DELIVERY via production and
+staging`. A `DELIVERY` repository with none shows `no GitHub Environment` when
+it is declared to deploy without one, and `no GitHub Environment selected`
+while the choice is still open.
 
 The wait keeps the organization and sign-in it started with, even if you
 sign in again. Proofline checks access on every read. If access is denied,
