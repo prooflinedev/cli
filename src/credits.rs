@@ -281,6 +281,104 @@ mod tests {
     }
 
     #[test]
+    fn the_credit_format_survives_the_extremes() {
+        // The service counts the spend in an i64 of millionths, and the limit
+        // in whole credits, so the limit multiplied out of a whole credit
+        // would overflow the i64 it arrives in.
+        assert_eq!(credits(i128::from(i64::MAX)), "9223372036854.775807");
+        assert_eq!(credits(i128::from(i64::MIN)), "-9223372036854.775808");
+        assert_eq!(
+            credits(i128::from(i64::MAX) * MICROCREDITS_PER_CREDIT),
+            "9223372036854775807"
+        );
+    }
+
+    #[test]
+    fn a_spend_equal_to_the_limit_leaves_nothing() {
+        assert_eq!(
+            readout(&billing(
+                Some(100_000_000),
+                Some(100),
+                Some("2026-12-01T00:00:00Z")
+            )),
+            [
+                "Period start:   2026-12-01T00:00:00Z",
+                "Credits used:   100",
+                "Monthly limit:  100",
+                "Remaining:      0",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_limit_of_zero_leaves_a_negative_remainder() {
+        assert_eq!(
+            piped_lines(&billing(Some(500_000), Some(0), None)),
+            [
+                "period_start: unknown",
+                "credits_used: 0.5",
+                "monthly_limit: 0",
+                "remaining: -0.5",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_period_start_loses_its_newlines_and_tabs() {
+        assert_eq!(
+            readout(&billing(Some(0), None, Some("2026-12-01\n2027-01-01\tx"))),
+            [
+                "Period start:   2026-12-01 2027-01-01 x",
+                "Credits used:   0",
+                "Monthly limit:  none",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unknown_value_is_never_a_zero() {
+        // A spend the service did not report is not a spend of nothing.
+        let lines = piped_lines(&billing(None, Some(100), None));
+        assert!(
+            lines.contains(&"credits_used: unknown".to_owned()),
+            "{lines:?}"
+        );
+        assert!(!lines.contains(&"credits_used: 0".to_owned()), "{lines:?}");
+    }
+
+    #[test]
+    fn both_readings_carry_the_same_facts() {
+        for billing in [
+            billing(Some(12_345_678), Some(100), Some("2026-12-01T00:00:00Z")),
+            billing(Some(12_345_678), None, Some("2026-12-01T00:00:00Z")),
+            billing(None, Some(100), None),
+            billing(None, None, None),
+            billing(Some(0), Some(0), Some("2026-12-01T00:00:00Z")),
+        ] {
+            let terminal = readout(&billing);
+            let piped = piped_lines(&billing);
+            assert_eq!(terminal.len(), piped.len(), "{piped:?}");
+            for (line, pipe) in terminal.iter().zip(&piped) {
+                let value = line
+                    .rsplit_once(' ')
+                    .map(|(_, value)| value)
+                    .unwrap_or_default();
+                assert!(
+                    pipe.ends_with(&format!(": {value}")),
+                    "{line} and {pipe} disagree"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_spend_the_service_cannot_read_is_refused() {
+        // A spend that is not a number is not zero credits.
+        let document = serde_json::json!({"used_microcredits": "many"});
+        assert!(serde_json::from_value::<Billing>(document).is_err());
+    }
+
+    #[test]
     fn a_pipe_reads_the_same_facts_under_their_script_keys() {
         assert_eq!(
             piped_lines(&billing(

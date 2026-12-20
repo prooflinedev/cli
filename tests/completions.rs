@@ -25,7 +25,14 @@ fn every_shell_gets_a_script_naming_the_visible_commands() {
         assert!(output.stderr.is_empty(), "{shell}: {output:?}");
         let script = String::from_utf8(output.stdout).unwrap();
         assert!(script.contains(marker), "{shell} script lacks {marker:?}");
-        for visible in ["review", "findings", "login", "completions", "base-url"] {
+        for visible in [
+            "review",
+            "findings",
+            "login",
+            "completions",
+            "base-url",
+            "credits",
+        ] {
             assert!(script.contains(visible), "{shell} script lacks {visible:?}");
         }
         assert!(
