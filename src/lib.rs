@@ -11,6 +11,7 @@ mod config;
 mod connections;
 mod coverage;
 pub mod credentials;
+mod credits;
 mod deploy;
 pub mod device;
 mod doctor;
@@ -246,6 +247,7 @@ const COMMAND_GROUPS: [(&str, &[&str]); 5] = [
             "notifications",
             "follows",
             "secret",
+            "credits",
         ],
     ),
     ("Tools", &["agent", "update", "completions", "help"]),
@@ -360,6 +362,18 @@ enum Command {
     /// Needs an `org:read` grant.
     #[command(subcommand)]
     Connections(connections::Command),
+    /// Read the organization's credit spend this month and its monthly limit.
+    ///
+    /// Needs an `org:read` grant.
+    ///
+    /// Every review the CLI requests spends credits, so this command reads
+    /// the balance next to the commands that spend it. It reports the credits
+    /// charged to the organization since the start of the current UTC
+    /// calendar month and the organization's own monthly credit limit, which
+    /// is none when the organization has no limit. Repository and team limits
+    /// are not reported, and a credential restricted to some repositories is
+    /// refused, because the spend covers the whole organization.
+    Credits(credits::CreditsArgs),
     /// List the organization's linked repositories.
     ///
     /// Needs an `org:read` grant.
@@ -1238,6 +1252,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         Command::Connections(command) => {
             connections::run(origin, token, cli.org, command, color.stdout()).await
         }
+        Command::Credits(args) => credits::run(origin, token, cli.org, args).await,
         Command::Repos(command) => {
             repositories::run(origin, token, cli.org, command, color.stdout()).await
         }

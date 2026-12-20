@@ -933,6 +933,39 @@ When you use `PROOFLINE_TOKEN`, pass `--org ORGANIZATION_ID` or set `PROOFLINE_O
 
 `secret set` stores a value under a name, replacing any earlier value of that name. Configuration refers to the secret by name, and no command reads the value back. The value comes from an environment variable or a file, never from an argument, so it stays out of shell history and the process list. A file must be UTF-8 text; one trailing line ending is dropped. A name starts with a letter and continues with letters, digits, `_` or `-`, up to 64 characters. The value is 1 to 32,768 bytes. On success, the command prints only the name. It needs `org:configure`.
 
+## Credits
+
+```sh
+proofline credits
+proofline credits --json
+```
+
+Every review the CLI requests spends credits, and `proofline scan --budget N` caps what a whole-repository review may spend, so the balance belongs next to the commands that spend it. `proofline credits` reads the credits charged to the organization since the start of the current UTC calendar month and the organization's own monthly credit limit. It needs an `org:read` grant, which `proofline init` requests and `proofline login --add-scope org:read` adds to a sign-in that lacks it.
+
+At a terminal the command prints one fact per line:
+
+```text
+Period start:   2026-12-01T00:00:00Z
+Credits used:   12.345678
+Monthly limit:  100
+Remaining:      87.654322
+```
+
+The service counts the spend in millionths of a credit and the limit in whole credits; the command prints both as credits, with as few digits as keep the value exact. `Monthly limit` is `none` when the organization has no limit, and then there is no `Remaining` line, because nothing bounds the rest of the month. A spend over the limit leaves a negative remainder.
+
+A pipe reads the same facts under the keys a script greps for:
+
+```text
+period_start: 2026-12-01T00:00:00Z
+credits_used: 12.345678
+monthly_limit: 100
+remaining: 87.654322
+```
+
+With `--json` the command prints the service's own document, which counts the spend in `used_microcredits` and the limit in `monthly_credit_limit`.
+
+Repository and team limits are not reported, and the spend covers every repository, so a credential restricted to some repositories is refused. The command sends one request and never retries it.
+
 ## Coverage uploads and analytics exports
 
 Coverage uploads and analytics exports are in private beta (`beta-pr-automation`). An organization administrator can [request access](#request-private-beta-access). Until the organization is admitted, the server refuses those requests (`private_beta_required`) and the CLI prints that guidance and exits 1.
@@ -949,7 +982,7 @@ Set `PROOFLINE_TOKEN` to a repository-restricted token with `coverage:write`. Th
 
 The command sends the exact 40-character lowercase SHA supplied by CI and does not resolve a branch or run tests. An identical upload returns the recorded report. Upload success records evidence; the server evaluates the coverage check separately.
 
-`proofline export reviews --from 2026-10-01T00:00:00Z --to 2026-10-25T00:00:00Z --format csv` writes one export page to stdout and requires `analytics:read`. The datasets are `reviews`, `findings`, `finding_outcomes`, `finding_validations`, and `spend`. The default format is NDJSON, while CSV repeats its header on every page. The settled horizon and optional next cursor go to stderr. Repeat with `--cursor` and the same window and `--group-by` to continue. A failed page exits nonzero; never treat partial output from several invocations as a complete export.
+`proofline export reviews --from 2026-10-01T00:00:00Z --to 2026-10-25T00:00:00Z --format csv` writes one export page to stdout and requires `analytics:read`. The datasets are `reviews`, `findings`, `finding_outcomes`, `finding_validations`, and `spend`. The `spend` dataset exports the charges of a window; [`proofline credits`](#credits) reads this month's spend and the monthly limit. The default format is NDJSON, while CSV repeats its header on every page. The settled horizon and optional next cursor go to stderr. Repeat with `--cursor` and the same window and `--group-by` to continue. A failed page exits nonzero; never treat partial output from several invocations as a complete export.
 
 ## PostgreSQL catalog snapshots
 
