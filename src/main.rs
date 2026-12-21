@@ -67,7 +67,11 @@ fn main() -> ExitCode {
         // caller's threshold. `ci deploy`: a deploy failed or a check
         // recorded a regression.
         // `init`: the sign-in was refused.
-        Ok(Verdict::ThresholdReached | Verdict::Regressed | Verdict::Refused) => ExitCode::from(3),
+        // `findings --answer-key`: the review is gradable and an expectation
+        // of the key failed.
+        Ok(
+            Verdict::ThresholdReached | Verdict::Regressed | Verdict::Refused | Verdict::KeyNotMet,
+        ) => ExitCode::from(3),
         Ok(Verdict::Blocked) => ExitCode::FAILURE,
         Err(error) => {
             let (what, hint) = proofline_cli::present(&error);

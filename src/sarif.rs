@@ -656,7 +656,7 @@ fn code_location<'a>(
     Ok((path, start, end))
 }
 
-fn valid_path(path: &str) -> bool {
+pub(super) fn valid_path(path: &str) -> bool {
     !path.split('/').any(|part| matches!(part, "" | "." | ".."))
         && !path.chars().any(|ch| {
             ch.is_control()

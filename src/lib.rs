@@ -4,6 +4,7 @@
 
 mod agent;
 mod annotations;
+mod answer_key;
 pub mod api;
 pub mod clerk_pkce;
 pub mod clerk_sign_in;
@@ -998,6 +999,10 @@ struct FindingsArgs {
     /// gaps, findings and reviewed lines as the editor extensions show them.
     #[arg(long, conflicts_with_all = ["json", "sarif"])]
     editor: bool,
+    /// Grade the review against this answer key of planted defects and
+    /// control lines. The key is read locally and never sent.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["sarif", "editor"])]
+    answer_key: Option<PathBuf>,
     #[command(flatten)]
     repository: RepositoryArgs,
     #[command(flatten)]
@@ -1036,6 +1041,9 @@ pub enum Verdict {
     Regressed,
     /// `init`: the sign-in was refused or the token was refused for setup.
     Refused,
+    /// `findings --answer-key`: a gradable review left a planted defect
+    /// unlocated or put a finding on a control.
+    KeyNotMet,
 }
 
 impl Cli {
@@ -1561,8 +1569,14 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
             if let Some(head) = &args.selector.head {
                 git::commit_sha(head)?;
             }
+            // A key that cannot be graded is refused before any request.
+            let key = args
+                .answer_key
+                .as_deref()
+                .map(answer_key::read)
+                .transpose()?;
             let api = connect(Http::new(origin)?, token, cli.org).await?;
-            findings(&api, &args).await
+            findings(&api, &args, key.as_ref()).await
         }
         Command::Mcp => Err(mcp_retired(&origin, &init::current_program())),
         Command::Ci(CiCommand::Review(args)) => {
@@ -3215,7 +3229,11 @@ async fn finish(
     .await
 }
 
-async fn findings(api: &Api, args: &FindingsArgs) -> anyhow::Result<Verdict> {
+async fn findings(
+    api: &Api,
+    args: &FindingsArgs,
+    key: Option<&answer_key::AnswerKey>,
+) -> anyhow::Result<Verdict> {
     let review_id = match (&args.selector.review, args.selector.pr) {
         (Some(id), _) => *id,
         (None, Some(number)) => pull_request_review(api, &args.repository, number).await?,
@@ -3235,6 +3253,9 @@ async fn findings(api: &Api, args: &FindingsArgs) -> anyhow::Result<Verdict> {
             .with_context(|| provider.no_head_review(&name, &sha))?
         }
     };
+    if let Some(key) = key {
+        return grade(api, review_id, args, key).await;
+    }
     let format = if args.sarif {
         OutputFormat::Sarif
     } else if args.editor {
@@ -3243,6 +3264,32 @@ async fn findings(api: &Api, args: &FindingsArgs) -> anyhow::Result<Verdict> {
         OutputFormat::from_json(args.output.json)
     };
     show(api, review_id, args.wait, &args.output, format, None).await
+}
+
+/// Prints the review's grade against the answer key instead of the review.
+async fn grade(
+    api: &Api,
+    review_id: Uuid,
+    args: &FindingsArgs,
+    key: &answer_key::AnswerKey,
+) -> anyhow::Result<Verdict> {
+    let deadline = if args.wait {
+        Some(poll_deadline(args.output.timeout)?)
+    } else {
+        None
+    };
+    let Some((_, detail, state)) = read_review(api, review_id, deadline, false).await? else {
+        say_not_established(api, review_id, args.output.timeout);
+        return Ok(Verdict::Unavailable);
+    };
+    let report = answer_key::grade(key, &detail, state);
+    let mut stdout = std::io::stdout().lock();
+    if args.output.json {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&report)?)?;
+    } else {
+        write!(stdout, "{}", report.text(key))?;
+    }
+    Ok(report.verdict)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -3394,7 +3441,8 @@ async fn show(
                 | Verdict::NotComplete
                 | Verdict::Blocked
                 | Verdict::Regressed
-                | Verdict::Refused => {}
+                | Verdict::Refused
+                | Verdict::KeyNotMet => {}
             }
             return Ok(verdict);
         }
@@ -3777,7 +3825,8 @@ fn say_ci_ending(
             | Verdict::NotComplete
             | Verdict::Blocked
             | Verdict::Regressed
-            | Verdict::Refused => {}
+            | Verdict::Refused
+            | Verdict::KeyNotMet => {}
         },
         Some(ended) => say_not_complete(ended, style),
     }

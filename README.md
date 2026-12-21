@@ -297,6 +297,25 @@ At a terminal, `proofline review` and the installed Git hooks print the code res
 
 `proofline findings --editor` prints the editor result, `proofline.editor-result.v1`, that the VS Code and JetBrains extensions read. The command reads the review under the same completeness and location rules as the terminal, `--json` and SARIF outputs, and exits with the same status. The result holds the reviewed head, the provider's current head, the repository's recorded source provider, the review's subjects, environment coverage, one line per incomplete environment or code assessment, and each finding with its evidence and the lines it marks at the reviewed head. It leaves out the API document, which `--json` prints.
 
+`proofline findings --review REVIEW_ID --answer-key FILE` grades a review of a trial change against an answer key: the defects you planted in the change and the control lines a correct review leaves alone. The key is a JSON file you keep outside the reviewed repository. The CLI checks it before any request and never sends it.
+
+```json
+{
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "defects": [{
+    "id": "pagination-boundary",
+    "kind": "Boundary condition",
+    "location": {"path": "pagination.py", "start_line": 4},
+    "trigger": "Number of items is an exact multiple of the page size",
+    "consequence": "The client requests an empty final page",
+    "found_if": "The finding names the comparison and the full-last-page case"
+  }],
+  "controls": [{"id": "untouched-client", "location": {"path": "client.py", "start_line": 10, "end_line": 12}}]
+}
+```
+
+`commit` is the full SHA of the trial change's head. A defect needs every field shown; a control needs only its `id` and `location`, and may not overlap a defect. A finding counts for the entry it is reported on. It is reported at its first evidence reference that is a verified read of that commit, its primary location in the SARIF export, and counts for an entry when those lines overlap the entry's. Its later references support it and count for no entry. A defect with such a finding is `LOCATED`, otherwise `NOT_LOCATED`; a control with one is a `FALSE_ALARM`, otherwise `QUIET`. Resolved findings are not counted. Findings reported on no entry are listed under `OUTSIDE_KEY` and change nothing: they may be real. Located is not found. Each defect prints its trigger, its consequence and the `found_if` you wrote before the review, above the claim and impact of the findings reported on it. Whether a finding meets `found_if` is your call: the command computes no score. It exits 0 when every defect is located and every control is quiet, and 3 otherwise. Only a complete pull-request review of the key's commit is graded. A review that has not finished, has a gap, has no CODE assessment, is of another kind or is of another commit is `NOT_GRADABLE` and exits 2 with no entry graded, so a gap never reads as a miss or as a quiet control. `--json` prints a `proofline.answer-key-result.v1` document that holds each entry's findings in full. `--pr`, `--head` and `--wait` select and await the review as they do without a key; `--sarif` and `--editor` cannot be combined with it.
+
 In GitHub Actions, `proofline ci review --annotations` prints unresolved findings as workflow annotations at verified cited lines. Findings without a verified head location appear on the job. The review link contains the full result.
 
 Verify is in private beta. An organization administrator can [request access](#request-private-beta-access). Until the organization is admitted, Proofline records no checks for the organization's deploys, and `proofline ci deploy` mentions the beta when it finds no checked deploy.
