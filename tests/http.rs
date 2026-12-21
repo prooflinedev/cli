@@ -7320,3 +7320,123 @@ fn on(origin: &str, text: &str) -> String {
         &format!("{} --base-url {origin} --org", program_word()),
     )
 }
+
+fn recheck_result_json(finding: &str, record_id: &str, sha: &str, outcome: &str) -> Value {
+    json!({
+        "subject": "finding",
+        "subject_id": finding,
+        "commit_sha": sha,
+        "outcome": outcome,
+        "reason": Value::Null,
+        "record": { "kind": "review", "id": record_id },
+        "started_at": "2026-12-21T18:00:00Z",
+    })
+}
+
+async fn run_recheck_wait_binary(
+    post_response: (StatusCode, Value),
+    get_response: (StatusCode, Value),
+) -> (Option<i32>, String, String, usize) {
+    let finding = "0190f3a0-0000-7000-8000-000000000055";
+    let sha = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let get_hits = Arc::new(AtomicUsize::new(0));
+    let seen_gets = Arc::clone(&get_hits);
+    let route = format!("/v2/orgs/{ORG}/rechecks");
+    let app = Router::new().route(
+        &route,
+        post(move || {
+            let reply = post_response.clone();
+            async move { (reply.0, Json(reply.1)) }
+        })
+        .get(move || {
+            let seen = Arc::clone(&seen_gets);
+            let reply = get_response.clone();
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                (reply.0, Json(reply.1))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"))
+        .args([
+            "--base-url",
+            &origin,
+            "--org",
+            ORG,
+            "recheck",
+            "finding",
+            finding,
+            "--commit",
+            sha,
+            "--wait",
+            "1",
+            "--json",
+        ])
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .env("PROOFLINE_NO_UPDATE_CHECK", "1")
+        .env("HOME", temp.path())
+        .env("USERPROFILE", temp.path())
+        .env("LOCALAPPDATA", temp.path())
+        .output()
+        .await
+        .unwrap();
+    server.abort();
+    (
+        output.status.code(),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+        get_hits.load(Ordering::SeqCst),
+    )
+}
+
+#[tokio::test]
+async fn recheck_wait_cli_guarantees_one_get_and_maps_exit_0_2_and_4() {
+    let finding = "0190f3a0-0000-7000-8000-000000000055";
+    let record = "0190f3a0-0000-7000-8000-000000000066";
+    let sha = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let pending = recheck_result_json(finding, record, sha, "pending");
+    let settled = recheck_result_json(finding, record, sha, "not_found");
+
+    // 1. Settled on guaranteed first GET -> exit 0, pure JSON stdout, plain stderr progress.
+    let (code, stdout, stderr, gets) = run_recheck_wait_binary(
+        (StatusCode::OK, pending.clone()),
+        (StatusCode::OK, json!({ "rechecks": [settled.clone()] })),
+    )
+    .await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap(), settled);
+    assert_eq!(gets, 1);
+    assert_eq!(stderr.matches("is pending").count(), 1, "{stderr}");
+    assert!(stderr.contains("Review: "), "{stderr}");
+    assert!(!stderr.contains(['\r', '\x1b']), "{stderr:?}");
+
+    // 2. Still pending after guaranteed first GET at 1s deadline -> exit 2, last JSON on stdout.
+    let (code, stdout, stderr, gets) = run_recheck_wait_binary(
+        (StatusCode::OK, pending.clone()),
+        (StatusCode::OK, json!({ "rechecks": [pending.clone()] })),
+    )
+    .await;
+    assert_eq!(code, Some(2), "{stderr}");
+    assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap(), pending);
+    assert_eq!(gets, 1);
+    assert!(stderr.contains("still pending after 1s"), "{stderr}");
+
+    // 3. Transient 502 on guaranteed first GET at 1s deadline -> exit 4, sanitized stderr, last JSON on stdout.
+    let (code, stdout, stderr, gets) = run_recheck_wait_binary(
+        (StatusCode::OK, pending.clone()),
+        (
+            StatusCode::BAD_GATEWAY,
+            json!({ "title": "Bad Gateway", "status": 502 }),
+        ),
+    )
+    .await;
+    assert_eq!(code, Some(4), "{stderr}");
+    assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap(), pending);
+    assert_eq!(gets, 1);
+    assert!(stderr.contains("retry 1/5"), "{stderr}");
+    assert!(stderr.contains("consecutive transient errors"), "{stderr}");
+}

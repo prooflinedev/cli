@@ -70,8 +70,8 @@ use crate::outcome::Outcome;
 use crate::severity::Severity;
 use crate::style::{Color, Sgr, Style};
 
-const FIRST_POLL_SECONDS: u64 = 5;
-const LONGEST_POLL_SECONDS: u64 = 60;
+pub(crate) const FIRST_POLL_SECONDS: u64 = 5;
+pub(crate) const LONGEST_POLL_SECONDS: u64 = 60;
 const SEARCH_PAGES: usize = 10;
 /// What `findings`, `review` and `stop` need. The approval page shows each one
 /// and can narrow them.
@@ -497,6 +497,14 @@ enum Command {
     ///
     /// Finding and fix re-checks, including `--list`, are in the Fixes private
     /// beta (`beta-fixes`).
+    ///
+    /// With `--wait [SECONDS]`, submits the re-check and polls until it
+    /// settles, guaranteeing the initial request and at least one follow-up
+    /// read before timing out. Exit status with `--wait`: 0 when settled
+    /// (`found`, `not_found`, or `not_established`), 2 when still `pending` at
+    /// the deadline or on an unrecognized outcome, 4 after 5 consecutive
+    /// transient poll errors or when transient errors remain at the deadline,
+    /// and 1 when refused or failed.
     ///
     /// Every organization can re-check evidence in the console.
     #[command(after_long_help = api::PRIVATE_BETA_GUIDANCE)]
@@ -1510,7 +1518,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
                         &format!("proofline login --add-scope {scope}"),
                     )
                 })?;
-            tools::recheck(&api, &args, color.stdout()).await
+            Box::pin(tools::recheck(&api, &args, color.stdout())).await
         }
         Command::Scan(args) => {
             let request = scan::request(&args)?;
