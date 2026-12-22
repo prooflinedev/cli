@@ -2,12 +2,17 @@
 
 use std::io::{self, Write as _};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::ValueEnum as _;
 use proofline_cli::style::{Color, Sgr, Style};
 use proofline_cli::text::terminal_safe;
 use proofline_cli::{Cli, Verdict, run};
 use secrecy::SecretString;
+
+/// How long exit waits for blocking work the command left running, such as a
+/// read of a pipe that another process still holds open.
+const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
 fn main() -> ExitCode {
     if let Err(error) = use_user_session_bus() {
@@ -56,7 +61,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(cli, token)) {
+    let outcome = runtime.block_on(run(cli, token));
+    // Dropping the runtime waits for every blocking task without a limit. On
+    // Windows a child's pipe is read on a blocking thread that cannot be
+    // cancelled, so a process psql leaves holding its stderr would keep the
+    // CLI from exiting after `postgres-catalog` returned at its deadline.
+    // Writes still on a blocking thread get a short time to finish.
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
+    match outcome {
         Ok(Verdict::Done) => ExitCode::SUCCESS,
         // Distinct from a failure to run: the review exists but is not a
         // complete result.
