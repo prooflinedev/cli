@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::api::{ApiError, Http, Reply};
 use crate::credentials::{Credential, Source};
+use crate::text::terminal_safe;
 
 pub mod clerk;
 
@@ -49,6 +50,7 @@ struct TokenBody {
 #[derive(Deserialize)]
 struct OAuthError {
     error: String,
+    error_description: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -96,11 +98,31 @@ async fn poll<T, E>(
     }
 }
 
+/// The OAuth error of a refused token request, when the body names one.
+fn oauth_error_body(reply: &Reply) -> Option<OAuthError> {
+    serde_json::from_slice::<OAuthError>(&reply.body).ok()
+}
+
 /// The OAuth error code of a refused token request, when the body names one.
 fn oauth_error(reply: &Reply) -> Option<String> {
-    serde_json::from_slice::<OAuthError>(&reply.body)
-        .ok()
-        .map(|body| body.error)
+    oauth_error_body(reply).map(|body| body.error)
+}
+
+/// Reads a refused OAuth reply as a problem, preferring the server's
+/// description over its bare error code.
+fn oauth_problem(http: &Http, reply: &Reply, body: OAuthError) -> ApiError {
+    let detail = body
+        .error_description
+        .as_deref()
+        .unwrap_or(body.error.as_str());
+    ApiError::Problem {
+        origin: http.origin().to_string(),
+        status: reply.status.as_u16(),
+        detail: terminal_safe(detail),
+        code: Some(body.error),
+        problem_type: None,
+        configuration: None,
+    }
 }
 
 /// Asks the server for a sign-in code with `scopes`, or its defaults when
@@ -121,7 +143,11 @@ pub async fn start(
     }
     let (reply, _) = http.send(http.post(url).json(&body)).await?;
     if !reply.status.is_success() {
-        return Err(http.problem(&reply).into());
+        let error = oauth_error_body(&reply).map_or_else(
+            || http.problem(&reply),
+            |body| oauth_problem(http, &reply, body),
+        );
+        return Err(error.into());
     }
     let body: ChallengeBody =
         serde_json::from_slice(&reply.body).map_err(|error| http.protocol(error.to_string()))?;
@@ -153,14 +179,15 @@ pub async fn finish(
         if reply.status.is_success() {
             return issued(http, &reply, organization).map(Attempt::Done);
         }
-        match oauth_error(&reply).as_deref() {
-            Some("authorization_pending") => Ok(Attempt::Pending),
-            Some("slow_down") => Ok(Attempt::SlowDown),
-            Some("expired_token") => Err(DeviceError::Expired),
-            Some("access_denied") => Err(DeviceError::Refused(
+        match oauth_error_body(&reply) {
+            Some(body) if body.error == "authorization_pending" => Ok(Attempt::Pending),
+            Some(body) if body.error == "slow_down" => Ok(Attempt::SlowDown),
+            Some(body) if body.error == "expired_token" => Err(DeviceError::Expired),
+            Some(body) if body.error == "access_denied" => Err(DeviceError::Refused(
                 "the approving user no longer has access to that organization".to_owned(),
             )),
-            _ => Err(http.problem(&reply).into()),
+            Some(body) => Err(oauth_problem(http, &reply, body).into()),
+            None => Err(http.problem(&reply).into()),
         }
     })
     .await?

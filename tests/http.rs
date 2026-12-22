@@ -668,6 +668,172 @@ async fn a_server_that_omits_the_organization_needs_one_named() {
     assert_eq!(named.organization_id, org());
 }
 
+async fn serve_oauth_refusal(code_body: Option<Value>, token_body: Value) -> Origin {
+    let app = Router::new()
+        .route(
+            "/auth/device/code",
+            post(move || {
+                let code_body = code_body.clone();
+                async move {
+                    match code_body {
+                        Some(body) => (StatusCode::BAD_REQUEST, Json(body)).into_response(),
+                        None => code().await.into_response(),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/auth/device/token",
+            post(move || {
+                let token_body = token_body.clone();
+                async move { (StatusCode::BAD_REQUEST, Json(token_body)).into_response() }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Origin::parse(&format!("http://{address}")).unwrap()
+}
+
+#[tokio::test]
+async fn refused_sign_in_shows_the_oauth_error_description() {
+    let http = Http::new(
+        serve_oauth_refusal(
+            Some(json!({
+                "error": "invalid_scope",
+                "error_description": "Choose one to ten supported API permissions.",
+            })),
+            json!({}),
+        )
+        .await,
+    )
+    .unwrap();
+    let error = device::start(&http, &["knowledge:read".to_owned()], None)
+        .await
+        .unwrap_err();
+    match &error {
+        DeviceError::Api(ApiError::Problem {
+            status,
+            detail,
+            code,
+            ..
+        }) => {
+            assert_eq!(*status, 400);
+            assert_eq!(detail, "Choose one to ten supported API permissions.");
+            assert_eq!(code.as_deref(), Some("invalid_scope"));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{} returned HTTP 400: Choose one to ten supported API permissions.",
+            http.origin()
+        )
+    );
+}
+
+#[tokio::test]
+async fn refused_sign_in_falls_back_to_the_oauth_error_code() {
+    let http =
+        Http::new(serve_oauth_refusal(Some(json!({ "error": "invalid_scope" })), json!({})).await)
+            .unwrap();
+    let error = device::start(&http, &[], None).await.unwrap_err();
+    match &error {
+        DeviceError::Api(ApiError::Problem { detail, code, .. }) => {
+            assert_eq!(detail, "invalid_scope");
+            assert_eq!(code.as_deref(), Some("invalid_scope"));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(
+        error.to_string(),
+        format!("{} returned HTTP 400: invalid_scope", http.origin())
+    );
+}
+
+#[tokio::test]
+async fn refused_sign_in_keeps_oauth_text_clear_of_terminal_controls() {
+    let http = Http::new(
+        serve_oauth_refusal(
+            Some(json!({
+                "error": "invalid_scope",
+                "error_description": "Choose one\u{1b}[2Jscope.",
+            })),
+            json!({}),
+        )
+        .await,
+    )
+    .unwrap();
+    let error = device::start(&http, &[], None).await.unwrap_err();
+    match &error {
+        DeviceError::Api(ApiError::Problem { detail, .. }) => {
+            assert_eq!(detail, "Choose one\u{FFFD}[2Jscope.");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn refused_sign_in_keeps_a_non_oauth_problem_unchanged() {
+    let http = Http::new(
+        serve_oauth_refusal(
+            Some(json!({
+                "title": "Bad Request",
+                "detail": "plain problem detail",
+            })),
+            json!({}),
+        )
+        .await,
+    )
+    .unwrap();
+    let error = device::start(&http, &[], None).await.unwrap_err();
+    match &error {
+        DeviceError::Api(ApiError::Problem { detail, code, .. }) => {
+            assert_eq!(detail, "plain problem detail");
+            assert_eq!(*code, None);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn refused_token_poll_shows_the_oauth_error_description() {
+    let http = Http::new(
+        serve_oauth_refusal(
+            None,
+            json!({
+                "error": "invalid_grant",
+                "error_description": "The sign-in request expired or was already used.",
+            }),
+        )
+        .await,
+    )
+    .unwrap();
+    let challenge = device::start(&http, &[], None).await.unwrap();
+    let error = device::finish(&http, &challenge, None).await.unwrap_err();
+    match &error {
+        DeviceError::Api(ApiError::Problem {
+            status,
+            detail,
+            code,
+            ..
+        }) => {
+            assert_eq!(*status, 400);
+            assert_eq!(detail, "The sign-in request expired or was already used.");
+            assert_eq!(code.as_deref(), Some("invalid_grant"));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{} returned HTTP 400: The sign-in request expired or was already used.",
+            http.origin()
+        )
+    );
+}
+
 #[tokio::test]
 async fn a_review_reads_with_unknown_fields_and_keeps_its_gap() {
     let published = json!({
