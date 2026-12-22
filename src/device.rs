@@ -104,8 +104,8 @@ fn oauth_error(reply: &Reply) -> Option<String> {
 }
 
 /// Asks the server for a sign-in code with `scopes`, or its defaults when
-/// empty. `organization`, as `github/<login>`, makes the approval grant only
-/// that organization.
+/// empty. `organization`, as `github/<login>` or `gitlab/<group path>`,
+/// makes the approval grant only that organization.
 pub async fn start(
     http: &Http,
     scopes: &[String],

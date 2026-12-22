@@ -49,7 +49,7 @@ fn run_output(command: &mut Command) -> Output {
 }
 
 #[test]
-fn unattended_registration_preserves_settings_and_uses_the_installed_binary() {
+fn unattended_registration_preserves_settings_and_adds_the_hosted_server() {
     let root = TempDir::new().unwrap();
     let home = root.path().join("home");
     let directory = root.path().join("install with spaces 東京");
@@ -64,7 +64,6 @@ fn unattended_registration_preserves_settings_and_uses_the_installed_binary() {
     if fs::hard_link(source, &binary).is_err() {
         fs::copy(source, &binary).unwrap();
     }
-    let executable = binary.canonicalize().unwrap();
     for (client, relative) in [
         ("claude-code", ".claude.json"),
         ("cursor", ".cursor/mcp.json"),
@@ -102,11 +101,11 @@ fn unattended_registration_preserves_settings_and_uses_the_installed_binary() {
             assert_eq!(config, serde_json::from_str::<Value>(&original).unwrap());
             server
         };
-        assert_eq!(server["command"], executable.to_str().unwrap());
-        assert_eq!(
-            server["args"],
-            json!(["--base-url", "https://proofline.sh", "mcp"])
-        );
+        let expected = match client {
+            "claude-code" => json!({"type": "http", "url": "https://proofline.sh/mcp"}),
+            _ => json!({"url": "https://proofline.sh/mcp"}),
+        };
+        assert_eq!(server, expected, "{client}");
         let replay =
             run_output(command(&binary, &home).args(["agent", "install", client, "--yes"]));
         assert!(replay.status.success());
@@ -309,148 +308,70 @@ fn setup_flags_skip_absent_agents_and_report_one_line() {
     }
 }
 
-/// Installs into a fresh home for `origin`, with `environment` set and a device
-/// sign-in stored in the credential file for the console `stored` names, and
-/// returns the install message.
-#[cfg(all(unix, not(target_vendor = "apple")))]
-fn install_message(
-    origin: Option<&str>,
-    stored: Option<&str>,
-    environment: &[(&str, &str)],
-) -> String {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let root = TempDir::new().unwrap();
-    let home = root.path();
-    if let Some(key) = stored {
-        let directory = home.join("proofline");
-        fs::create_dir_all(&directory).unwrap();
-        let file = directory.join("credentials.json");
-        let record = json!({"token": "pl_test_token",
-            "organization_id": "00000000-0000-4000-8000-000000000001",
-            "scope": "reviews:read"});
-        fs::write(&file, json!({ key: record }).to_string()).unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    let mut install = command(Path::new(env!("CARGO_BIN_EXE_proofline")), home);
-    install.envs(environment.iter().copied());
-    if let Some(origin) = origin {
-        install.args(["--base-url", origin]);
-    }
-    let output = install
-        .args(["agent", "install", "claude-code", "--yes"])
-        .output()
-        .unwrap();
-    let message = String::from_utf8(output.stderr).unwrap();
-    assert!(output.status.success(), "{message}");
-    message
-}
-
-/// A console on a local port that answers every request with `status` and
-/// `body`, as `/auth/clerk/cli-config` would, and returns its origin.
-#[cfg(all(unix, not(target_vendor = "apple")))]
-fn console(status: &'static str, body: &'static str) -> String {
-    use std::io::{Read as _, Write as _};
-
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            let mut request = Vec::new();
-            let mut buffer = [0; 1024];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                match stream.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => request.extend_from_slice(&buffer[..read]),
-                }
-            }
-            let response = format!(
-                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-        }
-    });
-    origin
-}
-
-const CLERK_DEFAULT: &str =
-    r#"{"issuer":"https://clerk.proofline.example","client_id":"cli","default":true}"#;
-
-#[cfg(all(unix, not(target_vendor = "apple")))]
 #[test]
-fn without_a_sign_in_install_names_login_for_members_and_init_for_administrators() {
-    let legacy = console("404 Not Found", "{}");
-    let message = install_message(Some(&legacy), None, &[]);
-    let proofline = format!("proofline --base-url {legacy} ");
-    assert!(
-        message.contains(&format!(
-            "Run `{proofline}login` for review access, or `{proofline}init` if you are an administrator setting up the organization."
-        )),
-        "{message}"
-    );
-    assert!(!message.contains("--mcp"), "{message}");
-
-    // A deployment that publishes Clerk settings without making Clerk its
-    // default still signs in with the device sign-in.
-    let optional = console(
-        "200 OK",
-        r#"{"issuer":"https://clerk.proofline.example","client_id":"cli","default":false}"#,
-    );
-    let message = install_message(Some(&optional), None, &[]);
-    assert!(message.contains("for review access"), "{message}");
-    assert!(!message.contains("--mcp"), "{message}");
-}
-
-#[cfg(all(unix, not(target_vendor = "apple")))]
-#[test]
-fn without_a_sign_in_on_clerk_install_names_the_mcp_consent_for_the_chosen_organization() {
-    let clerk = console("200 OK", CLERK_DEFAULT);
-    let message = install_message(Some(&clerk), None, &[]);
-    let proofline = format!("proofline --base-url {clerk} ");
-    assert!(
-        message.contains(&format!(
-            "Run `{proofline}login` to choose your organization and `{proofline}status` to read its ID, then `{proofline}login --mcp --org ORGANIZATION_ID` to let the coding agent use it. If you are an administrator setting up the organization, run `{proofline}init` first."
-        )),
-        "{message}"
-    );
-
-    // Explicit Clerk settings choose Clerk without asking the deployment, and
-    // the default console needs no --base-url.
-    let message = install_message(
-        None,
-        None,
-        &[
-            ("PROOFLINE_CLERK_ISSUER", "https://clerk.proofline.example"),
-            ("PROOFLINE_CLERK_CLIENT_ID", "cli"),
-        ],
-    );
-    assert!(
-        message.contains(
-            "Run `proofline login` to choose your organization and `proofline status` to read its ID, then `proofline login --mcp --org ORGANIZATION_ID`"
+fn install_names_the_hosted_endpoint_and_the_clients_sign_in_step() {
+    let binary = Path::new(env!("CARGO_BIN_EXE_proofline"));
+    for (origin, url) in [
+        (None, "https://proofline.sh/mcp"),
+        (
+            Some("https://staging.proofline.example"),
+            "https://staging.proofline.example/mcp",
         ),
-        "{message}"
-    );
-}
-
-#[cfg(all(unix, not(target_vendor = "apple")))]
-#[test]
-fn with_a_stored_sign_in_install_names_no_sign_in_command() {
-    for origin in [None, Some("https://staging.proofline.example")] {
-        let console = origin.unwrap_or("https://proofline.sh");
-        let message = install_message(origin, Some(console), &[]);
+    ] {
+        let home = TempDir::new().unwrap();
+        let mut install = command(binary, home.path());
+        if let Some(origin) = origin {
+            install.args(["--base-url", origin]);
+        }
+        let output = run_output(install.args(["agent", "install", "claude-code", "--yes"]));
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{message}");
         assert!(
             message.contains(&format!(
-                "The coding agent uses this CLI's sign-in to {console}.\n"
+                "Claude Code connects to {url}; run /mcp in Claude Code and choose proofline to sign in.\n"
             )),
             "{message}"
         );
-        assert!(!message.contains(" login"), "{message}");
-        assert!(!message.contains(" init"), "{message}");
+        assert!(!message.contains("proofline login"), "{message}");
     }
+}
 
-    // A sign-in to another console is not the agent's.
-    let legacy = console("404 Not Found", "{}");
-    let message = install_message(Some(&legacy), Some("https://proofline.sh"), &[]);
-    assert!(message.contains("none is stored yet"), "{message}");
+#[test]
+fn install_replaces_a_legacy_bridge_entry_and_keeps_other_servers() {
+    let home = TempDir::new().unwrap();
+    let binary = Path::new(env!("CARGO_BIN_EXE_proofline"));
+    let path = home.path().join(".claude.json");
+    let other = json!({"command": "other-server", "args": ["x"]});
+    fs::write(
+        &path,
+        json!({"mcpServers": {
+            "proofline": {"type": "stdio", "command": "/usr/local/bin/proofline",
+                "args": ["--base-url", "https://proofline.sh", "--ca-cert", "/etc/ssl/root.pem", "mcp"]},
+            "other": other
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let output = run_output(command(binary, home.path()).args([
+        "--base-url",
+        "https://staging.proofline.example",
+        "agent",
+        "install",
+        "claude-code",
+        "--yes",
+    ]));
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{message}");
+    assert!(
+        message.contains("Replace the retired proofline stdio entry in"),
+        "{message}"
+    );
+    let config: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        config["mcpServers"],
+        json!({
+            "proofline": {"type": "http", "url": "https://staging.proofline.example/mcp"},
+            "other": other
+        })
+    );
 }

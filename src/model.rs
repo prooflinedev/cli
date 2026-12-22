@@ -357,10 +357,12 @@ pub struct ScanRequest {
 }
 
 /// What a scan request resolved to. `outcome` is `CREATED`, `EXISTING` or
-/// `REPOSITORY_UNAVAILABLE`; only the first two name a review.
+/// `REPOSITORY_UNAVAILABLE`. An existing receipt may have no review.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ScanResponse {
     pub resolution_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     pub outcome: String,
     #[serde(default)]
     pub review_id: Option<Uuid>,

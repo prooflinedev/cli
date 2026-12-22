@@ -14,7 +14,6 @@
 //! from its own record before any request uses it (see [`stored_for`]).
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock};
 
 use keyring_core::{CredentialStore, Error};
@@ -30,6 +29,8 @@ use crate::origin::Origin;
 
 #[cfg(unix)]
 mod file;
+#[cfg(target_os = "macos")]
+mod macos;
 
 const SERVICE: &str = "proofline";
 
@@ -220,6 +221,14 @@ enum KeychainFailure {
 
 impl From<Error> for KeychainFailure {
     fn from(error: Error) -> Self {
+        #[cfg(target_os = "macos")]
+        if let Some(unreachable) = macos::keychain_unreachable(&error) {
+            return if unreachable {
+                Self::Unreachable(error.to_string())
+            } else {
+                Self::Refused(error.to_string())
+            };
+        }
         match error {
             // The Secret Service reports a missing or silent session bus as a
             // platform failure, and a locked collection as no storage access.
@@ -255,6 +264,29 @@ fn platform_store() -> keyring_core::Result<Arc<CredentialStore>> {
 /// Opens the keychain. Opening the Linux Secret Service connects to the
 /// session bus, so this runs inside [`blocking`].
 type OpenKeychain = dyn Fn() -> keyring_core::Result<Arc<CredentialStore>> + Send + Sync;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Legacy,
+    DeveloperId,
+}
+
+impl Layout {
+    fn account(self, origin: &Origin) -> String {
+        match self {
+            Self::Legacy => Records::key(origin),
+            Self::DeveloperId => format!("{}#developer-id-sign-ins", origin.as_key()),
+        }
+    }
+
+    fn accounts(self, origin: &Origin) -> Vec<String> {
+        let mut keys = Records::keychain_keys(origin);
+        if self == Self::DeveloperId {
+            keys.push(self.account(origin));
+        }
+        keys
+    }
+}
 
 /// Every sign-in the keychain holds for one console origin, in one record.
 /// Each sign-in is still chosen on its own: no lookup falls back to another.
@@ -303,21 +335,58 @@ impl Records {
     /// The origin's record as the keychain holds it now, or `None` for one
     /// that does not parse. An origin without a record may still have the
     /// entries of an earlier release, which [`Self::adopt`] moves into one.
-    fn fetch(store: &CredentialStore, origin: &Origin) -> keyring_core::Result<Option<Self>> {
+    fn fetch(
+        store: &CredentialStore,
+        origin: &Origin,
+        layout: Layout,
+    ) -> keyring_core::Result<Option<Self>> {
         match store
-            .build(SERVICE, &Self::key(origin), None)?
+            .build(SERVICE, &layout.account(origin), None)?
             .get_password()
         {
             Ok(raw) => Ok(serde_json::from_str(&raw).ok()),
-            Err(Error::NoEntry) => Self::adopt(store, origin).map(Some),
+            Err(Error::NoEntry) => Self::adopt(store, origin, layout),
             Err(error) => Err(error),
         }
+    }
+
+    fn adopt(
+        store: &CredentialStore,
+        origin: &Origin,
+        layout: Layout,
+    ) -> keyring_core::Result<Option<Self>> {
+        if layout == Layout::DeveloperId {
+            match store
+                .build(SERVICE, &Self::key(origin), None)?
+                .get_password()
+            {
+                Ok(raw) => {
+                    let Ok(records) = serde_json::from_str::<Self>(&raw) else {
+                        return Ok(None);
+                    };
+                    // Creating a fresh native item gives it the verified creator's
+                    // designated requirement. Updating the old item keeps its ACL.
+                    store
+                        .build(SERVICE, &layout.account(origin), None)?
+                        .set_password(&raw)?;
+                    delete_keys(store, &Self::keychain_keys(origin))?;
+                    return Ok(Some(records));
+                }
+                Err(Error::NoEntry) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Self::adopt_slots(store, origin, layout).map(Some)
     }
 
     /// Moves the sign-ins an earlier release filed under one entry each into
     /// the origin's record, so only the first run after an update reads them.
     /// An entry that does not parse holds no usable sign-in and goes too.
-    fn adopt(store: &CredentialStore, origin: &Origin) -> keyring_core::Result<Self> {
+    fn adopt_slots(
+        store: &CredentialStore,
+        origin: &Origin,
+        layout: Layout,
+    ) -> keyring_core::Result<Self> {
         let mut records = Self::default();
         let mut found = false;
         for slot in Slot::ALL {
@@ -334,7 +403,7 @@ impl Records {
             }
         }
         if found {
-            records.put(store, origin)?;
+            records.put(store, origin, layout)?;
             delete_keys(store, &Slot::keys(origin))?;
         }
         Ok(records)
@@ -342,11 +411,16 @@ impl Records {
 
     /// Writes the record. Once it holds no sign-in, removes it instead, with
     /// any entry a still-running earlier release has filed since [`Self::adopt`].
-    fn put(&self, store: &CredentialStore, origin: &Origin) -> keyring_core::Result<()> {
+    fn put(
+        &self,
+        store: &CredentialStore,
+        origin: &Origin,
+        layout: Layout,
+    ) -> keyring_core::Result<()> {
         if *self == Self::default() {
-            return delete_keys(store, &Self::keychain_keys(origin)).map(drop);
+            return delete_keys(store, &layout.accounts(origin)).map(drop);
         }
-        let entry = store.build(SERVICE, &Self::key(origin), None)?;
+        let entry = store.build(SERVICE, &layout.account(origin), None)?;
         let raw = serde_json::to_string(self)
             .map_err(|_| Error::Invalid("record".to_owned(), "not serializable".to_owned()))?;
         entry.set_password(&raw)
@@ -367,6 +441,7 @@ enum Kept {
 /// file.
 struct Stores {
     keychain: Arc<OpenKeychain>,
+    layout: fn() -> keyring_core::Result<Layout>,
     #[cfg(unix)]
     file: Box<dyn Fn() -> Result<file::CredentialFile, CredentialError> + Send + Sync>,
     /// The keychain's answer for each origin this process asked about. The
@@ -380,6 +455,10 @@ impl Stores {
     fn platform() -> &'static Self {
         static PLATFORM: LazyLock<Stores> = LazyLock::new(|| Stores {
             keychain: Arc::new(platform_store),
+            #[cfg(target_os = "macos")]
+            layout: macos::layout,
+            #[cfg(not(target_os = "macos"))]
+            layout: || Ok(Layout::Legacy),
             #[cfg(unix)]
             file: Box::new(file::CredentialFile::for_user),
             kept: tokio::sync::Mutex::default(),
@@ -391,20 +470,26 @@ impl Stores {
     async fn with_keychain<T: Send + 'static>(
         &self,
         origin: &Origin,
-        call: impl FnOnce(&CredentialStore) -> keyring_core::Result<T> + Send + 'static,
+        call: impl FnOnce(&CredentialStore, Layout) -> keyring_core::Result<T> + Send + 'static,
     ) -> keyring_core::Result<T> {
         let open = Arc::clone(&self.keychain);
+        let layout = self.layout;
         #[cfg(unix)]
-        let recovery = (self.file)().ok().map(|file| (file, origin.clone()));
+        let (file, origin) = ((self.file)(), origin.clone());
         #[cfg(not(unix))]
         let _ = origin;
         blocking(move || {
+            let layout = layout()?;
             let store = open()?;
             #[cfg(unix)]
-            if let Some((file, origin)) = recovery {
-                file.recover(&origin, store.as_ref())?;
+            match file {
+                Ok(file) => return file.with_keychain(&origin, store.as_ref(), layout, call),
+                Err(error) if layout == Layout::DeveloperId => {
+                    return Err(Error::NoStorageAccess(Box::new(error)));
+                }
+                Err(_) => {}
             }
-            call(store.as_ref())
+            call(store.as_ref(), layout)
         })
         .await
     }
@@ -425,7 +510,9 @@ impl Stores {
         }
         let subject = origin.clone();
         let answer = match self
-            .with_keychain(origin, move |store| Records::fetch(store, &subject))
+            .with_keychain(origin, move |store, layout| {
+                Records::fetch(store, &subject, layout)
+            })
             .await
         {
             Ok(Some(records)) => Kept::Records(Arc::new(records)),
@@ -449,12 +536,12 @@ impl Stores {
         let mut kept = self.kept.lock().await;
         let subject = origin.clone();
         let result = self
-            .with_keychain(origin, move |store| {
-                let current = Records::fetch(store, &subject)?;
+            .with_keychain(origin, move |store, layout| {
+                let current = Records::fetch(store, &subject, layout)?;
                 let mut records = current.clone().unwrap_or_default();
                 let outcome = change(&mut records);
                 if current.as_ref() != Some(&records) {
-                    records.put(store, &subject)?;
+                    records.put(store, &subject, layout)?;
                 }
                 Ok((records, outcome))
             })
@@ -586,46 +673,69 @@ pub async fn load(
     .await
 }
 
-/// Native MCP commands resolve the organization of an explicit token as usual.
-pub(crate) async fn mcp_credential(
+async fn mcp_credential_with_prefix(
     origin: &Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
+    prefix: &str,
 ) -> anyhow::Result<Credential> {
     if token.is_some() {
         return Ok(load(origin, token, org).await?);
     }
     let stores = Stores::platform();
-    let (credential, from_clerk) = stored_mcp(stores, origin, org, "proofline ").await?;
+    let (credential, from_clerk) = stored_mcp(stores, origin, org, prefix).await?;
     if from_clerk && expired_at(credential.expires_at, device::now()) {
-        return Ok(load_slot(
+        let (stored, source) = stored_for_with_prefix(
             stores,
             origin,
             Slot::Clerk(Resource::Mcp),
-            None,
             Some(credential.organization_id),
+            prefix,
         )
-        .await?);
+        .await?;
+        return Ok(stored.into_credential(source).0);
     }
     Ok(credential)
+}
+
+/// The credential native MCP commands use; an explicit token resolves its
+/// organization as usual. Its `login --mcp` recovery names the running
+/// `program`, `origin` and explicit `ca_cert`, and adds `--org` once.
+pub(crate) async fn deployment_mcp_credential(
+    origin: &Origin,
+    token: Option<SecretString>,
+    org: Option<Uuid>,
+    program: &str,
+    ca_cert: Option<&std::path::Path>,
+) -> anyhow::Result<Credential> {
+    let prefix = mcp_prefix(program, origin, ca_cert);
+    mcp_credential_with_prefix(origin, token, org, &prefix).await
 }
 
 /// `setup status` and `setup candidates` read with the browser-delegated setup
 /// grant `init` stored, so the commands it prints need no MCP sign-in beside a
 /// Clerk API sign-in. Only an unexpired grant holding `setup:write` for `org`,
 /// or for its own organization when none is named, is selected; any other
-/// case, and an explicit token, resolves as [`mcp_credential`] does.
+/// case, and an explicit token, resolves as [`deployment_mcp_credential`] does.
 pub(crate) async fn setup_read_credential(
     origin: &Origin,
     token: Option<SecretString>,
     org: Option<Uuid>,
+    program: &str,
+    ca_cert: Option<&std::path::Path>,
 ) -> anyhow::Result<Credential> {
     if token.is_none()
         && let Some(grant) = setup_grant(Stores::platform(), origin, org).await?
     {
         return Ok(grant);
     }
-    mcp_credential(origin, token, org).await
+    deployment_mcp_credential(origin, token, org, program, ca_cert).await
+}
+
+/// The command prefix setup reads use for `login --mcp`
+/// recovery messages. Omits `--org` because callers append `--org <target>`.
+fn mcp_prefix(program: &str, origin: &Origin, ca_cert: Option<&std::path::Path>) -> String {
+    crate::setup::program_prefix(program, Some(origin), None, ca_cert)
 }
 
 async fn setup_grant(
@@ -644,133 +754,6 @@ async fn setup_grant(
                     .is_some_and(|scope| scope.split_whitespace().any(|held| held == "setup:write"))
         })
         .map(|(stored, source)| stored.into_credential(source).0))
-}
-
-/// The bridge's token and the message that answers its HTTP 401.
-pub(crate) struct McpSignIn {
-    pub(crate) token: SecretString,
-    pub(crate) renew: String,
-    pub(crate) command: Option<String>,
-    pub(crate) clerk_organization: Option<Uuid>,
-    /// The bridge refreshes the token before sending a message past this time.
-    pub(crate) clerk_expires_at: Option<u64>,
-}
-
-/// The stdio bridge passes an explicit token through without organization
-/// discovery. The renewal command starts with `program`, the shell word that
-/// runs this CLI, and names `ca_cert`, a root bundle the bridge was given on
-/// its command line, so the sign-in reaches Proofline through the same proxy.
-pub(crate) async fn mcp_token(
-    origin: &Origin,
-    token: Option<SecretString>,
-    org: Option<Uuid>,
-    program: &str,
-    ca_cert: Option<&std::path::Path>,
-) -> anyhow::Result<McpSignIn> {
-    const RESTART: &str = "then restart the agent's MCP server";
-    if let Some(token) = token {
-        return Ok(McpSignIn {
-            token,
-            renew: format!(
-                "Proofline refused PROOFLINE_TOKEN with HTTP 401 because it is expired, revoked or malformed; replace PROOFLINE_TOKEN in the agent's environment, {RESTART}"
-            ),
-            command: None,
-            clerk_organization: None,
-            clerk_expires_at: None,
-        });
-    }
-    // A Clerk MCP sign-in is renewed by its own command: a plain
-    // `proofline login` would store an API sign-in, which the bridge does not use.
-    let prefix = crate::setup::program_prefix(program, Some(origin), None, ca_cert);
-    let (credential, from_clerk) = stored_mcp(Stores::platform(), origin, org, &prefix).await?;
-    let command = if from_clerk {
-        format!("{prefix}login --mcp --org {}", credential.organization_id)
-    } else {
-        let mut command = format!("{prefix}login --org {}", credential.organization_id);
-        for scope in credential
-            .scope
-            .as_deref()
-            .unwrap_or_default()
-            .split_whitespace()
-        {
-            if scope
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || matches!(byte, b':' | b'_' | b'-' | b'.'))
-            {
-                let _ = write!(command, " --scope {scope}");
-            }
-        }
-        command
-    };
-    Ok(McpSignIn {
-        token: credential.token,
-        renew: format!(
-            "Proofline refused the sign-in for {origin} with HTTP 401 because it expired or was revoked; run `{command}`, {RESTART}"
-        ),
-        command: Some(command),
-        clerk_organization: from_clerk.then_some(credential.organization_id),
-        clerk_expires_at: credential.expires_at.filter(|_| from_clerk),
-    })
-}
-
-impl McpSignIn {
-    /// Refresh only the bridge's original MCP slot and organization. Re-read
-    /// first in case another process has already rotated its refresh token.
-    pub(crate) async fn refresh(&mut self, origin: &Origin) -> anyhow::Result<bool> {
-        let Some(org) = self.clerk_organization else {
-            return Ok(false);
-        };
-        let stores = Stores::platform();
-        let Some((stored, _)) =
-            read(stores, origin, Slot::Clerk(Resource::Mcp), Read::Again).await?
-        else {
-            return Ok(false);
-        };
-        if stored.organization_id != org {
-            return Ok(false);
-        }
-        let fresh = if stored.token == self.token.expose_secret() || expired(&stored, device::now())
-        {
-            match renewed(stores, origin, Resource::Mcp, stored).await {
-                Ok((next, _)) => next,
-                Err(Unrenewed::Refused) => return Ok(false),
-                Err(Unrenewed::Store(error)) => return Err(error.into()),
-                Err(Unrenewed::Failed(reason)) => {
-                    anyhow::bail!("could not renew the MCP sign-in ({reason})")
-                }
-            }
-        } else {
-            stored
-        };
-        self.token = SecretString::from(fresh.token);
-        self.clerk_expires_at = fresh.expires_at;
-        Ok(true)
-    }
-}
-
-/// Whether a sign-in the MCP bridge would select is stored for `origin`, read
-/// as [`stored_mcp`] selects it but with no renewal or request: an expired
-/// Clerk sign-in still counts, since the bridge renews it.
-pub(crate) async fn has_mcp_sign_in(origin: &Origin) -> Result<bool, CredentialError> {
-    has_mcp_sign_in_at(Stores::platform(), origin).await
-}
-
-async fn has_mcp_sign_in_at(stores: &Stores, origin: &Origin) -> Result<bool, CredentialError> {
-    if read(stores, origin, Slot::Clerk(Resource::Mcp), Read::Once)
-        .await?
-        .is_some()
-    {
-        return Ok(true);
-    }
-    if read(stores, origin, Slot::Clerk(Resource::Api), Read::Once)
-        .await?
-        .is_some()
-    {
-        return Ok(false);
-    }
-    Ok(read(stores, origin, Slot::Device, Read::Once)
-        .await?
-        .is_some())
 }
 
 /// The stored MCP sign-in, and whether it is the Clerk record. A refusal
@@ -925,6 +908,16 @@ async fn stored_for(
     slot: Slot,
     organization: Option<Uuid>,
 ) -> Result<(Stored, Source), CredentialError> {
+    stored_for_with_prefix(stores, origin, slot, organization, "proofline ").await
+}
+
+async fn stored_for_with_prefix(
+    stores: &Stores,
+    origin: &Origin,
+    slot: Slot,
+    organization: Option<Uuid>,
+    prefix: &str,
+) -> Result<(Stored, Source), CredentialError> {
     let remembered = stores.remembers(origin).await;
     let mut found = read(stores, origin, slot, Read::Once).await?;
     if let (Slot::Clerk(_), true, Some((stored, _))) = (slot, remembered, &found)
@@ -940,9 +933,9 @@ async fn stored_for(
         && expired(&stored, device::now())
     {
         let renew = match resource {
-            Resource::Api => format!("proofline login --org {}", stored.organization_id),
+            Resource::Api => format!("{prefix}login --org {}", stored.organization_id),
             Resource::Mcp => format!(
-                "proofline login --mcp --org {}",
+                "{prefix}login --mcp --org {}",
                 organization.unwrap_or(stored.organization_id)
             ),
         };
@@ -1509,7 +1502,7 @@ mod organization_tests {
 mod resource_tests {
     use std::any::Any;
     use std::os::unix::fs::PermissionsExt as _;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use keyring_core::api::{CredentialApi, CredentialStoreApi};
     use keyring_core::{Entry, mock};
@@ -1540,6 +1533,7 @@ mod resource_tests {
     struct Counting {
         inner: Arc<CredentialStore>,
         reads: Arc<AtomicUsize>,
+        refuse_legacy: Arc<AtomicBool>,
     }
 
     impl CredentialStoreApi for Counting {
@@ -1561,6 +1555,9 @@ mod resource_tests {
             Ok(Entry::new_with_credential(Arc::new(Counted {
                 entry,
                 reads: Arc::clone(&self.reads),
+                refuse_legacy: user
+                    .ends_with("#sign-ins")
+                    .then(|| Arc::clone(&self.refuse_legacy)),
             })))
         }
 
@@ -1572,6 +1569,7 @@ mod resource_tests {
     struct Counted {
         entry: Entry,
         reads: Arc<AtomicUsize>,
+        refuse_legacy: Option<Arc<AtomicBool>>,
     }
 
     impl CredentialApi for Counted {
@@ -1581,6 +1579,15 @@ mod resource_tests {
 
         fn get_secret(&self) -> keyring_core::Result<Vec<u8>> {
             self.reads.fetch_add(1, Ordering::SeqCst);
+            if self
+                .refuse_legacy
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            {
+                return Err(Error::NoStorageAccess(Box::new(std::io::Error::other(
+                    "legacy item approval refused",
+                ))));
+            }
             self.entry.get_secret()
         }
 
@@ -1607,19 +1614,23 @@ mod resource_tests {
         root: tempfile::TempDir,
         keychain: Arc<CredentialStore>,
         reads: Arc<AtomicUsize>,
+        refuse_legacy: Arc<AtomicBool>,
     }
 
     impl Fixture {
         fn new() -> Self {
             let reads = Arc::new(AtomicUsize::new(0));
+            let refuse_legacy = Arc::new(AtomicBool::new(false));
             let keychain: Arc<CredentialStore> = Arc::new(Counting {
                 inner: mock::Store::new().unwrap(),
                 reads: Arc::clone(&reads),
+                refuse_legacy: Arc::clone(&refuse_legacy),
             });
             Self {
                 root: tempfile::tempdir().unwrap(),
                 keychain,
                 reads,
+                refuse_legacy,
             }
         }
 
@@ -1661,6 +1672,7 @@ mod resource_tests {
             let store = Arc::clone(&self.keychain);
             let directory = self.root.path().join("proofline");
             Stores {
+                layout: || Ok(Layout::Legacy),
                 keychain: Arc::new(move || match keychain {
                     Keychain::Answers => Ok(Arc::clone(&store)),
                     Keychain::Unreachable => Err(Error::PlatformFailure(failure())),
@@ -2041,7 +2053,6 @@ mod resource_tests {
     /// Everything one process asks about an origin's sign-ins: what `status`,
     /// an API command, a native MCP command and the bridge select.
     async fn every_lookup(stores: &Stores, origin: &Origin) -> (Option<String>, Option<String>) {
-        let _ = has_mcp_sign_in_at(stores, origin).await.unwrap();
         let token = |credential: Credential| credential.token.expose_secret().to_owned();
         let mut selected = (None, None);
         for _ in 0..2 {
@@ -2117,6 +2128,71 @@ mod resource_tests {
                 assert!(fixture.entry(&key).is_none(), "{key}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn the_signed_layout_moves_an_approved_record_but_never_a_refused_one() {
+        let fixture = Fixture::new();
+        let origin = origin("signed.example");
+        let old_key = Records::key(&origin);
+        let new_key = Layout::DeveloperId.account(&origin);
+        let new_process = || Stores {
+            layout: || Ok(Layout::DeveloperId),
+            ..fixture.stores(Keychain::Answers)
+        };
+        let mut credentials = serde_json::Map::new();
+        let later = device::now() + 3600;
+        for (slot, token) in [
+            ("device", "device"),
+            ("clerk_api", "api"),
+            ("clerk_mcp", "mcp"),
+        ] {
+            let stored = Stored::from(&credential(token, "reviews:read", later));
+            credentials.insert(slot.to_owned(), serde_json::to_value(stored).unwrap());
+        }
+        credentials.insert("unknown".to_owned(), serde_json::Value::Bool(true));
+        let original = serde_json::to_string(&credentials).unwrap();
+        fixture
+            .keychain
+            .build(SERVICE, &old_key, None)
+            .unwrap()
+            .set_password(&original)
+            .unwrap();
+
+        fixture.refuse_legacy.store(true, Ordering::SeqCst);
+        let refused = new_process();
+        assert!(matches!(
+            refused.kept(&origin, Read::Once).await,
+            Kept::Failed(KeychainFailure::Refused(_))
+        ));
+        assert!(matches!(
+            refused.kept(&origin, Read::Once).await,
+            Kept::Failed(KeychainFailure::Refused(_))
+        ));
+        assert_eq!(fixture.reads(), 2); // missing destination, then one refusal
+        assert!(fixture.entry(&new_key).is_none());
+        fixture.refuse_legacy.store(false, Ordering::SeqCst);
+        assert_eq!(fixture.entry(&old_key).as_deref(), Some(original.as_str()));
+
+        let approved = new_process();
+        assert!(matches!(
+            approved.kept(&origin, Read::Once).await,
+            Kept::Records(_)
+        ));
+        assert_eq!(fixture.entry(&new_key).as_deref(), Some(original.as_str()));
+        assert!(fixture.entry(&old_key).is_none());
+
+        // The next bridges need neither a legacy read nor a second read.
+        fixture.reads();
+        let (one, two) = (new_process(), new_process());
+        let expected = (Some("api".to_owned()), Some("mcp".to_owned()));
+        assert_eq!(
+            tokio::join!(every_lookup(&one, &origin), every_lookup(&two, &origin)),
+            (expected.clone(), expected)
+        );
+        assert_eq!(fixture.reads(), 2);
+        assert!(remove_in(&one, &origin).await.unwrap().proofline);
+        assert!(fixture.entry(&new_key).is_none());
     }
 
     #[tokio::test]

@@ -447,12 +447,12 @@
         "operation_id": "get_config",
         "parameters": [
           {
-            "description": "Also return the source of each effective value.",
+            "description": "Also return each effective value\u2019s source and the ignored file settings.",
             "in": "query",
             "name": "explain",
             "schema": {
               "default": false,
-              "description": "Also return the source of each effective value.",
+              "description": "Also return each effective value\u2019s source and the ignored file settings.",
               "type": "boolean"
             },
             "style": "form"
@@ -495,12 +495,12 @@
             "style": "simple"
           },
           {
-            "description": "Also return the source of each effective value.",
+            "description": "Also return each effective value\u2019s source and the ignored file settings.",
             "in": "query",
             "name": "explain",
             "schema": {
               "default": false,
-              "description": "Also return the source of each effective value.",
+              "description": "Also return each effective value\u2019s source and the ignored file settings.",
               "type": "boolean"
             },
             "style": "form"
@@ -673,11 +673,11 @@
             "style": "form"
           },
           {
-            "description": "Return the repositories overriding this organization key.",
+            "description": "Return the repositories overriding this organization key, whose\n agent_review_policy differs from the default, or with `premerge_checks`\n those with an active pre-merge check of their own.",
             "in": "query",
             "name": "key",
             "schema": {
-              "description": "Return the repositories overriding this organization key.",
+              "description": "Return the repositories overriding this organization key, whose\n agent_review_policy differs from the default, or with `premerge_checks`\n those with an active pre-merge check of their own.",
               "type": [
                 "string",
                 "null"
@@ -1343,6 +1343,70 @@
         "token_scope": "org:read"
       }
     ],
+    "env list": [
+      {
+        "method": "GET",
+        "operation_id": "list_environments",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/environments",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "env status": [
+      {
+        "method": "GET",
+        "operation_id": "get_environment_sync_status",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "env_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/environments/{env_id}/sync-status",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
     "follows list": [
       {
         "method": "GET",
@@ -1645,6 +1709,118 @@
           }
         ],
         "path": "/v2/orgs/{org_id}/learnings",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "memory list": [
+      {
+        "method": "GET",
+        "operation_id": "list_organization_memory",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "The `next_cursor` of the page before this one.",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "description": "The `next_cursor` of the page before this one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "query",
+            "name": "repository_id",
+            "schema": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/memory/tree",
+        "request_body": null,
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "target": "organization",
+        "token_scope": "org:read"
+      }
+    ],
+    "memory show": [
+      {
+        "method": "GET",
+        "operation_id": "get_organization_memory_file",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "in": "query",
+            "name": "change_sha",
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "description": "A `history_position` or `next_history_cursor` from an earlier response. The read\n then answers from that snapshot and page.",
+            "in": "query",
+            "name": "history_cursor",
+            "schema": {
+              "description": "A `history_position` or `next_history_cursor` from an earlier response. The read\n then answers from that snapshot and page.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "style": "form"
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "style": "form"
+          }
+        ],
+        "path": "/v2/orgs/{org_id}/memory/file",
         "request_body": null,
         "security": [
           {

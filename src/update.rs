@@ -112,8 +112,9 @@ pub fn on_invocation() {
 
 /// Arguments whose commands print for a script, Git or a long-running
 /// session, so an update notice there would corrupt what they read.
-const QUIET_ARGUMENTS: [&str; 21] = [
+const QUIET_ARGUMENTS: [&str; 22] = [
     "reviews",
+    "walkthrough",
     "routing",
     "rules-applied",
     "run",
@@ -437,7 +438,7 @@ fn verify(archive: &[u8], sums: &[u8], name: &str) -> anyhow::Result<()> {
     {
         bail!("SHA256SUMS has an invalid or duplicate archive digest");
     }
-    if format!("{:x}", Sha256::digest(archive)) != expected.to_ascii_lowercase() {
+    if hex::encode(Sha256::digest(archive)) != expected.to_ascii_lowercase() {
         bail!("download does not match SHA256SUMS; nothing was installed");
     }
     Ok(())

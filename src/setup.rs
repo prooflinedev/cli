@@ -1,7 +1,7 @@
 //! Setup from a shell: the hosted setup reads, and the setup instructions.
 
 use std::ffi::OsStr;
-use std::io::{IsTerminal as _, Write as _};
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::{
     Verdict,
     api::Http,
-    credentials::{self, Credential, Source},
+    credentials::Credential,
     mcp,
     origin::{DEFAULT_ORIGIN, Origin},
     render,
@@ -27,6 +27,24 @@ pub(crate) const GUIDE: &str = include_str!("setup_guide.md");
 const STATUS_TOOL: &str = "get_setup_status";
 const GITLAB_NEXT: &str =
     "Open or update a merge request in a selected GitLab project with code reviews enabled.";
+
+pub(crate) fn browser_url(
+    origin: &Origin,
+    organization: Option<&str>,
+    org: Option<Uuid>,
+) -> url::Url {
+    match (organization, org) {
+        (Some(name), _) => {
+            // The console takes the whole group path as one slug, including subgroups.
+            let (provider, slug) = name
+                .strip_prefix("gitlab/")
+                .map_or(("github", name), |group| ("gitlab", group));
+            origin.join(["orgs", provider, slug, "setup"])
+        }
+        (None, Some(id)) => origin.join(["orgs", "by-id", &id.to_string(), "setup"]),
+        (None, None) => origin.join(["orgs"]),
+    }
+}
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
@@ -66,43 +84,103 @@ impl Command {
         }
     }
 
-    /// Prints a read's answer. `target` is the organization a printed
-    /// command must name with `--org`: `None` when a stored sign-in already
-    /// selects it. `ca_cert` is the bundle it must name with `--ca-cert`, from
-    /// [`explicit_ca_cert`]. `style` paints the candidate list.
+    /// Prints a read's answer using the same CLI and target for status follow-ups.
     pub(crate) fn print_result(
         &self,
         result: &Value,
         verdict: Verdict,
-        origin: &Origin,
-        target: Option<Uuid>,
-        ca_cert: Option<&Path>,
+        prefix: &str,
+        organization: Uuid,
         style: Style,
     ) -> anyhow::Result<Verdict> {
-        if let Self::Candidates { query, json } = self
-            && verdict == Verdict::Done
-            && !tools::prints_json(*json, std::io::stdout().is_terminal())
+        let mut stdout = std::io::stdout().lock();
+        let mut stderr = std::io::stderr().lock();
+        self.write_result(
+            result,
+            verdict,
+            prefix,
+            organization,
+            style,
+            std::io::stdout().is_terminal(),
+            &mut stdout,
+            &mut stderr,
+        )
+    }
+
+    fn write_result(
+        &self,
+        result: &Value,
+        verdict: Verdict,
+        prefix: &str,
+        organization: Uuid,
+        style: Style,
+        is_terminal: bool,
+        stdout: &mut dyn std::io::Write,
+        stderr: &mut dyn std::io::Write,
+    ) -> anyhow::Result<Verdict> {
+        let wants_json = match self {
+            Self::Status { json } => *json,
+            Self::Candidates { json, .. } => tools::prints_json(*json, is_terminal),
+            Self::Guide => false,
+        };
+        if verdict != Verdict::Done {
+            if wants_json {
+                serde_json::to_writer_pretty(&mut *stdout, result)?;
+                writeln!(stdout)?;
+            } else {
+                // `config::call_as` already printed `NOT_AUTHENTICATED`, `NOT_AUTHORIZED`,
+                // and `PRIVATE_BETA_REQUIRED` guidance to stderr. Surface other tool errors
+                // concisely without dumping the raw MCP envelope to stdout.
+                let code = result
+                    .pointer("/structuredContent/error/code")
+                    .and_then(Value::as_str);
+                if !matches!(
+                    code,
+                    Some("NOT_AUTHENTICATED" | "NOT_AUTHORIZED" | "PRIVATE_BETA_REQUIRED")
+                ) && let Some(message) = result
+                    .pointer("/structuredContent/error/message")
+                    .and_then(Value::as_str)
+                {
+                    writeln!(stderr, "{}", one_line(message))?;
+                }
+            }
+            return Ok(verdict);
+        }
+        if let Self::Candidates { query, .. } = self
+            && !wants_json
         {
             let lines = render::setup_candidates(result, query.as_deref(), style)?;
-            let mut stdout = std::io::stdout().lock();
             for line in lines {
                 writeln!(stdout, "{line}")?;
             }
         } else if matches!(self, Self::Status { json: false })
-            && verdict == Verdict::Done
             && let Some(lines) = status_command_lines(
                 status_data(result),
-                &program_prefix("proofline", Some(origin), target, ca_cert),
-                Layout::for_stdout(),
+                prefix,
+                organization,
+                if is_terminal {
+                    Layout::Blocks
+                } else {
+                    Layout::Lines
+                },
             )?
         {
-            let mut stdout = std::io::stdout().lock();
             for line in lines {
                 writeln!(stdout, "{line}")?;
             }
+            let rungs = OptionalRungs::read(status_data(result)).map(|rungs| rungs.lines());
+            if let Some(rungs) = rungs.filter(|rungs| !rungs.is_empty()) {
+                if is_terminal {
+                    writeln!(stdout)?;
+                }
+                for line in rungs {
+                    writeln!(stdout, "{line}")?;
+                }
+            }
         } else {
-            // Older servers omit gaps. Their original status still carries readiness and blockers.
-            tools::json(result)?;
+            // `--json`, piped candidates, or older servers that omit `gaps` on `Verdict::Done`.
+            serde_json::to_writer_pretty(&mut *stdout, result)?;
+            writeln!(stdout)?;
         }
         Ok(verdict)
     }
@@ -127,14 +205,12 @@ impl Layout {
     }
 }
 
-/// Read the hosted setup status for the already resolved sign-in. The hosted
-/// tool authorizes the read again, even if the earlier delegation check
-/// reported an active grant.
+/// Read the hosted setup status with `credential`, the sign-in whose active
+/// setup delegation `proofline status` just read. No stored MCP sign-in is
+/// consulted, so a separate one cannot replace that grant or its organization.
+/// The hosted tool authorizes the read again, and its refusal is final.
 pub(crate) async fn read_status(http: &Http, credential: &Credential) -> anyhow::Result<Value> {
-    let token = (credential.source == Source::Environment).then(|| credential.token.clone());
-    let credential =
-        credentials::mcp_credential(http.origin(), token, Some(credential.organization_id)).await?;
-    let result = mcp::call(http, &credential, STATUS_TOOL, json!({})).await?;
+    let result = mcp::call(http, credential, STATUS_TOOL, json!({})).await?;
     if result.get("isError").and_then(Value::as_bool) == Some(true) {
         anyhow::bail!("the server refused setup status");
     }
@@ -236,18 +312,32 @@ pub(crate) fn status_lines(
 }
 
 /// What `proofline setup status` and `proofline status` print: the recorded
-/// first-review status ahead of [`status_lines`]. When the first-review status
-/// appears, omit the empty gap message. `None` when an older server sends no
-/// gap list.
+/// first-review status, or the browser step that confirms a closed pull
+/// request's first review in `organization` ([`first_review_step`]), ahead of
+/// [`status_lines`]. When the first-review status appears, omit the empty gap
+/// message. `None` when an older server sends no gap list.
 pub(crate) fn status_command_lines(
     status: &Value,
     prefix: &str,
+    organization: Uuid,
     layout: Layout,
 ) -> anyhow::Result<Option<Vec<String>>> {
     let Some(mut lines) = status_lines(status, prefix, layout)? else {
         return Ok(None);
     };
     let mut review = first_review_lines(status, prefix, layout);
+    if review.is_empty()
+        && let FirstReviewStep::Browser(page) = first_review_step(status, organization)
+    {
+        review = match layout {
+            Layout::Lines => vec![format!("First review  {CLOSED_FIRST_REVIEW}.  {page}")],
+            Layout::Blocks => vec![
+                "First review  not done".to_owned(),
+                format!("  {CLOSED_FIRST_REVIEW}:"),
+                format!("    {page}"),
+            ],
+        };
+    }
     if let Some(connection) = gitlab_connection(status) {
         review.insert(0, connection.to_owned());
     }
@@ -265,6 +355,100 @@ pub(crate) fn status_command_lines(
         review.append(&mut lines);
     }
     Ok(Some(review))
+}
+
+/// The state the status read's `rungs` records for one setup rung.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RungState {
+    NotStarted,
+    InProgress,
+    AttentionRequired,
+    Complete,
+}
+
+impl RungState {
+    fn read(rung: &Value) -> Option<Self> {
+        Some(match rung["state"].as_str()? {
+            "not_started" => Self::NotStarted,
+            "in_progress" => Self::InProgress,
+            "attention_required" => Self::AttentionRequired,
+            "complete" => Self::Complete,
+            _ => return None,
+        })
+    }
+}
+
+/// Rungs 2 to 4 from the status read's `rungs`. Each is `None` when the
+/// server omits it or sends a state this release does not know.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OptionalRungs {
+    pub(crate) settings_file: Option<RungState>,
+    /// The repository whose `.proofline.yaml` needs attention, by full name.
+    pub(crate) attention_repository: Option<String>,
+    pub(crate) slack: Option<RungState>,
+    pub(crate) cloud_evidence: Option<RungState>,
+}
+
+impl OptionalRungs {
+    /// `None` when an older server omits `rungs`.
+    pub(crate) fn read(status: &Value) -> Option<Self> {
+        let rungs = status.get("rungs")?.as_array()?;
+        let step = |name: &str| rungs.iter().find(|rung| rung["step"] == name);
+        let settings_file = step("settings_file");
+        Some(Self {
+            settings_file: settings_file.and_then(RungState::read),
+            attention_repository: settings_file
+                .and_then(|rung| rung.pointer("/attention_repository/full_name"))
+                .and_then(Value::as_str)
+                .map(one_line),
+            slack: step("slack").and_then(RungState::read),
+            cloud_evidence: step("cloud_evidence").and_then(RungState::read),
+        })
+    }
+
+    /// The repository Rung 2's commands name while its file needs attention.
+    pub(crate) fn settings_attention(&self) -> Option<&str> {
+        match self.settings_file? {
+            RungState::AttentionRequired => self.attention_repository.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Rung 2's state after `Repository YAML: `, naming the repository that
+    /// needs attention.
+    pub(crate) fn settings_file_state(&self) -> Option<String> {
+        Some(match self.settings_file? {
+            RungState::AttentionRequired => self.attention_repository.as_ref().map_or_else(
+                || "needs attention.".to_owned(),
+                |repository| format!("needs attention in {repository}."),
+            ),
+            state => rung_state(state).to_owned(),
+        })
+    }
+
+    /// The `setup status` lines for the rungs the server reports.
+    fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(state) = self.settings_file_state() {
+            lines.push(format!("Rung 2  Repository YAML: {state}"));
+        }
+        if let Some(state) = self.slack {
+            lines.push(format!("Rung 3  Slack: {}", rung_state(state)));
+        }
+        if let Some(state) = self.cloud_evidence {
+            lines.push(format!("Rung 4  Cloud evidence: {}", rung_state(state)));
+        }
+        lines
+    }
+}
+
+const fn rung_state(state: RungState) -> &'static str {
+    match state {
+        RungState::NotStarted => "not started.",
+        RungState::InProgress => "in progress.",
+        RungState::AttentionRequired => "needs attention.",
+        RungState::Complete => "done.",
+    }
 }
 
 /// Only a recorded GitLab status identifies a GitLab organization. Older
@@ -375,6 +559,76 @@ pub(crate) fn first_review_lines(status: &Value, prefix: &str, layout: Layout) -
             format!("    {command}"),
         ],
     }
+}
+
+/// Why no open pull request appears for Rung 1 when only a closed one
+/// qualifies. The browser previews that pull request and confirms its review
+/// with the person's session; the terminal never requests it.
+pub(crate) const CLOSED_FIRST_REVIEW: &str = "No open pull request can take the first review. The First review step in the browser shows a recently closed one and asks you to confirm its review";
+
+/// How a person starts the first review once none is recorded.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FirstReviewStep {
+    /// A GitLab connection, missing repository access or an unfinished
+    /// repository import comes first; the gaps name it.
+    Blocked,
+    /// Only a recently closed pull request qualifies: the console's First
+    /// review step for the organization confirms its review.
+    Browser(String),
+    /// Find an open pull request and request its review.
+    Candidates,
+}
+
+/// The next first-review step from a status read, for the organization the
+/// read was made for. A closed-only candidate leads to the browser when the
+/// status carries an HTTPS console address; without one, or from an older
+/// server without `first_review_closed_only`, the person looks for an open
+/// pull request. Callers ask only when no review is complete, running or
+/// stopped.
+pub(crate) fn first_review_step(status: &Value, organization: Uuid) -> FirstReviewStep {
+    let page = (status["first_review_closed_only"] == true)
+        .then(|| first_review_page(status, organization))
+        .flatten();
+    let needs_repository_access = status["gaps"].as_array().is_some_and(|gaps| {
+        gaps.iter().any(|gap| match gap["code"].as_str() {
+            Some("GITHUB_APP_NOT_INSTALLED" | "GITHUB_APP_SUSPENDED" | "NO_REPOSITORY_ACCESS") => {
+                true
+            }
+            // These gaps also have GitHub actions, but can coexist with an
+            // open candidate in a repository the App still reaches.
+            Some("GITHUB_PERMISSIONS_PENDING" | "REPOSITORY_ACCESS_LOST") => page.is_some(),
+            _ => false,
+        })
+    });
+    let import_unfinished = status["blockers"].as_array().is_some_and(|blockers| {
+        blockers.iter().any(|blocker| {
+            matches!(
+                blocker["code"].as_str(),
+                Some("GITHUB_IMPORT_RUNNING" | "GITHUB_IMPORT_FAILED")
+            )
+        })
+    });
+    if gitlab_connection(status).is_some() || needs_repository_access || import_unfinished {
+        FirstReviewStep::Blocked
+    } else if let Some(page) = page {
+        FirstReviewStep::Browser(page)
+    } else {
+        FirstReviewStep::Candidates
+    }
+}
+
+/// The console's First review step for the organization, on the origin of
+/// the status read's console address. None when that address is missing, not
+/// HTTPS or not a URL.
+fn first_review_page(status: &Value, organization: Uuid) -> Option<String> {
+    let console = status["console_url"]
+        .as_str()
+        .filter(|address| address.starts_with("https://"))
+        .and_then(|address| url::Url::parse(address).ok())?;
+    Some(format!(
+        "{}/orgs/by-id/{organization}/setup?step=review",
+        console.origin().ascii_serialization()
+    ))
 }
 
 /// The gaps with the missing-App gap turned into the owner's step while a
@@ -600,19 +854,38 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        DEFAULT_ORIGIN, GUIDE, Layout, Origin, command_prefix, gap_list_lines,
-        status_command_lines, status_data, status_lines,
+        CLOSED_FIRST_REVIEW, DEFAULT_ORIGIN, FirstReviewStep, GUIDE, Layout, Origin, browser_url,
+        command_prefix, first_review_step, gap_list_lines, status_command_lines, status_data,
+        status_lines,
     };
     use crate::Cli;
 
     const ORG: Uuid = Uuid::from_u128(1);
 
     #[test]
+    fn browser_setup_keeps_the_organization_in_one_path_segment() {
+        let origin = Origin::parse("https://console.enterprise.example").unwrap();
+        for (name, expected) in [
+            ("acme", "/orgs/github/acme/setup"),
+            ("gitlab/team", "/orgs/gitlab/team/setup"),
+            ("gitlab/team/cloud", "/orgs/gitlab/team%2Fcloud/setup"),
+            ("gitlab/team/a?b#c", "/orgs/gitlab/team%2Fa%3Fb%23c/setup"),
+        ] {
+            assert_eq!(browser_url(&origin, Some(name), None).path(), expected);
+        }
+        assert_eq!(
+            browser_url(&origin, None, Some(ORG)).as_str(),
+            format!("https://console.enterprise.example/orgs/by-id/{ORG}/setup")
+        );
+        assert_eq!(browser_url(&origin, None, None).path(), "/orgs");
+    }
+
+    #[test]
     fn gitlab_readiness_requires_a_connection_and_review_policy() {
         let mut status =
             json!({"gaps":[],"blockers":[],"code_review":"ON","gitlab_connection":"DISCONNECTED"});
         let lines = |status: &serde_json::Value| {
-            status_command_lines(status, "proofline ", Layout::Lines)
+            status_command_lines(status, "proofline ", ORG, Layout::Lines)
                 .unwrap()
                 .unwrap()
                 .join(" ")
@@ -628,6 +901,99 @@ mod tests {
         assert!(lines(&status).contains("First merge request review complete."));
     }
 
+    /// #82589: a closed-only first review names the organization's browser
+    /// step at a terminal and through a pipe, on the console origin's host.
+    #[test]
+    fn a_closed_first_review_names_the_organizations_browser_step() {
+        let other = Uuid::from_u128(2);
+        let status = |console: serde_json::Value| {
+            json!({"gaps": [], "blockers": [], "first_pull_request_review_complete": false,
+                   "first_review_closed_only": true, "console_url": console})
+        };
+        let custom = status(json!(
+            "https://console.enterprise.example:8443/orgs/github/acme?x=1"
+        ));
+        let page =
+            format!("https://console.enterprise.example:8443/orgs/by-id/{other}/setup?step=review");
+        assert_eq!(
+            status_command_lines(&custom, "proofline ", other, Layout::Blocks)
+                .unwrap()
+                .unwrap(),
+            [
+                "First review  not done".to_owned(),
+                format!("  {CLOSED_FIRST_REVIEW}:"),
+                format!("    {page}"),
+            ]
+        );
+        assert_eq!(
+            status_command_lines(&custom, "proofline ", other, Layout::Lines)
+                .unwrap()
+                .unwrap(),
+            [format!("First review  {CLOSED_FIRST_REVIEW}.  {page}")]
+        );
+        assert_eq!(
+            first_review_step(&custom, ORG),
+            FirstReviewStep::Browser(format!(
+                "https://console.enterprise.example:8443/orgs/by-id/{ORG}/setup?step=review"
+            ))
+        );
+        assert!(!CLOSED_FIRST_REVIEW.contains("proofline "));
+        // Without a usable HTTPS console address, or from an older server,
+        // the person looks for an open pull request instead.
+        for console in [
+            json!("http://console.example/orgs/github/acme"),
+            json!("https://"),
+            json!("not a url"),
+            json!(null),
+        ] {
+            assert_eq!(
+                first_review_step(&status(console.clone()), ORG),
+                FirstReviewStep::Candidates
+            );
+            assert_eq!(
+                status_command_lines(&status(console), "proofline ", ORG, Layout::Lines)
+                    .unwrap()
+                    .unwrap(),
+                ["Setup has no gaps."]
+            );
+        }
+        let mut old = status(json!("https://console.example"));
+        old.as_object_mut()
+            .unwrap()
+            .remove("first_review_closed_only");
+        assert_eq!(first_review_step(&old, ORG), FirstReviewStep::Candidates);
+        // Repository access, an unfinished import and GitLab come first.
+        for code in [
+            "NO_REPOSITORY_ACCESS",
+            "GITHUB_PERMISSIONS_PENDING",
+            "REPOSITORY_ACCESS_LOST",
+        ] {
+            let mut blocked = status(json!("https://console.example"));
+            blocked["gaps"] = json!([{"code": code, "scope": {"kind": "organization"},
+                                      "sentence": "Grant access.", "command": "proofline init"}]);
+            assert_eq!(first_review_step(&blocked, ORG), FirstReviewStep::Blocked);
+            let lines = status_command_lines(&blocked, "proofline ", ORG, Layout::Lines)
+                .unwrap()
+                .unwrap();
+            assert!(!lines.join(" ").contains("browser"), "{lines:?}");
+        }
+        let mut importing = status(json!("https://console.example"));
+        importing["blockers"] = json!([{"code": "GITHUB_IMPORT_RUNNING"}]);
+        assert_eq!(first_review_step(&importing, ORG), FirstReviewStep::Blocked);
+        let mut gitlab = status(json!("https://console.example"));
+        gitlab["gitlab_connection"] = json!("DISCONNECTED");
+        assert_eq!(first_review_step(&gitlab, ORG), FirstReviewStep::Blocked);
+        // A recorded review keeps its place.
+        let mut complete = status(json!("https://console.example"));
+        complete["first_pull_request_review_complete"] = json!(true);
+        assert_eq!(
+            status_command_lines(&complete, "proofline ", ORG, Layout::Lines)
+                .unwrap()
+                .unwrap(),
+            ["First pull request review complete."]
+        );
+    }
+
     #[test]
     fn a_terminal_puts_the_stopped_first_review_in_a_block_above_the_gaps() {
         let review = Uuid::from_u128(9);
@@ -637,7 +1003,7 @@ mod tests {
             "blockers":[], "first_pull_request_review_complete":false,
             "stopped_first_review":{"review_id":review, "outcome":"FAILED"},
         });
-        let lines = status_command_lines(&status, "proofline ", Layout::Blocks)
+        let lines = status_command_lines(&status, "proofline ", ORG, Layout::Blocks)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -670,7 +1036,7 @@ mod tests {
                 status["code_review"] = json!(policy);
             }
             let lines = |layout| {
-                status_command_lines(&status, &prefix, layout)
+                status_command_lines(&status, &prefix, ORG, layout)
                     .unwrap()
                     .unwrap()
             };
@@ -926,7 +1292,7 @@ mod tests {
             let example = example.strip_suffix("` |").unwrap();
             assert!(example.starts_with("proofline "), "{example}");
             let args = example.split_ascii_whitespace().map(|arg| match arg {
-                "REPOSITORY_ID" | "APPROVAL_ID" | "CHANGE_ID" | "REVIEW_ID" => {
+                "REPOSITORY_ID" | "APPROVAL_ID" | "CHANGE_ID" | "REVIEW_ID" | "ENVIRONMENT_ID" => {
                     "00000000-0000-0000-0000-000000000003"
                 }
                 other => other,
@@ -941,5 +1307,197 @@ mod tests {
                 assert_eq!(setup.request().map(|(name, _)| name), Some(tool));
             }
         }
+    }
+
+    #[test]
+    fn human_mode_error_omits_raw_mcp_json_while_json_and_legacy_done_keep_it() {
+        use super::{Command, Value, Verdict};
+        let plain = crate::style::Color::Never.stdout();
+
+        let error_envelope = json!({
+            "isError": true,
+            "content": [{"type": "text", "text": "raw"}],
+            "structuredContent": {
+                "ok": false,
+                "error": {
+                    "code": "NOT_AUTHENTICATED",
+                    "message": "The browser sign-in ended.",
+                    "retryable": false
+                }
+            }
+        });
+
+        // Human `setup status` on NOT_AUTHENTICATED writes no raw MCP JSON to stdout.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let verdict = Command::Status { json: false }
+            .write_result(
+                &error_envelope,
+                Verdict::Blocked,
+                "proofline ",
+                ORG,
+                plain,
+                true,
+                &mut out,
+                &mut err,
+            )
+            .unwrap();
+        assert_eq!(verdict, Verdict::Blocked);
+        assert!(
+            out.is_empty(),
+            "unexpected stdout: {}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(
+            err.is_empty(),
+            "NOT_AUTHENTICATED already printed by call_as"
+        );
+
+        // Human `setup status` on other error codes surfaces the one-line message on stderr only.
+        let other_error = json!({
+            "isError": true,
+            "structuredContent": {
+                "ok": false,
+                "error": {"code": "INTERNAL_ERROR", "message": "Backend\nunavailable."}
+            }
+        });
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        Command::Status { json: false }
+            .write_result(
+                &other_error,
+                Verdict::Blocked,
+                "proofline ",
+                ORG,
+                plain,
+                false,
+                &mut out,
+                &mut err,
+            )
+            .unwrap();
+        assert!(out.is_empty());
+        assert_eq!(String::from_utf8_lossy(&err), "Backend unavailable.\n");
+
+        // `--json` still prints the full MCP JSON envelope on error.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        Command::Status { json: true }
+            .write_result(
+                &error_envelope,
+                Verdict::Blocked,
+                "proofline ",
+                ORG,
+                plain,
+                true,
+                &mut out,
+                &mut err,
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out).unwrap(),
+            error_envelope
+        );
+        assert!(err.is_empty());
+
+        // Older server omitting `gaps` on Verdict::Done still falls back to JSON.
+        let legacy_done = json!({"structuredContent": {"ok": true, "data": {"ready": true}}});
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let verdict = Command::Status { json: false }
+            .write_result(
+                &legacy_done,
+                Verdict::Done,
+                "proofline ",
+                ORG,
+                plain,
+                true,
+                &mut out,
+                &mut err,
+            )
+            .unwrap();
+        assert_eq!(verdict, Verdict::Done);
+        assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), legacy_done);
+        assert!(err.is_empty());
+    }
+
+    /// Snapshots of `setup status` for each reported rung state and for a
+    /// server that omits `rungs`, at a terminal and through a pipe.
+    #[test]
+    fn setup_status_prints_the_optional_rung_states() {
+        use super::Command;
+        use crate::Verdict;
+        use serde_json::Value;
+
+        let print = |rungs: Option<Value>, is_terminal: bool| {
+            let mut data = json!({"gaps": [], "blockers": []});
+            if let Some(rungs) = rungs {
+                data["rungs"] = rungs;
+            }
+            let result = json!({"structuredContent": {"ok": true, "data": data}});
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            Command::Status { json: false }
+                .write_result(
+                    &result,
+                    Verdict::Done,
+                    "proofline ",
+                    ORG,
+                    crate::style::Color::Never.stdout(),
+                    is_terminal,
+                    &mut out,
+                    &mut err,
+                )
+                .unwrap();
+            assert!(err.is_empty());
+            String::from_utf8(out).unwrap()
+        };
+        let rungs = |settings: &str, slack: &str, cloud: &str| {
+            let mut settings_file = json!({"rung": 2, "step": "settings_file", "state": settings});
+            if settings == "attention_required" {
+                settings_file["attention_repository"] = json!({"id": Uuid::from_u128(9),
+                    "name": "api", "full_name": "acme/api", "source_provider": "gitlab"});
+            }
+            json!([
+                {"rung": 0, "step": "sign_in", "state": "complete"},
+                {"rung": 1, "step": "first_review", "state": "not_started"},
+                settings_file,
+                {"rung": 3, "step": "slack", "state": slack},
+                {"rung": 4, "step": "cloud_evidence", "state": cloud},
+            ])
+        };
+
+        assert_eq!(print(None, true), "Setup has no gaps.\n");
+        assert_eq!(
+            print(
+                Some(rungs("not_started", "not_started", "not_started")),
+                false
+            ),
+            "Setup has no gaps.\n\
+             Rung 2  Repository YAML: not started.\n\
+             Rung 3  Slack: not started.\n\
+             Rung 4  Cloud evidence: not started.\n"
+        );
+        assert_eq!(
+            print(
+                Some(rungs("attention_required", "not_started", "in_progress")),
+                true
+            ),
+            "Setup has no gaps.\n\
+             \n\
+             Rung 2  Repository YAML: needs attention in acme/api.\n\
+             Rung 3  Slack: not started.\n\
+             Rung 4  Cloud evidence: in progress.\n"
+        );
+        assert_eq!(
+            print(Some(rungs("complete", "complete", "complete")), false),
+            "Setup has no gaps.\n\
+             Rung 2  Repository YAML: done.\n\
+             Rung 3  Slack: done.\n\
+             Rung 4  Cloud evidence: done.\n"
+        );
+        // A file that needs attention in a repository the read no longer names.
+        let mut unnamed = rungs("attention_required", "complete", "complete");
+        unnamed[2]
+            .as_object_mut()
+            .unwrap()
+            .remove("attention_repository");
+        assert!(
+            print(Some(unnamed), false).contains("Rung 2  Repository YAML: needs attention.\n")
+        );
     }
 }

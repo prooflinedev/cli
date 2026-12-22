@@ -44,15 +44,26 @@ fn mcp_request_timeout() -> Duration {
     MCP_REQUEST_TIMEOUT
 }
 
-/// Actionable guidance appended to a `private_beta_required` refusal when the
-/// server's detail does not already direct an administrator to Private beta settings.
-pub(crate) const PRIVATE_BETA_GUIDANCE: &str =
-    "An organization administrator can request access in Settings → Organization → Private beta.";
+/// Shared by command help, human-readable beta refusals and conditional hints.
+pub(crate) const PRIVATE_BETA_GUIDANCE: &str = "An organization administrator can open Settings → Workspace → General & Notifications → Private beta, \
+     select “Show features in private beta” and choose “Request access” for the feature.";
+
+/// Formats [`PRIVATE_BETA_GUIDANCE`] as a subordinate clause naming one
+/// feature (for example `"Verify"`), so conditional hints reuse the same
+/// request steps once without asserting admission status.
+pub(crate) fn private_beta_request_for(feature: &str) -> String {
+    let steps = PRIVATE_BETA_GUIDANCE
+        .strip_prefix("An ")
+        .and_then(|rest| rest.strip_suffix(" for the feature."))
+        .expect("PRIVATE_BETA_GUIDANCE starts with `An ` and ends with ` for the feature.`");
+    format!("an {steps} for {feature}.")
+}
 
 /// Formats a `private_beta_required` refusal so it always tells an organization
 /// administrator where to request access, without duplicating guidance the
 /// server already supplied.
 pub(crate) fn format_private_beta_message(detail: &str) -> String {
+    const WORKSPACE_PATH: &str = "Settings → Workspace → General & Notifications → Private beta";
     let cleaned = one_line(detail);
     let trimmed = cleaned.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("forbidden") {
@@ -60,12 +71,14 @@ pub(crate) fn format_private_beta_message(detail: &str) -> String {
             "This feature is in private beta for this organization. {PRIVATE_BETA_GUIDANCE}"
         );
     }
-    if trimmed.contains("Settings → Organization → Private beta")
-        || trimmed.contains("Settings -> Organization -> Private beta")
+    if trimmed.contains(WORKSPACE_PATH)
+        || trimmed.contains("Settings -> Workspace -> General & Notifications -> Private beta")
     {
         return trimmed.to_owned();
     }
     for legacy_suffix in [
+        "An organization administrator can request access in Settings → Organization → Private beta.",
+        "An organization administrator can request access in Settings -> Organization -> Private beta.",
         "An organization administrator can request access in Settings → Private beta.",
         "An organization administrator can request access in Settings -> Private beta.",
         "An organization administrator can request access in the console.",
@@ -80,6 +93,15 @@ pub(crate) fn format_private_beta_message(detail: &str) -> String {
             } else {
                 format!("{prefix} {PRIVATE_BETA_GUIDANCE}")
             };
+        }
+    }
+    // Keep instructions phrased differently by the server, updating only the path.
+    for old_path in [
+        "Settings → Organization → Private beta",
+        "Settings -> Organization -> Private beta",
+    ] {
+        if trimmed.contains(old_path) {
+            return trimmed.replace(old_path, WORKSPACE_PATH);
         }
     }
     if trimmed.ends_with(['.', '!', '?']) {
@@ -204,16 +226,6 @@ pub(crate) enum McpHttpError {
 }
 
 impl McpHttpError {
-    pub(crate) fn category(&self) -> &'static str {
-        match self {
-            Self::Http(_) => "http",
-            Self::Timeout => "timeout",
-            Self::Transport => "transport",
-            Self::Protocol => "protocol",
-            Self::TooLarge => "response_size",
-        }
-    }
-
     fn transport(error: &reqwest::Error) -> Self {
         if error.is_timeout() {
             Self::Timeout
@@ -1375,7 +1387,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        ApiError, PRIVATE_BETA_GUIDANCE, format_private_beta_message, private_beta_tool_refusal,
+        ApiError, PRIVATE_BETA_GUIDANCE, format_private_beta_message, private_beta_request_for,
+        private_beta_tool_refusal,
     };
 
     fn problem(status: u16, detail: &str, code: Option<&str>) -> ApiError {
@@ -1399,10 +1412,31 @@ mod tests {
             format_private_beta_message("Fixes require private beta admission"),
             format!("Fixes require private beta admission. {PRIVATE_BETA_GUIDANCE}")
         );
-        let already_guided = "Slack is in private beta. An organization administrator can request access in Settings → Organization → Private beta.";
-        assert_eq!(format_private_beta_message(already_guided), already_guided);
-        let ascii_guided = "Fixes are in private beta. An organization administrator can request access in Settings -> Organization -> Private beta.";
-        assert_eq!(format_private_beta_message(ascii_guided), ascii_guided);
+        for old_path in [
+            "Settings → Organization → Private beta",
+            "Settings -> Organization -> Private beta",
+        ] {
+            let detail = format!(
+                "Slack is in private beta. An organization administrator can request access in {old_path}."
+            );
+            assert_eq!(
+                format_private_beta_message(&detail),
+                "Slack is in private beta. An organization administrator can open Settings → Workspace → General & Notifications → Private beta, select “Show features in private beta” and choose “Request access” for the feature."
+            );
+            let detail = format!("Fixes are in private beta. Open {old_path} to request access.");
+            assert_eq!(
+                format_private_beta_message(&detail),
+                "Fixes are in private beta. Open Settings → Workspace → General & Notifications → Private beta to request access."
+            );
+        }
+        for current_path in [
+            "Settings → Workspace → General & Notifications → Private beta",
+            "Settings -> Workspace -> General & Notifications -> Private beta",
+        ] {
+            let detail =
+                format!("Fixes are in private beta. Open {current_path} to request access.");
+            assert_eq!(format_private_beta_message(&detail), detail);
+        }
         assert_eq!(
             format_private_beta_message(
                 "Investigations are in private beta for this organization. An organization administrator can request access in the console."
@@ -1436,6 +1470,10 @@ mod tests {
         assert_eq!(
             format_private_beta_message("Fixes\u{1b}[2J\nare in private beta."),
             format!("Fixes\u{FFFD}[2J are in private beta. {PRIVATE_BETA_GUIDANCE}")
+        );
+        assert_eq!(
+            private_beta_request_for("Verify"),
+            "an organization administrator can open Settings → Workspace → General & Notifications → Private beta, select “Show features in private beta” and choose “Request access” for Verify."
         );
     }
 

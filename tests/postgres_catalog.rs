@@ -1,7 +1,7 @@
 //! `proofline postgres-catalog` against a loopback stand-in for Proofline and
 //! the GitHub Actions OIDC issuer: the snapshot psql prints is uploaded
-//! unchanged under the job's identity, and the database credential never
-//! leaves the job.
+//! unchanged under the GitHub Actions or GitLab CI job's identity, and the
+//! database credential never leaves the job.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt as _;
@@ -10,22 +10,25 @@ use std::process::Output;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
-use axum::extract::RawQuery;
+use axum::extract::{Path as Route, RawQuery};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 const BINDING: &str = "0190f3a0-0000-7000-8000-0000000000b1";
 const UPLOAD: &str = "0190f3a0-0000-7000-8000-0000000000c1";
 const IDENTITY: &str = "signed-job-identity";
-const DOCUMENT: &str = r#"{"tables": [], "complete": true, "observed_at_ms": 1767225600000, "connection_limits": {"max_connections": 100, "reserved_connections": 3}}"#;
+const DOCUMENT: &str = r#"{"tables": [], "sequences": [], "complete": true, "observed_at_ms": 1767225600000, "connection_limits": {"max_connections": 100, "reserved_connections": 3}}"#;
 
 /// One upload the stand-in received.
 #[derive(Debug, Clone)]
 struct Received {
+    /// The CI provider segment of the upload route.
+    provider: String,
     authorization: String,
     content_type: String,
     query: Option<String>,
@@ -52,9 +55,12 @@ async fn proofline(answers: Answers) -> (String, Arc<Mutex<Vec<Received>>>) {
             }),
         )
         .route(
-            "/api/v1/ci/github-actions/postgres-catalog",
+            "/api/v1/ci/{provider}/postgres-catalog",
             post(
-                move |headers: HeaderMap, RawQuery(query): RawQuery, body: Bytes| {
+                move |Route(provider): Route<String>,
+                      headers: HeaderMap,
+                      RawQuery(query): RawQuery,
+                      body: Bytes| {
                     let recorded = Arc::clone(&recorded);
                     let answers = answers.clone();
                     async move {
@@ -66,6 +72,7 @@ async fn proofline(answers: Answers) -> (String, Arc<Mutex<Vec<Received>>>) {
                                 .unwrap_or_default()
                         };
                         recorded.push(Received {
+                            provider,
                             authorization: text(header::AUTHORIZATION),
                             content_type: text(header::CONTENT_TYPE),
                             query,
@@ -93,17 +100,48 @@ fn accepted(created: bool) -> Value {
     })
 }
 
+/// The CI job a command runs in.
+enum Job<'a> {
+    /// Neither GitHub Actions nor GitLab CI.
+    None,
+    /// A GitHub Actions job whose OIDC issuer the stand-in plays.
+    GitHubActions,
+    /// A GitLab CI job with this `PROOFLINE_ID_TOKEN`, if any.
+    GitLab(Option<&'a str>),
+}
+
 /// Runs the CLI with libpq's environment `pg` and, when `origin` is given,
 /// inside a GitHub Actions job whose OIDC issuer the stand-in plays.
 async fn cli(origin: Option<&str>, pg: &[(&str, &str)], args: &[&str]) -> Output {
+    let job = if origin.is_some() {
+        Job::GitHubActions
+    } else {
+        Job::None
+    };
+    run(origin.unwrap_or("http://127.0.0.1:1"), &job, pg, args).await
+}
+
+/// An unsigned GitLab ID token whose claims name `origin`'s CI audience.
+fn gitlab_id_token(origin: &str) -> String {
+    let encode = |part: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(part);
+    format!(
+        "{}.{}.signature",
+        encode("{}"),
+        encode(&json!({ "aud": format!("{origin}/ci") }).to_string())
+    )
+}
+
+async fn run(origin: &str, job: &Job<'_>, pg: &[(&str, &str)], args: &[&str]) -> Output {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofline"));
     command
-        .args(["--base-url", origin.unwrap_or("http://127.0.0.1:1")])
+        .args(["--base-url", origin])
         .args(args)
         .env("PROOFLINE_NO_UPDATE_CHECK", "1")
         .env_remove("PROOFLINE_TOKEN")
         .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
         .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+        .env_remove("GITLAB_CI")
+        .env_remove("PROOFLINE_ID_TOKEN")
         .env_remove("DATABASE_URL")
         .kill_on_drop(true);
     for name in [
@@ -119,13 +157,22 @@ async fn cli(origin: Option<&str>, pg: &[(&str, &str)], args: &[&str]) -> Output
         command.env_remove(name);
     }
     command.envs(pg.iter().copied());
-    if let Some(origin) = origin {
-        command
-            .env(
-                "ACTIONS_ID_TOKEN_REQUEST_URL",
-                format!("{origin}/github/token"),
-            )
-            .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runner-secret");
+    match job {
+        Job::None => {}
+        Job::GitHubActions => {
+            command
+                .env(
+                    "ACTIONS_ID_TOKEN_REQUEST_URL",
+                    format!("{origin}/github/token"),
+                )
+                .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runner-secret");
+        }
+        Job::GitLab(token) => {
+            command.env("GITLAB_CI", "true");
+            if let Some(token) = token {
+                command.env("PROOFLINE_ID_TOKEN", token);
+            }
+        }
     }
     tokio::time::timeout(std::time::Duration::from_secs(120), command.output())
         .await
@@ -211,6 +258,7 @@ async fn upload_sends_the_job_identity_and_the_exact_snapshot_and_prints_the_upl
     // The 503 was retried once with the same body.
     assert_eq!(received.len(), 3);
     for upload in &received {
+        assert_eq!(upload.provider, "github-actions");
         assert_eq!(upload.authorization, format!("Bearer {IDENTITY}"));
         assert_eq!(upload.content_type, "application/json");
         assert_eq!(
@@ -219,6 +267,85 @@ async fn upload_sends_the_job_identity_and_the_exact_snapshot_and_prints_the_upl
         );
         assert_eq!(upload.body, DOCUMENT.as_bytes());
     }
+}
+
+#[tokio::test]
+async fn a_gitlab_job_uploads_with_its_id_token_to_the_gitlab_route() {
+    let directory = tempfile::tempdir().unwrap();
+    let psql = fake_psql(directory.path(), &format!("printf '%s\\n' '{DOCUMENT}'"));
+    let psql = psql.to_str().unwrap();
+    let (origin, received) = proofline(vec![
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({ "title": "Too Many Requests", "status": 429 }),
+        ),
+        (StatusCode::ACCEPTED, accepted(true)),
+        (StatusCode::OK, accepted(false)),
+    ])
+    .await;
+    let token = gitlab_id_token(&origin);
+    let args = [
+        "postgres-catalog",
+        "upload",
+        "--binding",
+        BINDING,
+        "--psql",
+        psql,
+    ];
+    let job = Job::GitLab(Some(&token));
+    let output = run(&origin, &job, &[], &args).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), format!("{UPLOAD}\n"));
+    // A retry of the same job returns the same upload.
+    let output = run(&origin, &job, &[], &args).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), format!("{UPLOAD}\n"));
+    assert!(text(&output.stderr).contains("already had"));
+
+    let received = received.lock().unwrap().clone();
+    // The 429 was retried once with the same body and token.
+    assert_eq!(received.len(), 3);
+    for upload in &received {
+        assert_eq!(upload.provider, "gitlab");
+        assert_eq!(upload.authorization, format!("Bearer {token}"));
+        assert_eq!(upload.content_type, "application/json");
+        assert_eq!(
+            upload.query.as_deref(),
+            Some(&*format!("binding_id={BINDING}"))
+        );
+        assert_eq!(upload.body, DOCUMENT.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn a_gitlab_job_without_its_id_token_is_told_the_entry_and_reads_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let psql = fake_psql(directory.path(), &format!("printf '%s\\n' '{DOCUMENT}'"));
+    let psql = psql.to_str().unwrap();
+    let (origin, received) = proofline(vec![(StatusCode::ACCEPTED, accepted(true))]).await;
+    let args = [
+        "postgres-catalog",
+        "upload",
+        "--binding",
+        BINDING,
+        "--psql",
+        psql,
+    ];
+    let foreign = gitlab_id_token("https://app.proofline.sh");
+    for token in [None, Some(foreign.as_str())] {
+        let output = run(&origin, &Job::GitLab(token), &[], &args).await;
+        let stderr = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "id_tokens: {{ PROOFLINE_ID_TOKEN: {{ aud: {origin}/ci }} }}"
+            )),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(&foreign), "{stderr}");
+    }
+    assert!(!directory.path().join("args").exists());
+    assert!(received.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -236,10 +363,11 @@ async fn upload_refuses_outside_github_actions_and_does_not_retry_a_conflict() {
     ];
     let output = cli(None, &[], &args).await;
     assert_eq!(output.status.code(), Some(1));
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("permissions: id-token: write"), "{stderr}");
     assert!(
-        text(&output.stderr).contains("permissions: id-token: write"),
-        "{}",
-        text(&output.stderr)
+        stderr.contains("id_tokens: { PROOFLINE_ID_TOKEN"),
+        "{stderr}"
     );
     // The database is not read without an identity to upload with.
     assert!(!directory.path().join("args").exists());

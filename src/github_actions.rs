@@ -259,8 +259,18 @@ async fn exchange(
             .query_pairs_mut()
             .append_pair("pull_request_head", head);
     }
+    exchange_at(http, exchange, identity).await
+}
+
+/// Posts a job's signed `identity` to the exchange at `url` and reads the
+/// read credential it grants and the organization the job's repository is in.
+pub(crate) async fn exchange_at(
+    http: &Http,
+    url: url::Url,
+    identity: &SecretString,
+) -> Result<(Uuid, Lease), ApiError> {
     let (reply, _) = http
-        .send(http.post(exchange).bearer_auth(identity.expose_secret()))
+        .send(http.post(url).bearer_auth(identity.expose_secret()))
         .await?;
     if !reply.status.is_success() {
         return Err(http.problem(&reply));
@@ -312,20 +322,31 @@ pub(crate) fn unix_seconds(time: &str) -> Option<i64> {
 
 /// A read credential and when to renew it, on the clock the wait sleeps on.
 #[derive(Debug, Clone)]
-struct Lease {
+pub(crate) struct Lease {
     token: SecretString,
     renew_at: tokio::time::Instant,
 }
 
-/// A job's read credential, renewed by the exchange that granted it: a new
-/// runner identity, the same pull-request head, and the organization the
-/// first exchange named. It sends no review request and is never stored.
+/// The signed identity a job's credential is renewed with.
+#[derive(Debug)]
+pub(crate) enum Job {
+    /// A new runner-issued token and the pull-request head first exchanged.
+    GitHubActions {
+        issuer: Issuer,
+        pull_request_head: Option<String>,
+    },
+    /// The job's one ID token, which GitLab signs for the job's whole run.
+    GitLab(crate::gitlab_ci::Issuer),
+}
+
+/// A job's read credential, renewed by the exchange that granted it with the
+/// job's signed identity, for the organization the first exchange named. It
+/// sends no review request and is never stored.
 #[derive(Debug)]
 pub struct Renewal {
     http: Http,
-    issuer: Issuer,
+    job: Job,
     organization_id: Uuid,
-    pull_request_head: Option<String>,
     lease: tokio::sync::Mutex<Lease>,
 }
 
@@ -336,16 +357,23 @@ impl Renewal {
     pub(crate) async fn token(&self) -> Result<SecretString, ApiError> {
         let mut lease = self.lease.lock().await;
         if tokio::time::Instant::now() >= lease.renew_at {
-            let identity =
-                self.issuer
-                    .token(&self.http)
-                    .await
-                    .map_err(|error| ApiError::Renewal {
-                        reason: error.reason,
-                        transient: error.transient,
-                    })?;
-            let (organization_id, renewed) =
-                exchange(&self.http, &identity, self.pull_request_head.as_deref()).await?;
+            let (organization_id, renewed) = match &self.job {
+                Job::GitHubActions {
+                    issuer,
+                    pull_request_head,
+                } => {
+                    let identity =
+                        issuer
+                            .token(&self.http)
+                            .await
+                            .map_err(|error| ApiError::Renewal {
+                                reason: error.reason,
+                                transient: error.transient,
+                            })?;
+                    exchange(&self.http, &identity, pull_request_head.as_deref()).await?
+                }
+                Job::GitLab(issuer) => crate::gitlab_ci::exchange(&self.http, issuer).await?,
+            };
             if organization_id != self.organization_id {
                 return Err(ApiError::Renewal {
                     reason: format!(
@@ -374,7 +402,22 @@ pub async fn api(
     pull_request_head: Option<&str>,
 ) -> anyhow::Result<Api> {
     let identity = issuer.token(&http).await?;
-    let (organization_id, lease) = exchange(&http, &identity, pull_request_head).await?;
+    let exchanged = exchange(&http, &identity, pull_request_head).await?;
+    let job = Job::GitHubActions {
+        issuer: issuer.clone(),
+        pull_request_head: pull_request_head.map(str::to_owned),
+    };
+    renewing(http, job, organization, exchanged)
+}
+
+/// The review API a job's first exchange grants, in the organization that
+/// exchange named. `organization`, when given, must be that one.
+pub(crate) fn renewing(
+    http: Http,
+    job: Job,
+    organization: Option<Uuid>,
+    (organization_id, lease): (Uuid, Lease),
+) -> anyhow::Result<Api> {
     if let Some(requested) = organization
         && requested != organization_id
     {
@@ -382,28 +425,32 @@ pub async fn api(
     }
     let renewal = Renewal {
         http: http.clone(),
-        issuer: issuer.clone(),
+        job,
         organization_id,
-        pull_request_head: pull_request_head.map(str::to_owned),
         lease: tokio::sync::Mutex::new(lease),
     };
     Ok(Api::renewing(http, Arc::new(renewal), organization_id))
 }
 
-/// A `pull_request` job's request for a withheld review of the head it tests.
-/// Proofline admits it only from the job's own signed identity, when the
-/// person whose action started the run can write the repository and the head
-/// is still the pull request's.
+/// A `pull_request` job's request for a withheld review of the head it tests,
+/// or a GitLab merge request pipeline's. Proofline admits it only from the
+/// job's own signed identity, when the person whose action started the run can
+/// write the repository and the head is still the pull request's.
 #[derive(Debug)]
 pub struct ReviewRequest {
     http: Http,
-    issuer: Issuer,
-    head: String,
+    asking: Asking,
+}
+
+#[derive(Debug)]
+enum Asking {
+    GitHubActions { issuer: Issuer, head: String },
+    GitLab(crate::gitlab_ci::Issuer),
 }
 
 #[derive(Deserialize)]
-struct Requested {
-    review_id: Uuid,
+pub(crate) struct Requested {
+    pub(crate) review_id: Uuid,
 }
 
 impl ReviewRequest {
@@ -413,21 +460,41 @@ impl ReviewRequest {
     pub fn for_event(event: &str, http: Http, issuer: Issuer, head: &str) -> Option<Self> {
         (event == "pull_request").then(|| Self {
             http,
-            issuer,
-            head: head.to_owned(),
+            asking: Asking::GitHubActions {
+                issuer,
+                head: head.to_owned(),
+            },
+        })
+    }
+
+    /// Only a GitLab merge request pipeline: its signed pipeline names the
+    /// merge request whose head the job tests.
+    pub fn for_merge_request(
+        merge_request_pipeline: bool,
+        http: Http,
+        issuer: crate::gitlab_ci::Issuer,
+    ) -> Option<Self> {
+        merge_request_pipeline.then_some(Self {
+            http,
+            asking: Asking::GitLab(issuer),
         })
     }
 
     /// Asks once, with an OIDC token issued for this request, and returns the
     /// review that owns the head, new or existing.
     pub async fn send(&self) -> anyhow::Result<Uuid> {
-        let identity = self.issuer.token(&self.http).await?;
+        let (issuer, head) = match &self.asking {
+            Asking::GitHubActions { issuer, head } => (issuer, head),
+            Asking::GitLab(issuer) => {
+                return crate::gitlab_ci::request_review(&self.http, issuer).await;
+            }
+        };
+        let identity = issuer.token(&self.http).await?;
         let mut url = self
             .http
             .origin()
             .join(["api", "v1", "ci", "github-actions", "review"]);
-        url.query_pairs_mut()
-            .append_pair("pull_request_head", &self.head);
+        url.query_pairs_mut().append_pair("pull_request_head", head);
         let (reply, _) = self
             .http
             .send(self.http.post(url).bearer_auth(identity.expose_secret()))

@@ -12,19 +12,19 @@ use anyhow::bail;
 use clap::{Args, ValueEnum};
 use uuid::Uuid;
 
+use secrecy::SecretString;
+
 use crate::api::Api;
 use crate::github_actions::ProducingRun;
 use crate::model::{CommitDeploy, CommitDeployRollback, RollbackDeploy};
+use crate::origin::Origin;
 use crate::{
     FIRST_POLL_SECONDS, LONGEST_POLL_SECONDS, RepositoryArgs, Verdict, connected_repository,
-    poll_deadline, say, text,
+    github_actions, gitlab_ci, poll_deadline, say, text,
 };
 
 pub(crate) const READ_REFUSAL_HELP: &str = "https://proofline.sh/help/ci-deploy-refused-read/";
 const SAME_RUN: &str = "Proofline records the landing of a run's deploy only after the run completes. Read it from a separate workflow";
-/// Printed with a reading that has no Verify result. The response does not say
-/// why it has none, so the line names the private beta as one cause.
-const PRIVATE_BETA: &str = "Verify is in private beta. If this organization has not joined it, an organization administrator can request access on the Private beta page of the organization's settings.";
 const SELECT_DEPLOY: &str = "Proofline recorded deploys of this commit in more than one Proofline environment. Select the intended deploy with --github-environment, --environment-id, --aws-run, --deployment or --run";
 
 /// How many reads in a row may fail in transport, time out or get a 5xx
@@ -207,13 +207,13 @@ impl CiDeployArgs {
 
     /// The wait in minutes. The day check comes due a day after landing, past
     /// any default a job could mean, so it takes an explicit one, and past
-    /// the six hours a GitHub-hosted job may run, so the refusal names the
-    /// later-run pattern.
+    /// the time most CI jobs may run, so the refusal names the later-run
+    /// pattern.
     pub(crate) fn timeout_minutes(&self) -> anyhow::Result<u64> {
         match (self.timeout, self.until) {
             (Some(minutes), _) => Ok(minutes),
             (None, Until::Day1) => bail!(
-                "--until 1d waits for the check a day after landing; name how long to wait with --timeout MINUTES, such as --timeout 1560. A job on a GitHub-hosted runner is stopped after six hours, before that check is due, so read it from a later run: https://proofline.sh/help/ci-deploy-later-check/"
+                "--until 1d waits for the check a day after landing; name how long to wait with --timeout MINUTES, such as --timeout 1560. A CI job is usually stopped before that check is due, so read it from a later run: https://proofline.sh/help/ci-deploy-later-check/"
             ),
             (None, _) => Ok(DEFAULT_TIMEOUT_MINUTES),
         }
@@ -375,6 +375,38 @@ fn conclude(readings: &[Reading], deadline_passed: bool) -> Option<Verdict> {
         Some(Verdict::Done)
     } else {
         Some(Verdict::NotComplete)
+    }
+}
+
+/// The credential a `ci deploy` job reads deploys with.
+#[derive(Debug)]
+pub(crate) enum JobCredential {
+    /// `PROOFLINE_TOKEN`, or outside a CI job that signs tokens, the stored
+    /// login.
+    Stored(Option<SecretString>),
+    /// The ID token a GitLab CI job declares for this origin.
+    GitLab(gitlab_ci::Issuer),
+    /// The OIDC token GitHub Actions issues the job.
+    GitHubActions(github_actions::Issuer),
+}
+
+impl JobCredential {
+    /// `token` when one is set, else the token the CI job signs: a GitLab
+    /// job's ID token, read through `variable` and refused with the entry to
+    /// add when absent, or a GitHub Actions job's OIDC token.
+    pub(crate) fn choose(
+        token: Option<SecretString>,
+        origin: &Origin,
+        github: Option<github_actions::Issuer>,
+        variable: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Self> {
+        if token.is_some() {
+            return Ok(Self::Stored(token));
+        }
+        if let Some(issuer) = gitlab_ci::Issuer::from_job(origin, variable)? {
+            return Ok(Self::GitLab(issuer));
+        }
+        Ok(github.map_or(Self::Stored(None), Self::GitHubActions))
     }
 }
 
@@ -557,7 +589,7 @@ async fn wait_with_output(
                 );
             }
             if let Some(note) = private_beta_note(&readings, &read.deploys) {
-                say(note);
+                say(&note);
             }
             say(&ended);
             return Ok(verdict);
@@ -598,7 +630,7 @@ fn latest_due<'a>(
     let seconds = pending
         .flat_map(|deploy| &deploy.checkpoints)
         .filter(|check| check.checkpoint == until.api_name())
-        .filter_map(|check| crate::github_actions::unix_seconds(&check.due_at))
+        .filter_map(|check| github_actions::unix_seconds(&check.due_at))
         .map(|due| u64::try_from(due.saturating_sub(started_unix)).unwrap_or(0))
         .max()
         .unwrap_or(0);
@@ -882,16 +914,23 @@ fn has_recorded_verification(deploy: &CommitDeploy) -> bool {
 /// The private beta line, for a commit read where verification evidence is
 /// absent: either a selected deploy has no checks (`UNVERIFIED`), or no deploy
 /// matched and none of the commit's recorded deploys holds a recorded
-/// checkpoint. When another deploy on the commit already has recorded
-/// verification and the job's filters excluded it, omitting the note avoids
-/// suggesting that joining the beta can fix a selector mismatch.
-fn private_beta_note(readings: &[Reading], deploys: &[CommitDeploy]) -> Option<&'static str> {
+/// checkpoint. The response does not say why it has none, so the line names
+/// the private beta conditionally as one cause. When another deploy on the
+/// commit already has recorded verification and the job's filters excluded it,
+/// omitting the note avoids suggesting that joining the beta can fix a
+/// selector mismatch.
+fn private_beta_note(readings: &[Reading], deploys: &[CommitDeploy]) -> Option<String> {
     let absent = if readings.is_empty() {
         !deploys.iter().any(has_recorded_verification)
     } else {
         readings.contains(&Reading::Unverified)
     };
-    absent.then_some(PRIVATE_BETA)
+    absent.then(|| {
+        format!(
+            "Verify is in private beta. If this organization has not joined it, {}",
+            crate::api::private_beta_request_for("Verify")
+        )
+    })
 }
 
 /// The readings of a deploy that can no longer record the named check.
@@ -1031,12 +1070,10 @@ mod tests {
     use axum::routing::{get, post};
     use axum::{Json, Router};
     use clap::Parser as _;
-    use secrecy::SecretString;
     use serde_json::{Value, json};
 
     use super::*;
     use crate::api::Http;
-    use crate::origin::Origin;
     use crate::{CiCommand, Cli, Command, ci_commit, unavailable};
 
     const ORG: &str = "0190f3a0-0000-7000-8000-000000000001";
@@ -1234,11 +1271,11 @@ mod tests {
             );
         let origin = serve(app).await;
         let http = Http::new(Origin::parse(&origin).unwrap()).unwrap();
-        let issuer = crate::github_actions::Issuer::new(
+        let issuer = github_actions::Issuer::new(
             format!("{origin}/issuer").parse().unwrap(),
             SecretString::from("runner-test-token"),
         );
-        let api = crate::github_actions::api(http, &issuer, None, None)
+        let api = github_actions::api(http, &issuer, None, None)
             .await
             .unwrap();
         let verdict = wait_with_output(
@@ -1368,31 +1405,32 @@ mod tests {
     /// deploy on the commit already has a recorded checkpoint gets none.
     #[test]
     fn only_a_commit_without_checks_names_the_private_beta() {
+        const EXPECTED_NOTE: &str = "Verify is in private beta. If this organization has not joined it, an organization administrator can open Settings → Workspace → General & Notifications → Private beta, select “Show features in private beta” and choose “Request access” for Verify.";
+        const BREADCRUMB: &str = "Settings → Workspace → General & Notifications → Private beta";
+
         let verified_json = deploy("deploy:api", &[1], &["HEALTHY"], &[]);
         let mut unverified_json = deploy("deploy:api", &[1], &[], &[]);
         unverified_json["state"] = json!("UNVERIFIED");
         let parsed = |value: &Value| serde_json::from_value::<CommitDeploy>(value.clone()).unwrap();
 
-        assert_eq!(private_beta_note(&[], &[]), Some(PRIVATE_BETA));
-        assert_eq!(
+        for note in [
+            private_beta_note(&[], &[]),
             private_beta_note(&[], &[parsed(&unverified_json)]),
-            Some(PRIVATE_BETA)
-        );
-        assert_eq!(private_beta_note(&[], &[parsed(&verified_json)]), None);
-        assert_eq!(
             private_beta_note(
                 &[Reading::Unverified],
-                &[parsed(&verified_json), parsed(&unverified_json)]
+                &[parsed(&verified_json), parsed(&unverified_json)],
             ),
-            Some(PRIVATE_BETA)
-        );
-        assert_eq!(
             private_beta_note(
                 &[Reading::NoRegression, Reading::Unverified],
-                &[parsed(&verified_json), parsed(&unverified_json)]
+                &[parsed(&verified_json), parsed(&unverified_json)],
             ),
-            Some(PRIVATE_BETA)
-        );
+        ] {
+            let note = note.expect("expected conditional Verify private beta note");
+            assert_eq!(note, EXPECTED_NOTE);
+            assert_eq!(note.matches(BREADCRUMB).count(), 1, "{note}");
+            assert!(!note.contains("Private beta page"), "{note}");
+        }
+        assert_eq!(private_beta_note(&[], &[parsed(&verified_json)]), None);
         for verified in [
             Reading::NoRegression,
             Reading::Regressed,
@@ -2875,5 +2913,66 @@ mod tests {
             Cli::try_parse_from(["proofline", "ci", "deploy", "--attempt", "2"]).is_err(),
             "--attempt names an attempt of --run"
         );
+    }
+
+    /// A GitLab CI job on GitLab.com or a self-managed host reads deploys
+    /// with its ID token, a GitHub Actions job with its OIDC token, and a set
+    /// token wins over both. A GitLab job without the token is refused in
+    /// GitLab's terms.
+    #[test]
+    fn a_ci_deploy_job_reads_with_the_token_its_provider_signs() {
+        use base64::Engine as _;
+        let origin = Origin::parse("https://proofline.acme.example").unwrap();
+        let encode = |part: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(part);
+        let id_token = format!(
+            "{}.{}.signature",
+            encode("{}"),
+            encode(r#"{"aud":"https://proofline.acme.example/ci"}"#)
+        );
+        let job = |server: &'static str, token: Option<String>| {
+            move |name: &str| match name {
+                "GITLAB_CI" => Some("true".to_owned()),
+                "CI_SERVER_URL" => Some(server.to_owned()),
+                gitlab_ci::ID_TOKEN => token.clone(),
+                _ => None,
+            }
+        };
+        let github = || {
+            Some(github_actions::Issuer::new(
+                "https://token.actions.example/issue".parse().unwrap(),
+                SecretString::from("request-token"),
+            ))
+        };
+        for server in ["https://gitlab.com", "https://gitlab.acme.example"] {
+            let chosen =
+                JobCredential::choose(None, &origin, None, job(server, Some(id_token.clone())));
+            assert!(
+                matches!(chosen, Ok(JobCredential::GitLab(_))),
+                "{server}: {chosen:?}"
+            );
+            let refused = JobCredential::choose(None, &origin, None, job(server, None))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.contains("GitLab CI job has no PROOFLINE_ID_TOKEN")
+                    && !refused.contains("GitHub"),
+                "{refused}"
+            );
+            let stored = JobCredential::choose(
+                Some(SecretString::from("plt_token")),
+                &origin,
+                None,
+                job(server, None),
+            );
+            assert!(matches!(stored, Ok(JobCredential::Stored(Some(_)))));
+        }
+        assert!(matches!(
+            JobCredential::choose(None, &origin, github(), |_| None),
+            Ok(JobCredential::GitHubActions(_))
+        ));
+        assert!(matches!(
+            JobCredential::choose(None, &origin, None, |_| None),
+            Ok(JobCredential::Stored(None))
+        ));
     }
 }
