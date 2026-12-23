@@ -2,6 +2,7 @@
 //! its token in the operating system keychain, and reads and requests reviews
 //! through the public review API. It shares no code with the server crate.
 
+mod access;
 mod agent;
 mod annotations;
 pub mod api;
@@ -243,6 +244,7 @@ const COMMAND_GROUPS: [(&str, &[&str]); 5] = [
             "connect",
             "disconnect",
             "env",
+            "access",
             "notifications",
             "follows",
             "secret",
@@ -375,6 +377,19 @@ enum Command {
     /// Needs an `org:read` grant (`org:configure` for `create` and `bind`).
     #[command(subcommand)]
     Env(environments::Command),
+    /// Audit service account keys and repository grants.
+    ///
+    /// Needs an unrestricted `org:read` grant from an organization
+    /// administrator. Reads the whole inventory and reports live keys that are
+    /// unused or about to expire, grants left without a live key, and disabled
+    /// accounts that still hold live keys. Changes nothing.
+    ///
+    /// Exit status:
+    ///   0  the audit is complete
+    ///   3  with `--check`, a service account needs attention
+    ///   1  the request was refused or failed, or the inventory is incomplete
+    #[command(verbatim_doc_comment)]
+    Access(access::AccessArgs),
     /// Ask an administrator to approve removal of a recorded connection.
     Disconnect(connections::DisconnectArgs),
     /// Read and change your own notification choices in the organization.
@@ -1247,6 +1262,7 @@ pub async fn run(cli: Cli, token: Option<SecretString>) -> anyhow::Result<Verdic
         Command::Env(command) => {
             environments::run(origin, token, cli.org, command, color.stdout()).await
         }
+        Command::Access(args) => access::run(origin, token, cli.org, args, color.stdout()).await,
         Command::Disconnect(args) => {
             connections::disconnect(origin, token, cli.org, args, color.stdout()).await
         }

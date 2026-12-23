@@ -743,6 +743,26 @@ The wait keeps the organization and sign-in it started with, even if you
 sign in again. Proofline checks access on every read. If access is denied,
 the command exits 1. Run the command again to use the new sign-in.
 
+### Service account access
+
+```sh
+proofline access [--unused-days DAYS] [--expiring-days DAYS] [--check] [--json]
+```
+
+`proofline access` lists the organization's service accounts with their live
+keys and repository grants, and reports what needs attention:
+
+* a live key not used for `--unused-days`, 90 by default
+* a live key that expires within `--expiring-days`, 14 by default
+* repository grants on an enabled account that has no live key
+* a disabled account with keys that are neither revoked nor expired
+
+A key is live until it is revoked or expires. The command needs an unrestricted
+`org:read` grant from an organization administrator and changes nothing. It
+reads every page before it reports, and fails rather than print a partial audit.
+Add `--check` to exit 3 when an account needs attention, for a scheduled job.
+`--json` prints repository IDs and one `reason` for each problem.
+
 ## Notifications and follows
 
 ```sh
