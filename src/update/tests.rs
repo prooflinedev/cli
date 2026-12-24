@@ -435,6 +435,7 @@ fn release_checker_keeps_proxy_and_ca_settings_but_drops_secrets() {
             "HOME" => Some("/home/dev".into()),
             "HTTPS_PROXY" => Some("http://gateway.example:8080".into()),
             "SSL_CERT_FILE" => Some("/etc/corp/root.pem".into()),
+            "PROOFLINE_CA_CERT" => Some("/etc/corp/proofline-root.pem".into()),
             "PROOFLINE_TOKEN" => Some("must-not-reach-checker".into()),
             _ => None,
         }
@@ -450,7 +451,7 @@ fn release_checker_keeps_proxy_and_ca_settings_but_drops_secrets() {
         .collect();
 
     // 4. Expectation: gateway and certificate are kept...
-    for key in ["HOME", "HTTPS_PROXY", "SSL_CERT_FILE"] {
+    for key in ["HOME", "HTTPS_PROXY", "SSL_CERT_FILE", "PROOFLINE_CA_CERT"] {
         assert!(passed.contains(&key.to_owned()), "{key} was dropped");
     }
     // ...and the secret is still wiped.

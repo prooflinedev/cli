@@ -261,10 +261,11 @@ fn checker_command_from(
         "all_proxy",
         "NO_PROXY",
         "no_proxy",
-        // The company certificate, the same ones src/tls.rs reads.
+        // The company certificate, the same ones src/tls.rs and --ca-cert read.
         "SSL_CERT_FILE",
         "REQUESTS_CA_BUNDLE",
         "NODE_EXTRA_CA_CERTS",
+        "PROOFLINE_CA_CERT",
     ] {
         if let Some(value) = parent(key) {
             command.env(key, value);
