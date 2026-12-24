@@ -236,11 +236,37 @@ fn prepare_check(
 }
 
 fn checker_command(executable: &Path) -> Command {
+    checker_command_from(executable, |key| std::env::var_os(key))
+}
+
+/// As [`checker_command`], reading the invoking environment through `parent`.
+fn checker_command_from(
+    executable: &Path,
+    parent: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Command {
     let mut command = Command::new(executable);
     command.env_clear();
     // Do not pass review tokens or cloud credentials to the release checker.
-    for key in ["HOME", "XDG_CACHE_HOME", "LOCALAPPDATA", "SYSTEMROOT"] {
-        if let Some(value) = std::env::var_os(key) {
+    for key in [
+        "HOME",
+        "XDG_CACHE_HOME",
+        "LOCALAPPDATA",
+        "SYSTEMROOT",
+        // The gateway address, which corporate networks require to reach proofline.sh.
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        // The company certificate, the same ones src/tls.rs reads.
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+    ] {
+        if let Some(value) = parent(key) {
             command.env(key, value);
         }
     }

@@ -426,3 +426,36 @@ fn installed_symlink_is_reported_as_a_symlink() {
         assert!(error.contains("symbolic link"), "{executable:?}: {error}");
     }
 }
+
+#[test]
+fn release_checker_keeps_proxy_and_ca_settings_but_drops_secrets() {
+    // 1. The fake .env list of an employee's computer.
+    let parent = |key: &str| -> Option<std::ffi::OsString> {
+        match key {
+            "HOME" => Some("/home/dev".into()),
+            "HTTPS_PROXY" => Some("http://gateway.example:8080".into()),
+            "SSL_CERT_FILE" => Some("/etc/corp/root.pem".into()),
+            "PROOFLINE_TOKEN" => Some("must-not-reach-checker".into()),
+            _ => None,
+        }
+    };
+
+    // 2. Build (but don't start) the hidden checker with that list.
+    let command = checker_command_from(Path::new("proofline"), parent);
+
+    // 3. Collect the names of the settings the checker would receive.
+    let passed: Vec<String> = command
+        .get_envs()
+        .filter_map(|(key, _)| key.to_str().map(str::to_owned))
+        .collect();
+
+    // 4. Expectation: gateway and certificate are kept...
+    for key in ["HOME", "HTTPS_PROXY", "SSL_CERT_FILE"] {
+        assert!(passed.contains(&key.to_owned()), "{key} was dropped");
+    }
+    // ...and the secret is still wiped.
+    assert!(
+        !passed.contains(&"PROOFLINE_TOKEN".to_owned()),
+        "token reached the checker"
+    );
+}
