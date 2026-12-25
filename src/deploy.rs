@@ -531,9 +531,8 @@ async fn wait_with_output(
         let verdict = conclude(&readings, one_read || timed_out || now >= ends_at);
         if verdict != Some(Verdict::Regressed)
             && !args.has_target_selector()
-            && let Some(first) = read.deploys.first()
-            && read
-                .deploys
+            && let Some(first) = selected.first()
+            && selected
                 .iter()
                 .skip(1)
                 .any(|deploy| deploy.environment_id != first.environment_id)
@@ -2571,6 +2570,30 @@ mod tests {
         ] {
             assert!(ProducingRun::parse(unreadable.to_string().as_bytes()).is_err());
         }
+    }
+
+    /// A `--task` that matches a deploy in only one Proofline environment of a
+    /// commit deployed to two is not ambiguous: the selected deploy is read on
+    /// its own. Only a selection that still spans environments is refused.
+    #[tokio::test(start_paused = true)]
+    async fn a_task_selecting_one_environment_is_not_refused_as_ambiguous() {
+        let a = "0190f3a0-0000-7000-8000-0000000000a1";
+        let b = "0190f3a0-0000-7000-8000-0000000000b2";
+        let mut web = deploy("deploy:web", &[1], &["HEALTHY"], &[]);
+        web["environment_id"] = json!(a);
+        let mut api = deploy("deploy:api", &[1], &["HEALTHY"], &[]);
+        api["environment_id"] = json!(b);
+        let both = recorded(&[web, api]);
+
+        let (verdict, ..) = run(None, &["--task", "deploy:web"], vec![both.clone()]).await;
+        assert_eq!(verdict.unwrap(), Verdict::Done);
+
+        let (verdict, ..) = run(None, &[], vec![both]).await;
+        let error = verdict.unwrap_err().to_string();
+        assert!(
+            error.contains("more than one Proofline environment"),
+            "{error}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
