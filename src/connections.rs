@@ -1278,10 +1278,17 @@ async fn verify_connection(
                     "approval_id": approval_id,
                     "approval_url": approval_url,
                     "approval_categories": approval_categories,
+                    "idempotency_key": key,
                 }))?;
             } else {
                 let mut out = std::io::stdout().lock();
-                for line in approval(provider, connection_id, &approval_url, &approval_categories) {
+                for line in approval(
+                    provider,
+                    connection_id,
+                    &approval_url,
+                    &approval_categories,
+                    key,
+                ) {
                     writeln!(out, "{line}")?;
                 }
             }
@@ -1334,6 +1341,7 @@ fn approval(
     connection_id: Uuid,
     url: &str,
     categories: &[String],
+    key: Uuid,
 ) -> Vec<String> {
     let mut lines = vec![
         format!(
@@ -1346,6 +1354,7 @@ fn approval(
         let categories: Vec<String> = categories.iter().map(|text| one_line(text)).collect();
         lines.push(format!("Categories: {}", categories.join(", ")));
     }
+    lines.push(format!("Idempotency key {key}"));
     lines
 }
 
@@ -1482,6 +1491,27 @@ mod tests {
         assert_eq!(
             table(&[], Style::default()),
             ["No connections are visible to this caller."]
+        );
+    }
+
+    #[test]
+    fn an_approval_names_the_key_that_reads_its_result() {
+        let connection = Uuid::parse_str("0190f3a0-0000-7000-8000-0000000000c1").unwrap();
+        let key = Uuid::parse_str("01a271e7-ccd0-7028-af8d-29668420abc9").unwrap();
+        assert_eq!(
+            approval(
+                Provider::Gcp,
+                connection,
+                "https://proofline.sh/approvals/example",
+                &["cloud_trust".to_owned()],
+                key,
+            ),
+            [
+                "Verifying the GCP connection 0190f3a0-0000-7000-8000-0000000000c1 waits for an administrator's approval.",
+                "Approve: https://proofline.sh/approvals/example",
+                "Categories: cloud_trust",
+                "Idempotency key 01a271e7-ccd0-7028-af8d-29668420abc9",
+            ]
         );
     }
 }
