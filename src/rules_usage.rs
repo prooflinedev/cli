@@ -20,7 +20,6 @@ struct Page {
 struct Listed {
     id: Uuid,
     status: String,
-    repository_id: Option<Uuid>,
     repository_full_name: Option<String>,
     pull_request_number: Option<i64>,
 }
@@ -191,7 +190,7 @@ impl Counts {
         // A finding repeats across lanes under one fingerprint.
         let lanes = review.detail.assessments.into_iter();
         let mut findings: BTreeMap<String, (BTreeSet<Key>, Finding)> = BTreeMap::new();
-        for mut finding in lanes
+        for finding in lanes
             .chain(review.detail.code_assessment)
             .flat_map(|lane| lane.findings)
         {
@@ -217,8 +216,19 @@ impl Counts {
                 .unwrap_or_else(|| finding.id.clone());
             if let Some((keys, earlier)) = findings.get_mut(&id) {
                 keys.extend(cited);
-                if earlier.latest_validation.is_none() {
-                    earlier.latest_validation = finding.latest_validation.take();
+                earlier.latest_validation = earlier
+                    .latest_validation
+                    .take()
+                    .or(finding.latest_validation);
+                earlier.github_comment_url = earlier
+                    .github_comment_url
+                    .take()
+                    .or(finding.github_comment_url);
+                earlier.gitlab_note_url =
+                    earlier.gitlab_note_url.take().or(finding.gitlab_note_url);
+                // Resolved only when every lane says so.
+                if finding.lifecycle_state != "RESOLVED" {
+                    earlier.lifecycle_state = finding.lifecycle_state;
                 }
             } else {
                 findings.insert(id, (cited, finding));
@@ -327,15 +337,18 @@ async fn read(api: &Api, id: Uuid) -> anyhow::Result<Result<(Detail, Applied), S
 
 pub(crate) async fn report(api: &Api, repo: Option<&str>, last: usize) -> anyhow::Result<Report> {
     let mut first = page(api, None, None).await?;
+    // List rows promise only the repository's name, so IDs come from the filters.
+    let ids: BTreeMap<String, Uuid> = first
+        .filters
+        .repositories
+        .iter()
+        .map(|choice| (choice.name.clone(), choice.id))
+        .collect();
+    let mut repositories = BTreeSet::new();
     let repository = match repo {
         Some(name) => {
-            let id = first
-                .filters
-                .repositories
-                .iter()
-                .find(|choice| choice.name.eq_ignore_ascii_case(name))
-                .with_context(|| format!("no review this token can read is in {name}"))?
-                .id;
+            let (name, id) = crate::reviewed(api, name, first.filters)?;
+            repositories.insert(name);
             first = page(api, Some(id), None).await?;
             Some(id)
         }
@@ -343,19 +356,36 @@ pub(crate) async fn report(api: &Api, repo: Option<&str>, last: usize) -> anyhow
     };
 
     // The list is newest first, so a pull request's first row is its latest run.
+    // Only a run that finished reviewing uses one of the `last` places.
     let mut seen = HashSet::new();
+    let mut cursors = HashSet::new();
     let mut latest = Vec::new();
+    let mut not_counted = Vec::new();
+    let mut reviewed = 0;
     loop {
         for item in first.items {
-            if latest.len() < last
+            let name = item.repository_full_name.unwrap_or_default();
+            if reviewed < last
                 && let Some(number) = item.pull_request_number
-                && seen.insert((item.repository_id, number))
+                && seen.insert((name.clone(), number))
             {
-                latest.push((number, item));
+                if !name.is_empty() {
+                    repositories.insert(name.clone());
+                }
+                let pull_request = format!("{name}#{number}");
+                if matches!(item.status.as_str(), "COMPLETED" | "INCOMPLETE") {
+                    reviewed += 1;
+                    latest.push((name, pull_request, item.id, item.status));
+                } else {
+                    not_counted.push(Unread {
+                        subject: format!("{pull_request} (review {})", item.id),
+                        reason: format!("latest run is {}", item.status),
+                    });
+                }
             }
         }
         match first.next_cursor {
-            Some(cursor) if latest.len() < last => {
+            Some(cursor) if reviewed < last && cursors.insert(cursor.clone()) => {
                 first = page(api, repository, Some(&cursor)).await?;
             }
             _ => break,
@@ -363,27 +393,12 @@ pub(crate) async fn report(api: &Api, repo: Option<&str>, last: usize) -> anyhow
     }
 
     let mut counts = Counts::default();
-    let mut not_counted = Vec::new();
     let mut incomplete = 0;
-    let mut repositories = BTreeMap::new();
-    if let (Some(id), Some(name)) = (repository, repo) {
-        repositories.insert(id, name.to_owned());
-    }
     // shortcut: two reads per pull request, one at a time; read concurrently if `--last 100` is too slow.
-    for (number, item) in latest {
-        let name = item.repository_full_name.unwrap_or_default();
-        if let Some(id) = item.repository_id {
-            repositories.insert(id, name.clone());
-        }
-        let pull_request = format!("{name}#{number}");
-        let outcome = if matches!(item.status.as_str(), "COMPLETED" | "INCOMPLETE") {
-            read(api, item.id).await?
-        } else {
-            Err(format!("latest run is {}", item.status))
-        };
-        match outcome {
+    for (name, pull_request, id, status) in latest {
+        match read(api, id).await? {
             Ok((detail, applied)) => {
-                incomplete += u64::from(item.status == "INCOMPLETE");
+                incomplete += u64::from(status == "INCOMPLETE");
                 counts.add(Review {
                     repository: name,
                     pull_request,
@@ -392,17 +407,20 @@ pub(crate) async fn report(api: &Api, repo: Option<&str>, last: usize) -> anyhow
                 });
             }
             Err(reason) => not_counted.push(Unread {
-                subject: format!("{pull_request} (review {})", item.id),
+                subject: format!("{pull_request} (review {id})"),
                 reason,
             }),
         }
     }
 
     let mut guidance_unread = Vec::new();
-    for (id, name) in repositories {
-        let read = match api.guidance(id).await {
-            Ok(document) => parse::<Guidance>(document).map_err(|error| format!("{error:#}")),
-            Err(error) => Err(skippable(error)?),
+    for name in repositories {
+        let read = match ids.get(&name) {
+            Some(id) => match api.guidance(*id).await {
+                Ok(document) => parse::<Guidance>(document).map_err(|error| format!("{error:#}")),
+                Err(error) => Err(skippable(error)?),
+            },
+            None => Err("the review filters do not name this repository".to_owned()),
         };
         match read {
             Ok(guidance) => {

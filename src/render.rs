@@ -1164,6 +1164,12 @@ pub(crate) fn rules_usage(report: &crate::rules_usage::Report) -> Vec<String> {
         "Pull requests counted: {} ({} with an incomplete review).",
         report.reviews_counted, report.incomplete_reviews_counted
     )];
+    if report.reviews_counted == 0 {
+        out.push("No review was counted, so a zero below says nothing about a rule.".to_owned());
+    }
+    if report.rules.iter().any(|rule| rule.accepted_risk > 0) {
+        out.push("Accepted risks include ones that have since expired.".to_owned());
+    }
     if !report.rules.is_empty() {
         let rows: Vec<Vec<String>> = report
             .rules

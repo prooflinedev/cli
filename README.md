@@ -861,13 +861,15 @@ It needs `reviews:read` and `findings:read`. Each row counts the reviews that
 applied the rule, skipped it (with the reason) or did not list it, and the
 findings that cite it: dismissed, accepted as a risk and fixed. Each dismissal
 and accepted risk names its pull request, who decided and a comment link.
+Accepted risks include expired ones: the review does not say when one expires.
 Organization and enterprise rules with the same name have separate rows.
 
 A finding counts once per rule. Only the latest run is read, so a finding fixed
 before that run may not be counted. A pull request whose latest run is
 unfinished or cannot be read is listed under `Not counted` and left out of the
-totals. Rules in force get a row even when unused; unused repository rules are
-not listed, because the review guidance does not include them.
+totals. An unfinished run does not use one of the `--last` places. Rules in
+force get a row even when unused; unused repository rules are not listed,
+because the review guidance does not include them.
 
 ## Learnings
 
