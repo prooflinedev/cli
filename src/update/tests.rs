@@ -209,6 +209,7 @@ fn notices_are_suppressed_for_machine_and_hook_commands() {
         vec!["hooks", "install"],
         vec!["review", "--json"],
         vec!["findings", "--sarif"],
+        vec!["findings", "--junit"],
         vec!["ci", "review"],
     ]
     .into_iter()

@@ -21,6 +21,7 @@ mod github_actions;
 mod gitlab_ci;
 mod hooks;
 mod init;
+mod junit;
 mod mcp;
 mod memory;
 pub mod model;
@@ -720,6 +721,10 @@ struct CiReviewArgs {
     /// Also write the review as SARIF 2.1.0 to this file.
     #[arg(long, value_name = "FILE")]
     sarif: Option<PathBuf>,
+    /// Also write the review as `JUnit` XML to this file, for CI systems that
+    /// report test results natively (Jenkins, GitLab CI, `CircleCI`, Buildkite).
+    #[arg(long, value_name = "FILE")]
+    junit: Option<PathBuf>,
     /// Also print each finding that is not resolved as a GitHub Actions
     /// annotation on stderr, so it shows on the pull request's diff. Unlike
     /// uploading `--sarif` to code scanning, this works on every GitHub plan.
@@ -985,19 +990,28 @@ struct Selector {
 }
 
 #[derive(Debug, Args)]
+struct FindingsFormatArgs {
+    /// Export this retained pull-request review as SARIF 2.1.0.
+    #[arg(long, requires = "review", conflicts_with_all = ["json", "junit", "pr", "head"])]
+    sarif: bool,
+    /// Export this retained pull-request review as `JUnit` XML.
+    #[arg(long, requires = "review", conflicts_with_all = ["json", "sarif", "pr", "head"])]
+    junit: bool,
+    /// Print the editor result (`proofline.editor-result.v1`): the review's
+    /// gaps, findings and reviewed lines as the editor extensions show them.
+    #[arg(long, conflicts_with_all = ["json", "sarif", "junit"])]
+    editor: bool,
+}
+
+#[derive(Debug, Args)]
 struct FindingsArgs {
     #[command(flatten)]
     selector: Selector,
     /// Wait for a running review to finish.
     #[arg(long)]
     wait: bool,
-    /// Export this retained pull-request review as SARIF 2.1.0.
-    #[arg(long, requires = "review", conflicts_with_all = ["json", "pr", "head"])]
-    sarif: bool,
-    /// Print the editor result (`proofline.editor-result.v1`): the review's
-    /// gaps, findings and reviewed lines as the editor extensions show them.
-    #[arg(long, conflicts_with_all = ["json", "sarif"])]
-    editor: bool,
+    #[command(flatten)]
+    format: FindingsFormatArgs,
     #[command(flatten)]
     repository: RepositoryArgs,
     #[command(flatten)]
@@ -1009,6 +1023,7 @@ enum OutputFormat {
     Text,
     Json,
     Sarif,
+    Junit,
     Editor,
 }
 
@@ -3235,9 +3250,11 @@ async fn findings(api: &Api, args: &FindingsArgs) -> anyhow::Result<Verdict> {
             .with_context(|| provider.no_head_review(&name, &sha))?
         }
     };
-    let format = if args.sarif {
+    let format = if args.format.sarif {
         OutputFormat::Sarif
-    } else if args.editor {
+    } else if args.format.junit {
+        OutputFormat::Junit
+    } else if args.format.editor {
         OutputFormat::Editor
     } else {
         OutputFormat::from_json(args.output.json)
@@ -3275,15 +3292,19 @@ async fn read_review(
     api: &Api,
     review_id: Uuid,
     deadline: Option<tokio::time::Instant>,
-    sarif: bool,
+    subject_check: Option<SubjectExport>,
 ) -> anyhow::Result<Option<ReviewRead>> {
     let deadline = match deadline {
         Some(deadline) if tokio::time::Instant::now() < deadline => deadline,
-        _ => return read_review_once(api, review_id, sarif).await.map(Some),
+        _ => {
+            return read_review_once(api, review_id, subject_check)
+                .await
+                .map(Some);
+        }
     };
     poll_until(
         deadline,
-        || read_review_once(api, review_id, sarif),
+        || read_review_once(api, review_id, subject_check),
         |read: &ReviewRead| read.2.is_some(),
         |read: &ReviewRead| format!("Review is {}", text::one_line(&read.1.status)),
     )
@@ -3336,11 +3357,23 @@ where
     }
 }
 
-async fn read_review_once(api: &Api, review_id: Uuid, sarif: bool) -> anyhow::Result<ReviewRead> {
+#[derive(Debug, Clone, Copy)]
+enum SubjectExport {
+    Sarif,
+    Junit,
+}
+
+async fn read_review_once(
+    api: &Api,
+    review_id: Uuid,
+    subject_check: Option<SubjectExport>,
+) -> anyhow::Result<ReviewRead> {
     let (raw, detail) = api.review(review_id).await?;
     outcome::same_review(&detail, review_id)?;
-    if sarif {
-        sarif::validate_subject(&detail, review_id)?;
+    match subject_check {
+        Some(SubjectExport::Sarif) => sarif::validate_subject(&detail, review_id)?,
+        Some(SubjectExport::Junit) => junit::validate_subject(&detail, review_id)?,
+        None => {}
     }
     let state = outcome::terminal(&detail);
     Ok((raw, detail, state))
@@ -3369,8 +3402,13 @@ async fn show(
     } else {
         None
     };
-    let sarif = matches!(format, OutputFormat::Sarif);
-    let Some((raw, detail, state)) = read_review(api, review_id, deadline, sarif).await? else {
+    let subject_check = match format {
+        OutputFormat::Sarif => Some(SubjectExport::Sarif),
+        OutputFormat::Junit => Some(SubjectExport::Junit),
+        OutputFormat::Text | OutputFormat::Json | OutputFormat::Editor => None,
+    };
+    let Some((raw, detail, state)) = read_review(api, review_id, deadline, subject_check).await?
+    else {
         say_not_established(api, review_id, output.timeout);
         return Ok(Verdict::Unavailable);
     };
@@ -3609,8 +3647,16 @@ async fn ci_review(
         return Ok(Verdict::Unavailable);
     };
     let sarif_path = args.sarif.as_deref();
+    let junit_path = args.junit.as_deref();
+    let subject_check = if sarif_path.is_some() {
+        Some(SubjectExport::Sarif)
+    } else if junit_path.is_some() {
+        Some(SubjectExport::Junit)
+    } else {
+        None
+    };
     let Some((raw, detail, state)) =
-        read_review(api, review_id, Some(deadline), sarif_path.is_some()).await?
+        read_review(api, review_id, Some(deadline), subject_check).await?
     else {
         say_not_established(api, review_id, args.timeout);
         return Ok(Verdict::Unavailable);
@@ -3618,6 +3664,9 @@ async fn ci_review(
     confirm_ci_subject(&detail, commit, repository_id)?;
     if let Some(path) = sarif_path {
         write_sarif(api, review_id, &detail, path).await?;
+    }
+    if let Some(path) = junit_path {
+        write_junit(api, review_id, &detail, path).await?;
     }
     if args.annotations {
         annotations::write(&detail, &mut std::io::stderr().lock())?;
@@ -3749,6 +3798,24 @@ async fn write_sarif(
         .with_context(|| format!("could not write SARIF to {}", path.display()))
 }
 
+/// Writes the review's `JUnit` XML document to `path`.
+async fn write_junit(
+    api: &Api,
+    review_id: Uuid,
+    detail: &ReviewDetail,
+    path: &std::path::Path,
+) -> anyhow::Result<()> {
+    let document = junit::render(
+        detail,
+        review_id,
+        api.organization_id(),
+        api.review_url(review_id).as_str(),
+    )?;
+    tokio::fs::write(path, document.as_bytes())
+        .await
+        .with_context(|| format!("could not write JUnit XML to {}", path.display()))
+}
+
 /// The line `ci review` ends with: where a running review continues, why a
 /// complete review failed the job, or why the review has no complete result.
 fn say_ci_ending(
@@ -3863,8 +3930,8 @@ fn print_audit(
                 editor::result(detail, &raw, Some(result::REPOSITORY_AUDIT), url.as_str());
             writeln!(stdout, "{}", serde_json::to_string_pretty(&document)?)?;
         }
-        // `read_review` refuses SARIF for any review but a pull request's.
-        OutputFormat::Sarif | OutputFormat::Text => {
+        // `read_review` refuses SARIF and JUnit for any review but a pull request's.
+        OutputFormat::Sarif | OutputFormat::Junit | OutputFormat::Text => {
             write!(stdout, "{}", render::styled_audit(&url, style))?;
         }
     }
@@ -3906,6 +3973,15 @@ fn print_review(
                 api.review_url(requested_review).as_str(),
             )?;
             writeln!(stdout, "{}", serde_json::to_string_pretty(&document)?)?;
+        }
+        OutputFormat::Junit => {
+            let document = junit::render(
+                detail,
+                requested_review,
+                api.organization_id(),
+                api.review_url(requested_review).as_str(),
+            )?;
+            write!(stdout, "{document}")?;
         }
         OutputFormat::Text => {
             write!(
@@ -4502,6 +4578,7 @@ mod tests {
             let args = CiReviewArgs {
                 commit: None,
                 sarif: None,
+                junit: None,
                 annotations: false,
                 json: false,
                 timeout: 3,
@@ -4589,6 +4666,7 @@ mod tests {
             let args = CiReviewArgs {
                 commit: None,
                 sarif: None,
+                junit: None,
                 annotations: false,
                 json: false,
                 timeout: 3,
@@ -4668,6 +4746,7 @@ mod tests {
         let args = CiReviewArgs {
             commit: None,
             sarif: None,
+            junit: None,
             annotations: false,
             json: false,
             timeout: 3,
@@ -4786,7 +4865,7 @@ mod tests {
         // Reads start at 0, 5 and 15 seconds; the client's own request
         // timeout is 30 seconds, so the deadline is what ends the third.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
-        let read = read_review(&api, REQUESTED.parse().unwrap(), Some(deadline), false).await;
+        let read = read_review(&api, REQUESTED.parse().unwrap(), Some(deadline), None).await;
         ticker.abort();
         let (raw, detail, state) = read.unwrap().expect("an answered read stands");
         assert_eq!(*reads.lock().unwrap(), 3);
