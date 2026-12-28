@@ -1157,6 +1157,93 @@ struct RulesApplied {
     unread_guideline_files: u64,
 }
 
+/// `proofline rules usage`: one row per rule, its skip reasons and its
+/// dismissals and accepted risks under it.
+pub(crate) fn rules_usage(report: &crate::rules_usage::Report) -> Vec<String> {
+    let mut out = vec![format!(
+        "Pull requests counted: {} ({} with an incomplete review).",
+        report.reviews_counted, report.incomplete_reviews_counted
+    )];
+    if !report.rules.is_empty() {
+        let rows: Vec<Vec<String>> = report
+            .rules
+            .iter()
+            .map(|rule| {
+                let mut owner = one_line(&rule.owner);
+                if let Some(repository) = &rule.repository {
+                    owner = format!("{owner} {}", one_line(repository));
+                }
+                let mut row = vec![one_line(&rule.name), owner];
+                row.extend(
+                    [
+                        rule.applied,
+                        rule.skipped.values().sum(),
+                        rule.not_listed,
+                        rule.findings,
+                        rule.dismissed,
+                        rule.accepted_risk,
+                        rule.fixed,
+                    ]
+                    .map(|count| count.to_string()),
+                );
+                row
+            })
+            .collect();
+        let mut table = columns(
+            &[
+                "RULE",
+                "OWNER",
+                "APPLIED",
+                "SKIPPED",
+                "NOT LISTED",
+                "FINDINGS",
+                "DISMISSED",
+                "ACCEPTED RISK",
+                "FIXED",
+            ],
+            &rows,
+        )
+        .into_iter();
+        out.push(String::new());
+        out.extend(table.next());
+        for (line, rule) in table.zip(&report.rules) {
+            out.push(line);
+            for (reason, count) in &rule.skipped {
+                out.push(format!("    skipped {count}: {}", one_line(reason)));
+            }
+            for decision in &rule.decisions {
+                out.push(format!(
+                    "    {}: {} by {}, {}",
+                    one_line(&decision.decision),
+                    one_line(&decision.pull_request),
+                    one_line(decision.who.as_deref().unwrap_or("unknown")),
+                    one_line(decision.comment_url.as_deref().unwrap_or("no comment")),
+                ));
+            }
+        }
+    }
+    for (heading, unread) in [
+        ("Not counted:", &report.not_counted),
+        (
+            "Guidance unread, so unused rules may be missing:",
+            &report.guidance_unread,
+        ),
+    ] {
+        if !unread.is_empty() {
+            out.push(String::new());
+            out.push(heading.to_owned());
+            out.extend(
+                unread.iter().map(|item| {
+                    format!("  {}: {}", one_line(&item.subject), one_line(&item.reason))
+                }),
+            );
+        }
+    }
+    out.push(String::new());
+    out.push("See `proofline learnings` for proposed rules.".to_owned());
+    out
+}
+
 /// `proofline rules-applied`: the rules the review used, then those it
 /// skipped, each with its recorded source, and the skip reason.
 pub(crate) fn rules_applied(document: &serde_json::Value) -> anyhow::Result<Vec<String>> {

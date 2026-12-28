@@ -1470,6 +1470,22 @@ fn route(path: &str, parameters: &[(&str, &str)]) -> anyhow::Result<Vec<String>>
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum RulesCommand {
+    /// Count how each review rule fared in recently reviewed pull requests.
+    ///
+    /// Reads the latest run of each pull request. Needs `reviews:read` and
+    /// `findings:read`.
+    Usage {
+        /// Count only this repository's pull requests.
+        #[arg(long, value_name = "OWNER/NAME")]
+        repo: Option<String>,
+        /// Reviewed pull requests to count, from 1 to 100.
+        #[arg(long, value_name = "N", default_value_t = 30, value_parser = clap::value_parser!(u8).range(1..=100))]
+        last: u8,
+        /// Print the JSON report instead of the table. Output that is not a
+        /// terminal is always JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// List one page of organization or enterprise rules.
     ///
     /// Needs an `org:read` grant.
@@ -1535,6 +1551,13 @@ pub(crate) async fn read_rules(
     let mut query = Vec::new();
     let limit_value;
     let (command, enterprise, inherited, json) = match &command {
+        RulesCommand::Usage { repo, last, json } => {
+            let api = crate::connect(Http::new(origin)?, token, org).await?;
+            let report = crate::rules_usage::report(&api, repo.as_deref(), (*last).into()).await?;
+            return readable(&serde_json::to_value(&report)?, *json, || {
+                Ok(render::rules_usage(&report))
+            });
+        }
         RulesCommand::List {
             enterprise,
             inherited,

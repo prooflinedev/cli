@@ -34,6 +34,7 @@ mod progress;
 pub mod render;
 mod repositories;
 mod result;
+mod rules_usage;
 mod sarif;
 mod scan;
 mod secret;

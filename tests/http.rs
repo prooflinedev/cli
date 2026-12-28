@@ -7320,3 +7320,76 @@ fn on(origin: &str, text: &str) -> String {
         &format!("{} --base-url {origin} --org", program_word()),
     )
 }
+
+#[tokio::test]
+async fn rules_usage_counts_the_latest_run_and_leaves_unreadable_reviews_out() {
+    const BROKEN: &str = "0190f3a0-0000-7000-8000-000000000044";
+    const OLDER: &str = "0190f3a0-0000-7000-8000-000000000055";
+    let listed = |id: &str, number: u64| {
+        json!({"id": id, "status": "COMPLETED", "repository_id": REPOSITORY,
+            "repository_full_name": "acme/web", "pull_request_number": number})
+    };
+    let page = json!({
+        "items": [listed(SELECTED_REVIEW, 1), listed(OLDER, 1), listed(BROKEN, 2)],
+        "next_cursor": null, "truncated": false,
+        "filters": {"repositories": [{"id": REPOSITORY, "name": "acme/web"}]},
+    });
+    let base = format!("/api/v1/organizations/{ORG}");
+    let app = Router::new()
+        .route(
+            &format!("{base}/reviews"),
+            get(move || async move { Json(page) }),
+        )
+        .route(
+            &format!("{base}/reviews/{{id}}"),
+            get(|Path(id): Path<String>| async move {
+                // The older run of #1 must never be read.
+                assert_ne!(id, OLDER);
+                if id == BROKEN {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                Json(json!({"assessments": [], "code_assessment": {"findings": [{
+                    "id": "f1", "lifecycle_state": "NEW",
+                    "rule_refs": [{"key": "no-todo", "revisions": [
+                        {"scope": "ORGANIZATION", "source": "CONSOLE"}]}],
+                    "latest_validation": {"validation": "ACCEPTED_RISK", "actor_login": "ann",
+                        "github_comment_url": "https://github.com/acme/web/pull/1#discussion_r1"},
+                }]}}))
+                .into_response()
+            }),
+        )
+        .route(
+            &format!("{base}/reviews/{{id}}/rules-applied"),
+            get(|| async {
+                Json(json!({"rules": [{"name": "no-todo", "owner": "ORGANIZATION"}]}))
+            }),
+        )
+        .route(
+            &format!("{base}/repositories/{REPOSITORY}/review-guidance"),
+            get(|| async { Json(json!({"rules": [{"name": "unused", "owner": "enterprise"}]})) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let directory = tempfile::tempdir().unwrap();
+
+    let output = cli_in(
+        &origin,
+        &["rules", "usage", "--repo", "acme/web", "--json"],
+        directory.path(),
+    )
+    .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["reviews_counted"], 1);
+    assert_eq!(report["rules"][0]["name"], "no-todo");
+    assert_eq!(report["rules"][0]["accepted_risk"], 1);
+    assert_eq!(report["rules"][0]["decisions"][0]["who"], "ann");
+    assert_eq!(report["rules"][1]["name"], "unused");
+    assert_eq!(report["rules"][1]["not_listed"], 1);
+    assert_eq!(report["not_counted"].as_array().unwrap().len(), 1);
+}
