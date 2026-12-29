@@ -114,7 +114,8 @@ pub(crate) enum Command {
     /// qualified `COMPLETE` inventory sync receipt or `FAILED`.
     ///
     /// The latest receipt can predate a change you just applied. With
-    /// `--synced-after`, the wait passes over receipts up to that time.
+    /// `--synced-after`, the wait ignores receipts that are not after that
+    /// time, whether `COMPLETE` or `FAILED`.
     ///
     /// Exit status:
     ///   0  status read succeeded (or with `--wait`, Kian sync is qualified `COMPLETE`)
@@ -146,10 +147,10 @@ pub(crate) enum Command {
             value_parser = clap::value_parser!(u64).range(1..=300)
         )]
         interval: u64,
-        /// With `--wait`, count only a sync receipt recorded after this
-        /// RFC 3339 time, such as the end of a `terraform apply`. The wait
-        /// goes on past an older `COMPLETE` or `FAILED` receipt, and past one
-        /// without a time.
+        /// Count only a sync receipt recorded after this RFC 3339 time, such
+        /// as the end of a `terraform apply`. A receipt that is older, from
+        /// the same second, or without a time does not end the wait. Requires
+        /// `--wait`.
         #[arg(long, value_name = "TIME", requires = "wait", value_parser = rfc3339)]
         synced_after: Option<OffsetDateTime>,
         /// Print the service's JSON status document instead of the summary.
@@ -450,13 +451,15 @@ fn judge(sync: &SyncStatus, after: Option<OffsetDateTime>) -> anyhow::Result<Rec
         let Some(synced_at) = sync.synced_at.as_deref() else {
             return Ok(Receipt::Pending);
         };
-        let recorded = OffsetDateTime::parse(synced_at, &Rfc3339).with_context(|| {
-            format!(
+        let Ok(recorded) = OffsetDateTime::parse(synced_at, &Rfc3339) else {
+            bail!(
                 "the service's sync time `{}` is not an RFC 3339 time",
                 one_line(synced_at)
-            )
-        })?;
-        if recorded <= after {
+            );
+        };
+        // `date` and most tools drop the fraction of a second from TIME, so a
+        // receipt from that same second may still be the older one.
+        if recorded.truncate_to_second() <= after {
             return Ok(Receipt::Pending);
         }
     }
@@ -475,18 +478,20 @@ fn found(sync: &SyncStatus, after: Option<OffsetDateTime>) -> String {
         return one_line(&sync.status);
     }
     let status = format_sync_summary(sync);
-    match &sync.synced_at {
-        Some(synced_at) => format!("{status}, synced at {}", one_line(synced_at)),
-        None => format!("{status}, no sync time"),
-    }
+    sync.synced_at.as_deref().map_or_else(
+        || format!("{status}, no sync time"),
+        |synced_at| format!("{status}, synced at {}", one_line(synced_at)),
+    )
 }
 
 /// The sync a wait is for, as its messages name it.
 fn awaited(after: Option<OffsetDateTime>) -> String {
-    match after.and_then(|after| after.format(&Rfc3339).ok()) {
-        Some(after) => format!("a Kian inventory sync recorded after {after}"),
-        None => "Kian inventory sync".to_owned(),
-    }
+    after
+        .and_then(|after| after.format(&Rfc3339).ok())
+        .map_or_else(
+            || "Kian inventory sync".to_owned(),
+            |after| format!("a Kian inventory sync recorded after {after}"),
+        )
 }
 
 async fn status(
@@ -962,14 +967,14 @@ mod tests {
     #[test]
     fn only_a_receipt_recorded_after_the_time_ends_a_wait() {
         let after = rfc3339("2026-12-29T10:00:00Z").unwrap();
-        let (old, equal, new) = (
+        let (old, same_second, new) = (
             Some("2026-12-29T09:59:59.999Z"),
-            Some("2026-12-29T10:00:00Z"),
-            Some("2026-12-29T10:00:00.001Z"),
+            Some("2026-12-29T10:00:00.250Z"),
+            Some("2026-12-29T10:00:01Z"),
         );
         for (status, qualified, synced_at, expected) in [
             ("COMPLETE", true, new, Receipt::Qualified),
-            ("COMPLETE", true, equal, Receipt::Pending),
+            ("COMPLETE", true, same_second, Receipt::Pending),
             ("COMPLETE", true, old, Receipt::Pending),
             ("COMPLETE", true, None, Receipt::Pending),
             ("COMPLETE", false, new, Receipt::Pending),

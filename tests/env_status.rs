@@ -188,7 +188,7 @@ async fn a_wait_ends_on_a_failure_recorded_after_the_time() {
 }
 
 #[tokio::test]
-async fn an_unqualified_receipt_is_not_reported_as_complete() {
+async fn with_a_time_an_unqualified_receipt_is_not_reported_as_complete() {
     let (origin, _) = serve(vec![receipt("COMPLETE", false, Some(AFTER))]).await;
     let output = run(&origin, &["--synced-after", APPLIED, "--wait", "1"]).await;
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
@@ -208,6 +208,15 @@ async fn without_a_time_a_failure_ends_a_wait_but_not_a_single_read() {
     assert_eq!(printed(&output), failed);
     let output = run(&origin, &["--wait", "60"]).await;
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+}
+
+#[tokio::test]
+async fn a_time_without_a_wait_is_refused_before_any_read() {
+    let (origin, fake) = serve(vec![receipt("COMPLETE", true, Some(AFTER))]).await;
+    let output = run(&origin, &["--synced-after", APPLIED]).await;
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).contains("--wait"), "{}", stderr(&output));
+    assert_eq!(fake.reads(), 0);
 }
 
 #[tokio::test]
