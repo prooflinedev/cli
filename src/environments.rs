@@ -9,6 +9,7 @@ use clap::Subcommand;
 use secrecy::SecretString;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use crate::{
@@ -112,6 +113,9 @@ pub(crate) enum Command {
     /// Needs an `org:read` grant. With `--wait`, polls until Kian records a
     /// qualified `COMPLETE` inventory sync receipt or `FAILED`.
     ///
+    /// The latest receipt can predate a change you just applied. With
+    /// `--synced-after`, the wait passes over receipts up to that time.
+    ///
     /// Exit status:
     ///   0  status read succeeded (or with `--wait`, Kian sync is qualified `COMPLETE`)
     ///   2  with `--wait`, sync did not reach a qualified `COMPLETE` before the deadline;
@@ -142,10 +146,21 @@ pub(crate) enum Command {
             value_parser = clap::value_parser!(u64).range(1..=300)
         )]
         interval: u64,
+        /// With `--wait`, count only a sync receipt recorded after this
+        /// RFC 3339 time, such as the end of a `terraform apply`. The wait
+        /// goes on past an older `COMPLETE` or `FAILED` receipt, and past one
+        /// without a time.
+        #[arg(long, value_name = "TIME", requires = "wait", value_parser = rfc3339)]
+        synced_after: Option<OffsetDateTime>,
         /// Print the service's JSON status document instead of the summary.
         #[arg(long)]
         json: bool,
     },
+}
+
+fn rfc3339(text: &str) -> Result<OffsetDateTime, String> {
+    OffsetDateTime::parse(text, &Rfc3339)
+        .map_err(|_| "expected an RFC 3339 time, such as 2026-12-29T10:00:00Z".to_owned())
 }
 
 #[derive(Debug, Deserialize)]
@@ -273,6 +288,7 @@ pub(crate) async fn run(
             environment_id,
             wait,
             interval,
+            synced_after,
             json,
         } => {
             status(
@@ -282,6 +298,7 @@ pub(crate) async fn run(
                 environment_id,
                 wait,
                 interval,
+                synced_after,
                 json,
                 style,
             )
@@ -419,6 +436,59 @@ async fn bind(
     .await
 }
 
+/// What the latest receipt establishes about the sync the caller asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Receipt {
+    Qualified,
+    Failed,
+    /// Unfinished, unqualified, or not known to be after `--synced-after`.
+    Pending,
+}
+
+fn judge(sync: &SyncStatus, after: Option<OffsetDateTime>) -> anyhow::Result<Receipt> {
+    if let Some(after) = after {
+        let Some(synced_at) = sync.synced_at.as_deref() else {
+            return Ok(Receipt::Pending);
+        };
+        let recorded = OffsetDateTime::parse(synced_at, &Rfc3339).with_context(|| {
+            format!(
+                "the service's sync time `{}` is not an RFC 3339 time",
+                one_line(synced_at)
+            )
+        })?;
+        if recorded <= after {
+            return Ok(Receipt::Pending);
+        }
+    }
+    Ok(match sync.status.as_str() {
+        // Invariant #8: report Complete only when qualified_for_authority is true.
+        "COMPLETE" if sync.qualified_for_authority => Receipt::Qualified,
+        "FAILED" => Receipt::Failed,
+        _ => Receipt::Pending,
+    })
+}
+
+/// The status a read found, with the receipt's time when `--synced-after`
+/// compared it.
+fn found(sync: &SyncStatus, after: Option<OffsetDateTime>) -> String {
+    if after.is_none() {
+        return one_line(&sync.status);
+    }
+    let status = format_sync_summary(sync);
+    match &sync.synced_at {
+        Some(synced_at) => format!("{status}, synced at {}", one_line(synced_at)),
+        None => format!("{status}, no sync time"),
+    }
+}
+
+/// The sync a wait is for, as its messages name it.
+fn awaited(after: Option<OffsetDateTime>) -> String {
+    match after.and_then(|after| after.format(&Rfc3339).ok()) {
+        Some(after) => format!("a Kian inventory sync recorded after {after}"),
+        None => "Kian inventory sync".to_owned(),
+    }
+}
+
 async fn status(
     origin: Origin,
     token: Option<SecretString>,
@@ -426,6 +496,7 @@ async fn status(
     environment_id: Uuid,
     wait: Option<u64>,
     interval: u64,
+    synced_after: Option<OffsetDateTime>,
     json: bool,
     style: Style,
 ) -> anyhow::Result<Verdict> {
@@ -452,7 +523,7 @@ async fn status(
     } else {
         let load = crate::credentials::load_api(&origin, None, org);
         let Ok(grant) = tokio::time::timeout_at(deadline.into(), load).await else {
-            return report_timeout(wait_seconds, None, json, style);
+            return report_timeout(wait_seconds, None, synced_after, json, style);
         };
         let grant = grant
             .map_err(|error| {
@@ -469,25 +540,24 @@ async fn status(
     let mut last: Option<(Value, EnvironmentStatusResponse)> = None;
     loop {
         if Instant::now() >= deadline {
-            return report_timeout(wait_seconds, last, json, style);
+            return report_timeout(wait_seconds, last, synced_after, json, style);
         }
         let fetch = fetch_sync_status(&origin, Some(token.clone()), org, &env_id);
         let Ok(document) = tokio::time::timeout_at(deadline.into(), fetch).await else {
-            return report_timeout(wait_seconds, last, json, style);
+            return report_timeout(wait_seconds, last, synced_after, json, style);
         };
         let document = document?;
         let parsed: EnvironmentStatusResponse = serde_json::from_value(document.clone())
             .context("the service's environment sync status is not the published document")?;
-        let state = parsed.sync_status.status.as_str();
-        // Invariant #8: report Complete only when qualified_for_authority is true.
-        if state == "COMPLETE" && parsed.sync_status.qualified_for_authority {
+        let receipt = judge(&parsed.sync_status, synced_after)?;
+        if receipt == Receipt::Qualified {
             if json {
                 return tools::json(&document);
             }
             print_status(&parsed, style)?;
             return Ok(Verdict::Done);
         }
-        if state == "FAILED" {
+        if receipt == Receipt::Failed {
             if json {
                 tools::json(&document)?;
             } else {
@@ -502,10 +572,11 @@ async fn status(
         if last.is_none() {
             let _ = writeln!(
                 std::io::stderr().lock(),
-                "Waiting for Kian inventory sync on {} ({}s, status: {})...",
+                "Waiting for {} on {} ({}s, status: {})...",
+                awaited(synced_after),
                 one_line(&parsed.display_name),
                 started.elapsed().as_secs(),
-                one_line(state)
+                found(&parsed.sync_status, synced_after)
             );
         }
         last = Some((document, parsed));
@@ -518,6 +589,7 @@ async fn status(
 fn report_timeout(
     wait_seconds: u64,
     last: Option<(Value, EnvironmentStatusResponse)>,
+    synced_after: Option<OffsetDateTime>,
     json: bool,
     style: Style,
 ) -> anyhow::Result<Verdict> {
@@ -528,13 +600,14 @@ fn report_timeout(
             } else {
                 print_status(parsed, style)?;
             }
-            format!("last status: {}", one_line(&parsed.sync_status.status))
+            format!("last status: {}", found(&parsed.sync_status, synced_after))
         }
         None => "no status read finished".to_owned(),
     };
     let _ = writeln!(
         std::io::stderr().lock(),
-        "Timed out after {wait_seconds}s waiting for Kian inventory sync ({last_status})."
+        "Timed out after {wait_seconds}s waiting for {} ({last_status}).",
+        awaited(synced_after)
     );
     Ok(Verdict::NotComplete)
 }
@@ -885,6 +958,54 @@ fn print_status(status: &EnvironmentStatusResponse, style: Style) -> anyhow::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_receipt_recorded_after_the_time_ends_a_wait() {
+        let after = rfc3339("2026-12-29T10:00:00Z").unwrap();
+        let (old, equal, new) = (
+            Some("2026-12-29T09:59:59.999Z"),
+            Some("2026-12-29T10:00:00Z"),
+            Some("2026-12-29T10:00:00.001Z"),
+        );
+        for (status, qualified, synced_at, expected) in [
+            ("COMPLETE", true, new, Receipt::Qualified),
+            ("COMPLETE", true, equal, Receipt::Pending),
+            ("COMPLETE", true, old, Receipt::Pending),
+            ("COMPLETE", true, None, Receipt::Pending),
+            ("COMPLETE", false, new, Receipt::Pending),
+            ("RUNNING", false, new, Receipt::Pending),
+            ("FAILED", false, new, Receipt::Failed),
+            ("FAILED", false, old, Receipt::Pending),
+            // Nothing shows that an undated failure is a later one.
+            ("FAILED", false, None, Receipt::Pending),
+            // 10:30 and 09:30 in UTC: the schema allows any offset.
+            (
+                "COMPLETE",
+                true,
+                Some("2026-12-29T10:30:00+00:00"),
+                Receipt::Qualified,
+            ),
+            (
+                "COMPLETE",
+                true,
+                Some("2026-12-29T11:30:00+02:00"),
+                Receipt::Pending,
+            ),
+        ] {
+            let sync = SyncStatus {
+                status: status.to_owned(),
+                qualified_for_authority: qualified,
+                resource_count: None,
+                synced_at: synced_at.map(str::to_owned),
+                outcome: None,
+            };
+            assert_eq!(
+                judge(&sync, Some(after)).unwrap(),
+                expected,
+                "{status} {qualified} {synced_at:?}"
+            );
+        }
+    }
 
     #[test]
     fn slugifies_display_names_into_valid_external_keys() {
