@@ -11,7 +11,9 @@ use uuid::Uuid;
 
 use crate::api::{Api, ApiError, PRIVATE_BETA_GUIDANCE};
 use crate::model::{ScanRequest, ScanResponse};
-use crate::{OutputArgs, OutputFormat, RepositoryArgs, Verdict, git, say, show, text, tools};
+use crate::{
+    FailedReads, OutputArgs, OutputFormat, RepositoryArgs, Verdict, git, say, show, text, tools,
+};
 
 #[derive(Debug, Args)]
 pub(crate) struct ScanArgs {
@@ -167,6 +169,7 @@ pub(crate) async fn run(
         api,
         review_id,
         true,
+        FailedReads::after_an_answer(),
         &args.output,
         OutputFormat::from_json(args.output.json),
         None,
