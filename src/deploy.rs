@@ -19,8 +19,8 @@ use crate::github_actions::ProducingRun;
 use crate::model::{CommitDeploy, CommitDeployRollback, RollbackDeploy};
 use crate::origin::Origin;
 use crate::{
-    FIRST_POLL_SECONDS, FailedReads, LONGEST_POLL_SECONDS, RepositoryArgs, Verdict,
-    connected_repository, delay_after, github_actions, gitlab_ci, poll_deadline, say, text,
+    FIRST_POLL_SECONDS, FailedReads, LONGEST_POLL_SECONDS, RepositoryArgs, Verdict, asked_pause,
+    connected_repository, github_actions, gitlab_ci, poll_deadline, say, text,
 };
 
 pub(crate) const READ_REFUSAL_HELP: &str = "https://proofline.sh/help/ci-deploy-refused-read/";
@@ -470,7 +470,7 @@ async fn wait_with_output(
             }
             Some(Err(error)) => {
                 let error = failed.failed(error.into())?;
-                delay = delay_after(&error, delay);
+                delay = delay.max(asked_pause(&error));
                 if !final_read {
                     next_poll = Some(format!(
                         "Reading the deploys of {name} at {commit} failed: {error}"

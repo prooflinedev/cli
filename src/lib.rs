@@ -3321,13 +3321,13 @@ impl FailedReads {
     }
 }
 
-/// The seconds to wait after a failed read: `delay`, or longer if Proofline
-/// asked for that in `Retry-After`.
-fn delay_after(error: &anyhow::Error, delay: u64) -> u64 {
+/// The seconds Proofline asked in `Retry-After` to wait after a failed read,
+/// or 0. A wait's own pause may be longer, never shorter.
+fn asked_pause(error: &anyhow::Error) -> u64 {
     error
         .downcast_ref::<ApiError>()
         .and_then(ApiError::retry_after)
-        .map_or(delay, |asked| delay.max(asked.into()))
+        .map_or(0, u64::from)
 }
 
 /// A review read: the server's answer, its parsed detail and its outcome.
@@ -3417,7 +3417,7 @@ where
             }
             Err(error) => {
                 let error = failed.failed(error)?;
-                delay = delay_after(&error, delay);
+                delay = delay.max(asked_pause(&error));
                 say(&if now + Duration::from_secs(delay) < deadline {
                     format!(
                         "Reading the review failed: {error:#}; checking again in {delay} seconds."
@@ -3800,13 +3800,14 @@ async fn wait_for_head_review(
                     return Err(failed.ending(error));
                 }
                 // A request already due waits for a search that answers, so
-                // only one still ahead cuts this pause short, and none cuts
-                // the time Proofline asked for.
-                let asked = delay_after(&error, delay);
+                // only one still ahead cuts this pause short, and never below
+                // the one Proofline asked for.
+                let asked = asked_pause(&error);
                 let ahead = request
                     .map(|_| request_at)
-                    .filter(|at| *at > now && asked == delay);
-                delay = asked;
+                    .filter(|at| *at > now)
+                    .map(|at| at.max(now + Duration::from_secs(asked)));
+                delay = delay.max(asked);
                 let pause = next_pause(delay, now, deadline, ahead);
                 say(&format!(
                     "Looking for a review of {name} at {short} failed: {error:#}; checking again in {} seconds.",
@@ -4432,6 +4433,13 @@ mod tests {
         )
     }
 
+    /// When the console is down, and the `Retry-After` its answers then carry.
+    #[derive(Clone, Default)]
+    struct Outage {
+        seconds: std::ops::Range<u64>,
+        retry_after: Option<u64>,
+    }
+
     /// A runner that issues numbered OIDC tokens, a credential exchange that
     /// answers as `exchange` says, and a console on which no review of `HEAD`
     /// ever appears, except the one a job requests, which the console answers
@@ -4441,7 +4449,7 @@ mod tests {
         start: tokio::time::Instant,
         grant: Grant,
         exchange: Exchange,
-        outage: std::ops::Range<u64>,
+        outage: Outage,
     ) -> (String, Arc<Mutex<Vec<Received>>>) {
         let issued = Arc::new(Mutex::new(0_u32));
         let exchanged = Arc::new(Mutex::new(0_u32));
@@ -4602,7 +4610,7 @@ mod tests {
                 let outage = outage.clone();
                 async move {
                     let at = tokio::time::Instant::now().duration_since(start);
-                    let down = outage.contains(&at.as_secs())
+                    let down = outage.seconds.contains(&at.as_secs())
                         && request.uri().path().contains(&format!("{ORG}/reviews"));
                     let bearer = headers
                         .get(header::AUTHORIZATION)
@@ -4616,7 +4624,13 @@ mod tests {
                         query.unwrap_or_default(),
                     ));
                     if down {
-                        return axum::http::StatusCode::BAD_GATEWAY.into_response();
+                        let mut answer = axum::http::StatusCode::BAD_GATEWAY.into_response();
+                        if let Some(seconds) = outage.retry_after {
+                            answer
+                                .headers_mut()
+                                .insert(header::RETRY_AFTER, seconds.into());
+                        }
+                        return answer;
                     }
                     next.run(request).await
                 }
@@ -4652,7 +4666,8 @@ mod tests {
         ] {
             let case = format!("token {stored_token}, {event}");
             let start = tokio::time::Instant::now();
-            let (origin, received) = console(start, Grant::Completes, HOURLY, 0..0).await;
+            let (origin, received) =
+                console(start, Grant::Completes, HOURLY, Outage::default()).await;
             let http = Http::new(Origin::parse(&origin).unwrap()).unwrap();
             let issuer = github_actions::Issuer::new(
                 format!("{origin}/github/token").parse().unwrap(),
@@ -4735,8 +4750,13 @@ mod tests {
         for (asks, verdict) in [(true, Verdict::Done), (false, Verdict::Unavailable)] {
             let start = tokio::time::Instant::now();
             // A one-minute credential is renewed while the job waits.
-            let (origin, received) =
-                console(start, Grant::Completes, Exchange::Grants(60), 0..0).await;
+            let (origin, received) = console(
+                start,
+                Grant::Completes,
+                Exchange::Grants(60),
+                Outage::default(),
+            )
+            .await;
             let origin = Origin::parse(&origin).unwrap();
             let encode =
                 |part: String| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(part);
@@ -4812,13 +4832,13 @@ mod tests {
         grant: Grant,
         exchange: Exchange,
     ) -> (anyhow::Result<Verdict>, Vec<Received>) {
-        pull_request_job_through(0..0, 3, grant, exchange).await
+        pull_request_job_through(Outage::default(), 3, grant, exchange).await
     }
 
     /// As [`pull_request_job`], with a timeout of `minutes` against a console
     /// whose reads of reviews fail in the seconds of `outage`.
     async fn pull_request_job_through(
-        outage: std::ops::Range<u64>,
+        outage: Outage,
         minutes: u64,
         grant: Grant,
         exchange: Exchange,
@@ -4865,6 +4885,13 @@ mod tests {
         (verdict, received)
     }
 
+    fn down(seconds: std::ops::Range<u64>) -> Outage {
+        Outage {
+            seconds,
+            retry_after: None,
+        }
+    }
+
     fn review_requests(received: &[Received]) -> usize {
         received
             .iter()
@@ -4890,13 +4917,33 @@ mod tests {
     async fn an_outage_of_the_search_delays_the_one_request_until_a_search_answers() {
         let searches = format!("GET /api/v1/organizations/{ORG}/reviews");
         let (verdict, received) =
-            pull_request_job_through(60..130, 5, Grant::Completes, HOURLY).await;
+            pull_request_job_through(down(60..130), 5, Grant::Completes, HOURLY).await;
         assert_eq!(verdict.unwrap(), Verdict::Done, "{received:?}");
         assert_eq!(sent_at(&received, &searches), [0, 5, 15, 35, 75, 120, 180]);
         assert_eq!(
             sent_at(&received, "POST /api/v1/ci/github-actions/review"),
             [180]
         );
+    }
+
+    /// The time to ask for a review cuts the pause after a failed search
+    /// short, from 60 seconds to 45 here, but never below what Proofline asked
+    /// for.
+    #[tokio::test(start_paused = true)]
+    async fn the_time_to_request_never_cuts_the_pause_proofline_asked_for() {
+        let searches = format!("GET /api/v1/organizations/{ORG}/reviews");
+        for (asked, after_75) in [(10, vec![120, 180]), (60, vec![135]), (90, vec![165])] {
+            let outage = Outage {
+                seconds: 60..130,
+                retry_after: Some(asked),
+            };
+            let (verdict, received) =
+                pull_request_job_through(outage, 5, Grant::Completes, HOURLY).await;
+            assert_eq!(verdict.unwrap(), Verdict::Done, "{asked}: {received:?}");
+            let sent = sent_at(&received, &searches);
+            assert_eq!(sent, [vec![0, 5, 15, 35, 75], after_75].concat(), "{asked}");
+            assert_eq!(review_requests(&received), 1, "{asked}: {received:?}");
+        }
     }
 
     /// An outage that never ends is Proofline's failure (exit 4), after five
@@ -4917,7 +4964,7 @@ mod tests {
             ),
         ] {
             let (verdict, received) =
-                pull_request_job_through(60..3_600, minutes, Grant::Completes, HOURLY).await;
+                pull_request_job_through(down(60..3_600), minutes, Grant::Completes, HOURLY).await;
             let error = verdict.unwrap_err();
             assert_eq!(error.to_string(), failure, "{error:#}");
             assert!(unavailable(&error), "{error:#}");
@@ -4933,13 +4980,13 @@ mod tests {
     async fn giving_up_on_a_running_review_names_where_it_continues() {
         let read = format!("GET /api/v1/organizations/{ORG}/reviews/{REQUESTED}");
         let (verdict, received) =
-            pull_request_job_through(121..150, 30, Grant::StaysRunning, HOURLY).await;
+            pull_request_job_through(down(121..150), 30, Grant::StaysRunning, HOURLY).await;
         // Reads at 125 and 135 seconds fail; the review then runs on past
         // the deadline.
         assert_eq!(verdict.unwrap(), Verdict::Unavailable);
         assert_eq!(sent_at(&received, &read)[..5], [120, 125, 135, 155, 195]);
         let (verdict, received) =
-            pull_request_job_through(121..3_600, 30, Grant::StaysRunning, HOURLY).await;
+            pull_request_job_through(down(121..3_600), 30, Grant::StaysRunning, HOURLY).await;
         let error = verdict.unwrap_err();
         assert_eq!(sent_at(&received, &read).len(), 6);
         assert!(unavailable(&error), "{error:#}");
