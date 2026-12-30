@@ -3321,6 +3321,15 @@ impl FailedReads {
     }
 }
 
+/// The seconds to wait after a failed read: `delay`, or longer if Proofline
+/// asked for that in `Retry-After`.
+fn delay_after(error: &anyhow::Error, delay: u64) -> u64 {
+    error
+        .downcast_ref::<ApiError>()
+        .and_then(ApiError::retry_after)
+        .map_or(delay, |asked| delay.max(asked.into()))
+}
+
 /// A review read: the server's answer, its parsed detail and its outcome.
 type ReviewRead = (serde_json::Value, ReviewDetail, Option<Outcome>);
 
@@ -3397,7 +3406,6 @@ where
             return Ok(last);
         };
         let now = tokio::time::Instant::now();
-        let next = now + Duration::from_secs(delay);
         match answer {
             Ok(answer) => {
                 failed.answered();
@@ -3409,7 +3417,8 @@ where
             }
             Err(error) => {
                 let error = failed.failed(error)?;
-                say(&if next < deadline {
+                delay = delay_after(&error, delay);
+                say(&if now + Duration::from_secs(delay) < deadline {
                     format!(
                         "Reading the review failed: {error:#}; checking again in {delay} seconds."
                     )
@@ -3420,6 +3429,7 @@ where
                 });
             }
         }
+        let next = now + Duration::from_secs(delay);
         let pause = tokio::time::sleep_until(deadline.min(next));
         match &wait {
             Some(wait) => wait.during(pause).await,
@@ -3790,8 +3800,13 @@ async fn wait_for_head_review(
                     return Err(failed.ending(error));
                 }
                 // A request already due waits for a search that answers, so
-                // only one still ahead cuts this pause short.
-                let ahead = request.map(|_| request_at).filter(|at| *at > now);
+                // only one still ahead cuts this pause short, and none cuts
+                // the time Proofline asked for.
+                let asked = delay_after(&error, delay);
+                let ahead = request
+                    .map(|_| request_at)
+                    .filter(|at| *at > now && asked == delay);
+                delay = asked;
                 let pause = next_pause(delay, now, deadline, ahead);
                 say(&format!(
                     "Looking for a review of {name} at {short} failed: {error:#}; checking again in {} seconds.",
@@ -5425,7 +5440,8 @@ mod tests {
     }
 
     /// As [`poll_script`], where "dropped" loses the connection, "unreadable"
-    /// is an answer this CLI cannot read and a number is that HTTP status.
+    /// is an answer this CLI cannot read, "busy" is a 503 that asks for 120
+    /// seconds and a number is that HTTP status.
     async fn poll_failing(
         seconds: u64,
         mut failed: FailedReads,
@@ -5436,6 +5452,15 @@ mod tests {
             Err(anyhow::Error::from(match answer {
                 "dropped" => ApiError::Transport { origin, reason },
                 "unreadable" => ApiError::Protocol { origin, reason },
+                "busy" => ApiError::Problem {
+                    origin,
+                    status: 503,
+                    detail: reason,
+                    code: None,
+                    problem_type: None,
+                    configuration: None,
+                    retry_after: Some(120),
+                },
                 _ => match answer.parse() {
                     Ok(status) => ApiError::Problem {
                         origin,
@@ -5444,6 +5469,7 @@ mod tests {
                         code: None,
                         problem_type: None,
                         configuration: None,
+                        retry_after: None,
                     },
                     Err(_) => return Ok(answer),
                 },
@@ -5530,6 +5556,23 @@ mod tests {
         let (started, kept) = poll_failing(600, FailedReads::after_an_answer(), &script).await;
         assert_eq!(started, [0, 5]);
         assert_eq!(kept.unwrap(), Some("finished"));
+    }
+
+    // Reading sooner than Proofline asked would spend all five reads before it
+    // is back.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_read_waits_as_long_as_proofline_asked() {
+        let script = [(0, "busy"), (0, "busy"), (0, "running"), (0, "finished")];
+        let (started, kept) = poll_failing(600, FailedReads::after_an_answer(), &script).await;
+        assert_eq!(started, [0, 120, 240, 300]);
+        assert_eq!(kept.unwrap(), Some("finished"));
+        // The time asked for does not move the deadline.
+        let start = tokio::time::Instant::now();
+        let script = [(0, "finding"), (0, "busy")];
+        let (started, kept) = poll_failing(60, FailedReads::default(), &script).await;
+        assert_eq!(started, [0, 5]);
+        assert_eq!(kept.unwrap(), Some("finding"));
+        assert_eq!(start.elapsed().as_secs(), 60);
     }
 
     // Failed reads never move the deadline or replace an earlier answer.

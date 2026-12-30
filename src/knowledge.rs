@@ -883,6 +883,7 @@ mod tests {
             code: code.map(str::to_owned),
             problem_type: None,
             configuration: None,
+            retry_after: None,
         }
     }
 
