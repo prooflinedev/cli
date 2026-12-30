@@ -845,6 +845,32 @@ with each rule's name, revision, markdown, path patterns and `blocks_merge`,
 whose `next_cursor` you pass on the next call until it is null. Both commands
 send one request. A refusal prints the API problem type and exits nonzero.
 
+## Rule usage
+
+`rules usage` shows, per review rule, how it fared in the latest run of each of
+the last 30 reviewed pull requests, so its owner can decide what to revise. It
+only reads, and it judges no rule.
+
+```sh
+proofline rules usage
+proofline rules usage --repo OWNER/NAME --last 100
+proofline rules usage --json
+```
+
+It needs `reviews:read` and `findings:read`. Each row counts the reviews that
+applied the rule, skipped it (with the reason) or did not list it, and the
+findings that cite it: dismissed, accepted as a risk and fixed. Each dismissal
+and accepted risk names its pull request, who decided and a comment link.
+Accepted risks include expired ones: the review does not say when one expires.
+Organization and enterprise rules with the same name have separate rows.
+
+A finding counts once per rule. Only the latest run is read, so a finding fixed
+before that run may not be counted. A pull request whose latest run is
+unfinished or cannot be read is listed under `Not counted` and left out of the
+totals. An unfinished run does not use one of the `--last` places. Rules in
+force get a row even when unused; unused repository rules are not listed,
+because the review guidance does not include them.
+
 ## Learnings
 
 Proofline drafts learnings from replies to its findings and dismissed
