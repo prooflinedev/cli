@@ -739,18 +739,6 @@ the command prints the browser link and exits 2.
 status once. Add `--wait` to poll until Kian records a qualified `COMPLETE`
 receipt, the sync fails, or the wait times out. Neither command starts a sync.
 
-After a `terraform apply`, the latest receipt can still be an older one. With
-`--synced-after TIME`, the wait counts only a receipt recorded after that
-RFC 3339 time:
-
-```sh
-terraform apply && applied_at=$(date -u +%Y-%m-%dT%H:%M:%SZ) &&
-  proofline env status ENVIRONMENT_ID --synced-after "$applied_at" --wait 1800
-```
-
-`TIME` comes from your clock and the receipt's time from the server's. A sync
-that was already running during the apply can count.
-
 The wait keeps the organization and sign-in it started with, even if you
 sign in again. Proofline checks access on every read. If access is denied,
 the command exits 1. Run the command again to use the new sign-in.
