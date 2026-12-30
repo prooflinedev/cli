@@ -4,9 +4,7 @@
 //! the developer's exit policy. A review that did not complete is printed as
 //! not reviewed, never as clean.
 
-use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
@@ -23,11 +21,10 @@ use crate::model::{
 };
 use crate::origin::Origin;
 use crate::outcome::{self, Outcome};
-use crate::progress;
 use crate::render::location;
 use crate::severity::Severity;
 use crate::text::one_line;
-use crate::{RepositoryArgs, Verdict, connect, connected_repository, preflight, say};
+use crate::{RepositoryArgs, Verdict, connect, connected_repository, preflight, read_review, say};
 
 /// Identifies a script this CLI wrote. Uninstall removes a hook only when its
 /// whole text is the script this version writes, so an edited hook stays.
@@ -36,11 +33,6 @@ const MARKER: &str =
 /// The most refs one push reviews; the rest print as not reviewed.
 const MAX_PUSH_REFS: usize = 3;
 const MAX_TIMEOUT_SECONDS: u64 = 1_800;
-const FIRST_POLL_SECONDS: u64 = 5;
-const LONGEST_POLL_SECONDS: u64 = 60;
-const DEADLINE_BEFORE_READ: &str =
-    "Proofline did not answer a read of the review before the deadline";
-const DEADLINE_BEFORE_UPLOAD: &str = "Proofline hook timed out before uploading this branch";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Hook {
@@ -372,27 +364,13 @@ struct Subject {
     changes: Result<LocalChanges, git::GitError>,
 }
 
-/// Details of a review the server accepted, when reading it later failed or
-/// timed out before a read answered.
-#[derive(Debug)]
-struct AcceptedUnreadable {
-    review_id: Uuid,
-    url: Url,
-    reason: String,
-    last_detail: Option<Box<ReviewDetail>>,
-}
-
 /// What one subject came to.
 #[derive(Debug)]
 enum Report {
     /// The selection matches its base.
     Nothing,
-    /// No review was accepted by the server, and why.
+    /// No review result, and why.
     Unreviewed(String),
-    /// The server accepted the patch, but reading the review failed or timed
-    /// out before a read answered. Any earlier non-terminal read is retained
-    /// in `last_detail` so findings already observed still apply.
-    AcceptedUnreadable(Box<AcceptedUnreadable>),
     /// The review as last read; `state` is `None` while it runs.
     Read {
         review_id: Uuid,
@@ -400,48 +378,6 @@ enum Report {
         detail: Box<ReviewDetail>,
         state: Option<Outcome>,
     },
-}
-
-/// One subject that passed local preflight and is ready to upload.
-#[derive(Debug)]
-struct PendingUpload {
-    slot_index: usize,
-    label: String,
-    changes: LocalChanges,
-}
-
-/// One review accepted by the server and currently being polled.
-#[derive(Debug)]
-struct InFlightBranch {
-    slot_index: usize,
-    label: String,
-    review_id: Uuid,
-    url: Url,
-    delay_secs: u64,
-    last_detail: Option<Box<ReviewDetail>>,
-    last_status: Option<String>,
-    next_poll_at: Option<tokio::time::Instant>,
-    reading: bool,
-}
-
-#[derive(Debug)]
-enum UploadOutcome {
-    Accepted {
-        slot_index: usize,
-        label: String,
-        review_id: Uuid,
-        url: Url,
-    },
-    Failed {
-        slot_index: usize,
-        reason: String,
-    },
-}
-
-#[derive(Debug)]
-struct ReadOutcome {
-    branch_index: usize,
-    result: anyhow::Result<(Box<ReviewDetail>, Option<Outcome>)>,
 }
 
 /// The subjects to review, and how many pushed branches were left out.
@@ -514,91 +450,32 @@ pub(crate) async fn run(
         remote: remote.to_owned(),
     };
     let (subjects, skipped) = subjects(hook, here, remote).await?;
-    let mut slots: Vec<(String, Option<Report>)> = Vec::with_capacity(subjects.len());
-    let mut pending = Vec::new();
-    for (slot_index, subject) in subjects.into_iter().enumerate() {
-        match ready(subject.changes) {
-            Err(report) => slots.push((subject.label, Some(report))),
+    let mut reports = Vec::new();
+    let mut api: Option<Result<Api, String>> = None;
+    for subject in subjects {
+        let report = match ready(subject.changes) {
+            Err(report) => report,
             Ok(changes) => {
-                pending.push(PendingUpload {
-                    slot_index,
-                    label: subject.label.clone(),
-                    changes,
-                });
-                slots.push((subject.label, None));
-            }
-        }
-    }
-
-    if !pending.is_empty() {
-        // Connect and resolve the repository once per hook invocation, only
-        // when at least one subject passed local preflight.
-        let resolved = async {
-            let http = Http::new(origin.clone())?;
-            let api = Arc::new(connect(http, token.clone(), org).await?);
-            let (_, repository_id) = connected_repository(&api, &repository).await?;
-            anyhow::Ok((api, repository_id))
-        }
-        .await;
-
-        match resolved {
-            Err(error) => {
-                let reason = format!("{error:#}");
-                for item in pending {
-                    if let Some((_, slot)) = slots.get_mut(item.slot_index) {
-                        *slot = Some(Report::Unreviewed(reason.clone()));
-                    }
-                }
-            }
-            Ok((api, repository_id)) => {
-                let upload_api = Arc::clone(&api);
-                let read_api = Arc::clone(&api);
-                let trigger_source = hook.trigger_source();
-                let outcomes = orchestrate_reviews(
-                    pending,
-                    settings.timeout,
-                    deadline,
-                    move |changes| {
-                        let api = Arc::clone(&upload_api);
-                        async move {
-                            let request = PatchReviewRequest {
-                                base_commit_sha: changes.base_commit_sha,
-                                patch: changes.patch,
-                                trigger_source: Some(trigger_source),
-                                verify_finding_ids: Vec::new(),
-                            };
-                            let accepted =
-                                api.request_patch_review(repository_id, &request).await?;
-                            let url = api.review_url(accepted.review_id);
-                            Ok((accepted.review_id, url))
-                        }
+                // Connect once, and only when something needs a review.
+                let connection = match api.take() {
+                    Some(connection) => connection,
+                    None => match Http::new(origin.clone()) {
+                        Ok(http) => connect(http, token.clone(), org)
+                            .await
+                            .map_err(|error| format!("{error:#}")),
+                        Err(error) => Err(error.to_string()),
                     },
-                    move |review_id| {
-                        let api = Arc::clone(&read_api);
-                        async move { read_hook_review_once(&api, review_id).await }
-                    },
-                )
-                .await;
-                for (slot_index, report) in outcomes {
-                    if let Some((_, slot)) = slots.get_mut(slot_index) {
-                        *slot = Some(report);
-                    }
-                }
+                };
+                let report = match &connection {
+                    Ok(api) => request(api, &repository, hook, changes, deadline).await,
+                    Err(error) => Report::Unreviewed(error.clone()),
+                };
+                api = Some(connection);
+                report
             }
-        }
+        };
+        reports.push((subject.label, report));
     }
-
-    let reports: Vec<(String, Report)> = slots
-        .into_iter()
-        .map(|(label, report)| {
-            (
-                label,
-                report.unwrap_or_else(|| {
-                    Report::Unreviewed("Proofline did not produce a review report".to_owned())
-                }),
-            )
-        })
-        .collect();
     Ok(conclude(hook, &settings, &reports, skipped))
 }
 
@@ -613,367 +490,36 @@ fn ready(changes: Result<LocalChanges, git::GitError>) -> Result<LocalChanges, R
     Ok(changes)
 }
 
-async fn read_hook_review_once(
+async fn request(
     api: &Api,
-    review_id: Uuid,
-) -> anyhow::Result<(Box<ReviewDetail>, Option<Outcome>)> {
-    let (_, detail) = api.review(review_id).await?;
-    outcome::same_review(&detail, review_id)?;
-    let state = outcome::terminal(&detail);
-    Ok((Box::new(detail), state))
-}
-
-fn accepted_unreadable(
-    review_id: Uuid,
-    url: Url,
-    reason: String,
-    last_detail: Option<Box<ReviewDetail>>,
-) -> Report {
-    Report::AcceptedUnreadable(Box::new(AcceptedUnreadable {
-        review_id,
-        url,
-        reason,
-        last_detail,
-    }))
-}
-
-/// Builds the single progress-line phase for the reviews currently waiting.
-/// Single-subject hooks preserve `"Review is <STATUS>"`; multi-branch pushes
-/// name each active branch in push order.
-fn format_progress_phase(
-    branches: &[Option<InFlightBranch>],
-    multi_branch: bool,
-) -> Option<String> {
-    let parts: Vec<String> = branches
-        .iter()
-        .flatten()
-        .filter_map(|branch| {
-            let status = branch.last_status.as_deref()?;
-            if multi_branch {
-                Some(format!("{}: {}", one_line(&branch.label), one_line(status)))
-            } else {
-                Some(format!("Review is {}", one_line(status)))
-            }
-        })
-        .collect();
-    (!parts.is_empty()).then(|| parts.join(", "))
-}
-
-/// Finalizes every still-active branch with its last observed detail, or with
-/// `reason` naming the accepted review ID when no read ever answered.
-fn finalize_remaining_branches(
-    branches: &mut [Option<InFlightBranch>],
-    results: &mut Vec<(usize, Report)>,
-    reason: &str,
-) {
-    for slot in branches {
-        if let Some(branch) = slot.take() {
-            let report = match branch.last_detail {
-                Some(detail) => Report::Read {
-                    review_id: branch.review_id,
-                    url: branch.url,
-                    detail,
-                    state: None,
-                },
-                None => accepted_unreadable(branch.review_id, branch.url, reason.to_owned(), None),
-            };
-            results.push((branch.slot_index, report));
-        }
-    }
-}
-
-/// Uploads queued branches in order without waiting for earlier reviews to
-/// finish, and polls every accepted review concurrently under one shared
-/// deadline and one `progress::Wait` status line.
-///
-/// An in-flight upload is never cancelled by the poll deadline so an accepted
-/// review ID is never lost.
-async fn orchestrate_reviews<U, UFut, R, RFut>(
-    pending: Vec<PendingUpload>,
-    timeout: Duration,
+    repository: &RepositoryArgs,
+    hook: Hook,
+    changes: LocalChanges,
     deadline: tokio::time::Instant,
-    mut upload_one: U,
-    mut read_once: R,
-) -> Vec<(usize, Report)>
-where
-    U: FnMut(LocalChanges) -> UFut,
-    UFut: Future<Output = anyhow::Result<(Uuid, Url)>> + Send + 'static,
-    R: FnMut(Uuid) -> RFut,
-    RFut: Future<Output = anyhow::Result<(Box<ReviewDetail>, Option<Outcome>)>> + Send + 'static,
-{
-    #[derive(Debug)]
-    enum LoopEvent {
-        Uploaded(Result<UploadOutcome, tokio::task::JoinError>),
-        Read(Option<Result<ReadOutcome, tokio::task::JoinError>>),
-        Timer,
-    }
-
-    let total_pending = pending.len();
-    let multi_branch = total_pending > 1;
-    let mut queue: VecDeque<PendingUpload> = pending.into();
-    let mut results: Vec<(usize, Report)> = Vec::with_capacity(total_pending);
-    let mut branches: Vec<Option<InFlightBranch>> = Vec::with_capacity(total_pending);
-    let mut reads = tokio::task::JoinSet::<ReadOutcome>::new();
-    let mut active_upload: Option<(usize, tokio::task::JoinHandle<UploadOutcome>)> = None;
-    let mut wait: Option<progress::Wait> = None;
-
-    loop {
-        while active_upload.is_none() {
-            let Some(next) = queue.pop_front() else {
-                break;
-            };
-            if !timeout.is_zero() && tokio::time::Instant::now() >= deadline {
-                results.push((
-                    next.slot_index,
-                    Report::Unreviewed(DEADLINE_BEFORE_UPLOAD.to_owned()),
-                ));
-                continue;
-            }
-            let slot_index = next.slot_index;
-            let label = next.label;
-            let fut = upload_one(next.changes);
-            let handle = tokio::spawn(async move {
-                match fut.await {
-                    Ok((review_id, url)) => UploadOutcome::Accepted {
-                        slot_index,
-                        label,
-                        review_id,
-                        url,
-                    },
-                    Err(error) => UploadOutcome::Failed {
-                        slot_index,
-                        reason: format!("{error:#}"),
-                    },
-                }
-            });
-            active_upload = Some((slot_index, handle));
-        }
-
-        let has_active_branches = branches.iter().any(Option::is_some);
-        if active_upload.is_none() && !has_active_branches {
-            break;
-        }
-
-        if !timeout.is_zero() && tokio::time::Instant::now() >= deadline {
-            reads.abort_all();
-            finalize_remaining_branches(&mut branches, &mut results, DEADLINE_BEFORE_READ);
-            while let Some(next) = queue.pop_front() {
-                results.push((
-                    next.slot_index,
-                    Report::Unreviewed(DEADLINE_BEFORE_UPLOAD.to_owned()),
-                ));
-            }
-            if let Some((slot_index, handle)) = active_upload.take() {
-                match handle.await {
-                    Ok(UploadOutcome::Accepted {
-                        slot_index,
-                        review_id,
-                        url,
-                        ..
-                    }) => results.push((
-                        slot_index,
-                        accepted_unreadable(review_id, url, DEADLINE_BEFORE_READ.to_owned(), None),
-                    )),
-                    Ok(UploadOutcome::Failed { slot_index, reason }) => {
-                        results.push((slot_index, Report::Unreviewed(reason)));
-                    }
-                    Err(error) => {
-                        results.push((slot_index, Report::Unreviewed(error.to_string())));
-                    }
-                }
-            }
-            break;
-        }
-
-        let now = tokio::time::Instant::now();
-        for (branch_index, slot) in branches.iter_mut().enumerate() {
-            if let Some(branch) = slot.as_mut()
-                && !branch.reading
-                && branch.next_poll_at.is_some_and(|at| at <= now)
-            {
-                branch.reading = true;
-                branch.next_poll_at = None;
-                let fut = read_once(branch.review_id);
-                reads.spawn(async move {
-                    ReadOutcome {
-                        branch_index,
-                        result: fut.await,
-                    }
-                });
-            }
-        }
-
-        let next_wake = (!timeout.is_zero()).then(|| {
-            branches
-                .iter()
-                .flatten()
-                .filter_map(|branch| branch.next_poll_at)
-                .fold(deadline, tokio::time::Instant::min)
-        });
-
-        let has_upload = active_upload.is_some();
-        let has_reads = !reads.is_empty();
-        if !has_upload && !has_reads && next_wake.is_none() {
-            finalize_remaining_branches(&mut branches, &mut results, DEADLINE_BEFORE_READ);
-            break;
-        }
-        let next_event = async {
-            tokio::select! {
-                uploaded = async {
-                    match active_upload.as_mut() {
-                        Some((_, handle)) => handle.await,
-                        None => std::future::pending().await,
-                    }
-                }, if has_upload => LoopEvent::Uploaded(uploaded),
-                read = reads.join_next(), if has_reads => LoopEvent::Read(read),
-                () = async {
-                    match next_wake {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                }, if next_wake.is_some() => LoopEvent::Timer,
-            }
+) -> Report {
+    let requested = async {
+        let (_, repository_id) = connected_repository(api, repository).await?;
+        let request = PatchReviewRequest {
+            base_commit_sha: changes.base_commit_sha,
+            patch: changes.patch,
+            trigger_source: Some(hook.trigger_source()),
+            verify_finding_ids: Vec::new(),
         };
-
-        let event = match &wait {
-            Some(current) => current.during(next_event).await,
-            None => next_event.await,
-        };
-
-        match event {
-            LoopEvent::Uploaded(joined) => {
-                let fallback_slot = active_upload.take().map(|(slot_index, _)| slot_index);
-                match joined {
-                    Ok(UploadOutcome::Failed { slot_index, reason }) => {
-                        results.push((slot_index, Report::Unreviewed(reason)));
-                    }
-                    Ok(UploadOutcome::Accepted {
-                        slot_index,
-                        label,
-                        review_id,
-                        url,
-                    }) => {
-                        if !timeout.is_zero() && tokio::time::Instant::now() >= deadline {
-                            results.push((
-                                slot_index,
-                                accepted_unreadable(
-                                    review_id,
-                                    url,
-                                    DEADLINE_BEFORE_READ.to_owned(),
-                                    None,
-                                ),
-                            ));
-                        } else {
-                            let branch_index = branches.len();
-                            branches.push(Some(InFlightBranch {
-                                slot_index,
-                                label,
-                                review_id,
-                                url,
-                                delay_secs: FIRST_POLL_SECONDS,
-                                last_detail: None,
-                                last_status: None,
-                                next_poll_at: None,
-                                reading: true,
-                            }));
-                            let fut = read_once(review_id);
-                            reads.spawn(async move {
-                                ReadOutcome {
-                                    branch_index,
-                                    result: fut.await,
-                                }
-                            });
-                        }
-                    }
-                    Err(error) => {
-                        if let Some(slot_index) = fallback_slot {
-                            results.push((slot_index, Report::Unreviewed(error.to_string())));
-                        }
-                    }
-                }
-            }
-            LoopEvent::Read(Some(Ok(ReadOutcome {
-                branch_index,
-                result,
-            }))) => {
-                let Some(slot) = branches.get_mut(branch_index) else {
-                    continue;
-                };
-                if let Some(branch) = slot.as_mut() {
-                    branch.reading = false;
-                } else {
-                    continue;
-                }
-                match result {
-                    Ok((detail, Some(state))) => {
-                        if let Some(branch) = slot.take() {
-                            results.push((
-                                branch.slot_index,
-                                Report::Read {
-                                    review_id: branch.review_id,
-                                    url: branch.url,
-                                    detail,
-                                    state: Some(state),
-                                },
-                            ));
-                        }
-                        if wait.is_some()
-                            && let Some(phase) = format_progress_phase(&branches, multi_branch)
-                        {
-                            progress::show(&mut wait, phase);
-                        }
-                    }
-                    Ok((detail, None)) => {
-                        let now = tokio::time::Instant::now();
-                        if timeout.is_zero() || now >= deadline {
-                            if let Some(branch) = slot.take() {
-                                results.push((
-                                    branch.slot_index,
-                                    Report::Read {
-                                        review_id: branch.review_id,
-                                        url: branch.url,
-                                        detail,
-                                        state: None,
-                                    },
-                                ));
-                            }
-                        } else if let Some(branch) = slot.as_mut() {
-                            branch.last_status = Some(one_line(&detail.status));
-                            branch.last_detail = Some(detail);
-                            branch.next_poll_at =
-                                Some(deadline.min(now + Duration::from_secs(branch.delay_secs)));
-                            branch.delay_secs = (branch.delay_secs * 2).min(LONGEST_POLL_SECONDS);
-                            if let Some(phase) = format_progress_phase(&branches, multi_branch) {
-                                progress::show(&mut wait, phase);
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        if let Some(branch) = slot.take() {
-                            results.push((
-                                branch.slot_index,
-                                accepted_unreadable(
-                                    branch.review_id,
-                                    branch.url,
-                                    format!("{error:#}"),
-                                    branch.last_detail,
-                                ),
-                            ));
-                        }
-                        if wait.is_some()
-                            && let Some(phase) = format_progress_phase(&branches, multi_branch)
-                        {
-                            progress::show(&mut wait, phase);
-                        }
-                    }
-                }
-            }
-            LoopEvent::Timer | LoopEvent::Read(Some(Err(_)) | None) => {}
-        }
+        let requested = api.request_patch_review(repository_id, &request).await?;
+        let (_, detail, state) = read_review(api, requested.review_id, Some(deadline), false)
+            .await?
+            .context("Proofline did not answer a read of the review before the deadline")?;
+        anyhow::Ok((requested.review_id, detail, state))
+    };
+    match requested.await {
+        Ok((review_id, detail, state)) => Report::Read {
+            review_id,
+            url: api.review_url(review_id),
+            detail: Box::new(detail),
+            state,
+        },
+        Err(error) => Report::Unreviewed(format!("{error:#}")),
     }
-
-    drop(wait);
-    results
 }
 
 /// The first sentence of model text, on one line.
@@ -1034,21 +580,6 @@ fn assessment_line(assessment: &Assessment, complete: bool) -> String {
     }
 }
 
-/// Prints a review's CODE lane and environment assessments, each followed by
-/// its findings.
-fn print_assessments(detail: &ReviewDetail, complete: bool) {
-    if let Some(code) = outcome::code_assessment(detail) {
-        say(&code_line(code, complete));
-        print_findings(&code.findings);
-    } else if outcome::code_unavailable(detail) {
-        say("  Code-only: incomplete (CODE_ASSESSMENT_UNAVAILABLE)");
-    }
-    for assessment in &detail.assessments {
-        say(&assessment_line(assessment, complete));
-        print_findings(&assessment.findings);
-    }
-}
-
 /// Prints a read review: its status, its CODE result and each environment,
 /// each followed by its findings.
 fn print_read(
@@ -1068,7 +599,16 @@ fn print_read(
             state.as_str()
         )),
     }
-    print_assessments(detail, complete);
+    if let Some(code) = outcome::code_assessment(detail) {
+        say(&code_line(code, complete));
+        print_findings(&code.findings);
+    } else if outcome::code_unavailable(detail) {
+        say("  Code-only: incomplete (CODE_ASSESSMENT_UNAVAILABLE)");
+    }
+    for assessment in &detail.assessments {
+        say(&assessment_line(assessment, complete));
+        print_findings(&assessment.findings);
+    }
 }
 
 /// Why the hook refuses: `block` refuses a finding at or above `failOn`, and
@@ -1108,19 +648,6 @@ fn conclude(
                     "Proofline could not review {label}: {}",
                     one_line(reason)
                 ));
-            }
-            Report::AcceptedUnreadable(unreadable) => {
-                gap = true;
-                say(&format!(
-                    "Proofline could not read the review of {label}: {}. It continues at {}; read it later with `proofline findings --review {}`.",
-                    one_line(&unreadable.reason),
-                    unreadable.url,
-                    unreadable.review_id
-                ));
-                if let Some(detail) = &unreadable.last_detail {
-                    print_assessments(detail, false);
-                    failing |= outcome::findings_reach(detail, settings.fail_on);
-                }
             }
             Report::Read {
                 review_id,
@@ -1383,298 +910,5 @@ mod tests {
             ]
         );
         assert!(pushed_refs("refs/heads/main abc\n").is_err());
-    }
-
-    fn review_with_status(
-        id: Uuid,
-        status: &str,
-        code: Option<Value>,
-        environments: &[Value],
-    ) -> ReviewDetail {
-        serde_json::from_value(json!({
-            "id": id,
-            "kind": "PATCH",
-            "status": status,
-            "assessment_count": environments.len(),
-            "assessments": environments,
-            "code_assessment": code,
-            "base_commit_sha": null,
-            "head_commit_sha": null,
-            "open_items": null,
-            "pull_request_number": null,
-            "repository_full_name": null,
-            "run_number": null,
-        }))
-        .unwrap()
-    }
-
-    fn fake_pending(slot_index: usize, label: &str) -> PendingUpload {
-        PendingUpload {
-            slot_index,
-            label: label.to_owned(),
-            changes: LocalChanges {
-                base_commit_sha: "a".repeat(40),
-                patch: format!("diff --git a/{label}.rs b/{label}.rs\n"),
-                paths: Vec::new(),
-            },
-        }
-    }
-
-    #[test]
-    fn progress_phase_keeps_single_review_format_and_names_stacked_branches() {
-        let single = vec![Some(InFlightBranch {
-            slot_index: 0,
-            label: "the staged changes".to_owned(),
-            review_id: Uuid::nil(),
-            url: Url::parse("https://app.proofline.sh/reviews/0").unwrap(),
-            delay_secs: FIRST_POLL_SECONDS,
-            last_detail: None,
-            last_status: Some("RUNNING".to_owned()),
-            next_poll_at: None,
-            reading: false,
-        })];
-        assert_eq!(
-            format_progress_phase(&single, false).as_deref(),
-            Some("Review is RUNNING")
-        );
-
-        let stacked = vec![
-            Some(InFlightBranch {
-                slot_index: 0,
-                label: "live-a".to_owned(),
-                review_id: Uuid::nil(),
-                url: Url::parse("https://app.proofline.sh/reviews/1").unwrap(),
-                delay_secs: FIRST_POLL_SECONDS,
-                last_detail: None,
-                last_status: Some("PENDING".to_owned()),
-                next_poll_at: None,
-                reading: false,
-            }),
-            None,
-            Some(InFlightBranch {
-                slot_index: 2,
-                label: "live-c".to_owned(),
-                review_id: Uuid::nil(),
-                url: Url::parse("https://app.proofline.sh/reviews/3").unwrap(),
-                delay_secs: FIRST_POLL_SECONDS,
-                last_detail: None,
-                last_status: Some("RUNNING".to_owned()),
-                next_poll_at: None,
-                reading: false,
-            }),
-        ];
-        assert_eq!(
-            format_progress_phase(&stacked, true).as_deref(),
-            Some("live-a: PENDING, live-c: RUNNING")
-        );
-    }
-
-    #[test]
-    fn accepted_unreadable_counts_as_incomplete_and_preserves_observed_findings() {
-        let url = Url::parse("https://app.proofline.sh/reviews/0190f3a0").unwrap();
-        let unreadable_empty = vec![(
-            "main".to_owned(),
-            accepted_unreadable(
-                Uuid::nil(),
-                url.clone(),
-                "HTTP 502: bad gateway".to_owned(),
-                None,
-            ),
-        )];
-        let warn = settings(Mode::Block, Severity::Serious, Mode::Warn);
-        assert_eq!(
-            conclude(Hook::PrePush, &warn, &unreadable_empty, 0),
-            Verdict::Done
-        );
-        let block_incomplete = settings(Mode::Warn, Severity::Serious, Mode::Block);
-        assert_eq!(
-            conclude(Hook::PrePush, &block_incomplete, &unreadable_empty, 0),
-            Verdict::Blocked
-        );
-
-        let observed = review_with_status(
-            Uuid::nil(),
-            "RUNNING",
-            Some(code("RUNNING", None, &[finding("SERIOUS", "OPEN")])),
-            &[],
-        );
-        let unreadable_with_finding = vec![(
-            "main".to_owned(),
-            accepted_unreadable(
-                Uuid::nil(),
-                url,
-                "HTTP 502: bad gateway".to_owned(),
-                Some(Box::new(observed)),
-            ),
-        )];
-        assert_eq!(
-            conclude(Hook::PrePush, &warn, &unreadable_with_finding, 0),
-            Verdict::Blocked
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn stacked_140s_reviews_finish_concurrently_under_300s_deadline() {
-        let start = tokio::time::Instant::now();
-        let timeout = Duration::from_secs(300);
-        let deadline = start + timeout;
-        let ids: [Uuid; 3] = [
-            "0190f3a0-0000-7000-8000-000000000101".parse().unwrap(),
-            "0190f3a0-0000-7000-8000-000000000102".parse().unwrap(),
-            "0190f3a0-0000-7000-8000-000000000103".parse().unwrap(),
-        ];
-        let next_id = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let upload_order = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-
-        let upload_ids = ids;
-        let upload_counter = Arc::clone(&next_id);
-        let recorded_uploads = Arc::clone(&upload_order);
-        let results = orchestrate_reviews(
-            vec![
-                fake_pending(0, "live-a"),
-                fake_pending(1, "live-b"),
-                fake_pending(2, "live-c"),
-            ],
-            timeout,
-            deadline,
-            move |changes| {
-                let idx = upload_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let id = upload_ids[idx];
-                let recorded = Arc::clone(&recorded_uploads);
-                async move {
-                    recorded.lock().unwrap().push(changes.patch);
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    let url =
-                        Url::parse(&format!("https://app.proofline.sh/reviews/{id}")).unwrap();
-                    Ok((id, url))
-                }
-            },
-            move |review_id| async move {
-                let elapsed = tokio::time::Instant::now().saturating_duration_since(start);
-                // Branch 2 completes at 140s, branch 0 at 140s, branch 1 at 140s:
-                // serially this would exceed 300s; concurrently all three finish
-                // on the poll right after 140s (~195s total, well within 300s).
-                let ready_at = Duration::from_secs(140);
-                if elapsed >= ready_at {
-                    let detail = review_with_status(
-                        review_id,
-                        "COMPLETED",
-                        Some(code("COMPLETED", None, &[])),
-                        &[],
-                    );
-                    Ok((Box::new(detail), Some(Outcome::Completed)))
-                } else {
-                    let detail = review_with_status(review_id, "RUNNING", None, &[]);
-                    Ok((Box::new(detail), None))
-                }
-            },
-        )
-        .await;
-
-        let elapsed = tokio::time::Instant::now().saturating_duration_since(start);
-        assert!(
-            elapsed < Duration::from_secs(210),
-            "all three 140s reviews should finish concurrently well below 300s, took {elapsed:?}"
-        );
-        assert_eq!(results.len(), 3);
-        for (_, report) in results {
-            match report {
-                Report::Read { state, .. } => assert_eq!(state, Some(Outcome::Completed)),
-                other => panic!("expected completed read, got {other:?}"),
-            }
-        }
-        let uploads = upload_order.lock().unwrap();
-        assert_eq!(uploads.len(), 3);
-        assert!(uploads[0].contains("live-a"));
-        assert!(uploads[1].contains("live-b"));
-        assert!(uploads[2].contains("live-c"));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn deadline_during_in_flight_upload_still_preserves_accepted_review_id() {
-        let start = tokio::time::Instant::now();
-        let timeout = Duration::from_secs(2);
-        let deadline = start + timeout;
-        let accepted_id: Uuid = "0190f3a0-0000-7000-8000-000000000201".parse().unwrap();
-
-        let results = orchestrate_reviews(
-            vec![fake_pending(0, "live-a"), fake_pending(1, "live-b")],
-            timeout,
-            deadline,
-            move |_| async move {
-                // Slow POST finishes after the 2s poll deadline.
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                let url =
-                    Url::parse(&format!("https://app.proofline.sh/reviews/{accepted_id}")).unwrap();
-                Ok((accepted_id, url))
-            },
-            |_| async move { panic!("no read should start after the deadline") },
-        )
-        .await;
-
-        let by_slot: std::collections::HashMap<usize, Report> = results.into_iter().collect();
-        match &by_slot[&0] {
-            Report::AcceptedUnreadable(unreadable) => {
-                assert_eq!(unreadable.review_id, accepted_id);
-                assert_eq!(unreadable.reason, DEADLINE_BEFORE_READ);
-            }
-            other => panic!("expected AcceptedUnreadable for slow in-flight POST, got {other:?}"),
-        }
-        match &by_slot[&1] {
-            Report::Unreviewed(reason) => assert_eq!(reason, DEADLINE_BEFORE_UPLOAD),
-            other => panic!("expected Unreviewed for post-deadline queued branch, got {other:?}"),
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn failed_upload_on_one_branch_does_not_abort_sibling_branches() {
-        let start = tokio::time::Instant::now();
-        let timeout = Duration::from_secs(60);
-        let deadline = start + timeout;
-        let sibling_id: Uuid = "0190f3a0-0000-7000-8000-000000000202".parse().unwrap();
-        let attempt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-
-        let counter = Arc::clone(&attempt);
-        let results = orchestrate_reviews(
-            vec![fake_pending(0, "broken-a"), fake_pending(1, "healthy-b")],
-            timeout,
-            deadline,
-            move |_| {
-                let idx = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                async move {
-                    if idx == 0 {
-                        bail!("HTTP 500: internal error");
-                    }
-                    let url = Url::parse(&format!("https://app.proofline.sh/reviews/{sibling_id}"))
-                        .unwrap();
-                    Ok((sibling_id, url))
-                }
-            },
-            move |review_id| async move {
-                let detail = review_with_status(
-                    review_id,
-                    "COMPLETED",
-                    Some(code("COMPLETED", None, &[])),
-                    &[],
-                );
-                Ok((Box::new(detail), Some(Outcome::Completed)))
-            },
-        )
-        .await;
-
-        let by_slot: std::collections::HashMap<usize, Report> = results.into_iter().collect();
-        match &by_slot[&0] {
-            Report::Unreviewed(reason) => assert!(reason.contains("500"), "{reason}"),
-            other => panic!("expected Unreviewed for failed upload, got {other:?}"),
-        }
-        match &by_slot[&1] {
-            Report::Read {
-                review_id, state, ..
-            } => {
-                assert_eq!(*review_id, sibling_id);
-                assert_eq!(*state, Some(Outcome::Completed));
-            }
-            other => panic!("expected sibling branch to complete, got {other:?}"),
-        }
     }
 }
