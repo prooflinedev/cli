@@ -556,6 +556,60 @@ impl Stores {
         kept.insert(origin.as_key(), answer);
         result
     }
+
+    /// Replaces `slot` with `next` only when the keychain record still holds
+    /// `before`. Unlike [`Self::change`], a record that cannot be parsed or
+    /// whose slot changed is left untouched.
+    async fn replace_if_unchanged(
+        &self,
+        origin: &Origin,
+        slot: Slot,
+        before: Stored,
+        next: Stored,
+    ) -> Result<KeychainSwap, KeychainFailure> {
+        let mut kept = self.kept.lock().await;
+        let subject = origin.clone();
+        let result = self
+            .with_keychain(origin, move |store, layout| {
+                let Some(mut records) = Records::fetch(store, &subject, layout)? else {
+                    return Ok((None, KeychainSwap::Corrupt));
+                };
+                let outcome = if records.slot(slot) == Some(&before) {
+                    *records.slot_mut(slot) = Some(next);
+                    records.put(store, &subject, layout)?;
+                    KeychainSwap::Written
+                } else {
+                    KeychainSwap::Changed(records.slot(slot).cloned())
+                };
+                Ok((Some(records), outcome))
+            })
+            .await;
+        let (answer, result) = match result {
+            Ok((Some(records), outcome)) => (Kept::Records(Arc::new(records)), Ok(outcome)),
+            Ok((None, outcome)) => (Kept::Corrupt, Ok(outcome)),
+            Err(error) => {
+                let failure = KeychainFailure::from(error);
+                (Kept::Failed(failure.clone()), Err(failure))
+            }
+        };
+        kept.insert(origin.as_key(), answer);
+        result
+    }
+}
+
+enum KeychainSwap {
+    /// The slot still held `before`, and now holds `next`.
+    Written,
+    /// The slot held another record or was empty, so the keychain was left
+    /// untouched.
+    Changed(Option<Stored>),
+    /// The origin's keychain record could not be parsed; left untouched.
+    Corrupt,
+}
+
+enum RenewedWrite {
+    Written(Source),
+    Superseded(Option<(Stored, Source)>),
 }
 
 #[derive(Clone, Copy)]
@@ -946,7 +1000,7 @@ async fn stored_for_with_prefix(
         if stored.renewal.is_none() || organization.is_some_and(|id| id != stored.organization_id) {
             return Err(expired);
         }
-        return match renewed(stores, origin, resource, stored).await {
+        return match renewed(stores, origin, resource, stored, source).await {
             Ok(renewed) => Ok(renewed),
             Err(Unrenewed::Refused) => Err(expired),
             Err(Unrenewed::Store(error)) => Err(error),
@@ -968,16 +1022,37 @@ enum Unrenewed {
     Failed(String),
 }
 
+/// Uses `current` when another process replaced `before` with a different,
+/// unexpired credential for the same organization; otherwise treats the
+/// renewal as refused so a concurrent `logout` or incompatible sign-in wins.
+fn adopt_current(
+    before: &Stored,
+    current: Option<(Stored, Source)>,
+) -> Result<(Stored, Source), Unrenewed> {
+    match current {
+        Some((current, source))
+            if current.token != before.token && !expired(&current, device::now()) =>
+        {
+            for_organization(current, Some(before.organization_id))
+                .map(|current| (current, source))
+                .map_err(Unrenewed::Store)
+        }
+        _ => Err(Unrenewed::Refused),
+    }
+}
+
 /// Exchanges the refresh token of the expired `stored` record once, and keeps
-/// the new access token, its expiry and any rotated refresh token in the same
-/// record. After a refusal, another process may have renewed the record, so
-/// the keychain is read again and a renewed record is used as it stands;
-/// nothing else is tried.
+/// the new access token, its expiry and any rotated refresh token only if the
+/// store it came from still holds `stored`. If another process signed out or
+/// signed in meanwhile, that change stays; a different, unexpired record for
+/// the same organization is used as it stands, both after a refusal and when
+/// saving the renewal loses the race.
 async fn renewed(
     stores: &Stores,
     origin: &Origin,
     resource: Resource,
     stored: Stored,
+    source: Source,
 ) -> Result<(Stored, Source), Unrenewed> {
     let slot = Slot::Clerk(resource);
     let kept = stored.renewal.as_ref().ok_or(Unrenewed::Refused)?;
@@ -990,17 +1065,10 @@ async fn renewed(
     let tokens = match clerk_sign_in::renew(origin, resource, &renewal).await {
         Ok(tokens) => tokens,
         Err(clerk_sign_in::RenewalError::Refused | clerk_sign_in::RenewalError::OtherClient) => {
-            return match read(stores, origin, slot, Read::Again).await {
-                Ok(Some((current, source)))
-                    if current.token != stored.token && !expired(&current, device::now()) =>
-                {
-                    for_organization(current, Some(stored.organization_id))
-                        .map(|current| (current, source))
-                        .map_err(Unrenewed::Store)
-                }
-                Ok(_) => Err(Unrenewed::Refused),
-                Err(error) => Err(Unrenewed::Store(error)),
-            };
+            let current = read(stores, origin, slot, Read::Again)
+                .await
+                .map_err(Unrenewed::Store)?;
+            return adopt_current(&stored, current);
         }
         Err(clerk_sign_in::RenewalError::Failed(error)) => {
             return Err(Unrenewed::Failed(format!("{error:#}")));
@@ -1014,18 +1082,21 @@ async fn renewed(
     let next = Stored {
         token: tokens.access_token.expose_secret().to_owned(),
         organization_id: stored.organization_id,
-        scope: stored.scope,
+        scope: stored.scope.clone(),
         expires_at: tokens.expires_at,
-        organization_name: stored.organization_name,
+        organization_name: stored.organization_name.clone(),
         renewal: Some(StoredRenewal::from(&Renewal {
             refresh_token: tokens.refresh_token.unwrap_or(renewal.refresh_token),
             ..renewal
         })),
     };
-    let source = store_stored(stores, origin, slot, &next)
+    match store_renewed(stores, origin, slot, &stored, &next, source)
         .await
-        .map_err(Unrenewed::Store)?;
-    Ok((next, source))
+        .map_err(Unrenewed::Store)?
+    {
+        RenewedWrite::Written(written) => Ok((next, written)),
+        RenewedWrite::Superseded(current) => adopt_current(&stored, current),
+    }
 }
 
 fn expired(stored: &Stored, now: u64) -> bool {
@@ -1156,6 +1227,65 @@ async fn store_stored(
     }
 }
 
+/// Keeps a renewed credential only when the store it came from still holds
+/// `before`. A `logout` or a newer sign-in that landed while the refresh was
+/// in flight stays intact and is returned as `Superseded`.
+async fn store_renewed(
+    stores: &Stores,
+    origin: &Origin,
+    slot: Slot,
+    before: &Stored,
+    next: &Stored,
+    source: Source,
+) -> Result<RenewedWrite, CredentialError> {
+    match source {
+        Source::Keychain => match stores
+            .replace_if_unchanged(origin, slot, before.clone(), next.clone())
+            .await
+        {
+            Ok(KeychainSwap::Written) => Ok(RenewedWrite::Written(Source::Keychain)),
+            Ok(KeychainSwap::Changed(Some(current))) => {
+                Ok(RenewedWrite::Superseded(Some((current, Source::Keychain))))
+            }
+            Ok(KeychainSwap::Changed(None)) => {
+                let file = fallback::read(stores, &slot.key(origin), None)?
+                    .map(|stored| (stored, Source::File));
+                Ok(RenewedWrite::Superseded(file))
+            }
+            Ok(KeychainSwap::Corrupt) => Err(CredentialError::Corrupt),
+            Err(KeychainFailure::Unreachable(detail) | KeychainFailure::Refused(detail)) => {
+                Err(CredentialError::Keychain(detail))
+            }
+        },
+        Source::File => {
+            let unreachable = match stores.kept(origin, Read::Again).await {
+                Kept::Records(records) => {
+                    if let Some(current) = records.slot(slot) {
+                        return Ok(RenewedWrite::Superseded(Some((
+                            current.clone(),
+                            Source::Keychain,
+                        ))));
+                    }
+                    None
+                }
+                Kept::Corrupt => return Err(CredentialError::Corrupt),
+                Kept::Failed(KeychainFailure::Unreachable(detail)) => Some(detail),
+                Kept::Failed(KeychainFailure::Refused(detail)) => {
+                    return Err(CredentialError::Keychain(detail));
+                }
+            };
+            fallback::write_if_unchanged(
+                stores,
+                &slot.key(origin),
+                before,
+                next.clone(),
+                unreachable,
+            )
+        }
+        Source::Environment => Ok(RenewedWrite::Superseded(None)),
+    }
+}
+
 /// Which kinds of sign-in [`remove`] found for one origin. Each is ended
 /// remotely by a different console control, so `logout` names each one.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1279,7 +1409,8 @@ async fn remove_slots(
 /// keychain's failure, if any, so a platform without the file reports it.
 #[cfg(unix)]
 mod fallback {
-    use super::{CredentialError, Stored, Stores};
+    use super::file::FileSwap;
+    use super::{CredentialError, RenewedWrite, Source, Stored, Stores};
 
     /// With a working keychain, a host with no configuration directory simply
     /// has no file.
@@ -1312,6 +1443,24 @@ mod fallback {
             .map_err(|error| unusable(&keychain, &error))
     }
 
+    pub(super) fn write_if_unchanged(
+        stores: &Stores,
+        key: &str,
+        before: &Stored,
+        next: Stored,
+        keychain: Option<String>,
+    ) -> Result<RenewedWrite, CredentialError> {
+        let result = (stores.file)().and_then(|file| file.write_if_unchanged(key, before, next));
+        match (result, keychain) {
+            (Ok(FileSwap::Written), _) => Ok(RenewedWrite::Written(Source::File)),
+            (Ok(FileSwap::Changed(current)), _) => Ok(RenewedWrite::Superseded(
+                current.map(|stored| (stored, Source::File)),
+            )),
+            (Err(error), Some(keychain)) => Err(unusable(&keychain, &error)),
+            (Err(error), None) => Err(error),
+        }
+    }
+
     pub(super) fn remove(
         stores: &Stores,
         keys: &[String],
@@ -1334,7 +1483,7 @@ mod fallback {
 /// failure stands.
 #[cfg(not(unix))]
 mod fallback {
-    use super::{CredentialError, Stored, Stores};
+    use super::{CredentialError, RenewedWrite, Stored, Stores};
 
     pub(super) fn read(
         _stores: &Stores,
@@ -1355,6 +1504,18 @@ mod fallback {
         keychain: String,
     ) -> Result<(), CredentialError> {
         Err(CredentialError::Keychain(keychain))
+    }
+
+    pub(super) fn write_if_unchanged(
+        _stores: &Stores,
+        _key: &str,
+        _before: &Stored,
+        _next: Stored,
+        keychain: Option<String>,
+    ) -> Result<RenewedWrite, CredentialError> {
+        keychain.map_or(Ok(RenewedWrite::Superseded(None)), |detail| {
+            Err(CredentialError::Keychain(detail))
+        })
     }
 
     pub(super) fn remove(
@@ -2405,5 +2566,280 @@ mod resource_tests {
             .await
             .unwrap();
         assert_eq!(token.expose_secret(), "environment-token");
+    }
+
+    fn renewable_stored(
+        token: &str,
+        organization_id: Uuid,
+        expires_at: u64,
+        refresh_token: &str,
+    ) -> Stored {
+        Stored {
+            token: token.to_owned(),
+            organization_id,
+            scope: None,
+            expires_at: Some(expires_at),
+            organization_name: Some("Acme".to_owned()),
+            renewal: Some(StoredRenewal {
+                refresh_token: refresh_token.to_owned(),
+                issuer: "https://clerk.invalid".to_owned(),
+                client_id: "cli".to_owned(),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_renewal_saves_only_when_the_slot_still_holds_what_it_renewed() {
+        let origin = origin("a.example");
+        let slot = Slot::Clerk(Resource::Api);
+        let other_org = Uuid::from_u128(2);
+        let later = device::now() + 3600;
+        let before = renewable_stored("old", ORGANIZATION, 1, "old-refresh");
+        let next = renewable_stored("renewed", ORGANIZATION, later, "renewed-refresh");
+
+        for (keychain, source) in [
+            (Keychain::Answers, Source::Keychain),
+            (Keychain::Unreachable, Source::File),
+        ] {
+            // Unchanged slot updates the renewed record and keeps sibling slots.
+            let fixture = Fixture::new();
+            let stores = fixture.stores(keychain);
+            let mcp = credential("mcp-token", "findings:read", later);
+            store_stored(&stores, &origin, slot, &before).await.unwrap();
+            store_slot(&stores, &origin, Slot::Clerk(Resource::Mcp), &mcp)
+                .await
+                .unwrap();
+
+            let outcome = store_renewed(&stores, &origin, slot, &before, &next, source)
+                .await
+                .unwrap();
+            assert!(
+                matches!(outcome, RenewedWrite::Written(written) if written == source),
+                "{keychain:?}"
+            );
+            let saved = read(&stores, &origin, slot, Read::Again)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.0.token, "renewed");
+            assert_eq!(saved.1, source);
+            let sibling = clerk(&stores, &origin, Resource::Mcp, None).await.unwrap();
+            assert_eq!(sibling.token.expose_secret(), "mcp-token");
+
+            // Concurrent logout keeps the slot removed.
+            let fixture = Fixture::new();
+            let stores = fixture.stores(keychain);
+            store_stored(&stores, &origin, slot, &before).await.unwrap();
+            let other = fixture.stores(keychain);
+            remove_in(&other, &origin).await.unwrap();
+
+            let outcome = store_renewed(&stores, &origin, slot, &before, &next, source)
+                .await
+                .unwrap();
+            assert!(matches!(outcome, RenewedWrite::Superseded(None)));
+            assert!(matches!(
+                adopt_current(&before, None),
+                Err(Unrenewed::Refused)
+            ));
+            if source == Source::File {
+                assert!(!fixture.file().path().exists());
+            } else {
+                assert!(fixture.entry(&Records::key(&origin)).is_none());
+            }
+
+            // Concurrent newer sign-in for the same organization stays and is adopted.
+            let fixture = Fixture::new();
+            let stores = fixture.stores(keychain);
+            store_stored(&stores, &origin, slot, &before).await.unwrap();
+            let newer = renewable_stored("newer", ORGANIZATION, later, "newer-refresh");
+            let other = fixture.stores(keychain);
+            store_stored(&other, &origin, slot, &newer).await.unwrap();
+
+            let outcome = store_renewed(&stores, &origin, slot, &before, &next, source)
+                .await
+                .unwrap();
+            let RenewedWrite::Superseded(current) = outcome else {
+                panic!("expected Superseded for {keychain:?}");
+            };
+            let Ok((adopted, adopted_source)) = adopt_current(&before, current) else {
+                panic!("expected newer same-org sign-in to be adopted");
+            };
+            assert_eq!(adopted.token, "newer");
+            assert_eq!(adopted_source, source);
+            let saved = read(&other, &origin, slot, Read::Again)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.0.token, "newer");
+
+            // Concurrent newer sign-in for another organization stays and is refused.
+            let fixture = Fixture::new();
+            let stores = fixture.stores(keychain);
+            store_stored(&stores, &origin, slot, &before).await.unwrap();
+            let elsewhere = renewable_stored("other", other_org, later, "other-refresh");
+            let other = fixture.stores(keychain);
+            store_stored(&other, &origin, slot, &elsewhere)
+                .await
+                .unwrap();
+
+            let outcome = store_renewed(&stores, &origin, slot, &before, &next, source)
+                .await
+                .unwrap();
+            let RenewedWrite::Superseded(current) = outcome else {
+                panic!("expected Superseded for {keychain:?}");
+            };
+            assert!(matches!(
+                adopt_current(&before, current),
+                Err(Unrenewed::Store(CredentialError::OtherOrganization(id))) if id == other_org
+            ));
+            let saved = read(&other, &origin, slot, Read::Again)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.0.token, "other");
+            assert_eq!(saved.0.organization_id, other_org);
+
+            // Concurrent scoped sign-in keeps the Clerk slot removed and device token intact.
+            let fixture = Fixture::new();
+            let stores = fixture.stores(keychain);
+            store_stored(&stores, &origin, slot, &before).await.unwrap();
+            let scoped = credential("scoped", "reviews:read", later);
+            let other = fixture.stores(keychain);
+            replace_with_scoped(&other, &origin, &scoped).await.unwrap();
+
+            let outcome = store_renewed(&stores, &origin, slot, &before, &next, source)
+                .await
+                .unwrap();
+            assert!(matches!(outcome, RenewedWrite::Superseded(None)));
+            assert!(
+                read(&other, &origin, slot, Read::Again)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                device(&other, &origin).await.unwrap().token.expose_secret(),
+                "scoped"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_renewal_respects_store_transitions_and_leaves_corrupt_or_locked_stores_untouched() {
+        let origin = origin("a.example");
+        let slot = Slot::Clerk(Resource::Api);
+        let later = device::now() + 3600;
+        let before = renewable_stored("old", ORGANIZATION, 1, "old-refresh");
+        let next = renewable_stored("renewed", ORGANIZATION, later, "renewed-refresh");
+
+        // File renewal when keychain recovers empty still updates the file, and leaves it empty after logout.
+        let fixture = Fixture::new();
+        let offline = fixture.stores(Keychain::Unreachable);
+        store_stored(&offline, &origin, slot, &before)
+            .await
+            .unwrap();
+        let recovered = fixture.stores(Keychain::Answers);
+        let outcome = store_renewed(&recovered, &origin, slot, &before, &next, Source::File)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, RenewedWrite::Written(Source::File)));
+        assert!(fixture.file().read(&slot.key(&origin)).unwrap().as_ref() == Some(&next));
+
+        let fixture = Fixture::new();
+        let offline = fixture.stores(Keychain::Unreachable);
+        store_stored(&offline, &origin, slot, &before)
+            .await
+            .unwrap();
+        let recovered = fixture.stores(Keychain::Answers);
+        remove_in(&recovered, &origin).await.unwrap();
+        let outcome = store_renewed(&recovered, &origin, slot, &before, &next, Source::File)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, RenewedWrite::Superseded(None)));
+        assert!(!fixture.file().path().exists());
+
+        // File renewal when keychain recovers with a newer sign-in leaves both stores untouched.
+        let fixture = Fixture::new();
+        let offline = fixture.stores(Keychain::Unreachable);
+        store_stored(&offline, &origin, slot, &before)
+            .await
+            .unwrap();
+        let recovered = fixture.stores(Keychain::Answers);
+        let kc_newer = renewable_stored("kc-newer", ORGANIZATION, later, "kc-refresh");
+        store_stored(&recovered, &origin, slot, &kc_newer)
+            .await
+            .unwrap();
+        let outcome = store_renewed(&recovered, &origin, slot, &before, &next, Source::File)
+            .await
+            .unwrap();
+        let RenewedWrite::Superseded(current) = outcome else {
+            panic!("expected Superseded");
+        };
+        let Ok((adopted, source)) = adopt_current(&before, current) else {
+            panic!("expected newer keychain sign-in to be adopted");
+        };
+        assert_eq!(adopted.token, "kc-newer");
+        assert_eq!(source, Source::Keychain);
+        assert!(fixture.file().read(&slot.key(&origin)).unwrap().as_ref() == Some(&before));
+        assert!(
+            read(&recovered, &origin, slot, Read::Again)
+                .await
+                .unwrap()
+                .map(|(stored, _)| stored)
+                .as_ref()
+                == Some(&kc_newer)
+        );
+
+        // Keychain renewal when keychain becomes locked or unreachable touches neither store.
+        for keychain in [Keychain::Locked, Keychain::Unreachable] {
+            let fixture = Fixture::new();
+            let answers = fixture.stores(Keychain::Answers);
+            store_stored(&answers, &origin, slot, &before)
+                .await
+                .unwrap();
+            let degraded = fixture.stores(keychain);
+            assert!(matches!(
+                store_renewed(&degraded, &origin, slot, &before, &next, Source::Keychain).await,
+                Err(CredentialError::Keychain(_))
+            ));
+            assert!(!fixture.file().path().exists());
+            assert!(
+                read(&answers, &origin, slot, Read::Again)
+                    .await
+                    .unwrap()
+                    .map(|(stored, _)| stored)
+                    .as_ref()
+                    == Some(&before)
+            );
+        }
+
+        // File renewal when keychain becomes locked leaves the file untouched.
+        let fixture = Fixture::new();
+        let offline = fixture.stores(Keychain::Unreachable);
+        store_stored(&offline, &origin, slot, &before)
+            .await
+            .unwrap();
+        let locked = fixture.stores(Keychain::Locked);
+        assert!(matches!(
+            store_renewed(&locked, &origin, slot, &before, &next, Source::File).await,
+            Err(CredentialError::Keychain(_))
+        ));
+        assert!(fixture.file().read(&slot.key(&origin)).unwrap().as_ref() == Some(&before));
+
+        // Keychain renewal when the keychain record becomes corrupt leaves it untouched.
+        let fixture = Fixture::new();
+        let answers = fixture.stores(Keychain::Answers);
+        let key = Records::key(&origin);
+        fixture
+            .keychain
+            .build(SERVICE, &key, None)
+            .unwrap()
+            .set_password("{")
+            .unwrap();
+        assert!(matches!(
+            store_renewed(&answers, &origin, slot, &before, &next, Source::Keychain).await,
+            Err(CredentialError::Corrupt)
+        ));
+        assert_eq!(fixture.entry(&key).as_deref(), Some("{"));
     }
 }

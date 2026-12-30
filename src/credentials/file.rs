@@ -25,6 +25,11 @@ const LIMIT: u64 = 1 << 20;
 
 type Entries = BTreeMap<String, Stored>;
 
+pub(super) enum FileSwap {
+    Written,
+    Changed(Option<Stored>),
+}
+
 #[derive(Debug)]
 pub(super) struct CredentialFile {
     directory: PathBuf,
@@ -75,6 +80,49 @@ impl CredentialFile {
         let mut entries = self.for_write()?;
         entries.insert(key.to_owned(), stored);
         self.replace(&entries)
+    }
+
+    /// Replaces `key` with `next` only when the credential file still holds
+    /// `before`, checked under the directory lock. Missing directories, missing
+    /// files, and changed entries are left untouched.
+    pub(super) fn write_if_unchanged(
+        &self,
+        key: &str,
+        before: &Stored,
+        next: Stored,
+    ) -> Result<FileSwap, CredentialError> {
+        let directory = match File::open(&self.directory) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(FileSwap::Changed(None));
+            }
+            Err(error) => return Err(self.io_error(&error)),
+        };
+        let metadata = directory
+            .metadata()
+            .map_err(|error| self.io_error(&error))?;
+        self.check_directory_owner(&metadata)?;
+        directory.lock().map_err(|error| self.io_error(&error))?;
+        let Some(mut entries) = self.entries()? else {
+            return Ok(FileSwap::Changed(None));
+        };
+        if entries.get(key) != Some(before) {
+            return Ok(FileSwap::Changed(entries.remove(key)));
+        }
+        if directory
+            .metadata()
+            .map_err(|error| self.io_error(&error))?
+            .mode()
+            & 0o077
+            != 0
+        {
+            directory
+                .set_permissions(Permissions::from_mode(0o700))
+                .map_err(|error| self.io_error(&error))?;
+        }
+        entries.insert(key.to_owned(), next);
+        self.replace(&entries)?;
+        Ok(FileSwap::Written)
     }
 
     /// Keep a receipt separate from the token so a missing or damaged token
@@ -221,6 +269,16 @@ impl CredentialFile {
             .map_err(|_| CredentialError::Corrupt)
     }
 
+    fn check_directory_owner(&self, metadata: &Metadata) -> Result<(), CredentialError> {
+        if metadata.uid() != rustix::process::geteuid().as_raw() {
+            return Err(CredentialError::FileUnsafe(format!(
+                "{} belongs to another user; set XDG_CONFIG_HOME to a directory of your own",
+                self.directory.display()
+            )));
+        }
+        Ok(())
+    }
+
     /// Creates the directory at `0700`, or narrows ours to it.
     fn private_directory(&self) -> Result<(), CredentialError> {
         DirBuilder::new()
@@ -229,12 +287,7 @@ impl CredentialFile {
             .create(&self.directory)
             .map_err(|error| self.io_error(&error))?;
         let metadata = std::fs::metadata(&self.directory).map_err(|error| self.io_error(&error))?;
-        if metadata.uid() != rustix::process::geteuid().as_raw() {
-            return Err(CredentialError::FileUnsafe(format!(
-                "{} belongs to another user; set XDG_CONFIG_HOME to a directory of your own",
-                self.directory.display()
-            )));
-        }
+        self.check_directory_owner(&metadata)?;
         if metadata.mode() & 0o077 != 0 {
             std::fs::set_permissions(&self.directory, Permissions::from_mode(0o700))
                 .map_err(|error| self.io_error(&error))?;
@@ -420,5 +473,107 @@ mod tests {
         ));
         file.write("https://a.example", stored(1)).unwrap();
         assert!(file.read("https://a.example").unwrap().is_some());
+    }
+
+    #[test]
+    fn write_if_unchanged_skips_missing_directory_and_missing_file() {
+        let (_root, file) = file();
+        assert!(matches!(
+            file.write_if_unchanged("https://a.example", &stored(1), stored(2)),
+            Ok(FileSwap::Changed(None))
+        ));
+        assert!(!file.directory.exists());
+
+        file.prepare().unwrap();
+        assert!(matches!(
+            file.write_if_unchanged("https://a.example", &stored(1), stored(2)),
+            Ok(FileSwap::Changed(None))
+        ));
+        assert!(!file.path().exists());
+    }
+
+    #[test]
+    fn write_if_unchanged_replaces_only_matching_entry_and_keeps_others() {
+        let (_root, file) = file();
+        let before = stored(1);
+        let next = stored(2);
+        let newer = stored(3);
+        let other = stored(4);
+
+        file.write("https://a.example", before.clone()).unwrap();
+        file.write("https://b.example", other.clone()).unwrap();
+
+        assert!(matches!(
+            file.write_if_unchanged("https://a.example", &before, next.clone()),
+            Ok(FileSwap::Written)
+        ));
+        assert!(file.read("https://a.example").unwrap().as_ref() == Some(&next));
+        assert!(file.read("https://b.example").unwrap().as_ref() == Some(&other));
+        assert_eq!(mode(&file.directory), 0o700);
+        assert_eq!(mode(&file.path()), 0o600);
+
+        file.write("https://a.example", newer.clone()).unwrap();
+        assert!(matches!(
+            file.write_if_unchanged("https://a.example", &before, next.clone()),
+            Ok(FileSwap::Changed(Some(current))) if current == newer
+        ));
+        assert!(file.read("https://a.example").unwrap().as_ref() == Some(&newer));
+        assert!(file.read("https://b.example").unwrap().as_ref() == Some(&other));
+
+        let a = ["https://a.example".to_owned()];
+        assert!(file.remove(&a).unwrap());
+        assert!(matches!(
+            file.write_if_unchanged("https://a.example", &before, next),
+            Ok(FileSwap::Changed(None))
+        ));
+        assert!(file.read("https://a.example").unwrap().is_none());
+        assert!(file.read("https://b.example").unwrap().as_ref() == Some(&other));
+    }
+
+    #[test]
+    fn write_if_unchanged_refuses_corrupt_and_unsafe_files_untouched() {
+        let (_root, file) = file();
+        file.prepare().unwrap();
+        let raw = br#"{"token": "secret""#;
+        std::fs::write(file.path(), raw).unwrap();
+        std::fs::set_permissions(file.path(), Permissions::from_mode(0o600)).unwrap();
+
+        assert!(matches!(
+            file.write_if_unchanged("https://a.example", &stored(1), stored(2)),
+            Err(CredentialError::Corrupt)
+        ));
+        assert_eq!(std::fs::read(file.path()).unwrap(), raw);
+
+        file.write("https://a.example", stored(1)).unwrap();
+        std::fs::set_permissions(file.path(), Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            file.write_if_unchanged("https://a.example", &stored(1), stored(2)),
+            Err(CredentialError::FileUnsafe(_))
+        ));
+        assert_eq!(mode(&file.path()), 0o644);
+    }
+
+    #[test]
+    fn write_if_unchanged_narrows_loose_directory_only_on_write() {
+        let (_root, file) = file();
+        DirBuilder::new()
+            .mode(0o755)
+            .create(&file.directory)
+            .unwrap();
+        std::fs::set_permissions(&file.directory, Permissions::from_mode(0o755)).unwrap();
+
+        assert!(matches!(
+            file.write_if_unchanged("https://a.example", &stored(1), stored(2)),
+            Ok(FileSwap::Changed(None))
+        ));
+        assert_eq!(mode(&file.directory), 0o755);
+
+        file.write("https://a.example", stored(1)).unwrap();
+        std::fs::set_permissions(&file.directory, Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            file.write_if_unchanged("https://a.example", &stored(1), stored(2)),
+            Ok(FileSwap::Written)
+        ));
+        assert_eq!(mode(&file.directory), 0o700);
     }
 }
