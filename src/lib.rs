@@ -3208,6 +3208,7 @@ async fn finish(
         api,
         review_id,
         true,
+        FailedReads::after_an_answer(),
         &args.output,
         OutputFormat::from_json(args.output.json),
         args.fail_on,
@@ -3242,7 +3243,16 @@ async fn findings(api: &Api, args: &FindingsArgs) -> anyhow::Result<Verdict> {
     } else {
         OutputFormat::from_json(args.output.json)
     };
-    show(api, review_id, args.wait, &args.output, format, None).await
+    show(
+        api,
+        review_id,
+        args.wait,
+        FailedReads::default(),
+        &args.output,
+        format,
+        None,
+    )
+    .await
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -3260,6 +3270,66 @@ fn poll_deadline(minutes: u64) -> Result<tokio::time::Instant, PollTimeoutTooLar
         .ok_or(PollTimeoutTooLarge { minutes })
 }
 
+/// How many reads in a row may fail in transport, time out or get a 5xx
+/// answer before a wait ends. A wait makes from dozens to hundreds of reads,
+/// and one blip on any of them would otherwise end it (#39591). Five failures
+/// on the poll schedule span about five minutes once it reads once a minute.
+const FAILED_READS: u32 = 5;
+
+/// The reads of one wait that failed since Proofline last answered. A failed
+/// read says nothing about what the wait is for, so it is read again, unless
+/// Proofline refused it, sent an answer this CLI cannot read or never
+/// answered at all: a first read that fails may name the wrong server, which
+/// waiting would only report later.
+#[derive(Default)]
+struct FailedReads {
+    answered: bool,
+    in_a_row: u32,
+}
+
+impl FailedReads {
+    /// For a wait that starts after Proofline answered another request, such
+    /// as the one that asked for the review.
+    const fn after_an_answer() -> Self {
+        Self {
+            answered: true,
+            in_a_row: 0,
+        }
+    }
+
+    const fn answered(&mut self) {
+        *self = Self::after_an_answer();
+    }
+
+    /// Counts a failed read. `Ok` returns the error to report before reading
+    /// again, and `Err` the one that ends the wait.
+    fn failed(&mut self, error: anyhow::Error) -> anyhow::Result<anyhow::Error> {
+        self.in_a_row += 1;
+        if self.answered && self.in_a_row < FAILED_READS && unavailable(&error) {
+            return Ok(error);
+        }
+        Err(self.ending(error))
+    }
+
+    /// The error of the last failed read, as the reason the wait ends.
+    fn ending(&self, error: anyhow::Error) -> anyhow::Error {
+        if self.in_a_row > 1 {
+            error.context(format!("{} reads in a row failed", self.in_a_row))
+        } else {
+            error
+        }
+    }
+}
+
+/// The seconds Proofline asked in `Retry-After` to wait after a failed read,
+/// or 0. A wait's own pause may be longer, never shorter.
+fn asked_pause(error: &anyhow::Error) -> u64 {
+    error
+        .downcast_ref::<ApiError>()
+        .and_then(ApiError::retry_after)
+        .map_or(0, u64::from)
+}
+
 /// A review read: the server's answer, its parsed detail and its outcome.
 type ReviewRead = (serde_json::Value, ReviewDetail, Option<Outcome>);
 
@@ -3270,33 +3340,50 @@ type ReviewRead = (serde_json::Value, ReviewDetail, Option<Outcome>);
 /// last answer before the deadline decides. `None` means no read answered
 /// before the deadline. Every read confirms the server's answer is of the
 /// review requested, not a cache or routing mix-up that would otherwise let
-/// a result for a different review decide this one's outcome.
+/// a result for a different review decide this one's outcome. A poll reads
+/// again through the failures `failed` allows. When a Proofline that has
+/// answered is unavailable for longer, the error names the review's page.
 async fn read_review(
     api: &Api,
     review_id: Uuid,
     deadline: Option<tokio::time::Instant>,
+    mut failed: FailedReads,
     sarif: bool,
 ) -> anyhow::Result<Option<ReviewRead>> {
     let deadline = match deadline {
         Some(deadline) if tokio::time::Instant::now() < deadline => deadline,
         _ => return read_review_once(api, review_id, sarif).await.map(Some),
     };
-    poll_until(
+    let read = poll_until(
         deadline,
+        &mut failed,
         || read_review_once(api, review_id, sarif),
         |read: &ReviewRead| read.2.is_some(),
         |read: &ReviewRead| format!("Review is {}", text::one_line(&read.1.status)),
     )
-    .await
+    .await;
+    read.map_err(|error| {
+        if failed.answered && unavailable(&error) {
+            error.context(format!(
+                "the review continues at {}, but its result could not be read",
+                api.review_url(review_id)
+            ))
+        } else {
+            error
+        }
+    })
 }
 
 /// Reads until `done` holds or `deadline` passes, waiting 5 seconds after the
 /// first read and twice as long after each later one, up to a minute. No read
 /// starts at or after the deadline. A read still pending then is dropped and
 /// the last answer before it stands; `None` means no read answered. After an
-/// unfinished read, the status line shows the `phase` it names.
+/// unfinished read, the status line shows the `phase` it names. A read that
+/// fails is reported and read again on the same schedule while `failed`
+/// allows it, and leaves the last answer standing.
 async fn poll_until<T, F>(
     deadline: tokio::time::Instant,
+    failed: &mut FailedReads,
     mut read: impl FnMut() -> F,
     done: impl Fn(&T) -> bool,
     phase: impl Fn(&T) -> String,
@@ -3318,20 +3405,39 @@ where
         let Ok(answer) = reading else {
             return Ok(last);
         };
-        let answer = answer?;
         let now = tokio::time::Instant::now();
-        if done(&answer) || now >= deadline {
-            return Ok(Some(answer));
+        match answer {
+            Ok(answer) => {
+                failed.answered();
+                if done(&answer) || now >= deadline {
+                    return Ok(Some(answer));
+                }
+                progress::show(&mut wait, phase(&answer));
+                last = Some(answer);
+            }
+            Err(error) => {
+                let error = failed.failed(error)?;
+                delay = delay.max(asked_pause(&error));
+                say(&if now + Duration::from_secs(delay) < deadline {
+                    format!(
+                        "Reading the review failed: {error:#}; checking again in {delay} seconds."
+                    )
+                } else {
+                    format!(
+                        "Reading the review failed: {error:#}; the time limit comes before the next check."
+                    )
+                });
+            }
         }
-        let wait = progress::show(&mut wait, phase(&answer));
-        wait.during(tokio::time::sleep_until(
-            deadline.min(now + Duration::from_secs(delay)),
-        ))
-        .await;
+        let next = now + Duration::from_secs(delay);
+        let pause = tokio::time::sleep_until(deadline.min(next));
+        match &wait {
+            Some(wait) => wait.during(pause).await,
+            None => pause.await,
+        }
         if tokio::time::Instant::now() >= deadline {
-            return Ok(Some(answer));
+            return Ok(last);
         }
-        last = Some(answer);
         delay = (delay * 2).min(LONGEST_POLL_SECONDS);
     }
 }
@@ -3359,6 +3465,7 @@ async fn show(
     api: &Api,
     review_id: Uuid,
     wait: bool,
+    failed: FailedReads,
     output: &OutputArgs,
     format: OutputFormat,
     fail_on: Option<Severity>,
@@ -3370,7 +3477,8 @@ async fn show(
         None
     };
     let sarif = matches!(format, OutputFormat::Sarif);
-    let Some((raw, detail, state)) = read_review(api, review_id, deadline, sarif).await? else {
+    let Some((raw, detail, state)) = read_review(api, review_id, deadline, failed, sarif).await?
+    else {
         say_not_established(api, review_id, output.timeout);
         return Ok(Verdict::Unavailable);
     };
@@ -3609,8 +3717,14 @@ async fn ci_review(
         return Ok(Verdict::Unavailable);
     };
     let sarif_path = args.sarif.as_deref();
-    let Some((raw, detail, state)) =
-        read_review(api, review_id, Some(deadline), sarif_path.is_some()).await?
+    let Some((raw, detail, state)) = read_review(
+        api,
+        review_id,
+        Some(deadline),
+        FailedReads::after_an_answer(),
+        sarif_path.is_some(),
+    )
+    .await?
     else {
         say_not_established(api, review_id, args.timeout);
         return Ok(Verdict::Unavailable);
@@ -3646,7 +3760,9 @@ async fn ci_review(
 
 /// Polls for the newest `PULL_REQUEST` review whose head is `commit` until
 /// `deadline`, asking once through `request` from [`REQUEST_AFTER`] past
-/// `started`. `None` means no review appeared, which it has already said.
+/// `started`. `None` means no review appeared, which it has already said. A
+/// search that fails establishes nothing: it neither asks for a review, which
+/// could be a second one of the head, nor reports that none appeared.
 async fn wait_for_head_review(
     api: &Api,
     name: &str,
@@ -3661,6 +3777,9 @@ async fn wait_for_head_review(
     let request_at = started + REQUEST_AFTER;
     let mut delay = FIRST_POLL_SECONDS;
     let mut wait: Option<progress::Wait> = None;
+    // The repository lookup before this wait was answered.
+    let mut failed = FailedReads::after_an_answer();
+    let short = commit.get(..12).unwrap_or(commit);
     loop {
         let listing = latest(api, repository_id, commit, |item| {
             item.kind == "PULL_REQUEST" && item.head_commit_sha.as_deref() == Some(commit)
@@ -3668,11 +3787,44 @@ async fn wait_for_head_review(
         let found = match &wait {
             Some(wait) => wait.during(listing).await,
             None => listing.await,
-        }?;
+        };
+        let now = tokio::time::Instant::now();
+        let found = match found {
+            Ok(found) => {
+                failed.answered();
+                found
+            }
+            Err(error) => {
+                let error = failed.failed(error)?;
+                if now >= deadline {
+                    return Err(failed.ending(error));
+                }
+                // A request already due waits for a search that answers, so
+                // only one still ahead cuts this pause short, and never below
+                // the one Proofline asked for.
+                let asked = asked_pause(&error);
+                let ahead = request
+                    .map(|_| request_at)
+                    .filter(|at| *at > now)
+                    .map(|at| at.max(now + Duration::from_secs(asked)));
+                delay = delay.max(asked);
+                let pause = next_pause(delay, now, deadline, ahead);
+                say(&format!(
+                    "Looking for a review of {name} at {short} failed: {error:#}; checking again in {} seconds.",
+                    pause.as_millis().div_ceil(1_000)
+                ));
+                let pause = tokio::time::sleep(pause);
+                match &wait {
+                    Some(wait) => wait.during(pause).await,
+                    None => pause.await,
+                }
+                delay = (delay * 2).min(LONGEST_POLL_SECONDS);
+                continue;
+            }
+        };
         if found.is_some() {
             return Ok(found);
         }
-        let now = tokio::time::Instant::now();
         if now >= deadline {
             say(&provider.no_ci_review(name, commit, timeout_minutes));
             return Ok(None);
@@ -3683,7 +3835,6 @@ async fn wait_for_head_review(
         {
             return Ok(Some(id));
         }
-        let short = commit.get(..12).unwrap_or(commit);
         let wait = progress::show(
             &mut wait,
             format!("Waiting for a review of {name} at {short}"),
@@ -4282,14 +4433,23 @@ mod tests {
         )
     }
 
+    /// When the console is down, and the `Retry-After` its answers then carry.
+    #[derive(Clone, Default)]
+    struct Outage {
+        seconds: std::ops::Range<u64>,
+        retry_after: Option<u64>,
+    }
+
     /// A runner that issues numbered OIDC tokens, a credential exchange that
     /// answers as `exchange` says, and a console on which no review of `HEAD`
     /// ever appears, except the one a job requests, which the console answers
-    /// as `grant` says.
+    /// as `grant` says. In the seconds of `outage`, every read of a review
+    /// answers 502.
     async fn console(
         start: tokio::time::Instant,
         grant: Grant,
         exchange: Exchange,
+        outage: Outage,
     ) -> (String, Arc<Mutex<Vec<Received>>>) {
         let issued = Arc::new(Mutex::new(0_u32));
         let exchanged = Arc::new(Mutex::new(0_u32));
@@ -4447,7 +4607,11 @@ mod tests {
         let app = app.layer(axum::middleware::from_fn(
             move |headers: HeaderMap, RawQuery(query): RawQuery, request: Request, next: Next| {
                 let observed = Arc::clone(&observed);
+                let outage = outage.clone();
                 async move {
+                    let at = tokio::time::Instant::now().duration_since(start);
+                    let down = outage.seconds.contains(&at.as_secs())
+                        && request.uri().path().contains(&format!("{ORG}/reviews"));
                     let bearer = headers
                         .get(header::AUTHORIZATION)
                         .and_then(|value| value.to_str().ok())
@@ -4455,10 +4619,19 @@ mod tests {
                         .to_owned();
                     observed.lock().unwrap().push((
                         format!("{} {}", request.method(), request.uri().path()),
-                        tokio::time::Instant::now().duration_since(start),
+                        at,
                         bearer,
                         query.unwrap_or_default(),
                     ));
+                    if down {
+                        let mut answer = axum::http::StatusCode::BAD_GATEWAY.into_response();
+                        if let Some(seconds) = outage.retry_after {
+                            answer
+                                .headers_mut()
+                                .insert(header::RETRY_AFTER, seconds.into());
+                        }
+                        return answer;
+                    }
                     next.run(request).await
                 }
             },
@@ -4493,7 +4666,8 @@ mod tests {
         ] {
             let case = format!("token {stored_token}, {event}");
             let start = tokio::time::Instant::now();
-            let (origin, received) = console(start, Grant::Completes, HOURLY).await;
+            let (origin, received) =
+                console(start, Grant::Completes, HOURLY, Outage::default()).await;
             let http = Http::new(Origin::parse(&origin).unwrap()).unwrap();
             let issuer = github_actions::Issuer::new(
                 format!("{origin}/github/token").parse().unwrap(),
@@ -4576,7 +4750,13 @@ mod tests {
         for (asks, verdict) in [(true, Verdict::Done), (false, Verdict::Unavailable)] {
             let start = tokio::time::Instant::now();
             // A one-minute credential is renewed while the job waits.
-            let (origin, received) = console(start, Grant::Completes, Exchange::Grants(60)).await;
+            let (origin, received) = console(
+                start,
+                Grant::Completes,
+                Exchange::Grants(60),
+                Outage::default(),
+            )
+            .await;
             let origin = Origin::parse(&origin).unwrap();
             let encode =
                 |part: String| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(part);
@@ -4652,6 +4832,17 @@ mod tests {
         grant: Grant,
         exchange: Exchange,
     ) -> (anyhow::Result<Verdict>, Vec<Received>) {
+        pull_request_job_through(Outage::default(), 3, grant, exchange).await
+    }
+
+    /// As [`pull_request_job`], with a timeout of `minutes` against a console
+    /// whose reads of reviews fail in the seconds of `outage`.
+    async fn pull_request_job_through(
+        outage: Outage,
+        minutes: u64,
+        grant: Grant,
+        exchange: Exchange,
+    ) -> (anyhow::Result<Verdict>, Vec<Received>) {
         // As in the test above, a 10 ms ticker bounds each jump of the clock.
         let ticker = tokio::spawn(async {
             for _ in 0..1_000_000 {
@@ -4659,7 +4850,7 @@ mod tests {
             }
         });
         let start = tokio::time::Instant::now();
-        let (origin, received) = console(start, grant, exchange).await;
+        let (origin, received) = console(start, grant, exchange, outage).await;
         let http = Http::new(Origin::parse(&origin).unwrap()).unwrap();
         let issuer = github_actions::Issuer::new(
             format!("{origin}/github/token").parse().unwrap(),
@@ -4670,7 +4861,7 @@ mod tests {
             sarif: None,
             annotations: false,
             json: false,
-            timeout: 3,
+            timeout: minutes,
             fail_on: None,
             repository: RepositoryArgs {
                 repo: Some("acme/app".to_owned()),
@@ -4694,11 +4885,132 @@ mod tests {
         (verdict, received)
     }
 
+    fn down(seconds: std::ops::Range<u64>) -> Outage {
+        Outage {
+            seconds,
+            retry_after: None,
+        }
+    }
+
     fn review_requests(received: &[Received]) -> usize {
         received
             .iter()
             .filter(|(request, ..)| request == "POST /api/v1/ci/github-actions/review")
             .count()
+    }
+
+    /// The seconds at which the job made `request`.
+    fn sent_at(received: &[Received], request: &str) -> Vec<u64> {
+        received
+            .iter()
+            .filter(|(sent, ..)| sent == request)
+            .map(|(_, at, ..)| at.as_secs())
+            .collect()
+    }
+
+    /// The console is down across the two minutes at which the job may ask
+    /// for a review. Only a search that answered shows that the head has
+    /// none, so the job asks after the outage, once, and its result stands.
+    /// The search due at two minutes failed, and the next one waits its full
+    /// pause: a request already due must not turn the retries into a burst.
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_of_the_search_delays_the_one_request_until_a_search_answers() {
+        let searches = format!("GET /api/v1/organizations/{ORG}/reviews");
+        let (verdict, received) =
+            pull_request_job_through(down(60..130), 5, Grant::Completes, HOURLY).await;
+        assert_eq!(verdict.unwrap(), Verdict::Done, "{received:?}");
+        assert_eq!(sent_at(&received, &searches), [0, 5, 15, 35, 75, 120, 180]);
+        assert_eq!(
+            sent_at(&received, "POST /api/v1/ci/github-actions/review"),
+            [180]
+        );
+    }
+
+    /// The time to ask for a review cuts the pause after a failed search
+    /// short, from 60 seconds to 45 here, but never below what Proofline asked
+    /// for.
+    #[tokio::test(start_paused = true)]
+    async fn the_time_to_request_never_cuts_the_pause_proofline_asked_for() {
+        let searches = format!("GET /api/v1/organizations/{ORG}/reviews");
+        for (asked, after_75) in [(10, vec![120, 180]), (60, vec![135]), (90, vec![165])] {
+            let outage = Outage {
+                seconds: 60..130,
+                retry_after: Some(asked),
+            };
+            let (verdict, received) =
+                pull_request_job_through(outage, 5, Grant::Completes, HOURLY).await;
+            assert_eq!(verdict.unwrap(), Verdict::Done, "{asked}: {received:?}");
+            let sent = sent_at(&received, &searches);
+            assert_eq!(sent, [vec![0, 5, 15, 35, 75], after_75].concat(), "{asked}");
+            assert_eq!(review_requests(&received), 1, "{asked}: {received:?}");
+        }
+    }
+
+    /// An outage that never ends is Proofline's failure (exit 4), after five
+    /// searches in a row or at the deadline, whichever is first. The job
+    /// never asks for a review that may already exist.
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_outage_of_the_search_is_unavailable_and_requests_nothing() {
+        for (minutes, searches, failure) in [
+            (
+                3,
+                vec![0, 5, 15, 35, 75, 120, 180],
+                "3 reads in a row failed",
+            ),
+            (
+                30,
+                vec![0, 5, 15, 35, 75, 120, 180, 240, 300],
+                "5 reads in a row failed",
+            ),
+        ] {
+            let (verdict, received) =
+                pull_request_job_through(down(60..3_600), minutes, Grant::Completes, HOURLY).await;
+            let error = verdict.unwrap_err();
+            assert_eq!(error.to_string(), failure, "{error:#}");
+            assert!(unavailable(&error), "{error:#}");
+            let path = format!("GET /api/v1/organizations/{ORG}/reviews");
+            assert_eq!(sent_at(&received, &path), searches, "{minutes}");
+            assert_eq!(review_requests(&received), 0, "{received:?}");
+        }
+    }
+
+    /// A review the job found or requested keeps running while Proofline is
+    /// unavailable, so the error that gives up on it names its page.
+    #[tokio::test(start_paused = true)]
+    async fn giving_up_on_a_running_review_names_where_it_continues() {
+        let read = format!("GET /api/v1/organizations/{ORG}/reviews/{REQUESTED}");
+        let (verdict, received) =
+            pull_request_job_through(down(121..150), 30, Grant::StaysRunning, HOURLY).await;
+        // Reads at 125 and 135 seconds fail; the review then runs on past
+        // the deadline.
+        assert_eq!(verdict.unwrap(), Verdict::Unavailable);
+        assert_eq!(sent_at(&received, &read)[..5], [120, 125, 135, 155, 195]);
+        let (verdict, received) =
+            pull_request_job_through(down(121..3_600), 30, Grant::StaysRunning, HOURLY).await;
+        let error = verdict.unwrap_err();
+        assert_eq!(sent_at(&received, &read).len(), 6);
+        assert!(unavailable(&error), "{error:#}");
+        let message = format!("{error:#}");
+        for part in [
+            "the review continues at http://127.0.0.1:",
+            REQUESTED,
+            "5 reads in a row failed",
+            "HTTP 502",
+        ] {
+            assert!(message.contains(part), "{message}");
+        }
+
+        // A server that never answered confirmed no review to point at.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let http = Http::new(Origin::parse(&origin).unwrap()).unwrap();
+        let api = Api::new(http, SecretString::from("token"), ORG.parse().unwrap());
+        let deadline = Some(tokio::time::Instant::now() + Duration::from_secs(600));
+        let review_id = REQUESTED.parse().unwrap();
+        let read = read_review(&api, review_id, deadline, FailedReads::default(), false).await;
+        let message = format!("{:#}", read.unwrap_err());
+        assert!(message.starts_with("could not reach"), "{message}");
     }
 
     /// A refusal is reported and the job keeps waiting without asking again,
@@ -4786,7 +5098,14 @@ mod tests {
         // Reads start at 0, 5 and 15 seconds; the client's own request
         // timeout is 30 seconds, so the deadline is what ends the third.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
-        let read = read_review(&api, REQUESTED.parse().unwrap(), Some(deadline), false).await;
+        let read = read_review(
+            &api,
+            REQUESTED.parse().unwrap(),
+            Some(deadline),
+            FailedReads::default(),
+            false,
+        )
+        .await;
         ticker.abort();
         let (raw, detail, state) = read.unwrap().expect("an answered read stands");
         assert_eq!(*reads.lock().unwrap(), 3);
@@ -4800,7 +5119,9 @@ mod tests {
     /// half its lifetime, with a newly issued identity, so the wait reads under the first and
     /// completes under the second, and the job still asks for one review. A
     /// renewal the console refuses ends the same wait before it asks, as a
-    /// failure (exit 1); one it cannot serve ends it as unavailable (exit 4).
+    /// failure (exit 1). One it cannot serve is a failed read: the wait tries
+    /// again until its deadline, asks for nothing and ends as unavailable
+    /// (exit 4).
     #[tokio::test(start_paused = true)]
     async fn a_wait_renews_its_credential_and_a_refused_renewal_ends_it() {
         let reviews = format!("GET /api/v1/organizations/{ORG}/reviews");
@@ -4842,8 +5163,12 @@ mod tests {
             let error = verdict.unwrap_err();
             assert_eq!(unavailable(&error), exit_four, "{status}: {error:#}");
             assert_eq!(review_requests(&received), 0, "{status}: {received:?}");
-            let last = received.iter().map(|(_, at, ..)| *at).max().unwrap();
-            assert!(last < REQUEST_AFTER, "{status}: {last:?}");
+            let renewals = sent_at(&received, exchanges);
+            if exit_four {
+                assert_eq!(renewals, [0, 75, 120, 180], "{status}");
+            } else {
+                assert_eq!(renewals, [0, 75], "{status}");
+            }
         }
     }
 
@@ -5157,26 +5482,158 @@ mod tests {
         seconds: u64,
         script: &[(u64, &'static str)],
     ) -> (Vec<u64>, Option<&'static str>) {
+        let (started, kept) = poll_failing(seconds, FailedReads::default(), script).await;
+        (started, kept.unwrap())
+    }
+
+    /// As [`poll_script`], where "dropped" loses the connection, "unreadable"
+    /// is an answer this CLI cannot read, "busy" is a 503 that asks for 120
+    /// seconds and a number is that HTTP status.
+    async fn poll_failing(
+        seconds: u64,
+        mut failed: FailedReads,
+        script: &[(u64, &'static str)],
+    ) -> (Vec<u64>, anyhow::Result<Option<&'static str>>) {
+        let read = |answer: &'static str| {
+            let (origin, reason) = ("https://proofline.test".to_owned(), answer.to_owned());
+            Err(anyhow::Error::from(match answer {
+                "dropped" => ApiError::Transport { origin, reason },
+                "unreadable" => ApiError::Protocol { origin, reason },
+                "busy" => ApiError::Problem {
+                    origin,
+                    status: 503,
+                    detail: reason,
+                    code: None,
+                    problem_type: None,
+                    configuration: None,
+                    retry_after: Some(120),
+                },
+                _ => match answer.parse() {
+                    Ok(status) => ApiError::Problem {
+                        origin,
+                        status,
+                        detail: reason,
+                        code: None,
+                        problem_type: None,
+                        configuration: None,
+                        retry_after: None,
+                    },
+                    Err(_) => return Ok(answer),
+                },
+            }))
+        };
         let start = tokio::time::Instant::now();
         let started = Mutex::new(Vec::new());
         let reads = std::cell::Cell::new(0);
         let kept = poll_until(
             start + Duration::from_secs(seconds),
+            &mut failed,
             || {
                 let (takes, answer) = script[reads.get().min(script.len() - 1)];
                 reads.set(reads.get() + 1);
                 started.lock().unwrap().push(start.elapsed().as_secs());
                 async move {
                     tokio::time::sleep(Duration::from_secs(takes)).await;
-                    anyhow::Ok(answer)
+                    read(answer)
                 }
             },
             |answer: &&str| *answer == "finished",
             |answer: &&str| (*answer).to_owned(),
         )
-        .await
-        .unwrap();
+        .await;
         (started.into_inner().unwrap(), kept)
+    }
+
+    // One blip in a long wait is not the review's result, and an answer
+    // resets the count: eight reads fail in the second wait, never five in a
+    // row.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_read_is_read_again_and_an_answer_resets_the_count() {
+        for failure in ["dropped", "500", "502", "503", "504"] {
+            let script = [(0, "running"), (0, failure), (0, "finished")];
+            let (started, kept) = poll_failing(600, FailedReads::default(), &script).await;
+            assert_eq!(started, [0, 5, 15], "{failure}");
+            assert_eq!(kept.unwrap(), Some("finished"), "{failure}");
+        }
+        let mut script = Vec::new();
+        for _ in 0..2 {
+            script.push((0, "running"));
+            script.extend(std::iter::repeat_n((0, "502"), 4));
+        }
+        script.push((0, "finished"));
+        let (started, kept) = poll_failing(3_600, FailedReads::default(), &script).await;
+        assert_eq!(started.len(), 11);
+        assert_eq!(kept.unwrap(), Some("finished"));
+    }
+
+    // Five in a row are an outage. A refusal or an answer this CLI cannot
+    // read would come back the same, so either ends the wait at once.
+    #[tokio::test(start_paused = true)]
+    async fn five_failed_reads_in_a_row_or_one_refusal_end_the_wait() {
+        for (failure, reads, exit_four) in [
+            ("dropped", 6, true),
+            ("502", 6, true),
+            ("401", 2, false),
+            ("403", 2, false),
+            ("404", 2, false),
+            ("429", 2, false),
+            ("unreadable", 2, false),
+        ] {
+            let script = [(0, "running"), (0, failure)];
+            let (started, kept) = poll_failing(3_600, FailedReads::default(), &script).await;
+            let error = kept.unwrap_err();
+            assert_eq!(started.len(), reads, "{failure}: {error:#}");
+            assert_eq!(unavailable(&error), exit_four, "{failure}: {error:#}");
+            assert_eq!(
+                error.to_string() == "5 reads in a row failed",
+                exit_four,
+                "{failure}: {error:#}"
+            );
+        }
+    }
+
+    // Until Proofline has answered, a failure may be a wrong --base-url, which
+    // is reported at once. After it accepted a review request, it is a blip.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_read_that_fails_ends_the_wait_unless_proofline_already_answered() {
+        let script = [(0, "dropped"), (0, "finished")];
+        let (started, kept) = poll_failing(600, FailedReads::default(), &script).await;
+        assert_eq!(started, [0]);
+        assert!(unavailable(&kept.unwrap_err()));
+        let (started, kept) = poll_failing(600, FailedReads::after_an_answer(), &script).await;
+        assert_eq!(started, [0, 5]);
+        assert_eq!(kept.unwrap(), Some("finished"));
+    }
+
+    // Reading sooner than Proofline asked would spend all five reads before it
+    // is back.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_read_waits_as_long_as_proofline_asked() {
+        let script = [(0, "busy"), (0, "busy"), (0, "running"), (0, "finished")];
+        let (started, kept) = poll_failing(600, FailedReads::after_an_answer(), &script).await;
+        assert_eq!(started, [0, 120, 240, 300]);
+        assert_eq!(kept.unwrap(), Some("finished"));
+        // The time asked for does not move the deadline.
+        let start = tokio::time::Instant::now();
+        let script = [(0, "finding"), (0, "busy")];
+        let (started, kept) = poll_failing(60, FailedReads::default(), &script).await;
+        assert_eq!(started, [0, 5]);
+        assert_eq!(kept.unwrap(), Some("finding"));
+        assert_eq!(start.elapsed().as_secs(), 60);
+    }
+
+    // Failed reads never move the deadline or replace an earlier answer.
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_ends_a_failing_wait_with_the_last_answer() {
+        let start = tokio::time::Instant::now();
+        let script = [(0, "finding"), (0, "502")];
+        let (started, kept) = poll_failing(20, FailedReads::default(), &script).await;
+        assert_eq!(started, [0, 5, 15]);
+        assert_eq!(kept.unwrap(), Some("finding"));
+        assert_eq!(start.elapsed().as_secs(), 20);
+        // Nothing was ever read, so nothing is claimed about the review.
+        let (_, kept) = poll_failing(20, FailedReads::after_an_answer(), &[(0, "502")]).await;
+        assert_eq!(kept.unwrap(), None);
     }
 
     // A read the deadline cuts off leaves the earlier one standing, so a

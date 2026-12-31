@@ -2231,6 +2231,7 @@ mod tests {
             code: None,
             problem_type: None,
             configuration: None,
+            retry_after: None,
         }
     }
 

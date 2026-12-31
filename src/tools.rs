@@ -6,7 +6,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use uuid::Uuid;
 
 use crate::{
-    OutputArgs, OutputFormat, RepositoryArgs, Verdict,
+    FailedReads, OutputArgs, OutputFormat, RepositoryArgs, Verdict,
     api::{Api, ApiError},
     say, show,
 };
@@ -185,6 +185,7 @@ pub(crate) async fn rerun(api: &Api, args: &RerunArgs) -> anyhow::Result<Verdict
         api,
         id,
         true,
+        FailedReads::after_an_answer(),
         &args.output,
         OutputFormat::from_json(args.output.json),
         None,

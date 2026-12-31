@@ -19,20 +19,13 @@ use crate::github_actions::ProducingRun;
 use crate::model::{CommitDeploy, CommitDeployRollback, RollbackDeploy};
 use crate::origin::Origin;
 use crate::{
-    FIRST_POLL_SECONDS, LONGEST_POLL_SECONDS, RepositoryArgs, Verdict, connected_repository,
-    github_actions, gitlab_ci, poll_deadline, say, text,
+    FIRST_POLL_SECONDS, FailedReads, LONGEST_POLL_SECONDS, RepositoryArgs, Verdict, asked_pause,
+    connected_repository, github_actions, gitlab_ci, poll_deadline, say, text,
 };
 
 pub(crate) const READ_REFUSAL_HELP: &str = "https://proofline.sh/help/ci-deploy-refused-read/";
 const SAME_RUN: &str = "Proofline records the landing of a run's deploy only after the run completes. Read it from a separate workflow";
 const SELECT_DEPLOY: &str = "Proofline recorded deploys of this commit in more than one Proofline environment. Select the intended deploy with --github-environment, --environment-id, --aws-run, --deployment or --run";
-
-/// How many reads in a row may fail in transport, time out or get a 5xx
-/// answer before a wait ends with exit 4. A wait for the day check makes
-/// hundreds of reads, and one blip on any of them would otherwise end it
-/// (#39591). Five failures on the poll schedule span about five minutes once
-/// it reads once a minute.
-const FAILED_READS: u32 = 5;
 
 /// One verification read's retry budget: four 30-second requests and up to
 /// three 60-second retry pauses. Bound the deadline read even if it needs to
@@ -442,7 +435,7 @@ async fn wait_with_output(
     let mut delay = FIRST_POLL_SECONDS;
     let mut ends_at = initial_deadline;
     let mut last = None;
-    let mut failures = 0;
+    let mut failed = FailedReads::default();
     let mut next_poll: Option<String> = None;
     loop {
         let after_pause = if let Some(progress) = next_poll.take() {
@@ -473,21 +466,11 @@ async fn wait_with_output(
         match response {
             Some(Ok(read)) => {
                 last = Some(read);
-                failures = 0;
+                failed.answered();
             }
             Some(Err(error)) => {
-                if last.is_none() {
-                    return Err(error.into());
-                }
-                failures += 1;
-                if !error.transient() || failures >= FAILED_READS {
-                    let error = anyhow::Error::from(error);
-                    return Err(if failures > 1 {
-                        error.context(format!("{failures} reads in a row failed"))
-                    } else {
-                        error
-                    });
-                }
+                let error = failed.failed(error.into())?;
+                delay = delay.max(asked_pause(&error));
                 if !final_read {
                     next_poll = Some(format!(
                         "Reading the deploys of {name} at {commit} failed: {error}"

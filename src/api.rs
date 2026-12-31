@@ -147,6 +147,9 @@ pub enum ApiError {
         /// problem. `None` when the type is another one or its members are
         /// missing or malformed.
         configuration: Option<Box<ConfigurationProblem>>,
+        /// The seconds a readable `Retry-After` asks to wait before the next
+        /// request.
+        retry_after: Option<u32>,
     },
     Transport {
         origin: String,
@@ -207,6 +210,25 @@ impl ApiError {
             Self::Renewal { transient, .. } => *transient,
         }
     }
+
+    /// How long the server asked to wait before the next request.
+    pub(crate) const fn retry_after(&self) -> Option<u32> {
+        match self {
+            Self::Problem { retry_after, .. } => *retry_after,
+            Self::Transport { .. } | Self::Protocol { .. } | Self::Renewal { .. } => None,
+        }
+    }
+}
+
+/// The seconds a `Retry-After` header names. `Some(None)` is a header this CLI
+/// cannot read, such as a date.
+fn retry_after(headers: &header::HeaderMap) -> Option<Option<u64>> {
+    headers.get(header::RETRY_AFTER).map(|value| {
+        value
+            .to_str()
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+    })
 }
 
 /// Closed transport failures for the stdio bridge. Upstream bodies and client
@@ -536,18 +558,12 @@ impl Http {
             .map_err(|error| self.transport(&error))?;
         let status = response.status();
         let headers = response.headers().clone();
-        let retry_after = response.headers().get(header::RETRY_AFTER).map(|value| {
-            value
-                .to_str()
-                .ok()
-                .and_then(|text| text.trim().parse::<u64>().ok())
-        });
         let body = read_body(response).await.map_err(|error| match error {
             BodyError::Transport(error) => self.transport(&error),
             BodyError::TooLarge => self.protocol("the response body exceeds 8 MiB"),
         })?;
         // A present but unreadable Retry-After is refused rather than guessed.
-        let retry_after = match retry_after {
+        let retry_after = match retry_after(&headers) {
             None => None,
             Some(Some(seconds)) => Some(seconds),
             Some(None) => Some(u64::MAX),
@@ -643,6 +659,9 @@ impl Http {
             code,
             problem_type,
             configuration,
+            retry_after: retry_after(&reply.headers)
+                .flatten()
+                .and_then(|seconds| u32::try_from(seconds).ok()),
         }
     }
 
@@ -1399,6 +1418,7 @@ mod tests {
             code: code.map(str::to_owned),
             problem_type: None,
             configuration: None,
+            retry_after: None,
         }
     }
 

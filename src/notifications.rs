@@ -1276,6 +1276,7 @@ mod tests {
             code: code.map(str::to_owned),
             problem_type: Some(kind.to_owned()),
             configuration: None,
+            retry_after: None,
         }
     }
 

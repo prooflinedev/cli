@@ -3131,6 +3131,7 @@ mod tests {
             code: None,
             problem_type: Some("urn:proofline:api:v2:forbidden".to_owned()),
             configuration: None,
+            retry_after: None,
         };
 
         for detail in [
@@ -3281,6 +3282,7 @@ mod tests {
             code: Some("private_beta_required".to_owned()),
             problem_type: problem_type.map(str::to_owned),
             configuration: None,
+            retry_after: None,
         };
 
         let org_beta = beta_problem(
