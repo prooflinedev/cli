@@ -622,6 +622,32 @@ async fn local_selection_uploads_only_selected_bytes_and_refuses_before_http() {
     server.close().await;
 }
 
+const PULUMI_ENCRYPTED: &str = r#""ciphertext": "v1:3ut8lsej:VLCMsK6N""#;
+const PULUMI_SHOWN: &str = r#""plaintext": "\"hunter2-from-pulumi\"""#;
+
+/// An excerpt of `pulumi stack export` with one secret and an ordinary property
+/// named `plaintext`.
+fn pulumi_export(secret: &str) -> String {
+    format!(
+        r#"{{
+    "version": 3,
+    "outputs": {{
+        "dbPassword": {{
+            "4dabf18193072939515e22adb298388d": "1b47061264138c4ac30d75fd1eb44270",
+            {secret}
+        }},
+        "region": "eu-central-1",
+        "tier": "standard",
+        "plaintext": "public",
+        "replicas": 2,
+        "public": true,
+        "zone": "a"
+    }}
+}}
+"#
+    )
+}
+
 #[tokio::test]
 async fn added_context_deleted_and_quoted_content_refuses_before_http() {
     let github = format!("ghp_{}", "A".repeat(36));
@@ -630,6 +656,10 @@ async fn added_context_deleted_and_quoted_content_refuses_before_http() {
     let context = format!("first\n{private}\nthird\nchanged\n");
     let added = format!("first\n{github}\n");
     let quoted = "src/clé\t\"quoted\".txt";
+    let encrypted = pulumi_export(PULUMI_ENCRYPTED);
+    let shown = pulumi_export(PULUMI_SHOWN);
+    let nearby = shown.replace("standard", "premium");
+    let shorter = encrypted.replace("    \"version\": 3,\n", "");
     for (path, before, after, diagnostic, secret) in [
         (
             "new.txt",
@@ -659,6 +689,29 @@ async fn added_context_deleted_and_quoted_content_refuses_before_http() {
             "\"src/clé\\t\\\"quoted\\\".txt\":2 (new line)",
             github.as_str(),
         ),
+        // The type of these secrets is a context line.
+        (
+            "stack.json",
+            Some(encrypted.as_str()),
+            shown.as_str(),
+            "a Pulumi secret in plain text at \"stack.json\":6 (new line)",
+            "hunter2-from-pulumi",
+        ),
+        (
+            "stack.json",
+            Some(shown.as_str()),
+            shorter.as_str(),
+            "a Pulumi secret in plain text at \"stack.json\":6 (base line)",
+            "hunter2-from-pulumi",
+        ),
+        // The hunk starts at the value.
+        (
+            "stack.json",
+            Some(shown.as_str()),
+            nearby.as_str(),
+            "a Pulumi secret in plain text at \"stack.json\":6 (new line)",
+            "hunter2-from-pulumi",
+        ),
     ] {
         let files: Vec<_> = before.into_iter().map(|text| (path, text)).collect();
         let checkout = Checkout::new(&files).await;
@@ -680,12 +733,57 @@ async fn added_context_deleted_and_quoted_content_refuses_before_http() {
 }
 
 #[tokio::test]
+async fn a_deleted_pulumi_export_refuses_under_its_old_path() {
+    let checkout = Checkout::new(&[("stack.json", &pulumi_export(PULUMI_SHOWN))]).await;
+    tokio::fs::remove_file(checkout.root().join("stack.json"))
+        .await
+        .unwrap();
+    let server = Server::start(true).await;
+    let output = checkout.review(&server, &[], &[]).await;
+    assert_refusal(
+        &output,
+        "\"stack.json\":6 (base line)",
+        "hunter2-from-pulumi",
+    );
+    server.assert_no_requests();
+    server.close().await;
+}
+
+#[tokio::test]
+async fn an_encrypted_pulumi_export_uploads_the_original_patch() {
+    let before = pulumi_export(PULUMI_ENCRYPTED);
+    // The first hunk ends at the type of the secret and the second starts at
+    // the `plaintext` property.
+    let after = before
+        .replace("\"version\": 3", "\"version\": 4")
+        .replace("\"zone\": \"a\"", "\"zone\": \"b\"");
+    let checkout = Checkout::new(&[("stack.json", &before)]).await;
+    checkout.write("stack.json", &after).await;
+    let expected = checkout.staged_patch().await;
+    let server = Server::start(true).await;
+    let output = checkout.review(&server, &[], &[]).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        *server.fixture.uploads.lock().unwrap(),
+        vec![json!({ "base_commit_sha": checkout.base, "patch": expected })]
+    );
+    server.close().await;
+}
+
+#[tokio::test]
 async fn exact_overrides_keep_other_paths_blocked_and_upload_the_original_patch() {
     let github = format!("ghp_{}", "B".repeat(36));
     let checkout = Checkout::new(&[]).await;
     checkout.write(".env.local", "SETTING=value\n").await;
     checkout
         .write("nested/token.txt", &format!("first\n{github}\n"))
+        .await;
+    checkout
+        .write("stack.json", &pulumi_export(PULUMI_SHOWN))
         .await;
     let expected = checkout.staged_patch().await;
     let index = checkout.index().await;
@@ -698,6 +796,10 @@ async fn exact_overrides_keep_other_paths_blocked_and_upload_the_original_patch(
             vec![".env.local", "nested"],
             "\"nested/token.txt\":2 (new line)",
         ),
+        (
+            vec![".env.local", "nested/token.txt"],
+            "\"stack.json\":6 (new line)",
+        ),
     ] {
         let output = checkout.review(&server, &allowed, &[]).await;
         assert_refusal(&output, diagnostic, &github);
@@ -705,7 +807,11 @@ async fn exact_overrides_keep_other_paths_blocked_and_upload_the_original_patch(
         assert_eq!(checkout.index().await, index);
     }
     let output = checkout
-        .review(&server, &[".env.local", "nested/token.txt"], &[])
+        .review(
+            &server,
+            &[".env.local", "nested/token.txt", "stack.json"],
+            &[],
+        )
         .await;
     assert!(
         output.status.success(),

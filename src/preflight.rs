@@ -1,5 +1,7 @@
 //! Local refusals before any patch bytes leave the checkout.
 
+mod pulumi;
+
 use crate::git::{LocalChanges, PatchPaths};
 
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +42,7 @@ pub(crate) fn check(changes: &LocalChanges, allowed: &[String]) -> Result<(), Pr
     let mut paths = changes.paths.iter();
     let mut current = None;
     let mut hunk = None;
+    let mut pulumi_secrets = pulumi::Secrets::default();
     for (patch_line, line) in changes.patch.lines().enumerate() {
         if line.starts_with("diff --git ") {
             let file = paths.next().ok_or(PreflightError::InvalidPatch)?;
@@ -60,7 +63,9 @@ pub(crate) fn check(changes: &LocalChanges, allowed: &[String]) -> Result<(), Pr
                 allowed,
             )?;
             hunk = Some(hunk_lines(line)?);
+            pulumi_secrets = pulumi::Secrets::default();
         } else if let Some(lines) = &mut hunk {
+            pulumi_secrets.inspect(file, lines, line, allowed)?;
             inspect_hunk(file, lines, line, allowed)?;
         }
     }
@@ -180,6 +185,10 @@ fn upper_or_digit(byte: u8) -> bool {
     byte.is_ascii_uppercase() || byte.is_ascii_digit()
 }
 
+fn lower_hex(byte: u8) -> bool {
+    matches!(byte, b'0'..=b'9' | b'a'..=b'f')
+}
+
 /// The RFC 4648 base32 alphabet.
 fn base32(byte: u8) -> bool {
     byte.is_ascii_uppercase() || matches!(byte, b'2'..=b'7')
@@ -268,6 +277,12 @@ const TOKEN_SHAPES: &[TokenShape] = &[
         body: token_byte,
     },
     TokenShape {
+        kind: "a Pulumi access token",
+        prefixes: &["pul-"],
+        minimum: 40,
+        body: lower_hex,
+    },
+    TokenShape {
         kind: "a Proofline token",
         prefixes: &["plp_", "plo_", "pld_"],
         minimum: 52,
@@ -337,6 +352,7 @@ mod tests {
                 '!',
                 "a model-provider key",
             ),
+            (&["pul-"][..], 40, "09af", 'A', "a Pulumi access token"),
             (
                 &["plp_", "plo_", "pld_"][..],
                 52,
